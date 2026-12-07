@@ -1,0 +1,187 @@
+import {
+  hexToRgb,
+  hsvToRgb,
+  mixRgb,
+  rgbToHex,
+  rgbToHsv,
+  samplePerlin,
+  sampleVoronoi,
+} from './material.js';
+
+const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+const number = (value, fallback = 0) => {
+  const numeric = Number(value);
+  return Number.isFinite(numeric) ? numeric : fallback;
+};
+const color = (value, fallback = '#101820') => (
+  typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value) ? value : fallback
+);
+const uv = (value) => (Array.isArray(value) && value.length === 2 ? value : [0, 0]);
+
+function inputFor(graph, node, key, x, y, cache, stack) {
+  const connection = graph.incoming.get(`${node.id}:${key}`);
+  if (!connection) return undefined;
+  return evaluateNode(graph, graph.nodes.get(connection.source), x, y, cache, stack);
+}
+
+function control(node, key, fallback) {
+  const value = node.controls?.[key]?.value;
+  return value == null ? fallback : value;
+}
+
+function evaluateNode(graph, node, x, y, cache, stack) {
+  if (!node || stack.has(node.id)) return undefined;
+  if (cache.has(node.id)) return cache.get(node.id);
+  const nextStack = new Set(stack).add(node.id);
+  const get = (key) => inputFor(graph, node, key, x, y, cache, nextStack);
+  let result;
+
+  switch (node.kind) {
+    case 'uv':
+      result = [x, y];
+      break;
+    case 'time':
+      result = 0;
+      break;
+    case 'value':
+      result = number(control(node, 'value', 0));
+      break;
+    case 'color':
+      result = color(control(node, 'color', '#ffffff'), '#ffffff');
+      break;
+    case 'noise': {
+      const [u, v] = uv(get('uv') ?? [x, y]);
+      result = samplePerlin(
+        u,
+        v,
+        number(control(node, 'scale', 6), 6),
+        number(control(node, 'detail', 4), 4),
+      );
+      break;
+    }
+    case 'voronoi': {
+      const [u, v] = uv(get('uv') ?? [x, y]);
+      result = sampleVoronoi(u, v, number(control(node, 'scale', 6), 6));
+      break;
+    }
+    case 'checker': {
+      const [u, v] = uv(get('uv') ?? [x, y]);
+      const scale = Math.max(1, number(control(node, 'scale', 8), 8));
+      const cell = Math.floor(u * scale) + Math.floor(v * scale);
+      result = ((cell % 2) + 2) % 2;
+      break;
+    }
+    case 'gradient': {
+      const [u, v] = uv(get('uv') ?? [x, y]);
+      const angle = number(control(node, 'angle', 0)) * Math.PI / 180;
+      const t = 0.5 + ((u - 0.5) * Math.cos(angle) + (v - 0.5) * Math.sin(angle));
+      result = clamp(t, 0, 1);
+      break;
+    }
+    case 'math': {
+      const a = number(get('a'), number(control(node, 'a', 0)));
+      const b = number(get('b'), number(control(node, 'b', 0)));
+      const op = control(node, 'op', 'add');
+      if (op === 'multiply') result = a * b;
+      else if (op === 'subtract') result = a - b;
+      else if (op === 'min') result = Math.min(a, b);
+      else if (op === 'max') result = Math.max(a, b);
+      else result = a + b;
+      break;
+    }
+    case 'maprange': {
+      const value = number(get('value'), 0);
+      const inMin = number(control(node, 'inMin', 0));
+      const inMax = number(control(node, 'inMax', 1));
+      const outMin = number(control(node, 'outMin', 0));
+      const outMax = number(control(node, 'outMax', 1));
+      const t = Math.abs(inMax - inMin) < 1e-6 ? 0 : (value - inMin) / (inMax - inMin);
+      result = outMin + (outMax - outMin) * clamp(t, 0, 1);
+      break;
+    }
+    case 'mixFloat': {
+      const a = number(get('a'), 0);
+      const b = number(get('b'), 0);
+      const t = clamp(number(get('factor'), number(control(node, 'factor', 0.5))), 0, 1);
+      result = a + (b - a) * t;
+      break;
+    }
+    case 'ramp': {
+      const value = clamp(number(get('value'), 0), 0, 1);
+      result = rgbToHex(mixRgb(
+        hexToRgb(control(node, 'dark', '#12233f')),
+        hexToRgb(control(node, 'light', '#9fc7ff')),
+        value,
+      ));
+      break;
+    }
+    case 'mixColor': {
+      const a = color(get('a'), '#000000');
+      const b = color(get('b'), '#ffffff');
+      const t = clamp(number(get('factor'), number(control(node, 'factor', 0.5))), 0, 1);
+      result = rgbToHex(mixRgb(hexToRgb(a), hexToRgb(b), t));
+      break;
+    }
+    case 'brightness': {
+      const rgb = hexToRgb(color(get('color'), '#808080'));
+      const amount = number(control(node, 'amount', 1), 1);
+      const contrast = number(control(node, 'contrast', 1), 1);
+      result = rgbToHex(rgb.map((channel) => clamp((channel - 128) * contrast + 128, 0, 255) * amount));
+      break;
+    }
+    case 'hueSat': {
+      const current = rgbToHsv(hexToRgb(color(get('color'), '#808080')));
+      result = rgbToHex(hsvToRgb(
+        current.h + number(control(node, 'hue', 0)),
+        current.s * number(control(node, 'saturation', 1), 1),
+        current.v * number(control(node, 'value', 1), 1),
+      ));
+      break;
+    }
+    case 'invert': {
+      result = rgbToHex(hexToRgb(color(get('color'), '#808080')).map((channel) => 255 - channel));
+      break;
+    }
+    case 'output':
+      result = color(get('color'), '#101820');
+      break;
+    default:
+      result = undefined;
+  }
+
+  cache.set(node.id, result);
+  return result;
+}
+
+export function buildGraph(editor) {
+  const nodes = new Map(editor.getNodes().map((node) => [node.id, node]));
+  const incoming = new Map();
+  for (const connection of editor.getConnections()) {
+    incoming.set(`${connection.target}:${connection.targetInput}`, connection);
+  }
+  return { nodes, incoming };
+}
+
+export function renderGraphPreview(graph, canvas) {
+  const ctx = canvas.getContext('2d');
+  const width = canvas.width;
+  const height = canvas.height;
+  const output = [...graph.nodes.values()].find((node) => node.kind === 'output');
+  const image = ctx.createImageData(width, height);
+  const fallback = hexToRgb('#101820');
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const cache = new Map();
+      const value = output
+        ? evaluateNode(graph, output, x / width, y / height, cache, new Set())
+        : undefined;
+      const rgb = hexToRgb(color(value, '#101820'), fallback);
+      const index = (y * width + x) * 4;
+      image.data[index] = rgb[0];
+      image.data[index + 1] = rgb[1];
+      image.data[index + 2] = rgb[2];
+      image.data[index + 3] = 255;
+    }
+  }
+  ctx.putImageData(image, 0, 0);
+}

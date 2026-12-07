@@ -632,18 +632,114 @@
     cursor: pointer;
   }
   .node-menu button:hover { background: #2a3346; }
-  .color-control { display: flex; align-items: center; gap: 6px; padding: 4px 0; }
-  .color-control input[type="color"] {
-    width: 24px !important;
-    height: 18px !important;
-    padding: 0 !important;
-    border: 1px solid #3a4350 !important;
-    border-radius: 3px !important;
-    background: transparent !important;
-    flex: 0 0 auto;
+  .node-menu { max-height: 310px; overflow-y: auto; }
+  .node-menu-group {
+    padding: 6px 7px 3px;
+    color: var(--faint);
+    font-size: 9px;
+    letter-spacing: .08em;
+    text-transform: uppercase;
+  }
+  .node-menu-group:first-child { padding-top: 2px; }
+  .color-control { display: flex; align-items: center; gap: 5px; padding: 4px 0; }
+  .color-swatch {
+    width: 24px;
+    height: 18px;
+    padding: 0;
+    flex: 0 0 24px;
+    border: 1px solid #4a5361;
+    border-radius: 3px;
+    cursor: pointer;
+    box-shadow: inset 0 0 0 1px rgba(0,0,0,.25);
+  }
+  .color-hex {
+    width: 68px !important;
+    min-width: 0;
+    flex: 1 1 auto;
+    font: 10px/1.2 ui-monospace, monospace !important;
+    text-transform: lowercase;
+  }
+  .color-popover {
+    position: fixed;
+    z-index: 1000;
+    width: 204px;
+    padding: 9px;
+    background: #181b20;
+    border: 1px solid #39414e;
+    border-radius: 8px;
+    box-shadow: 0 16px 40px rgba(0,0,0,.55);
+  }
+  .color-sv {
+    position: relative;
+    width: 184px;
+    height: 118px;
+    margin-bottom: 9px;
+    border-radius: 5px;
+    background: hsl(var(--hue) 100% 50%);
+    cursor: crosshair;
+    overflow: hidden;
+    touch-action: none;
+  }
+  .color-sv-white, .color-sv-black { position: absolute; inset: 0; pointer-events: none; }
+  .color-sv-white { background: linear-gradient(to right, #fff, rgba(255,255,255,0)); }
+  .color-sv-black { background: linear-gradient(to top, #000, rgba(0,0,0,0)); }
+  .color-sv-knob {
+    position: absolute;
+    width: 11px;
+    height: 11px;
+    transform: translate(-50%, -50%);
+    border: 2px solid #fff;
+    border-radius: 50%;
+    box-shadow: 0 0 0 1px #000;
+    pointer-events: none;
+  }
+  .color-hue {
+    width: 100%;
+    height: 9px;
+    margin: 0 0 9px;
+    appearance: none;
+    border: 0;
+    border-radius: 5px;
+    background: linear-gradient(90deg, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00);
     cursor: pointer;
   }
-  .color-control code { color: #aebbd0; font: 10px/1.2 ui-monospace, monospace; }
+  .color-hue::-webkit-slider-thumb {
+    appearance: none;
+    width: 13px;
+    height: 13px;
+    border: 2px solid #fff;
+    border-radius: 50%;
+    background: transparent;
+    box-shadow: 0 0 0 1px #000;
+  }
+  .color-popover-row { display: flex; align-items: center; gap: 7px; }
+  .color-popover-preview {
+    width: 28px;
+    height: 24px;
+    flex: 0 0 28px;
+    border: 1px solid #46505f;
+    border-radius: 4px;
+  }
+  .color-popover-hex {
+    min-width: 0;
+    flex: 1;
+    background: #101318;
+    border: 1px solid #303845;
+    border-radius: 4px;
+    color: var(--text);
+    font: 11px/1.2 ui-monospace, monospace;
+    padding: 5px 6px;
+  }
+  .choice-control {
+    width: 100%;
+    background: #111419;
+    color: #dfe7f5;
+    border: 1px solid #303845;
+    border-radius: 4px;
+    font: inherit;
+    font-size: 10px;
+    padding: 3px 5px;
+  }
   .graph-preview { width: 64px; height: 64px; border: 1px solid #303845; border-radius: 5px; image-rendering: auto; }
   .graph-surface {
     position: relative;
@@ -686,22 +782,16 @@
     font-size: 10px !important;
     padding: 3px 5px !important;
   }
-  .graph-surface [data-testid="node"] .color-control input[type="color"] {
-    width: 24px !important;
-    height: 18px !important;
-    min-width: 24px !important;
-    padding: 0 !important;
-    border: 1px solid #3a4350 !important;
-    border-radius: 3px !important;
-    background: transparent !important;
-    flex: 0 0 24px !important;
-    cursor: pointer;
+  .graph-surface [data-testid="node"] .color-hex {
+    width: 68px !important;
+    min-width: 0 !important;
+    padding: 2px 4px !important;
   }
-  .graph-surface .color-control code {
-    display: block !important;
-    color: #aebbd0 !important;
-    font: 10px/1.2 ui-monospace, monospace !important;
-    white-space: nowrap;
+  .graph-surface [data-testid="node"] .color-swatch {
+    padding: 0 !important;
+    border: 1px solid #4a5361 !important;
+    border-radius: 3px !important;
+    background-clip: padding-box;
   }
   .graph-surface [data-testid$="-socket"] > span > div {
     background: #7697c6 !important;
