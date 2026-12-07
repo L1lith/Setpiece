@@ -151,6 +151,7 @@ const state = {
   graphEditorMounted: false,
   renderMode: 'editor',
   materialPreviewRaster: null,
+  lastGraphPreview: null,
   materialPreviewObjectId: null,
   materialPreviewScheduled: false,
   camera: {
@@ -1264,10 +1265,19 @@ function setRenderMode(mode) {
   for (const button of renderModeGroup.querySelectorAll("button")) {
     button.setAttribute("aria-pressed", String(button.dataset.render === state.renderMode));
   }
+  if (state.renderMode === "rendered") ensureSelectedMaterial();
   requestRender(1);
 }
 
+function ensureSelectedMaterial() {
+  const object = selectedObject();
+  if (!object || object.kind !== "shape" || object.materialScene) return;
+  if (state.lastGraphPreview) queueMaterialPreview(state.lastGraphPreview);
+  else mountGraphEditor();
+}
+
 function queueMaterialPreview(raster) {
+  state.lastGraphPreview = raster;
   const object = selectedObject();
   if (!object || object.kind !== "shape") return;
   state.materialPreviewRaster = raster;
@@ -1821,6 +1831,10 @@ function selectedMatrix() {
 function updateInspector() {
   syncInspectorPin();
   updateGraphTitle();
+  if (state.renderMode === "rendered" && state.lastGraphPreview) {
+    const object = selectedObject();
+    if (object?.kind === "shape" && !object.materialScene) queueMaterialPreview(state.lastGraphPreview);
+  }
   if (state.inspectorDismissed) {
     setInspectorOpen(false);
     return;
