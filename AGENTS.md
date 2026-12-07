@@ -611,7 +611,11 @@ on the selected plane instead of only in the node header. Enabling Rendered lazy
 the graph if no preview exists, so a plane is textured even when Graph was never
 opened. `app/graph/material.js` generates a synchronous default raster, which
 means the first Rendered toggle paints a textured plane immediately instead of
-waiting for the Rete bundle. The Add menu also has a
+waiting for the Rete bundle. Graph nodes are selected by clicking them; the
+selection is outlined, Delete/Backspace removes selected nodes, and the graph
+header provides + Node and Delete buttons for the same actions. Color ramp
+controls use native color inputs with their hex value always visible; changing
+one updates both the node preview and the selected plane. The Add menu also has a
 Primitives > Plane entry: a fixed 100 x 100 SVG-backed scene object, not an
 editable mesh.
 
