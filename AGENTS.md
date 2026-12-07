@@ -603,7 +603,11 @@ is committed so the editor still runs without a build step. The starter graph is
 Texture coordinates -> Perlin noise -> Color ramp -> Material output and its CPU
 preview keeps the graph visibly useful before the runtime compiler exists. The
 graph is not yet attached to the selected object or exported; that is the next
-phase. Timeline is currently an empty shell. The Add menu also has a
+phase. Timeline is currently an empty shell. Double-click zoom is disabled
+in the graph area; wheel zoom and drag-to-pan remain. A Rendered/Editor
+toolbar toggle selects `object.materialScene` for shape objects and applies a
+soft radial light pass to every rendered object, so the graph preview is visible
+on the selected plane instead of only in the node header. The Add menu also has a
 Primitives > Plane entry: a fixed 100 x 100 SVG-backed scene object, not an
 editable mesh.
 
