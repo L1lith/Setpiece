@@ -528,6 +528,121 @@
     cursor: pointer;
   }
 
+
+  .workbench {
+    position: absolute;
+    left: 12px;
+    right: 360px;
+    bottom: 12px;
+    z-index: 5;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    pointer-events: none;
+  }
+  .workbench-panel {
+    display: none;
+    pointer-events: auto;
+    height: min(42vh, 360px);
+    overflow: hidden;
+    background: rgba(20,21,24,.96);
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    box-shadow: 0 12px 32px rgba(0,0,0,.4);
+    backdrop-filter: blur(10px);
+  }
+  .workbench.open .workbench-panel { display: block; }
+  .workbench-tabs {
+    align-self: center;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    pointer-events: auto;
+    background: rgba(20,21,24,.88);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    backdrop-filter: blur(10px);
+  }
+  .workbench-tabs button {
+    border: 0;
+    background: transparent;
+    color: var(--faint);
+    font: inherit;
+    font-size: 11px;
+    padding: 5px 10px;
+    border-radius: 5px;
+    cursor: pointer;
+  }
+  .workbench-tabs button:hover { background: #23262b; color: var(--text); }
+  .workbench-tabs button[aria-pressed="true"] { background: #2a3346; color: #fff; }
+  .workbench-tabs .workbench-close { padding: 5px 7px; font-size: 15px; line-height: 12px; }
+  .workbench-view { height: 100%; }
+  .workbench-view[hidden] { display: none; }
+  .graph-view { display: flex; flex-direction: column; }
+  .graph-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 11px;
+    border-bottom: 1px solid var(--line);
+  }
+  .graph-head strong { font-size: 11.5px; font-weight: 600; }
+  .graph-head span { color: var(--faint); font-size: 10px; }
+  .graph-preview { width: 96px; height: 54px; border: 1px solid #303845; border-radius: 5px; image-rendering: auto; }
+  .graph-surface {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    background: #101216;
+  }
+  .graph-surface > div { position: absolute; inset: 0; }
+  .graph-surface [data-testid="node"] {
+    background: #1a1d22 !important;
+    border: 1px solid #343b46 !important;
+    border-radius: 8px !important;
+    box-shadow: 0 8px 18px rgba(0,0,0,.35) !important;
+    color: var(--text) !important;
+    min-width: 150px;
+    overflow: hidden;
+  }
+  .graph-surface [data-testid="node"] [data-testid="title"] {
+    color: #edf1f8 !important;
+    font-size: 11.5px !important;
+    font-weight: 600 !important;
+    padding: 6px 8px !important;
+    background: #20242b;
+  }
+  .graph-surface [data-testid="node"] [data-testid$="-title"] {
+    color: #9ba9bd !important;
+    font-size: 10px !important;
+  }
+  .graph-surface [data-testid="node"] input {
+    width: 100% !important;
+    background: #111419 !important;
+    color: #dfe7f5 !important;
+    border: 1px solid #303845 !important;
+    border-radius: 4px !important;
+    font: inherit !important;
+    font-size: 10px !important;
+    padding: 3px 5px !important;
+  }
+  .graph-surface [data-testid$="-socket"] > span > div {
+    background: #7697c6 !important;
+    border-color: #a9c5ed !important;
+  }
+  .graph-surface [data-testid="connection"] path {
+    stroke: #6685ad !important;
+  }
+  .timeline-empty {
+    height: 100%;
+    display: grid;
+    place-items: center;
+    color: var(--faint);
+    font-size: 11px;
+  }
+
   .zoom {
     position: absolute;
     right: 144px;
@@ -778,6 +893,21 @@
     <p class="hint" id="selection-hint"></p>
     </div></div>
   </section>
+  </div>
+
+  <div class="workbench" id="workbench">
+    <div class="workbench-panel">
+      <div class="workbench-view graph-view" data-view="graph">
+        <div class="graph-head"><strong id="graph-title">Material graph</strong><span>RMB pan · wheel zoom</span></div>
+        <div class="graph-surface" id="graph-surface"></div>
+      </div>
+      <div class="workbench-view timeline-empty" data-view="timeline" hidden>No animation tracks yet</div>
+    </div>
+    <div class="workbench-tabs">
+      <button id="workbench-graph" type="button" data-panel="graph" aria-pressed="false">Graph</button>
+      <button id="workbench-timeline" type="button" data-panel="timeline" aria-pressed="false">Timeline</button>
+      <button id="workbench-close" class="workbench-close" type="button" aria-label="Close panel" title="Close panel">&times;</button>
+    </div>
   </div>
 
   <div class="zoom">
