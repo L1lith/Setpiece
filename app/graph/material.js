@@ -70,3 +70,78 @@ export function createMaterialRaster(width, height, {
   }
   return data;
 }
+
+/** Parse #rgb/#rrggbb; returns a clamped [r,g,b] triple. */
+export function hexToRgb(value, fallback = [0, 0, 0]) {
+  const match = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(String(value || '').trim());
+  if (!match) return fallback.slice();
+  let digits = match[1];
+  if (digits.length === 3) digits = digits.split('').map((c) => c + c).join('');
+  const n = parseInt(digits, 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+export function rgbToHex(rgb) {
+  return `#${rgb.slice(0, 3).map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('')}`;
+}
+
+export function mixRgb(a, b, t) {
+  const amount = Math.max(0, Math.min(1, Number(t) || 0));
+  return a.map((v, i) => v + (b[i] - v) * amount);
+}
+
+export function rgbToHsv(rgb) {
+  const r = rgb[0] / 255;
+  const g = rgb[1] / 255;
+  const b = rgb[2] / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const delta = max - min;
+  let h = 0;
+  if (delta) {
+    if (max === r) h = ((g - b) / delta) % 6;
+    else if (max === g) h = (b - r) / delta + 2;
+    else h = (r - g) / delta + 4;
+  }
+  h = (h * 60 + 360) % 360;
+  return { h, s: max ? delta / max : 0, v: max };
+}
+
+export function hsvToRgb(h, s, v) {
+  const hue = ((Number(h) || 0) % 360 + 360) % 360;
+  const sat = Math.max(0, Math.min(1, Number(s) || 0));
+  const val = Math.max(0, Math.min(1, Number(v) || 0));
+  const c = val * sat;
+  const x = c * (1 - Math.abs((hue / 60) % 2 - 1));
+  const m = val - c;
+  let rgb = [0, 0, 0];
+  if (hue < 60) rgb = [c, x, 0];
+  else if (hue < 120) rgb = [x, c, 0];
+  else if (hue < 180) rgb = [0, c, x];
+  else if (hue < 240) rgb = [0, x, c];
+  else if (hue < 300) rgb = [x, 0, c];
+  else rgb = [c, 0, x];
+  return rgb.map((value) => Math.round((value + m) * 255));
+}
+
+export function samplePerlin(x, y, scale = 6, detail = 4) {
+  return fbm(x * scale, y * scale, Math.max(1, Math.min(8, Math.round(detail))));
+}
+
+export function sampleVoronoi(x, y, scale = 6) {
+  const px = x * scale;
+  const py = y * scale;
+  const ix = Math.floor(px);
+  const iy = Math.floor(py);
+  let nearest = 1;
+  for (let oy = -1; oy <= 1; oy++) {
+    for (let ox = -1; ox <= 1; ox++) {
+      const cx = ix + ox;
+      const cy = iy + oy;
+      const fx = cx + hash2(cx, cy);
+      const fy = cy + hash2(cx + 19, cy - 37);
+      nearest = Math.min(nearest, Math.hypot(px - fx, py - fy));
+    }
+  }
+  return Math.min(1, nearest);
+}

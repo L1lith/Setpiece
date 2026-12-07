@@ -613,9 +613,17 @@ opened. `app/graph/material.js` generates a synchronous default raster, which
 means the first Rendered toggle paints a textured plane immediately instead of
 waiting for the Rete bundle. Graph nodes are selected by clicking them; the
 selection is outlined, Delete/Backspace removes selected nodes, and the graph
-header provides + Node and Delete buttons for the same actions. Color ramp
-controls use native color inputs with their hex value always visible; changing
-one updates both the node preview and the selected plane. The Add menu also has a
+header provides + Node and Delete buttons for the same actions. Deleting a node
+also removes every connection touching it before removing the node itself.
+
+The node library has 17 entries in Input/Pattern/Math/Color/Output groups:
+texture coordinates, time, value, constant color, Perlin noise, Voronoi,
+checker, linear gradient, math, map range, mix value, color ramp, mix color,
+brightness/contrast, hue/saturation, invert and material output. The CPU
+evaluator follows connections from the material output, so previews reflect
+the graph rather than a fixed starter chain. Color controls use a custom HSV
+popover with a draggable saturation/value square, hue slider and editable hex
+field; the hex value is always visible in the node. The Add menu also has a
 Primitives > Plane entry: a fixed 100 x 100 SVG-backed scene object, not an
 editable mesh.
 
