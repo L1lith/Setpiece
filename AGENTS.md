@@ -603,7 +603,9 @@ is committed so the editor still runs without a build step. The starter graph is
 Texture coordinates -> Perlin noise -> Color ramp -> Material output and its CPU
 preview keeps the graph visibly useful before the runtime compiler exists. The
 graph is not yet attached to the selected object or exported; that is the next
-phase. Timeline is currently an empty shell.
+phase. Timeline is currently an empty shell. The Add menu also has a
+Primitives > Plane entry: a fixed 100 x 100 SVG-backed scene object, not an
+editable mesh.
 
 The part editor (`app/3d.html`) remains separate: it is for moving parts inside
 one document and keeps the shared-pivot multi-selection from the previous step.

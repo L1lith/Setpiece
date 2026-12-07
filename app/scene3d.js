@@ -332,6 +332,13 @@ for (const doc of DOCUMENTS) {
   option.textContent = doc.label;
   sourceSelect.appendChild(option);
 }
+const primitiveGroup = document.createElement('optgroup');
+primitiveGroup.label = 'Primitives';
+const planeOption = document.createElement('option');
+planeOption.value = 'primitive:plane';
+planeOption.textContent = 'Plane';
+primitiveGroup.appendChild(planeOption);
+sourceSelect.appendChild(primitiveGroup);
 
 // --- small vector / matrix helpers -----------------------------------------
 
@@ -1213,6 +1220,33 @@ imageFileInput.addEventListener('change', async () => {
   imageFileInput.value = '';
   await addImageFiles(files);
 });
+
+function addPlanePrimitive() {
+  const historyBefore = captureHistorySnapshot(true);
+  const source = '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><rect width="100" height="100" fill="#7894b8"/></svg>';
+  const doc = parseSvg(source);
+  const scene = buildScene(doc, { viewMatrix: [1, 0, 0, 1, 0, 0], space: 'user' });
+  const [uw, uh] = userSpaceOf(doc);
+  const position = imagePlacement(uw);
+  const object = {
+    id: `object${++state.objectSeq}`,
+    name: uniqueName('Plane'),
+    path: 'primitive/plane',
+    doc,
+    scene,
+    renderScene: scene,
+    baked: false,
+    texture: null,
+    size: [uw, uh],
+    matrix: M4.translate(position[0], position[1], position[2]),
+    renderPriority: 0,
+    opacity: 1,
+    faceCamera: { x: false, y: false, z: false, mode: 'active' },
+    kind: 'shape',
+    kindLabel: 'PLANE',
+  };
+  return insertNewObject(object, { historyBefore });
+}
 
 async function addDocument(path, options = {}) {
   const historyBefore = options.history === false ? null : captureHistorySnapshot(true);
@@ -4092,7 +4126,8 @@ function setViewMode(mode) {
 addButton.addEventListener('click', async () => {
   try {
     addButton.disabled = true;
-    await addDocument(sourceSelect.value);
+    if (sourceSelect.value === 'primitive:plane') addPlanePrimitive();
+    else await addDocument(sourceSelect.value);
   } catch (error) {
     badgeEl.textContent = `add failed: ${error.message}`;
     console.error(error);
