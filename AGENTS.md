@@ -36,8 +36,9 @@ engine/src/            shared core, plain ESM, zero dependencies
   png.js / png-decode.js
 backends/webgpu/       NOT WRITTEN YET (target: port PathRasterizer.wgsl)
 app/                   2D viewer (index.html + viewer.js), part editor
-                       (3d.html + viewer3d.js), and scene editor
-                       (scene.html + scene3d.js), no build step
+                       (3d.html + viewer3d.js), scene editor
+                       (scene.html + scene3d.js), and Rete graph source
+                       (graph/editor.jsx + built graph-editor.bundle.js)
 corpus/                test documents, see below
 tools/                 render, batch, parity, compare, isolate, sheet, shot, serve,
                        parts (list/verify/check), 3d (camera views +
@@ -82,6 +83,7 @@ node tools/parts.mjs corpus/user/X.svg        # addressable parts, with extent
 node tools/parts.mjs corpus/user/X.svg --verify
 node tools/parts.mjs corpus/user/X.svg --check <part> --at 10,-5 --rotate 20
 node tools/3d.mjs --self-test                  # 3D invariants (see below)
+npm run build:graph                           # rebuild the committed Rete bundle
 node tools/3d.mjs corpus/user/X.svg --montage  # camera views -> out/3d/
 node tools/shot.mjs out/viewer.png            # Chromium screenshot
 node tools/shot.mjs out/gizmo.png --app=app/scene.html --gizmo-click=x+  # axis snap
@@ -593,6 +595,15 @@ intermediate values grow the rim angle. There is no FOV control for this lens;
 Perspective and Orthographic keep theirs. Both the camera inspector and the
 always-visible Lens panel show the strength slider; the Lens target follows
 Orbit/Camera. Switching lens type re-frames once.
+
+The scene editor has a collapsed bottom workbench with Graph and Timeline
+tabs. The Graph tab lazily mounts a Rete 2 editor from `app/graph/editor.jsx`,
+bundled to `app/graph-editor.bundle.js` with `npm run build:graph`; the bundle
+is committed so the editor still runs without a build step. The starter graph is
+Texture coordinates -> Perlin noise -> Color ramp -> Material output and its CPU
+preview keeps the graph visibly useful before the runtime compiler exists. The
+graph is not yet attached to the selected object or exported; that is the next
+phase. Timeline is currently an empty shell.
 
 The part editor (`app/3d.html`) remains separate: it is for moving parts inside
 one document and keeps the shared-pivot multi-selection from the previous step.

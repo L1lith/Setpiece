@@ -94,6 +94,12 @@ const cameraFovSliderLabel = document.getElementById('camera-fov-slider-label');
 const cameraFovRange = document.getElementById('camera-fov-range');
 const axisGizmoCanvas = document.getElementById('axis-gizmo-canvas');
 const axisGizmoCtx = axisGizmoCanvas.getContext('2d');
+const workbench = document.getElementById('workbench');
+const graphSurface = document.getElementById('graph-surface');
+const graphTitle = document.getElementById('graph-title');
+const workbenchGraph = document.getElementById('workbench-graph');
+const workbenchTimeline = document.getElementById('workbench-timeline');
+const workbenchClose = document.getElementById('workbench-close');
 const undoButton = document.getElementById('undo');
 const redoButton = document.getElementById('redo');
 const addImageButton = document.getElementById('add-image');
@@ -140,6 +146,8 @@ const state = {
   selected: null, // { kind: 'object', id } | { kind: 'camera' } | null
   selectedIds: [], // object ids; state.selected is the last/primary object
   inspectorDismissed: false,
+  workbenchPanel: null,
+  graphEditorMounted: false,
   camera: {
     matrix: M4.translate(0, 0, -520),
     fov: 48,
@@ -1527,6 +1535,43 @@ function setInspectorOpen(open) {
   viewportEl.classList.toggle('inspector-open', open);
 }
 
+function updateGraphTitle() {
+  const object = selectedObject();
+  graphTitle.textContent = object ? `Material · ${object.name}` : 'Material graph';
+}
+
+let graphEditorPromise = null;
+
+function mountGraphEditor() {
+  if (state.graphEditorMounted) return Promise.resolve();
+  if (!graphEditorPromise) {
+    graphEditorPromise = import('./graph-editor.bundle.js')
+      .then((module) => module.mountGraph(graphSurface))
+      .then(() => {
+        state.graphEditorMounted = true;
+      })
+      .catch((error) => {
+        console.error(error);
+        graphEditorPromise = null;
+        graphSurface.textContent = 'Graph editor failed to load';
+      });
+  }
+  return graphEditorPromise;
+}
+
+function setWorkbenchPanel(panel) {
+  const views = workbench.querySelectorAll('.workbench-view');
+  const open = panel === 'graph' || panel === 'timeline';
+  state.workbenchPanel = open ? panel : null;
+  workbench.classList.toggle('open', open);
+  workbench.dataset.panel = open ? panel : '';
+  workbenchGraph.setAttribute('aria-pressed', String(panel === 'graph'));
+  workbenchTimeline.setAttribute('aria-pressed', String(panel === 'timeline'));
+  for (const view of views) view.hidden = view.dataset.view !== panel;
+  updateGraphTitle();
+  if (panel === 'graph') mountGraphEditor();
+}
+
 function setCardCollapsed(card, collapsed) {
   card.classList.toggle('collapsed', collapsed);
   const toggle = card.querySelector('.inspector-toggle');
@@ -1685,6 +1730,7 @@ function selectedMatrix() {
 
 function updateInspector() {
   syncInspectorPin();
+  updateGraphTitle();
   if (state.inspectorDismissed) {
     setInspectorOpen(false);
     return;
@@ -3964,6 +4010,10 @@ window.addEventListener('keydown', (event) => {
     return;
   }
   if (event.key === 'Escape') {
+    if (state.workbenchPanel) {
+      setWorkbenchPanel(null);
+      return;
+    }
     clearSelection();
   }
 });
@@ -4295,6 +4345,13 @@ axisGizmoCanvas.addEventListener('pointerdown', (event) => {
 });
 
 buildAlignControls();
+workbenchGraph.addEventListener('click', () => {
+  setWorkbenchPanel(state.workbenchPanel === 'graph' ? null : 'graph');
+});
+workbenchTimeline.addEventListener('click', () => {
+  setWorkbenchPanel(state.workbenchPanel === 'timeline' ? null : 'timeline');
+});
+workbenchClose.addEventListener('click', () => setWorkbenchPanel(null));
 fitKeepButton.addEventListener('click', () => fitCameraToSelection({ aim: false }));
 fitAimButton.addEventListener('click', () => fitCameraToSelection({ aim: true }));
 exportOpenButton.addEventListener('click', openExportPanel);
