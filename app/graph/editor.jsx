@@ -1,8 +1,9 @@
 import { NodeEditor, ClassicPreset } from 'rete';
-import { AreaPlugin, Zoom } from 'rete-area-plugin';
+import { AreaPlugin, Drag, Zoom } from 'rete-area-plugin';
 import { ConnectionPlugin, Presets as ConnectionPresets } from 'rete-connection-plugin';
 import { ReactPlugin, Presets as ReactPresets } from 'rete-react-plugin';
 import { createRoot } from 'react-dom/client';
+import { createMaterialRaster } from './material.js';
 
 class NoDoubleClickZoom extends Zoom {
   constructor() {
@@ -53,6 +54,11 @@ export async function mountGraph(container, options = {}) {
 
   editor.use(area);
   area.area.setZoomHandler(new NoDoubleClickZoom());
+  area.area.setDragHandler(new Drag({
+    down: (event) => event.pointerType !== "mouse" || event.button === 0 || event.button === 2,
+    move: () => true,
+  }));
+  container.addEventListener("contextmenu", (event) => event.preventDefault());
   area.use(connection);
   area.use(render);
 
@@ -94,68 +100,14 @@ export async function mountGraph(container, options = {}) {
   return { editor, area };
 }
 
-function parseHex(value, fallback) {
-  const match = /^#?([0-9a-f]{6})$/i.exec(String(value || '').trim());
-  if (!match) return fallback;
-  const n = parseInt(match[1], 16);
-  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
-}
-
-function hash2(x, y) {
-  let h = Math.imul(x, 374761393) + Math.imul(y, 668265263);
-  h = Math.imul(h ^ (h >>> 13), 1274126177);
-  return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
-}
-
-function smooth(t) {
-  return t * t * (3 - 2 * t);
-}
-
-function valueNoise(x, y) {
-  const ix = Math.floor(x);
-  const iy = Math.floor(y);
-  const fx = smooth(x - ix);
-  const fy = smooth(y - iy);
-  const a = hash2(ix, iy);
-  const b = hash2(ix + 1, iy);
-  const c = hash2(ix, iy + 1);
-  const d = hash2(ix + 1, iy + 1);
-  return (a + (b - a) * fx) * (1 - fy) + (c + (d - c) * fx) * fy;
-}
-
-function fbm(x, y, detail) {
-  let sum = 0;
-  let amp = 0.5;
-  let norm = 0;
-  let freq = 1;
-  for (let i = 0; i < detail; i++) {
-    sum += valueNoise(x * freq, y * freq) * amp;
-    norm += amp;
-    amp *= 0.5;
-    freq *= 2;
-  }
-  return norm ? sum / norm : 0;
-}
-
 function renderPreview(nodes, canvas) {
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext("2d");
   const width = canvas.width;
   const height = canvas.height;
-  const image = ctx.createImageData(width, height);
   const scale = Math.max(1, Number(nodes.noise.controls.scale.value) || 6);
   const detail = Math.max(1, Math.min(8, Math.round(Number(nodes.noise.controls.detail.value) || 4)));
-  const dark = parseHex(nodes.ramp.controls.dark.value, [18, 35, 63]);
-  const light = parseHex(nodes.ramp.controls.light.value, [159, 199, 255]);
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const n = fbm((x / width) * scale, (y / height) * scale, detail);
-      const t = Math.max(0, Math.min(1, (n - 0.3) / 0.5));
-      const i = (y * width + x) * 4;
-      image.data[i] = Math.round(dark[0] + (light[0] - dark[0]) * t);
-      image.data[i + 1] = Math.round(dark[1] + (light[1] - dark[1]) * t);
-      image.data[i + 2] = Math.round(dark[2] + (light[2] - dark[2]) * t);
-      image.data[i + 3] = 255;
-    }
-  }
-  ctx.putImageData(image, 0, 0);
+  const dark = nodes.ramp.controls.dark.value;
+  const light = nodes.ramp.controls.light.value;
+  const data = createMaterialRaster(width, height, { scale, detail, dark, light });
+  ctx.putImageData(new ImageData(data, width, height), 0, 0);
 }
