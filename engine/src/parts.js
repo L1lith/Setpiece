@@ -1,0 +1,184 @@
+// Parts: the addressable units of a built scene, and the transform deltas that
+// animate them.
+//
+// A part is any node carrying an id or an inkscape:label. The scene tree is
+// already the object-space representation of the document: every node stores
+// `local`, the factor that turns its parent's matrix into its own, so a part
+// transform is an extra factor inserted between a node and its parent and the
+// chain is recomposed. Nothing is written into geometry, and recomposition
+// always starts from `local` rather than from the previous matrix, so applying
+// the same delta twice is idempotent instead of cumulative.
+//
+// Recomposing is one tree walk plus a 2x3 multiply per node — microseconds
+// against a compile pass of milliseconds and a raster pass of hundreds. That is
+// why this is enough to animate against the CPU reference now; the display list
+// still bakes to device space and moves to object space when a backend needs to
+// keep buffers across frames.
+import * as M from './matrix.js';
+import * as M4 from './mat4.js';
+
+const isElement = (node) => node && (node.kind === 'group' || node.kind === 'shape' ||
+  node.kind === 'image' || node.kind === 'text');
+
+/** The name a caller uses to address a node. */
+export function partKey(node) {
+  return node.id || node.label || null;
+}
+
+/**
+ * Flatten the scene into addressable parts, parents before children.
+ * `path` is the chain of keys from the root, which stays unambiguous when two
+ * siblings share a label.
+ */
+export function collectParts(scene) {
+  const parts = [];
+  const walk = (node, depth, path, parentKey) => {
+    if (!isElement(node)) return;
+    const key = partKey(node);
+    const nextPath = key ? [...path, key] : path;
+    // A shape is wrapped in a group built from the same element, so the two
+    // share an id. The wrapper is the part; the inner node is an alias of it.
+    if (key && key !== parentKey) {
+      parts.push({
+        key,
+        path: nextPath,
+        id: node.id,
+        label: node.label,
+        tag: node.tag,
+        kind: node.kind,
+        depth,
+        parentKey: parentKey || null,
+        translate: [node.matrix[4], node.matrix[5]],
+        // Local bounds only: shape nodes carry theirs, groups do not.
+        bounds: node.bounds || null,
+      });
+    }
+    for (const child of node.children || []) walk(child, depth + 1, nextPath, key || parentKey);
+  };
+  for (const child of scene.children || []) walk(child, 0, [], null);
+  return parts;
+}
+
+/** Keys of parts that can be addressed with applyPartTransforms. */
+export function partKeys(scene) {
+  return [...new Set(collectParts(scene).map((part) => part.key))];
+}
+
+/**
+ * Insert per-part deltas and recompose the matrix chain.
+ *
+ * `deltas` maps a part key to a transform applied in that part's *parent*
+ * space, which is what "move this part" means: the delta does not depend on the
+ * part's existing transform, so a rotate about the part's own origin does not
+ * accumulate from frame to frame.
+ *
+ * A key that matches both a wrapper and the shape it wraps is applied once: the
+ * wrapper is outermost, and its inner node is an alias with an identity local.
+ *
+ * @returns {{applied: string[], missing: string[]}}
+ */
+export function applyPartTransforms(scene, deltas = {}) {
+  const applied = new Set();
+  const seen = new Set();
+  const rootMatrix = scene.rootMatrix || scene.matrix || M.identity();
+  const walk = (node, parentMatrix, parentKey) => {
+    if (!isElement(node)) return;
+    const key = partKey(node);
+    if (key) seen.add(key);
+    const delta = key && key !== parentKey ? deltas[key] : undefined;
+    let matrix;
+    if (delta) {
+      matrix = M.multiply(M.multiply(parentMatrix, delta), node.local || M.identity());
+      applied.add(key);
+    } else {
+      matrix = M.multiply(parentMatrix, node.local || M.identity());
+    }
+    node.matrix = matrix;
+    for (const child of node.children || []) walk(child, matrix, key || parentKey);
+  };
+  for (const child of scene.children || []) walk(child, rootMatrix, null);
+  const missing = Object.keys(deltas).filter((key) => !seen.has(key));
+  return { applied: [...applied], missing };
+}
+
+/**
+ * Self-check: recomposing with no deltas must reproduce every built matrix
+ * bit-for-bit. Any node where it does not has a `local` that is not the true
+ * parent-to-node factor, and animating it would drift.
+ *
+ * @returns {{checked: number, mismatched: {path: string, delta: number}[]}}
+ */
+export function verifyLocals(scene) {
+  const mismatched = [];
+  let checked = 0;
+  const walk = (node, parentMatrix, path) => {
+    if (!isElement(node)) return;
+    const key = partKey(node);
+    const nextPath = key ? [...path, key] : path;
+    const recomposed = M.multiply(parentMatrix, node.local || M.identity());
+    let worst = 0;
+    for (let i = 0; i < 6; i++) worst = Math.max(worst, Math.abs(recomposed[i] - node.matrix[i]));
+    checked++;
+    if (worst > 1e-12) mismatched.push({ path: nextPath.join(' > ') || '(anonymous)', delta: worst });
+    for (const child of node.children || []) walk(child, node.matrix, nextPath);
+  };
+  for (const child of scene.children || []) walk(child, scene.rootMatrix || scene.matrix || M.identity(), []);
+  return { checked, mismatched };
+}
+
+/**
+ * Device-space bounds of a part's subtree under the current matrices.
+ * Used by tooling to report what a part occupies; not needed by the renderer.
+ */
+export function partBounds(scene, key) {
+  let found = null;
+  const find = (node) => {
+    if (!isElement(node) || found) return;
+    if (partKey(node) === key) found = node;
+    for (const child of node.children || []) find(child);
+  };
+  for (const child of scene.children || []) find(child);
+  if (!found) return null;
+  let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
+  const visit = (node) => {
+    if (node.bounds) {
+      const [x0, y0, x1, y1] = node.bounds;
+      for (const [x, y] of [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]) {
+        const [dx, dy] = M.apply(node.matrix, x, y);
+        if (dx < minX) minX = dx;
+        if (dx > maxX) maxX = dx;
+        if (dy < minY) minY = dy;
+        if (dy > maxY) maxY = dy;
+      }
+    }
+    for (const child of node.children || []) visit(child);
+  };
+  visit(found);
+  return Number.isFinite(minX) ? [minX, minY, maxX, maxY] : null;
+}
+
+/**
+ * Recompute every node's world matrix as a 4x4, optionally inserting a 3D
+ * placement at named parts.
+ *
+ * A part's placement is applied in its parent's space, exactly like a 2D delta,
+ * so `M4.rotateY(30)` on a group tilts that group's plane and carries its
+ * children with it. Nodes without a placement stay in the parent's plane
+ * (`local` lifts into z = 0), which is why a document with no 3D input produces
+ * world matrices whose z row is trivial and can be ignored by the 2D path.
+ */
+export function applyWorldTransforms(scene, places = {}) {
+  const seen = new Set();
+  const root = scene.rootWorld || M4.identity();
+  const walk = (node, parentWorld, parentKey) => {
+    if (!isElement(node)) return;
+    const key = partKey(node);
+    if (key) seen.add(key);
+    const place = key && key !== parentKey ? places[key] : null;
+    const local = M4.lift(node.local || M.identity());
+    node.world = M4.multiply(M4.multiply(parentWorld, place || M4.identity()), local);
+    for (const child of node.children || []) walk(child, node.world, key || parentKey);
+  };
+  for (const child of scene.children || []) walk(child, root, null);
+  return { missing: Object.keys(places).filter((key) => !seen.has(key)) };
+}

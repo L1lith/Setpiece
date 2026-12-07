@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="120" viewBox="0 0 200 120">
+  <!-- A plane with things that must stay glued to it under projection:
+       a linear gradient (its value is a known function of the object-space
+       coordinate), a straight vertical edge (which must bow under a fisheye
+       and stay straight under orthographic), and a circle (which must project
+       to an ellipse with computable axes). -->
+  <defs>
+    <linearGradient id="ramp" gradientUnits="userSpaceOnUse" x1="0" y1="60" x2="200" y2="60">
+      <stop offset="0" stop-color="#000000"/>
+      <stop offset="1" stop-color="#ffffff"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="200" height="120" fill="url(#ramp)"/>
+  <path d="M 20 20 L 20 100" fill="none" stroke="#ff0000" stroke-width="4"/>
+  <circle cx="140" cy="60" r="30" fill="none" stroke="#00ff00" stroke-width="3"/>
+</svg>

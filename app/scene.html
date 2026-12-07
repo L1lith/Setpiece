@@ -1,0 +1,846 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Scene editor</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0d0e10;
+    --panel: #141518;
+    --line: #24262b;
+    --text: #e9e9ec;
+    --muted: #8b8d96;
+    --faint: #5f626b;
+    --accent: #5b8cff;
+    --accent-soft: #202734;
+    --x: #ff6464;
+    --y: #6ee27a;
+    --z: #6aa8ff;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex;
+    font: 13px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    overflow: hidden;
+  }
+  aside {
+    width: 292px;
+    flex: 0 0 292px;
+    background: var(--panel);
+    border-right: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  header.app { padding: 16px 16px 13px; border-bottom: 1px solid var(--line); }
+  header.app h1 { margin: 0; font-size: 13px; font-weight: 600; letter-spacing: .01em; }
+  header.app p { margin: 3px 0 0; color: var(--muted); font-size: 11.5px; }
+
+  .add-row { display: flex; gap: 6px; padding: 11px 12px; border-bottom: 1px solid var(--line); }
+  .add-row select {
+    flex: 1 1 auto;
+    min-width: 0;
+    background: #1b1d21;
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 6px 8px;
+    font: inherit;
+    font-size: 12px;
+    outline: none;
+  }
+  .add-row button {
+    flex: 0 0 auto;
+    border: 1px solid var(--line);
+    background: #1b1d21;
+    color: var(--text);
+    border-radius: 6px;
+    padding: 6px 10px;
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .add-row button:hover { background: #23262b; }
+
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 13px 16px 6px;
+    color: var(--muted);
+    font-size: 10.5px;
+    letter-spacing: .08em;
+    text-transform: uppercase;
+  }
+  .section-head span:last-child { color: var(--faint); letter-spacing: 0; text-transform: none; font-variant-numeric: tabular-nums; }
+  .objects { overflow: auto; padding: 0 8px 8px; flex: 1 1 auto; min-height: 96px; }
+  .object {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    width: 100%;
+    text-align: left;
+    padding: 7px 9px;
+    margin: 1px 0;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: 12.5px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .object:hover { background: #1c1e22; }
+  .object[aria-current="true"] { background: var(--accent-soft); color: #fff; }
+  .object[aria-current="true"].primary { box-shadow: inset 2px 0 0 var(--accent); }
+  .object .swatch { width: 7px; height: 7px; border-radius: 50%; background: #4a4d55; flex: 0 0 auto; }
+  .object.camera .swatch { background: #c9a85b; }
+  .object .key { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; }
+  .object .kind { color: var(--faint); font-size: 9.5px; letter-spacing: .06em; text-transform: uppercase; }
+  .object[aria-current="true"] .kind { color: #9db4e6; }
+
+
+  .axis-x { color: var(--x); }
+  .axis-y { color: var(--y); }
+  .axis-z { color: var(--z); }
+  .align-section { border-bottom: 1px solid var(--line); }
+  .align-section > summary { cursor: pointer; list-style: none; user-select: none; }
+  .align-section > summary::-webkit-details-marker { display: none; }
+  .align-section > summary::after { content: '▾'; color: var(--faint); margin-left: 2px; font-size: 10px; }
+  .align-section:not([open]) > summary::after { content: '▸'; }
+  .align-panel { padding: 0 12px 8px; }
+  .align-relative {
+    display: grid;
+    grid-template-columns: 64px 1fr;
+    gap: 8px;
+    align-items: center;
+    margin-bottom: 5px;
+    color: var(--muted);
+    font-size: 11px;
+  }
+  .align-relative select {
+    min-width: 0;
+    background: #1b1d21;
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 4px 6px;
+    font: inherit;
+    font-size: 11px;
+    outline: none;
+  }
+  .align-grid, .dist-grid { display: grid; gap: 4px; }
+  .align-row { display: grid; grid-template-columns: 18px repeat(5, 1fr); gap: 3px; align-items: center; }
+  .align-row > span { font-size: 10px; font-weight: 600; text-align: center; }
+  .align-panel button.icon {
+    height: 22px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    padding: 0;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    background: #191b1f;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .align-panel button.icon:hover:not(:disabled) { background: #23262b; color: var(--text); }
+  .align-panel button.icon:disabled { opacity: .28; cursor: default; }
+  .align-panel button.icon svg { display: block; width: 22px; height: 18px; }
+  .align-panel button.icon b { font-size: 9px; font-weight: 600; }
+  .align-subhead {
+    margin: 7px 0 3px;
+    color: var(--faint);
+    font-size: 9px;
+    letter-spacing: .08em;
+    text-transform: uppercase;
+  }
+  .dist-row { display: grid; grid-template-columns: 48px repeat(3, 1fr); gap: 3px; align-items: center; }
+  .dist-row > span { font-size: 10px; color: var(--muted); }
+  .rearrange-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 3px; }
+  .overlap-row { display: flex; align-items: center; gap: 5px; }
+  .overlap-row label { display: flex; align-items: center; gap: 3px; color: var(--muted); font-size: 10px; }
+  .overlap-row input {
+    width: 42px;
+    background: #1b1d21;
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 4px 5px;
+    font: inherit;
+    font-size: 11px;
+    outline: none;
+  }
+  .overlap-row button {
+    height: 22px;
+    margin-left: auto;
+    padding: 0 8px;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    background: #191b1f;
+    color: var(--text);
+    font: inherit;
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .overlap-row button:hover:not(:disabled) { background: #23262b; }
+  .overlap-row button:disabled { opacity: .35; cursor: default; }
+
+  .lens-control {
+    display: grid;
+    grid-template-columns: 54px 1fr 44px;
+    gap: 8px;
+    align-items: center;
+    padding: 2px 16px 11px;
+    color: var(--muted);
+    font-size: 11px;
+  }
+  .lens-control input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; }
+  .lens-control output { text-align: right; color: var(--text); font-variant-numeric: tabular-nums; }
+  .lens-control.disabled { opacity: .45; }
+
+  .keys {
+    border-top: 1px solid var(--line);
+    padding: 10px 16px 11px;
+    color: var(--faint);
+    font-size: 11px;
+    line-height: 1.75;
+  }
+  .keys b { color: var(--muted); font-weight: 500; }
+  .stats {
+    border-top: 1px solid var(--line);
+    padding: 10px 16px 12px;
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 3px 12px;
+    font-variant-numeric: tabular-nums;
+    font-size: 12px;
+  }
+  .stats dt { color: var(--muted); }
+  .stats dd { margin: 0; text-align: right; }
+
+  main { position: relative; flex: 1 1 auto; min-width: 0; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+  canvas.dragging { cursor: grabbing; }
+  canvas.modal { cursor: crosshair; }
+
+  .export-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(7,8,10,.72);
+    backdrop-filter: blur(4px);
+  }
+  .export-dialog {
+    width: 360px;
+    background: var(--panel);
+    border: 1px solid #30333a;
+    border-radius: 10px;
+    box-shadow: 0 24px 70px rgba(0,0,0,.55);
+    overflow: hidden;
+  }
+  .export-dialog header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 13px 14px 11px;
+    border-bottom: 1px solid var(--line);
+  }
+  .export-dialog h2 { margin: 0; font-size: 12.5px; font-weight: 600; }
+  .export-dialog header button {
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 17px;
+    line-height: 1;
+    cursor: pointer;
+  }
+  .export-dialog header button:hover { background: #23262b; color: var(--text); }
+  .export-body { padding: 12px 14px 14px; }
+  .export-row {
+    display: grid;
+    grid-template-columns: 74px 1fr;
+    gap: 8px;
+    align-items: center;
+    margin-bottom: 9px;
+    color: var(--muted);
+    font-size: 11px;
+  }
+  .export-row > span { white-space: nowrap; }
+  .export-row select,
+  .export-row input[type="number"] {
+    width: 100%;
+    min-width: 0;
+    background: #1b1d21;
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 5px 7px;
+    font: inherit;
+    font-size: 11.5px;
+    outline: none;
+  }
+  .export-row select:focus, .export-row input:focus { border-color: #34446a; }
+  .export-size { display: flex; align-items: center; gap: 6px; }
+  .export-size input { flex: 1 1 0; }
+  .export-row input[type="number"]::-webkit-inner-spin-button,
+  .export-row input[type="number"]::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+  .export-row input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
+  .export-size b { color: var(--faint); font-weight: 400; }
+  .export-quality { display: flex; align-items: center; gap: 8px; }
+  .export-quality input { flex: 1 1 auto; accent-color: var(--accent); }
+  .export-quality output { width: 36px; text-align: right; font-variant-numeric: tabular-nums; color: var(--text); }
+  .export-meta {
+    min-height: 17px;
+    margin-top: 2px;
+    color: var(--faint);
+    font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
+  }
+  .export-meta.error { color: #ff9e9e; }
+  .export-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 12px; }
+  .export-actions button {
+    min-width: 78px;
+    padding: 6px 12px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: #1b1d21;
+    color: var(--text);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .export-actions button:hover:not(:disabled) { background: #23262b; }
+  .export-actions button.primary { background: #2a3b60; border-color: #3d5685; color: #fff; }
+  .export-actions button.primary:hover:not(:disabled) { background: #344a77; }
+  .export-actions button:disabled { opacity: .4; cursor: default; }
+
+  .drop-overlay {
+    position: absolute;
+    inset: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px dashed #5b8cff;
+    border-radius: 10px;
+    background: rgba(20,26,38,.62);
+    color: #cdd9f5;
+    font-size: 13px;
+    letter-spacing: .02em;
+    pointer-events: none;
+    z-index: 1;
+  }
+
+  .toolbar {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    display: flex;
+    gap: 5px;
+    align-items: center;
+    background: rgba(20,21,24,.88);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 4px;
+    backdrop-filter: blur(10px);
+    box-shadow: 0 6px 22px rgba(0,0,0,.28);
+  }
+  .segmented { display: flex; gap: 2px; }
+  .toolbar button, .zoom button {
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font: inherit;
+    font-size: 12px;
+    padding: 5px 9px;
+    border-radius: 5px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .toolbar button:hover, .zoom button:hover { background: #23262b; color: var(--text); }
+  .toolbar button:disabled, .zoom button:disabled { opacity: .35; cursor: default; background: transparent; }
+  .toolbar button[aria-pressed="true"] { background: #2a3346; color: #fff; }
+  .toolbar .sep { width: 1px; align-self: stretch; background: var(--line); margin: 2px 2px; }
+
+  .inspector-stack {
+    position: absolute;
+    top: 62px;
+    right: 12px;
+    bottom: 144px;
+    width: 300px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    scrollbar-width: thin;
+    scrollbar-color: #333943 transparent;
+  }
+  .inspector {
+    position: relative;
+    flex: 0 0 auto;
+    width: 100%;
+    background: rgba(20,21,24,.93);
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    padding: 11px 12px 12px;
+    backdrop-filter: blur(10px);
+    box-shadow: 0 10px 28px rgba(0,0,0,.35);
+  }
+  .inspector[hidden] { display: none; }
+  .inspector.pinned { border-color: #2d3648; }
+  .inspector header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+  .inspector-body {
+    display: grid;
+    grid-template-rows: 1fr;
+    transition: grid-template-rows .18s ease;
+  }
+  .inspector-body-inner { min-height: 0; overflow: hidden; }
+  .inspector.collapsed .inspector-body { grid-template-rows: 0fr; }
+  .inspector.collapsed header { margin-bottom: 0; }
+  .inspector-toggle svg { transition: transform .18s ease; transform: rotate(90deg); }
+  .inspector.collapsed .inspector-toggle svg { transform: rotate(0deg); }
+  .inspector-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+  .inspector header strong { font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .inspector header span { color: var(--faint); font-size: 9.5px; letter-spacing: .06em; text-transform: uppercase; white-space: nowrap; }
+  .inspector-controls { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; }
+  .inspector-controls button {
+    display: grid;
+    place-items: center;
+    width: 23px;
+    height: 23px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--faint);
+    font: inherit;
+    font-size: 18px;
+    line-height: 1;
+    cursor: pointer;
+  }
+  .inspector-controls button:hover { background: #23262b; color: var(--text); }
+  .inspector-controls button[aria-pressed="true"] { background: #2a3346; border-color: #3d4f75; color: #fff; }
+  .inspector-controls svg { display: block; width: 13px; height: 13px; }
+  .field-row { display: grid; grid-template-columns: 48px 1fr 1fr 1fr; gap: 4px; align-items: center; margin: 0 0 6px; }
+  .field-row > span { color: var(--muted); font-size: 11px; }
+  .field-row input, .field-row select {
+    min-width: 0;
+    width: 100%;
+    background: #1b1d21;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    color: var(--text);
+    font: inherit;
+    font-size: 10.5px;
+    padding: 3px 4px;
+    font-variant-numeric: tabular-nums;
+    outline: none;
+  }
+  .field-row input:focus, .field-row select:focus { border-color: #34446a; }
+  .priority-row { grid-template-columns: 84px 1fr; }
+  .slider-row { grid-template-columns: 54px 1fr 64px; }
+  .slider-row input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; }
+  .slider-row output { text-align: right; color: var(--text); font-variant-numeric: tabular-nums; font-size: 11px; }
+  .slider-row.disabled { opacity: .45; }
+  .inspector .hint { color: var(--faint); font-size: 10.5px; margin-top: 7px; }
+  .field-row.face-camera-row { grid-template-columns: 74px 1fr; align-items: center; }
+  .face-buttons { display: flex; align-items: center; gap: 3px; }
+  .face-buttons button {
+    height: 24px;
+    padding: 0;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    background: #191b1f;
+    color: var(--muted);
+    font: inherit;
+    font-size: 10px;
+    cursor: pointer;
+  }
+  .face-buttons button.face-axis { width: 27px; font-weight: 600; }
+  .face-buttons button.face-action { padding: 0 6px; color: var(--faint); }
+  .face-buttons button:hover:not(:disabled) { background: #23262b; color: var(--text); }
+  .face-buttons button.face-action:disabled { opacity: .35; cursor: default; }
+  .face-buttons button[aria-pressed="true"][data-axis="x"] { background: rgba(255,100,100,.13); border-color: #744; color: #ffb3b3; }
+  .face-buttons button[aria-pressed="true"][data-axis="y"] { background: rgba(110,226,122,.12); border-color: #475f4b; color: #b6f0bd; }
+  .face-buttons button[aria-pressed="true"][data-axis="z"] { background: rgba(106,168,255,.13); border-color: #3f587b; color: #bcd8ff; }
+  .face-buttons button.face-mode { padding: 0 7px; font-size: 10px; }
+  .face-buttons button.face-mode[aria-pressed="true"] { background: #2a3346; border-color: #3d4f75; color: #fff; }
+  .field-row.camera-fit-row { grid-template-columns: 62px 1fr; }
+  .camera-fit-row input[type="number"] { width: 100%; min-width: 0; }
+  .fit-margin { display: flex; align-items: center; gap: 5px; }
+  .fit-margin b { color: var(--faint); font-weight: 400; font-size: 11px; }
+  .camera-fit-title {
+    margin: 10px 0 4px;
+    color: var(--faint);
+    font-size: 9px;
+    letter-spacing: .08em;
+    text-transform: uppercase;
+  }
+  .inspector .actions { display: flex; gap: 6px; margin-top: 9px; }
+  .inspector .actions button {
+    flex: 1 1 0;
+    border: 1px solid var(--line);
+    background: #1b1d21;
+    color: var(--text);
+    font: inherit;
+    font-size: 11.5px;
+    border-radius: 5px;
+    padding: 5px;
+    cursor: pointer;
+  }
+  .inspector .actions button:hover { background: #23262b; }
+  .inspector .actions button:disabled { opacity: .4; cursor: default; }
+  .inspector .actions button.danger:hover { background: #3a2226; color: #ffc6c6; }
+
+  .axis-gizmo {
+    position: absolute;
+    right: 12px;
+    bottom: 12px;
+    width: 120px;
+    height: 120px;
+    z-index: 4;
+    touch-action: none;
+  }
+  .axis-gizmo canvas {
+    display: block;
+    width: 120px;
+    height: 120px;
+    cursor: pointer;
+  }
+
+  .zoom {
+    position: absolute;
+    right: 144px;
+    bottom: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    background: rgba(20,21,24,.88);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 3px;
+    backdrop-filter: blur(10px);
+  }
+  .zoom button { width: 28px; height: 26px; padding: 0; font-size: 15px; }
+  .badge {
+    position: absolute;
+    left: 12px;
+    bottom: 12px;
+    font-size: 11.5px;
+    color: var(--muted);
+    background: rgba(20,21,24,.86);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-variant-numeric: tabular-nums;
+  }
+  .badge b { color: var(--text); font-weight: 500; }
+  .modal-hud {
+    position: absolute;
+    left: 50%;
+    bottom: 18px;
+    transform: translateX(-50%);
+    background: rgba(20,21,24,.94);
+    border: 1px solid #34446a;
+    border-radius: 7px;
+    padding: 6px 12px;
+    font-size: 12px;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    box-shadow: 0 8px 24px rgba(0,0,0,.35);
+    pointer-events: none;
+  }
+  .modal-hud[hidden] { display: none; }
+  .modal-hud .axis-x { color: var(--x); }
+  .modal-hud .axis-y { color: var(--y); }
+  .modal-hud .axis-z { color: var(--z); }
+</style>
+</head>
+<body>
+<aside>
+  <header class="app">
+    <h1>Scene editor</h1>
+    <p id="scene-meta">loading</p>
+  </header>
+  <div class="add-row">
+    <select id="source"></select>
+    <button id="add-object">Add</button>
+    <button id="add-image" title="Add image file">Image</button>
+    <input id="image-file" type="file" accept="image/*,.svg" multiple hidden>
+  </div>
+  <div class="section-head"><span>Scene</span><span id="object-count"></span></div>
+  <div class="objects" id="objects"></div>
+
+  <details class="align-section" open>
+  <summary class="section-head" title="Toggle alignment panel"><span>Align</span><span id="align-count"></span></summary>
+  <div class="align-panel" id="align-panel">
+    <label class="align-relative">
+      <span>Relative to</span>
+      <select id="align-relative">
+        <option value="selection">Selection</option>
+        <option value="last">Last selected</option>
+        <option value="origin">Origin</option>
+      </select>
+    </label>
+    <div class="align-grid" id="align-grid"></div>
+    <div class="align-subhead">Distribute</div>
+    <div class="dist-grid" id="dist-grid"></div>
+    <div class="align-subhead">Rearrange</div>
+    <div class="rearrange-row" id="rearrange-row"></div>
+    <div class="align-subhead">Remove overlaps</div>
+    <div class="overlap-row">
+      <label><span class="axis-x">X</span><input id="overlap-x" type="number" step="1" value="0" title="X spacing"></label>
+      <label><span class="axis-y">Y</span><input id="overlap-y" type="number" step="1" value="0" title="Y spacing"></label>
+      <label><span class="axis-z">Z</span><input id="overlap-z" type="number" step="1" value="0" title="Z spacing"></label>
+      <button id="overlap-apply" title="Separate selected objects along each axis">Apply</button>
+    </div>
+  </div>
+  </details>
+
+  <div class="section-head"><span>Lens</span><span id="lens-target">Orbit</span></div>
+  <div class="lens-control" id="lens-control">
+    <label id="lens-label" for="lens-strength">FOV</label>
+    <input id="lens-strength" type="range" min="20" max="180" step="1" value="42">
+    <output id="lens-value">42°</output>
+  </div>
+  <div class="lens-control" id="lens-warp-control" hidden>
+    <label for="lens-warp">Fisheye</label>
+    <input id="lens-warp" type="range" min="0" max="100" step="1" value="50">
+    <output id="lens-warp-value">50%</output>
+  </div>
+  <div class="keys">
+    <div><b>G</b> move &nbsp; <b>R</b> rotate &nbsp; <b>S</b> scale</div>
+    <div><b>X Y Z</b> lock axis &nbsp; <b>Ctrl</b> snap &nbsp; <b>Enter</b> confirm &nbsp; <b>Esc</b> cancel</div>
+    <div><b>Home</b> frame scene &nbsp; <b>Numpad 0</b> camera view</div>
+    <div><b>Shift/Ctrl click</b> multi-select</div>
+    <div><b>Ctrl/Cmd Z</b> undo &nbsp; <b>Ctrl/Cmd Shift Z</b> redo</div>
+  </div>
+  <dl class="stats" id="stats"></dl>
+</aside>
+<main>
+  <canvas id="view"></canvas>
+  <div class="drop-overlay" id="drop-overlay" hidden>Drop image</div>
+  <div class="toolbar">
+    <div class="segmented" id="view-mode">
+      <button data-view="orbit" aria-pressed="true">Orbit</button>
+      <button data-view="camera">Camera</button>
+    </div>
+    <div class="sep"></div>
+    <div class="segmented" id="lens">
+      <button data-lens="orthographic">Ortho</button>
+      <button data-lens="perspective" aria-pressed="true">Persp</button>
+      <button data-lens="fisheye">Fish</button>
+    </div>
+    <div class="sep"></div>
+    <button id="home">Home</button>
+    <div class="sep"></div>
+    <button id="undo" title="Undo (Ctrl/Cmd+Z)" disabled>Undo</button>
+    <button id="redo" title="Redo (Ctrl/Cmd+Shift+Z)" disabled>Redo</button>
+    <div class="sep"></div>
+    <button id="export-open" title="Export image">Export</button>
+  </div>
+
+  <div class="axis-gizmo" id="axis-gizmo" role="group" aria-label="View axis" title="Click an axis to align the view">
+    <canvas id="axis-gizmo-canvas" width="240" height="240"></canvas>
+  </div>
+
+  <div class="inspector-stack" id="inspector-stack">
+  <section class="inspector" id="inspector" hidden>
+    <header>
+      <div class="inspector-title"><strong id="sel-name"></strong><span id="sel-kind"></span></div>
+      <div class="inspector-controls">
+        <button class="inspector-toggle" type="button" aria-label="Collapse inspector" title="Collapse inspector" aria-expanded="true">
+          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M5 3.2 12 8l-7 4.8V3.2Z"/></svg>
+        </button>
+        <button class="inspector-pin" id="inspector-pin" type="button" aria-label="Pin inspector" title="Pin inspector" aria-pressed="false">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M6.2 2.2h3.6l-.7 3 2.7 2.7-2.1 2.1-2.7-2.7-3 .7V4.3l2.2-2.1Z"/>
+            <path d="m5.7 10.3-3.2 3.2"/>
+          </svg>
+        </button>
+        <button class="inspector-close" id="inspector-close" type="button" aria-label="Close inspector" title="Close inspector">&times;</button>
+      </div>
+    </header>
+    <div class="inspector-body"><div class="inspector-body-inner">
+    <div class="field-row">
+      <span>Position</span>
+      <input id="pos-x" type="number" step="1" title="X">
+      <input id="pos-y" type="number" step="1" title="Y">
+      <input id="pos-z" type="number" step="1" title="Z">
+    </div>
+    <div class="field-row">
+      <span>Rotation</span>
+      <input id="rot-x" type="number" step="1" title="X">
+      <input id="rot-y" type="number" step="1" title="Y">
+      <input id="rot-z" type="number" step="1" title="Z">
+    </div>
+    <div class="field-row" id="scale-row">
+      <span>Scale</span>
+      <input id="scale-x" type="number" step="0.01" title="X">
+      <input id="scale-y" type="number" step="0.01" title="Y">
+      <input id="scale-z" type="number" step="0.01" title="Z">
+    </div>
+    <div class="field-row slider-row" id="opacity-row">
+      <span>Opacity</span>
+      <input id="opacity-range" type="range" min="0" max="100" step="1" title="Object opacity">
+      <input id="opacity-input" type="number" min="0" max="100" step="1" title="Object opacity percent">
+    </div>
+    <div class="field-row priority-row" id="priority-row">
+      <span>Render Priority</span>
+      <input id="render-priority" type="number" step="1" title="Higher priority renders on top">
+    </div>
+    <div class="field-row face-camera-row" id="face-camera-row">
+      <span>Face camera</span>
+      <div class="face-buttons">
+        <button type="button" class="face-axis" data-axis="x" title="Track camera pitch on X" aria-pressed="false">X</button>
+        <button type="button" class="face-axis" data-axis="y" title="Track camera yaw on Y" aria-pressed="false">Y</button>
+        <button type="button" class="face-axis" data-axis="z" title="Track camera roll on Z" aria-pressed="false">Z</button>
+        <button type="button" class="face-action" data-face-action="all" title="Enable all camera axes">All</button>
+        <button type="button" class="face-action" data-face-action="none" title="Disable all camera axes">None</button>
+      </div>
+    </div>
+    <div class="field-row face-camera-row" id="face-camera-mode-row">
+      <span>Track with</span>
+      <div class="face-buttons">
+        <button type="button" class="face-mode" data-face-mode="active" title="Track the orbit or scene camera, whichever view is active" aria-pressed="true">Active view</button>
+        <button type="button" class="face-mode" data-face-mode="camera" title="Always track the scene camera object; orbit navigation does not move it" aria-pressed="false">Scene camera</button>
+      </div>
+    </div>
+    <div class="field-row slider-row" id="camera-fov-slider-row" hidden>
+      <span id="camera-fov-slider-label">FOV</span>
+      <input id="camera-fov-range" type="range" min="20" max="180" step="1" title="Horizontal field of view">
+      <input id="fov" type="number" step="1" title="Horizontal field of view">
+    </div>
+    <div class="field-row slider-row" id="camera-warp-row" hidden>
+      <span>Fisheye</span>
+      <input id="camera-warp-range" type="range" min="0" max="100" step="1" title="Fisheye warp strength">
+      <output id="camera-warp-output">50%</output>
+    </div>
+    <div class="field-row" id="res-row" hidden>
+      <span>View</span>
+      <input id="res-w" type="number" step="1" title="View width">
+      <input id="res-h" type="number" step="1" title="View height">
+    </div>
+    <div class="field-row" id="lens-row" hidden>
+      <span>Lens</span>
+      <select id="camera-lens">
+        <option value="perspective">Perspective</option>
+        <option value="orthographic">Orthographic</option>
+        <option value="fisheye">Fisheye</option>
+      </select>
+    </div>
+    <div class="actions">
+      <button id="reset-target">Reset transform</button>
+      <button id="delete-target" class="danger">Delete</button>
+    </div>
+    <div class="actions" id="frame-camera-row" hidden>
+      <button id="frame-camera">Frame camera</button>
+    </div>
+    <div id="camera-fit-controls" hidden>
+      <div class="camera-fit-title">Fit selection</div>
+      <div class="field-row camera-fit-row">
+        <span>Distance</span>
+        <input id="fit-distance" type="number" step="10" min="0" placeholder="Keep" title="Distance from the selection center; blank keeps the camera position">
+      </div>
+      <div class="field-row camera-fit-row">
+        <span>Margin</span>
+        <span class="fit-margin">
+          <input id="fit-margin" type="number" step="1" min="0" max="45" value="0" title="Empty space on each side of the view">
+          <b>%</b>
+        </span>
+      </div>
+      <div class="actions">
+        <button id="fit-keep" title="Fit the selected objects without changing camera direction or position">Fit</button>
+        <button id="fit-aim" title="Aim the camera at the selection and fit it">Aim &amp; fit</button>
+      </div>
+      <p class="hint" id="fit-hint"></p>
+    </div>
+    <p class="hint" id="selection-hint"></p>
+    </div></div>
+  </section>
+  </div>
+
+  <div class="zoom">
+    <button id="zoom-in" title="Zoom in">+</button>
+    <button id="zoom-out" title="Zoom out">&minus;</button>
+  </div>
+  <div class="badge" id="badge"></div>
+  <div class="modal-hud" id="modal-hud" hidden></div>
+</main>
+<div class="export-backdrop" id="export-backdrop" hidden>
+  <section class="export-dialog" role="dialog" aria-modal="true" aria-labelledby="export-title">
+    <header>
+      <h2 id="export-title">Export image</h2>
+      <button id="export-close" type="button" aria-label="Close">&times;</button>
+    </header>
+    <div class="export-body">
+      <label class="export-row">
+        <span>Camera</span>
+        <select id="export-source">
+          <option value="orbit">Orbit view</option>
+          <option value="camera">Scene camera</option>
+        </select>
+      </label>
+      <label class="export-row">
+        <span>Size</span>
+        <span class="export-size">
+          <input id="export-width" type="number" min="1" max="8192" step="1" title="Width">
+          <b>&times;</b>
+          <input id="export-height" type="number" min="1" max="8192" step="1" title="Height">
+        </span>
+      </label>
+      <label class="export-row">
+        <span>Format</span>
+        <select id="export-format">
+          <option value="png">PNG &middot; lossless</option>
+          <option value="jpeg">JPEG &middot; compressed</option>
+          <option value="webp">WebP &middot; compressed</option>
+        </select>
+      </label>
+      <label class="export-row" id="export-quality-row" hidden>
+        <span>Quality</span>
+        <span class="export-quality">
+          <input id="export-quality" type="range" min="1" max="100" step="1" value="92">
+          <output id="export-quality-output">92%</output>
+        </span>
+      </label>
+      <label class="export-row">
+        <span>Background</span>
+        <select id="export-background">
+          <option value="transparent">Transparent</option>
+          <option value="viewport">Viewport</option>
+          <option value="white">White</option>
+          <option value="black">Black</option>
+        </select>
+      </label>
+      <div class="export-meta" id="export-meta"></div>
+      <div class="export-actions">
+        <button id="export-cancel" type="button">Cancel</button>
+        <button id="export-run" type="button" class="primary">Export</button>
+      </div>
+    </div>
+  </section>
+</div>
+<script type="module" src="./scene3d.js"></script>
+</body>
+</html>

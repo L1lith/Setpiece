@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" viewBox="0 0 200 200">
+  <rect x="0" y="0" width="200" height="200" fill="#11161f"/>
+  <g stroke="#7894b8" stroke-width="0.7" opacity="0.42">
+    <path d="M 0 10 H 200 M 0 20 H 200 M 0 30 H 200 M 0 40 H 200 M 0 50 H 200 M 0 60 H 200 M 0 70 H 200 M 0 80 H 200 M 0 90 H 200 M 0 110 H 200 M 0 120 H 200 M 0 130 H 200 M 0 140 H 200 M 0 150 H 200 M 0 160 H 200 M 0 170 H 200 M 0 180 H 200 M 0 190 H 200"/>
+    <path d="M 10 0 V 200 M 20 0 V 200 M 30 0 V 200 M 40 0 V 200 M 50 0 V 200 M 60 0 V 200 M 70 0 V 200 M 80 0 V 200 M 90 0 V 200 M 110 0 V 200 M 120 0 V 200 M 130 0 V 200 M 140 0 V 200 M 150 0 V 200 M 160 0 V 200 M 170 0 V 200 M 180 0 V 200 M 190 0 V 200"/>
+  </g>
+  <g stroke="#b7cbe6" stroke-width="1.1" opacity="0.7">
+    <path d="M 0 100 H 200 M 100 0 V 200"/>
+  </g>
+  <rect x="1" y="1" width="198" height="198" fill="none" stroke="#6f88a8" stroke-width="1.6" opacity="0.8"/>
+</svg>

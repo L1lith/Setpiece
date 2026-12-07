@@ -1,0 +1,17 @@
+# Generated renders and reports
+/out/
+/t=out/
+
+# Installed dependencies
+/node_modules/
+
+# Local reference checkouts and tool binaries
+/vendor/
+
+# Local environment/editor state
+/.home/
+.git-askpass-temp.sh
+
+# OS/editor noise
+.DS_Store
+*.log
