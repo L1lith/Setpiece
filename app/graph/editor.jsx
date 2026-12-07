@@ -1,8 +1,15 @@
 import { NodeEditor, ClassicPreset } from 'rete';
-import { AreaPlugin } from 'rete-area-plugin';
+import { AreaPlugin, Zoom } from 'rete-area-plugin';
 import { ConnectionPlugin, Presets as ConnectionPresets } from 'rete-connection-plugin';
 import { ReactPlugin, Presets as ReactPresets } from 'rete-react-plugin';
 import { createRoot } from 'react-dom/client';
+
+class NoDoubleClickZoom extends Zoom {
+  constructor() {
+    super(0.1);
+    this.dblclick = (event) => event.preventDefault();
+  }
+}
 
 const sockets = {
   vec2: new ClassicPreset.Socket('vec2'),
@@ -45,6 +52,7 @@ export async function mountGraph(container, options = {}) {
   render.addPreset(ReactPresets.classic.setup());
 
   editor.use(area);
+  area.area.setZoomHandler(new NoDoubleClickZoom());
   area.use(connection);
   area.use(render);
 
@@ -68,10 +76,16 @@ export async function mountGraph(container, options = {}) {
   const preview = document.createElement('canvas');
   preview.className = 'graph-preview';
   preview.width = 160;
-  preview.height = 90;
+  preview.height = 160;
   preview.setAttribute('aria-label', 'Material preview');
   container.closest('.graph-view')?.querySelector('.graph-head')?.appendChild(preview);
-  const refresh = () => renderPreview(nodes, preview);
+  const refresh = () => {
+    renderPreview(nodes, preview);
+    if (options.onPreview) {
+      const image = preview.getContext('2d').getImageData(0, 0, preview.width, preview.height);
+      options.onPreview({ width: preview.width, height: preview.height, data: image.data });
+    }
+  };
   container.addEventListener('input', refresh);
   refresh();
 

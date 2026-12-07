@@ -100,6 +100,7 @@ const graphTitle = document.getElementById('graph-title');
 const workbenchGraph = document.getElementById('workbench-graph');
 const workbenchTimeline = document.getElementById('workbench-timeline');
 const workbenchClose = document.getElementById('workbench-close');
+const renderModeGroup = document.getElementById('render-mode');
 const undoButton = document.getElementById('undo');
 const redoButton = document.getElementById('redo');
 const addImageButton = document.getElementById('add-image');
@@ -148,6 +149,10 @@ const state = {
   inspectorDismissed: false,
   workbenchPanel: null,
   graphEditorMounted: false,
+  renderMode: 'editor',
+  materialPreviewRaster: null,
+  materialPreviewObjectId: null,
+  materialPreviewScheduled: false,
   camera: {
     matrix: M4.translate(0, 0, -520),
     fov: 48,
@@ -1248,6 +1253,57 @@ function addPlanePrimitive() {
   return insertNewObject(object, { historyBefore });
 }
 
+function sceneForObject(object) {
+  return state.renderMode === "rendered" && object.materialScene
+    ? object.materialScene
+    : object.renderScene;
+}
+
+function setRenderMode(mode) {
+  state.renderMode = mode === "rendered" ? "rendered" : "editor";
+  for (const button of renderModeGroup.querySelectorAll("button")) {
+    button.setAttribute("aria-pressed", String(button.dataset.render === state.renderMode));
+  }
+  requestRender(1);
+}
+
+function queueMaterialPreview(raster) {
+  const object = selectedObject();
+  if (!object || object.kind !== "shape") return;
+  state.materialPreviewRaster = raster;
+  state.materialPreviewObjectId = object.id;
+  if (state.materialPreviewScheduled) return;
+  state.materialPreviewScheduled = true;
+  requestAnimationFrame(() => {
+    state.materialPreviewScheduled = false;
+    const target = state.objects.find((entry) => entry.id === state.materialPreviewObjectId);
+    const image = state.materialPreviewRaster;
+    if (!target || target.kind !== "shape" || !image) return;
+    const href = "graph-material";
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><image href="${href}" x="0" y="0" width="100" height="100" preserveAspectRatio="none"/></svg>`;
+    target.materialDoc = parseSvg(svg);
+    target.materialScene = buildScene(target.materialDoc, {
+      viewMatrix: [1, 0, 0, 1, 0, 0],
+      space: "user",
+      decodeImage: (key) => (key === href ? image : null),
+    });
+    requestRender(1);
+  });
+}
+
+function applyRenderedLighting(surface, w, h) {
+  const context = surface.getContext("2d");
+  context.save();
+  context.globalCompositeOperation = "source-atop";
+  const light = context.createRadialGradient(w * 0.32, h * 0.22, 0, w * 0.32, h * 0.22, Math.max(w, h) * 0.88);
+  light.addColorStop(0, "rgba(255,242,211,0.25)");
+  light.addColorStop(0.5, "rgba(255,242,211,0.06)");
+  light.addColorStop(1, "rgba(0,0,0,0.2)");
+  context.fillStyle = light;
+  context.fillRect(0, 0, w, h);
+  context.restore();
+}
+
 async function addDocument(path, options = {}) {
   const historyBefore = options.history === false ? null : captureHistorySnapshot(true);
   const response = await fetch(`/corpus/${path}`);
@@ -1580,7 +1636,7 @@ function mountGraphEditor() {
   if (state.graphEditorMounted) return Promise.resolve();
   if (!graphEditorPromise) {
     graphEditorPromise = import('./graph-editor.bundle.js')
-      .then((module) => module.mountGraph(graphSurface))
+      .then((module) => module.mountGraph(graphSurface, { onPreview: queueMaterialPreview }))
       .then(() => {
         state.graphEditorMounted = true;
       })
@@ -2079,7 +2135,7 @@ function render(quality) {
   let draws = 0;
   const gaps = new Set();
   for (const entry of sorted) {
-    const result = renderFrame(entry.object.renderScene, {
+    const result = renderFrame(sceneForObject(entry.object), {
       camera,
       width,
       height,
@@ -2090,6 +2146,7 @@ function render(quality) {
     off.width = width;
     off.height = height;
     off.getContext('2d').putImageData(new ImageData(result.image.data, width, height), 0, 0);
+    if (state.renderMode === 'rendered') applyRenderedLighting(off, width, height);
     images.push({ object: entry.object, off, depth: entry.depth });
     compileMs += result.timings.compile;
     rasterMs += result.timings.raster;
@@ -2205,7 +2262,7 @@ function renderExportCanvas({ source = 'orbit', width, height, background = 'tra
   let compileMs = 0;
   let rasterMs = 0;
   for (const entry of sceneEntriesForCamera(camera)) {
-    const result = renderFrame(entry.object.renderScene, {
+    const result = renderFrame(sceneForObject(entry.object), {
       camera,
       width: w,
       height: h,
@@ -2216,6 +2273,7 @@ function renderExportCanvas({ source = 'orbit', width, height, background = 'tra
     off.width = w;
     off.height = h;
     off.getContext('2d').putImageData(new ImageData(result.image.data, w, h), 0, 0);
+    if (state.renderMode === 'rendered') applyRenderedLighting(off, w, h);
     context.globalAlpha = clamp(Number(entry.object.opacity ?? 1), 0, 1);
     context.drawImage(off, 0, 0);
     context.globalAlpha = 1;
@@ -4144,6 +4202,12 @@ window.__scene3d = {
   addDocument(path, options) {
     return addDocument(path, options);
   },
+  addPlane() {
+    return addPlanePrimitive();
+  },
+  setRenderMode(mode) {
+    setRenderMode(mode);
+  },
   select(id, additive = false) {
     if (id === 'camera') selectCamera({ additive: Boolean(additive) });
     else selectObject(id, { additive: Boolean(additive) });
@@ -4387,6 +4451,10 @@ workbenchTimeline.addEventListener('click', () => {
   setWorkbenchPanel(state.workbenchPanel === 'timeline' ? null : 'timeline');
 });
 workbenchClose.addEventListener('click', () => setWorkbenchPanel(null));
+renderModeGroup.addEventListener('click', (event) => {
+  const button = event.target.closest("button[data-render]");
+  if (button) setRenderMode(button.dataset.render);
+});
 fitKeepButton.addEventListener('click', () => fitCameraToSelection({ aim: false }));
 fitAimButton.addEventListener('click', () => fitCameraToSelection({ aim: true }));
 exportOpenButton.addEventListener('click', openExportPanel);
