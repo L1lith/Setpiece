@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="120" viewBox="0 0 200 120">
+  <!-- The closing edge of a closed subpath must be stroked like any other.
+       The outline ring has to run all the way round the left offsets, seam
+       across, and come back round the right offsets; concatenating left with
+       reversed(right) drops the segment from the last point back to the
+       first and leaves a seamless gap there. -->
+  <rect width="200" height="120" fill="#ffffff"/>
+  <g fill="none" stroke="#103a70" stroke-width="10">
+    <path d="M 40,100 L 80,25 L 120,100 Z" stroke-linejoin="miter"/>
+    <path d="M 30,25 L 70,25 L 70,75 L 30,75 Z" stroke-linejoin="round"/>
+    <!-- Closed curve: the last chord back to the start is sub-pixel, so this
+         covers the case where the missing band is only a hairline. -->
+    <path d="M 150,20 C 175,20 190,45 175,70 C 160,95 135,90 130,65 C 126,45 132,20 150,20 Z" stroke-width="7"/>
+  </g>
+</svg>

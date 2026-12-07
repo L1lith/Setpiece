@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="120" viewBox="0 0 200 120">
+  <!-- Embedded raster. The engine core has no decompressor, so the renderer
+       injects one (tools/image.mjs); a browser or GPU host can inject its own.
+       The soft disc edge exercises premultiplied sampling, which is what stops
+       transparent texels fringing the edge with white. -->
+  <rect width="200" height="120" fill="#101820"/>
+  <image x="10" y="10" width="80" height="60" preserveAspectRatio="none"
+         xlink:href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAYCAYAAACbU/80AAAA2klEQVR42u2WsQ3DIBBFGYKeNkNcwwAewOnZ4Rqm8QJZgD7yBJ7gJqAnsvQtWZGIHRyEI7n4Dca6x93xDyVMqqXUBVDwkxEmK0y9MDmox5qpCaCFqRMmL0yDMAVhGqGANY89+tcABiedg0zClDKasMftzUb2w+3+TDl9AJgVhekBCN0CYIEYUI4mAEs5/FYpagIkZMG2BAi4os0ARjTjHwJAPdKYClVeAsiikUoByptw5YB+w/3qXMOVOpwkfhH8uBG9DSEHe407gx+34ubD6Gzj+BQPkutNWEUvmxGmhB6O1IkAAAAASUVORK5CYII="/>
+  <g transform="translate(110,10) scale(1.5)">
+    <image width="40" height="40" xlink:href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAYCAYAAACbU/80AAAA2klEQVR42u2WsQ3DIBBFGYKeNkNcwwAewOnZ4Rqm8QJZgD7yBJ7gJqAnsvQtWZGIHRyEI7n4Dca6x93xDyVMqqXUBVDwkxEmK0y9MDmox5qpCaCFqRMmL0yDMAVhGqGANY89+tcABiedg0zClDKasMftzUb2w+3+TDl9AJgVhekBCN0CYIEYUI4mAEs5/FYpagIkZMG2BAi4os0ARjTjHwJAPdKYClVeAsiikUoByptw5YB+w/3qXMOVOpwkfhH8uBG9DSEHe407gx+34ubD6Gzj+BQPkutNWEUvmxGmhB6O1IkAAAAASUVORK5CYII=" opacity="0.8"/>
+  </g>
+  <image x="10" y="80" width="180" height="30"
+         xlink:href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAYCAYAAACbU/80AAAA2klEQVR42u2WsQ3DIBBFGYKeNkNcwwAewOnZ4Rqm8QJZgD7yBJ7gJqAnsvQtWZGIHRyEI7n4Dca6x93xDyVMqqXUBVDwkxEmK0y9MDmox5qpCaCFqRMmL0yDMAVhGqGANY89+tcABiedg0zClDKasMftzUb2w+3+TDl9AJgVhekBCN0CYIEYUI4mAEs5/FYpagIkZMG2BAi4os0ARjTjHwJAPdKYClVeAsiikUoByptw5YB+w/3qXMOVOpwkfhH8uBG9DSEHe407gx+34ubD6Gzj+BQPkutNWEUvmxGmhB6O1IkAAAAASUVORK5CYII="/>
+</svg>

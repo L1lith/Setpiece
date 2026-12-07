@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="120" viewBox="0 0 200 120">
+  <!-- The Inkscape stock-pattern idiom: the pattern actually referenced is
+       only an href plus a patternTransform, with the artwork living in the
+       pattern it names. Its attributes (patternUnits here) are inherited from
+       the referenced element; its content is not, but Inkscape paints it and
+       the DeepSand logo depends on that.
+       The tile size and the content placement must both come from the
+       tile-local frame, so a scaled group is included: it exposes a tile
+       matrix that counts the element transform twice. -->
+  <defs>
+    <pattern id="stock" patternUnits="userSpaceOnUse" width="2" height="10"
+             patternTransform="translate(0,0) scale(2,2)" style="fill:#ffffff">
+      <rect x="0" y="-0.5" width="1" height="11" style="stroke:none"/>
+    </pattern>
+    <pattern id="stripes" xlink:href="#stock" x="0" y="0"
+             patternTransform="matrix(0,1.6801007,-2,0,0,28.521402)"/>
+  </defs>
+  <rect width="200" height="120" fill="#003060"/>
+  <rect x="10" y="10" width="90" height="50" fill="url(#stripes)" opacity="0.85"/>
+  <g transform="translate(110,10) scale(1.6)">
+    <rect width="50" height="30" fill="url(#stripes)" opacity="0.85"/>
+  </g>
+  <rect x="10" y="70" width="90" height="40" fill="url(#stripes)" opacity="0.85"/>
+</svg>
