@@ -16,6 +16,7 @@ import { renderFrame } from '../engine/src/frame.js';
 import { createCamera, userSpaceOf, artworkPlacement, planeUnprojector } from '../engine/src/camera.js';
 import { planeDepth } from '../engine/src/project.js';
 import * as M4 from '../engine/src/mat4.js';
+import { createMaterialRaster } from './graph/material.js';
 
 const DOCUMENTS = [
   { path: 'user/1796378247323-Deepsandlogo.svg', label: 'Deepsand logo' },
@@ -1273,7 +1274,7 @@ function ensureSelectedMaterial() {
   const object = selectedObject();
   if (!object || object.kind !== "shape" || object.materialScene) return;
   if (state.lastGraphPreview) queueMaterialPreview(state.lastGraphPreview);
-  else mountGraphEditor();
+  else queueMaterialPreview({ width: 160, height: 160, data: createMaterialRaster(160, 160) });
 }
 
 function queueMaterialPreview(raster) {
@@ -4408,6 +4409,7 @@ window.__scene3d = {
         size: object.size,
         bounds: objectWorldBounds(object),
         baked: object.baked,
+        material: Boolean(object.materialScene),
         texture: object.texture ? [object.texture.width, object.texture.height] : null,
       })),
       camera: {
