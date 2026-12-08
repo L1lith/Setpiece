@@ -12,6 +12,8 @@ import {
   rgbToHsv,
 } from './material.js';
 import { buildGraph, renderGraphPreview } from './evaluate.js';
+import { createWaterRenderer, waterParamsFromControls } from './water.js';
+import { GRAPH_TEMPLATES } from './templates.js';
 
 class NoDoubleClickZoom extends Zoom {
   constructor() {
@@ -21,9 +23,10 @@ class NoDoubleClickZoom extends Zoom {
 }
 
 class ColorControl extends ClassicPreset.Control {
-  constructor(value = '#ffffff') {
+  constructor(value = '#ffffff', label = null) {
     super();
     this.value = value;
+    this.label = label;
   }
 
   setValue(value) {
@@ -152,6 +155,7 @@ const NODE_DEFS = [
   { type: 'combine', label: 'Combine vector', group: 'Vector' },
   { type: 'split', label: 'Split vector', group: 'Vector' },
   { type: 'vectorColor', label: 'Vector to color', group: 'Vector' },
+  { type: 'water', label: 'Water surface', group: 'Water' },
   { type: 'output', label: 'Material output', group: 'Output' },
 ];
 const NODE_LABELS = Object.fromEntries(NODE_DEFS.map((entry) => [entry.type, entry.label]));
@@ -178,7 +182,7 @@ function createNode(type) {
     numberControl(node, 'value', 0.5);
     node.addOutput('value', new ClassicPreset.Output(sockets.float, 'Value'));
   } else if (type === 'color') {
-    node.addControl('color', new ColorControl('#8fb7ff'));
+    node.addControl('color', new ColorControl('#8fb7ff', 'Color'));
     node.addOutput('color', new ClassicPreset.Output(sockets.color, 'Color'));
   } else if (type === 'noise') {
     numberControl(node, 'scale', 6, 'Scale', {
@@ -192,15 +196,15 @@ function createNode(type) {
     });
     node.dimensions = 2;
   } else if (type === 'voronoi') {
-    node.addInput('uv', new ClassicPreset.Input(sockets.vec2, 'UV'));
+    node.addInput('uv', new ClassicPreset.Input(sockets.vector, 'UV'));
     numberControl(node, 'scale', 6);
     node.addOutput('value', new ClassicPreset.Output(sockets.float, 'Value'));
   } else if (type === 'checker') {
-    node.addInput('uv', new ClassicPreset.Input(sockets.vec2, 'UV'));
+    node.addInput('uv', new ClassicPreset.Input(sockets.vector, 'UV'));
     numberControl(node, 'scale', 8);
     node.addOutput('value', new ClassicPreset.Output(sockets.float, 'Value'));
   } else if (type === 'gradient') {
-    node.addInput('uv', new ClassicPreset.Input(sockets.vec2, 'UV'));
+    node.addInput('uv', new ClassicPreset.Input(sockets.vector, 'UV'));
     numberControl(node, 'angle', 0);
     node.addOutput('value', new ClassicPreset.Output(sockets.float, 'Value'));
   } else if (type === 'math') {
@@ -225,8 +229,8 @@ function createNode(type) {
     node.addOutput('value', new ClassicPreset.Output(sockets.float, 'Value'));
   } else if (type === 'ramp') {
     node.addInput('value', new ClassicPreset.Input(sockets.float, 'Value'));
-    node.addControl('dark', new ColorControl('#12233f'));
-    node.addControl('light', new ColorControl('#9fc7ff'));
+    node.addControl('dark', new ColorControl('#12233f', 'Dark'));
+    node.addControl('light', new ColorControl('#9fc7ff', 'Light'));
     node.addOutput('color', new ClassicPreset.Output(sockets.color, 'Color'));
   } else if (type === 'mixColor') {
     node.addInput('a', new ClassicPreset.Input(sockets.color, 'A'));
@@ -254,6 +258,17 @@ function createNode(type) {
     node.modes = { ...MODE_DEFAULTS.split };
   } else if (type === 'vectorColor') {
     node.modes = { ...MODE_DEFAULTS.vectorColor };
+  } else if (type === 'water') {
+    node.addInput('uv', new ClassicPreset.Input(sockets.vector, 'UV'));
+    node.addInput('time', new ClassicPreset.Input(sockets.float, 'Time'));
+    node.addControl('waterColor', new ColorControl('0093ff'));
+    node.addControl('lightFoam', new ColorControl('#ffffff'));
+    node.addControl('darkFoam', new ColorControl('00368c'));
+    numberControl(node, 'foamDistance', 1.5, 'Foam', { min: 0, step: 0.1 });
+    numberControl(node, 'flowSpeed', 0.01, 'Flow speed', { step: 0.001 });
+    numberControl(node, 'choppiness', 0.01, 'Choppiness', { step: 0.001 });
+    numberControl(node, 'size', 2, 'Size', { min: 0.01, step: 0.1 });
+    node.addOutput('color', new ClassicPreset.Output(sockets.color, 'Color'));
   } else if (type === 'output') {
     node.addInput('color', new ClassicPreset.Input(sockets.color, 'Color'));
   }
@@ -386,6 +401,7 @@ function ColorControlView({ data }) {
   return (
     <>
       <div className="color-control">
+        {data.label ? <span className="control-label">{data.label}</span> : null}
         <button
           ref={swatchRef}
           type="button"
@@ -582,14 +598,16 @@ export async function mountGraph(container, options = {}) {
   preview.width = 160;
   preview.height = 160;
   preview.setAttribute('aria-label', 'Material preview');
+  const waterRenderer = createWaterRenderer();
 
   const actions = document.createElement('div');
   actions.className = 'graph-actions';
   const addButton = makeButton('+ Node');
   const deleteButton = makeButton('Delete');
   deleteButton.disabled = true;
+  const templatesButton = makeButton('Templates');
   const fullscreenButton = makeButton('Fullscreen');
-  actions.append(addButton, deleteButton, fullscreenButton);
+  actions.append(addButton, deleteButton, templatesButton, fullscreenButton);
 
   const setFullscreen = (value) => {
     const next = Boolean(value);
@@ -600,6 +618,21 @@ export async function mountGraph(container, options = {}) {
     fullscreenButton.title = next ? 'Exit fullscreen' : 'Fullscreen graph editor';
     requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
   };
+
+  const templateMenu = document.createElement('div');
+  templateMenu.className = 'node-menu template-menu';
+  templateMenu.hidden = true;
+  for (const template of GRAPH_TEMPLATES) {
+    const item = makeButton(template.name);
+    item.title = template.description;
+    item.addEventListener('click', async () => {
+      templateMenu.hidden = true;
+      await load(template.graph);
+      graphTouched = true;
+      refresh();
+    });
+    templateMenu.appendChild(item);
+  }
 
   const menu = document.createElement('div');
   menu.className = 'node-menu';
@@ -623,6 +656,7 @@ export async function mountGraph(container, options = {}) {
 
   head?.appendChild(actions);
   head?.appendChild(menu);
+  head?.appendChild(templateMenu);
   head?.appendChild(preview);
 
   let refreshFrame = 0;
@@ -674,21 +708,58 @@ export async function mountGraph(container, options = {}) {
     ));
   };
 
+  let waterLoop = 0;
+  let lastWaterTick = 0;
+  const hasWater = () => editor.getNodes().some((node) => node.kind === 'water');
+  const ensureWaterLoop = () => {
+    if (hasWater() && !waterLoop) {
+      waterLoop = requestAnimationFrame(waterTick);
+    } else if (!hasWater() && waterLoop) {
+      cancelAnimationFrame(waterLoop);
+      waterLoop = 0;
+    }
+  };
+  const renderNow = () => {
+    const graph = buildGraph(editor);
+    const active = outputConnected();
+    const time = performance.now() / 1000;
+    const water = editor.getNodes().find((node) => node.kind === 'water');
+    let rendered = false;
+    if (active && water && waterRenderer) {
+      const surface = waterRenderer.render(waterParamsFromControls(water.controls), time);
+      if (surface) {
+        const context = preview.getContext('2d');
+        context.clearRect(0, 0, preview.width, preview.height);
+        context.drawImage(surface, 0, 0, preview.width, preview.height);
+        rendered = true;
+      }
+    }
+    if (active && !rendered) renderGraphPreview(graph, preview, { time });
+    if (!active) preview.getContext('2d').clearRect(0, 0, preview.width, preview.height);
+    if (options.onPreview) {
+      const image = preview.getContext('2d').getImageData(0, 0, preview.width, preview.height);
+      options.onPreview(
+        { width: preview.width, height: preview.height, data: image.data },
+        { initial: !graphTouched, active },
+      );
+    }
+    ensureWaterLoop();
+  };
+  const waterTick = (now) => {
+    if (!hasWater()) {
+      waterLoop = 0;
+      return;
+    }
+    waterLoop = requestAnimationFrame(waterTick);
+    if (now - lastWaterTick < 33) return;
+    lastWaterTick = now;
+    renderNow();
+  };
   refresh = () => {
     if (refreshFrame) return;
     refreshFrame = requestAnimationFrame(() => {
       refreshFrame = 0;
-      const graph = buildGraph(editor);
-      const active = outputConnected();
-      if (active) renderGraphPreview(graph, preview);
-      else preview.getContext('2d').clearRect(0, 0, preview.width, preview.height);
-      if (options.onPreview) {
-        const image = preview.getContext('2d').getImageData(0, 0, preview.width, preview.height);
-        options.onPreview(
-          { width: preview.width, height: preview.height, data: image.data },
-          { initial: !graphTouched, active },
-        );
-      }
+      renderNow();
     });
   };
 
@@ -865,9 +936,15 @@ export async function mountGraph(container, options = {}) {
   fullscreenButton.addEventListener('click', () => {
     setFullscreen(!workbench?.classList.contains('graph-fullscreen'));
   });
+  templatesButton.addEventListener('click', (event) => {
+    event.stopPropagation();
+    templateMenu.hidden = !templateMenu.hidden;
+    menu.hidden = true;
+  });
   addButton.addEventListener('click', (event) => {
     event.stopPropagation();
     menu.hidden = !menu.hidden;
+    templateMenu.hidden = true;
   });
   deleteButton.addEventListener('click', deleteSelected);
   container.addEventListener('input', () => {
@@ -882,6 +959,9 @@ export async function mountGraph(container, options = {}) {
   document.addEventListener('pointerdown', (event) => {
     if (!menu.hidden && !menu.contains(event.target) && !addButton.contains(event.target)) {
       menu.hidden = true;
+    }
+    if (!templateMenu.hidden && !templateMenu.contains(event.target) && !templatesButton.contains(event.target)) {
+      templateMenu.hidden = true;
     }
   });
   document.addEventListener('keydown', (event) => {

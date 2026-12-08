@@ -617,11 +617,11 @@ selection is outlined, Delete/Backspace removes selected nodes, and the graph
 header provides + Node and Delete buttons for the same actions. Deleting a node
 also removes every connection touching it before removing the node itself.
 
-The node library has 20 entries in Input/Pattern/Math/Color/Vector/Output
+The node library has 21 entries in Input/Pattern/Math/Color/Vector/Water/Output
 groups: texture coordinates, time, value, constant color, Perlin noise,
 Voronoi, checker, linear gradient, math, map range, mix value, color ramp,
 mix color, brightness/contrast, hue/saturation, invert, combine vector, split
-vector, vector to color and material output. The CPU
+vector, vector to color, water surface and material output. The CPU
 evaluator follows connections from the material output, so previews reflect
 the graph rather than a fixed starter chain. Perlin noise has labeled Scale,
 Detail and Dimensions controls above its port rows; controls occupy full-width
@@ -650,9 +650,16 @@ original rendering. The starter graph therefore has exactly one node and no
 effect. Vector/raster objects keep their original silhouette and are tinted
 through their alpha bounds; primitive shapes receive the material as a full
 surface texture. The node connectors are drawn to the visible socket edges; the
-node wrapper must stay `overflow: visible` so sockets are not clipped. The Add menu also has a
-Primitives > Plane entry: a fixed 100 x 100 SVG-backed scene object, not an
-editable mesh.
+node wrapper must stay `overflow: visible` so sockets are not clipped. The Add menu has Primitives > Plane and Primitives > Cube entries. A plane is a
+fixed 100 x 100 SVG-backed scene object; a cube is one object with six 100 x 100
+faces composed through the painter order. Neither is an editable mesh. The
+Graph header also opens a Templates menu; choosing a template replaces the
+selected object graph. Cartoon Water Simulator is a UV/Time/Water-surface graph
+using the reference shader colors and defaults (water #0093ff, light foam
+#ffffff, dark foam #00368c) with a WebGL2 preview shader. The water preview is
+animated at ~30 Hz and copied into the material texture; the CPU path remains a
+fallback for WebGL2-less environments. The other presets are Toon Gradient,
+Procedural Cloud Field, Checker Foam and Lava Flow.
 
 The part editor (`app/3d.html`) remains separate: it is for moving parts inside
 one document and keeps the shared-pivot multi-selection from the previous step.
