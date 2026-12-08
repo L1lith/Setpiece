@@ -13,6 +13,7 @@ import {
 } from './material.js';
 import { buildGraph, renderGraphPreview } from './evaluate.js';
 import { createWaterRenderer, waterParamsFromControls } from './water.js';
+import { compileGraphShader, createGraphRenderer } from './compile-glsl.js';
 import { GRAPH_TEMPLATES } from './templates.js';
 
 class NoDoubleClickZoom extends Zoom {
@@ -599,6 +600,7 @@ export async function mountGraph(container, options = {}) {
   preview.height = 160;
   preview.setAttribute('aria-label', 'Material preview');
   const waterRenderer = createWaterRenderer();
+  const graphRenderer = createGraphRenderer();
 
   const actions = document.createElement('div');
   actions.className = 'graph-actions';
@@ -627,7 +629,7 @@ export async function mountGraph(container, options = {}) {
     item.title = template.description;
     item.addEventListener('click', async () => {
       templateMenu.hidden = true;
-      await load(template.graph);
+      await load(template.graph, { fit: true });
       graphTouched = true;
       refresh();
     });
@@ -711,10 +713,11 @@ export async function mountGraph(container, options = {}) {
   let waterLoop = 0;
   let lastWaterTick = 0;
   const hasWater = () => editor.getNodes().some((node) => node.kind === 'water');
+  const hasAnimation = () => editor.getNodes().some((node) => node.kind === 'water' || node.kind === 'time');
   const ensureWaterLoop = () => {
-    if (hasWater() && !waterLoop) {
+    if (hasAnimation() && !waterLoop) {
       waterLoop = requestAnimationFrame(waterTick);
-    } else if (!hasWater() && waterLoop) {
+    } else if (!hasAnimation() && waterLoop) {
       cancelAnimationFrame(waterLoop);
       waterLoop = 0;
     }
@@ -734,6 +737,16 @@ export async function mountGraph(container, options = {}) {
         rendered = true;
       }
     }
+    if (active && !rendered && graphRenderer) {
+      const shader = compileGraphShader(graph);
+      const surface = shader && graphRenderer.render(shader, time);
+      if (surface) {
+        const context = preview.getContext('2d');
+        context.clearRect(0, 0, preview.width, preview.height);
+        context.drawImage(surface, 0, 0, preview.width, preview.height);
+        rendered = true;
+      }
+    }
     if (active && !rendered) renderGraphPreview(graph, preview, { time });
     if (!active) preview.getContext('2d').clearRect(0, 0, preview.width, preview.height);
     if (options.onPreview) {
@@ -746,12 +759,12 @@ export async function mountGraph(container, options = {}) {
     ensureWaterLoop();
   };
   const waterTick = (now) => {
-    if (!hasWater()) {
+    if (!hasAnimation()) {
       waterLoop = 0;
       return;
     }
     waterLoop = requestAnimationFrame(waterTick);
-    if (now - lastWaterTick < 33) return;
+    if (now - lastWaterTick < 100) return;
     lastWaterTick = now;
     renderNow();
   };
@@ -786,7 +799,26 @@ export async function mountGraph(container, options = {}) {
     })),
   });
 
-  const load = async (doc = {}) => {
+  const fitGraph = async () => {
+    const views = [...area.nodeViews.values()];
+    if (!views.length) return;
+    const bounds = views.reduce((acc, view) => {
+      acc.minX = Math.min(acc.minX, view.position.x);
+      acc.minY = Math.min(acc.minY, view.position.y);
+      acc.maxX = Math.max(acc.maxX, view.position.x + 230);
+      acc.maxY = Math.max(acc.maxY, view.position.y + 230);
+      return acc;
+    }, { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity });
+    const rect = container.getBoundingClientRect();
+    const zoom = Math.max(0.25, Math.min(0.85,
+      (rect.width - 40) / Math.max(1, bounds.maxX - bounds.minX),
+      (rect.height - 40) / Math.max(1, bounds.maxY - bounds.minY),
+    ));
+    await area.area.zoom(zoom);
+    await area.area.translate(20 - bounds.minX * zoom, 20 - bounds.minY * zoom);
+  };
+
+  const load = async (doc = {}, { fit = false } = {}) => {
     loading = true;
     try {
       await editor.clear();
@@ -821,6 +853,7 @@ export async function mountGraph(container, options = {}) {
     graphTouched = Boolean(doc.touched);
     updateDeleteState();
     refresh();
+    if (fit) await fitGraph();
   };
 
   const updateNoiseDimensions = async (node, value) => {
