@@ -163,7 +163,12 @@ function compileNode(graph, node, outputKey, stack) {
       const vector = input('vector');
       return `vec3((${vector}).xyz)`;
     }
+    case 'property':
+      return NUMBER(control('value', 0));
     case 'output':
+      if (outputKey === 'alpha') {
+        return graph.incoming.has(`${node.id}:alpha`) ? clamp01(input('alpha')) : '1.0';
+      }
       return input('color');
     default:
       return null;
@@ -174,7 +179,8 @@ export function compileGraphShader(graph) {
   const output = [...graph.nodes.values()].find((node) => node.kind === 'output');
   if (!output) return null;
   const color = compileNode(graph, output, 'color', new Set());
-  if (!color) return null;
+  const alpha = compileNode(graph, output, 'alpha', new Set());
+  if (!color || !alpha) return null;
   return `#version 300 es
 precision highp float;
 in vec2 v_uv;
@@ -184,7 +190,8 @@ ${NOISE}
 void main() {
   vec2 uv = v_uv;
   vec3 color = ${color};
-  outColor = vec4(clamp(color, 0.0, 1.0), 1.0);
+  float alpha = ${alpha};
+  outColor = vec4(clamp(color, 0.0, 1.0), clamp(alpha, 0.0, 1.0));
 }
 `;
 }
@@ -193,7 +200,7 @@ export function createGraphRenderer() {
   const canvas = document.createElement('canvas');
   canvas.width = 160;
   canvas.height = 160;
-  const gl = canvas.getContext('webgl2', { preserveDrawingBuffer: true, alpha: false });
+  const gl = canvas.getContext('webgl2', { preserveDrawingBuffer: true, alpha: true, premultipliedAlpha: true });
   if (!gl) return null;
   const vertexSource = `#version 300 es
     in vec2 a_position;
@@ -238,6 +245,8 @@ export function createGraphRenderer() {
           cachedSource = source;
         }
         gl.viewport(0, 0, canvas.width, canvas.height);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
         gl.useProgram(program);
         gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
         gl.enableVertexAttribArray(position);

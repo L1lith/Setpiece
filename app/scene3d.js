@@ -74,6 +74,7 @@ const scaleInputs = ['scale-x', 'scale-y', 'scale-z'].map((id) => document.getEl
 const opacityRow = document.getElementById('opacity-row');
 const opacityRange = document.getElementById('opacity-range');
 const opacityInput = document.getElementById('opacity-input');
+const materialProperties = document.getElementById('material-properties');
 const priorityRow = document.getElementById('priority-row');
 const priorityInput = document.getElementById('render-priority');
 const modalHud = document.getElementById('modal-hud');
@@ -1301,7 +1302,49 @@ function ensureSelectedMaterial() {
 function clearMaterialFromObject(object) {
   delete object.materialDoc;
   delete object.materialScene;
+  delete object.materialSideScene;
   delete object.materialRaster;
+}
+
+function averageRasterColor(raster) {
+  const data = raster?.data;
+  if (!data?.length) return { color: [78, 163, 224], alpha: 0.6 };
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  let weight = 0;
+  let alpha = 0;
+  let blueR = 0;
+  let blueG = 0;
+  let blueB = 0;
+  let blueWeight = 0;
+  const count = data.length / 4;
+  for (let index = 0; index < data.length; index += 4) {
+    const a = data[index + 3] / 255;
+    r += data[index] * a;
+    g += data[index + 1] * a;
+    b += data[index + 2] * a;
+    weight += a;
+    alpha += a;
+    if (data[index + 2] > data[index] + 24) {
+      blueR += data[index] * a;
+      blueG += data[index + 1] * a;
+      blueB += data[index + 2] * a;
+      blueWeight += a;
+    }
+  }
+  if (weight <= 0) return { color: [78, 163, 224], alpha: 0.6 };
+  const color = blueWeight > 0
+    ? [blueR, blueG, blueB].map((value) => Math.round(value / blueWeight))
+    : [r, g, b].map((value) => Math.round(value / weight));
+  return { color, alpha: alpha / count };
+}
+
+function buildSideMaterial(raster) {
+  const { color, alpha } = averageRasterColor(raster);
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><rect width="100" height="100" fill="rgb(${color[0]},${color[1]},${color[2]})" opacity="${alpha.toFixed(3)}"/></svg>`;
+  const doc = parseSvg(svg);
+  return buildScene(doc, { viewMatrix: [1, 0, 0, 1, 0, 0], space: "user" });
 }
 
 function queueMaterialPreview(raster, { initial = false, active = false } = {}) {
@@ -1340,6 +1383,8 @@ function queueMaterialPreview(raster, { initial = false, active = false } = {}) 
         space: "user",
         decodeImage: (key) => (key === href ? image : null),
       });
+      if (object.kind === "cube") object.materialSideScene = buildSideMaterial(image);
+      else delete object.materialSideScene;
     }
     requestRender(1);
   });
@@ -1808,10 +1853,12 @@ function syncGraphTarget() {
     state.graphTargetId = nextId;
     if (!object) {
       await state.graphEditor.load({ touched: false, nodes: [], connections: [] });
+      updateMaterialProperties();
       return;
     }
     if (!object.graph) object.graph = emptyGraphDoc();
     await state.graphEditor.load(object.graph);
+    updateMaterialProperties(selectedObject());
   }).catch((error) => console.error(error));
   return graphSyncQueue;
 }
@@ -2010,6 +2057,43 @@ function selectedMatrix() {
   return object ? object.matrix : cameraSelected() ? state.camera.matrix : null;
 }
 
+function updateMaterialProperties(object = selectedObject()) {
+  if (!materialProperties) return;
+  const target = object && state.graphTargetId === object.id ? state.graphEditor : null;
+  const properties = target?.getProperties?.() || [];
+  if (!properties.length) {
+    materialProperties.replaceChildren();
+    materialProperties.dataset.signature = '';
+    return;
+  }
+  const signature = properties.map((property) => `${property.id}:${property.name}`).join('|');
+  if (materialProperties.dataset.signature !== signature) {
+    materialProperties.replaceChildren();
+    for (const property of properties) {
+      const row = document.createElement('div');
+      row.className = 'material-property-row';
+      const label = document.createElement('span');
+      label.textContent = property.name;
+      const input = document.createElement('input');
+      input.type = 'number';
+      input.step = '0.01';
+      input.dataset.propertyId = property.id;
+      input.value = String(property.value);
+      input.addEventListener('input', () => {
+        state.graphEditor?.setProperty?.(property.id, Number(input.value));
+      });
+      row.append(label, input);
+      materialProperties.append(row);
+    }
+    materialProperties.dataset.signature = signature;
+  }
+  for (const input of materialProperties.querySelectorAll('input[data-property-id]')) {
+    if (document.activeElement === input) continue;
+    const property = properties.find((entry) => entry.id === input.dataset.propertyId);
+    if (property) input.value = String(property.value);
+  }
+}
+
 function updateInspector() {
   syncInspectorPin();
   updateGraphTitle();
@@ -2071,6 +2155,7 @@ function updateInspector() {
     ? 'G move · R rotate · S scale · X/Y/Z axis'
     : 'Numpad 0 to view · G/R move and turn';
   state.syncingInspector = false;
+  updateMaterialProperties(object);
   setInspectorOpen(true);
 }
 
@@ -2187,6 +2272,11 @@ faceModeButtons.forEach((button) => {
   button.addEventListener('click', () => setFaceCameraMode(button.dataset.faceMode));
 });
 
+document.addEventListener('setpiece-graph-change', () => updateMaterialProperties());
+document.addEventListener('setpiece-graph-loaded', () => updateMaterialProperties());
+document.addEventListener('setpiece-graph-fullscreen', (event) => {
+  if (!event.detail?.fullscreen) updateInspector();
+});
 inspectorPin.addEventListener('click', pinInspector);
 inspectorClose.addEventListener('click', dismissInspector);
 bindCardToggle(inspector);
@@ -2358,7 +2448,9 @@ function render(quality) {
   const gaps = new Set();
   for (const entry of sorted) {
     const scene = entry.object.kind === 'cube'
-      ? (state.renderMode === 'rendered' && entry.object.materialScene ? entry.object.materialScene : entry.scene)
+      ? (state.renderMode === 'rendered' && entry.object.materialScene
+        ? (entry.side === 'top' ? entry.object.materialScene : (entry.object.materialSideScene || entry.object.materialScene))
+        : entry.scene)
       : sceneForObject(entry.object);
     const result = renderFrame(scene, {
       camera,
@@ -2493,7 +2585,9 @@ function renderExportCanvas({ source = 'orbit', width, height, background = 'tra
   let rasterMs = 0;
   for (const entry of sceneEntriesForCamera(camera)) {
     const scene = entry.object.kind === 'cube'
-      ? (state.renderMode === 'rendered' && entry.object.materialScene ? entry.object.materialScene : entry.scene)
+      ? (state.renderMode === 'rendered' && entry.object.materialScene
+        ? (entry.side === 'top' ? entry.object.materialScene : (entry.object.materialSideScene || entry.object.materialScene))
+        : entry.scene)
       : sceneForObject(entry.object);
     const result = renderFrame(scene, {
       camera,

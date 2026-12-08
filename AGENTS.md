@@ -617,11 +617,11 @@ selection is outlined, Delete/Backspace removes selected nodes, and the graph
 header provides + Node and Delete buttons for the same actions. Deleting a node
 also removes every connection touching it before removing the node itself.
 
-The node library has 22 entries in Input/Pattern/Math/Color/Vector/Water/Output
+The node library has 23 entries in Input/Pattern/Math/Color/Vector/Water/Output
 groups: texture coordinates, time, value, constant color, Perlin noise,
 Voronoi, checker, linear gradient, math, map range, mix value, color ramp,
 mix color, brightness/contrast, hue/saturation, invert, combine vector, split
-vector, vector to color, Voronoi edges, water surface and material output. The CPU
+vector, vector to color, Voronoi edges, water surface, object property and material output. The CPU
 evaluator follows connections from the material output, so previews reflect
 the graph rather than a fixed starter chain. Perlin noise has labeled Scale,
 Detail and Dimensions controls above its port rows; controls occupy full-width
@@ -654,12 +654,20 @@ node wrapper must stay `overflow: visible` so sockets are not clipped. The Add m
 fixed 100 x 100 SVG-backed scene object; a cube is one object with six 100 x 100
 faces composed through the painter order. Neither is an editable mesh. The
 Graph header also opens a Templates menu; choosing a template replaces the
-selected object graph and opens it in fullscreen with a fitted view. Cartoon Water Simulator is a 16-node primitive graph
+selected object graph and opens it in fullscreen with a fitted view. Cartoon Water Simulator is a 17-node primitive graph
 (UV/Time, split/combine vector, flow math, two Voronoi-edge masks and a
 water/foam/vein color mix) using the reference colors and defaults (water
 #0093ff, light foam #ffffff, dark foam #00368c). The edge masks warp their UVs
 with noise and carry the time component from the combined vector, which gives
-the squiggly moving foam borders rather than smooth circular cells. Supported graphs are compiled to a
+the squiggly moving foam borders rather than smooth circular cells. Dark veins
+are mixed first and white foam second, so foam sits above the dark lines. The
+Material output has a color input and an optional alpha input; a Value or
+Object property can drive alpha, and the preview, canvas and material raster
+keep RGBA. The template exposes `Water opacity` (default 0.6) through a
+property node, which appears in the selected object's inspector and edits the
+live graph. Cube faces use the full textured material only on the top face;
+side faces use a solid blue version sampled from the texture, so the foam
+pattern is not repeated on every side. Supported graphs are compiled to a
 WebGL2 fragment shader by `app/graph/compile-glsl.js`; unsupported nodes fall
 back to the CPU evaluator. Animation is capped at ~10 Hz so the still-CPU 3D
 compositor is not saturated by the water texture updates. The standalone Water

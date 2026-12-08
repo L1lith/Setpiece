@@ -224,7 +224,12 @@ function evaluateNode(graph, node, x, y, cache, stack, outputKey) {
       break;
     }
     case 'output':
-      result = color(get('color'), '#101820');
+      result = outputKey === 'alpha'
+        ? clamp(number(get('alpha'), 1), 0, 1)
+        : color(get('color'), '#101820');
+      break;
+    case 'property':
+      result = number(control(node, 'value', 0), 0);
       break;
     default:
       result = undefined;
@@ -258,11 +263,14 @@ export function renderGraphPreview(graph, canvas, { time = 0 } = {}) {
         ? evaluateNode(graph, output, x / width, y / height, cache, new Set())
         : undefined;
       const rgb = hexToRgb(color(value, '#101820'), fallback);
+      const alpha = output
+        ? evaluateNode(graph, output, x / width, y / height, cache, new Set(), 'alpha')
+        : 1;
       const index = (y * width + x) * 4;
       image.data[index] = rgb[0];
       image.data[index + 1] = rgb[1];
       image.data[index + 2] = rgb[2];
-      image.data[index + 3] = 255;
+      image.data[index + 3] = Math.round(clamp(number(alpha, 1), 0, 1) * 255);
     }
   }
   ctx.putImageData(image, 0, 0);
