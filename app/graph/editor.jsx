@@ -155,6 +155,26 @@ function createNode(type) {
   return node;
 }
 
+function applyControlData(node, controls = {}) {
+  for (const [key, data] of Object.entries(controls)) {
+    const control = node.controls?.[key];
+    if (!control || !data) continue;
+    if (data.value != null && typeof control.setValue === 'function') control.setValue(data.value);
+    if (control instanceof ChoiceControl && Array.isArray(data.options)) control.options = data.options;
+  }
+}
+
+function serializeControl(control) {
+  if (control instanceof ColorControl) return { type: 'color', value: control.value };
+  if (control instanceof ChoiceControl) return {
+    type: 'choice',
+    value: control.value,
+    options: control.options.slice(),
+  };
+  if (control?.type) return { type: control.type, value: control.value };
+  return null;
+}
+
 function normalizeHex(value) {
   const match = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(String(value || '').trim());
   if (!match) return null;
@@ -454,6 +474,7 @@ export async function mountGraph(container, options = {}) {
 
   let refreshFrame = 0;
   let graphTouched = false;
+  let loading = false;
   let refresh;
   const updateDeleteState = () => {
     deleteButton.disabled = !editor.getNodes().some((node) => node.selected);
@@ -516,7 +537,60 @@ export async function mountGraph(container, options = {}) {
     });
   };
 
+  const serialize = () => ({
+    version: 1,
+    touched: graphTouched,
+    nodes: editor.getNodes().map((node) => ({
+      id: node.id,
+      kind: node.kind,
+      label: node.label,
+      position: { ...(area.nodeViews.get(node.id)?.position || { x: 0, y: 0 }) },
+      controls: Object.fromEntries(
+        Object.entries(node.controls || {})
+          .map(([key, control]) => [key, serializeControl(control)])
+          .filter(([, control]) => control),
+      ),
+    })),
+    connections: editor.getConnections().map((connection) => ({
+      source: connection.source,
+      sourceOutput: connection.sourceOutput,
+      target: connection.target,
+      targetInput: connection.targetInput,
+    })),
+  });
+
+  const load = async (doc = {}) => {
+    loading = true;
+    try {
+      await editor.clear();
+      const idMap = new Map();
+      for (const entry of doc.nodes || []) {
+        if (!NODE_LABELS[entry.kind]) continue;
+        const node = createNode(entry.kind);
+        applyControlData(node, entry.controls);
+        await editor.addNode(node);
+        await area.translate(node.id, entry.position || { x: 0, y: 0 });
+        idMap.set(entry.id, node.id);
+      }
+      for (const connection of doc.connections || []) {
+        const source = idMap.get(connection.source);
+        const target = idMap.get(connection.target);
+        if (!source || !target) continue;
+        await editor.addConnection(new ClassicPreset.Connection(
+          editor.getNode(source), connection.sourceOutput,
+          editor.getNode(target), connection.targetInput,
+        ));
+      }
+    } finally {
+      loading = false;
+    }
+    graphTouched = Boolean(doc.touched);
+    updateDeleteState();
+    refresh();
+  };
+
   editor.addPipe((context) => {
+    if (loading) return context;
     if (
       context.type === 'connectioncreated'
       || context.type === 'connectionremoved'
@@ -568,5 +642,5 @@ export async function mountGraph(container, options = {}) {
     return true;
   };
 
-  return { editor, area, addNode, deleteSelected, connect };
+  return { editor, area, addNode, deleteSelected, connect, serialize, load };
 }

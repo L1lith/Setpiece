@@ -154,7 +154,9 @@ const state = {
   materialPreviewRaster: null,
   lastGraphPreview: null,
   materialPreviewScheduled: false,
+  materialPreviewTargetId: null,
   materialGraphActive: false,
+  graphTargetId: null,
   camera: {
     matrix: M4.translate(0, 0, -520),
     fov: 48,
@@ -1273,40 +1275,47 @@ function setRenderMode(mode) {
 function ensureSelectedMaterial() {
   if (!state.materialGraphActive || !state.lastGraphPreview) return;
   const object = selectedObject();
-  if (!object) return;
+  if (!object || object.id !== state.graphTargetId) return;
   if (object.kind === "shape" && !object.materialScene) queueMaterialPreview(state.lastGraphPreview, { active: true });
   else if (object.kind !== "shape" && !object.materialRaster) queueMaterialPreview(state.lastGraphPreview, { active: true });
 }
 
-function clearMaterialFromObjects() {
-  for (const object of state.objects) {
-    delete object.materialDoc;
-    delete object.materialScene;
-    delete object.materialRaster;
-  }
+function clearMaterialFromObject(object) {
+  delete object.materialDoc;
+  delete object.materialScene;
+  delete object.materialRaster;
 }
 
 function queueMaterialPreview(raster, { initial = false, active = false } = {}) {
+  const targetId = state.graphTargetId;
   state.lastGraphPreview = raster;
-  if (initial) return;
   state.materialGraphActive = Boolean(active);
+  if (!targetId) return;
+  const target = state.objects.find((object) => object.id === targetId);
+  if (!target) return;
+  if (initial) {
+    if (!active) clearMaterialFromObject(target);
+    return;
+  }
+  if (state.graphEditor) saveGraphForTarget(targetId);
   if (!active) {
-    clearMaterialFromObjects();
+    clearMaterialFromObject(target);
     requestRender(1);
     return;
   }
   state.materialPreviewRaster = raster;
+  state.materialPreviewTargetId = targetId;
   if (state.materialPreviewScheduled) return;
   state.materialPreviewScheduled = true;
   requestAnimationFrame(() => {
     state.materialPreviewScheduled = false;
     const image = state.materialPreviewRaster;
-    if (!image) return;
-    const href = "graph-material";
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><image href="${href}" x="0" y="0" width="100" height="100" preserveAspectRatio="none"/></svg>`;
-    for (const object of state.objects) {
-      object.materialRaster = image;
-      if (object.kind !== "shape") continue;
+    const object = state.objects.find((entry) => entry.id === state.materialPreviewTargetId);
+    if (!image || !object) return;
+    object.materialRaster = image;
+    if (object.kind === "shape") {
+      const href = "graph-material";
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><image href="${href}" x="0" y="0" width="100" height="100" preserveAspectRatio="none"/></svg>`;
       object.materialDoc = parseSvg(svg);
       object.materialScene = buildScene(object.materialDoc, {
         viewMatrix: [1, 0, 0, 1, 0, 0],
@@ -1701,6 +1710,47 @@ function updateGraphTitle() {
   graphTitle.textContent = object ? `Material · ${object.name}` : 'Material graph';
 }
 
+function emptyGraphDoc() {
+  return {
+    version: 1,
+    touched: false,
+    nodes: [{
+      id: 'output',
+      kind: 'output',
+      label: 'Material output',
+      position: { x: 330, y: 84 },
+      controls: {},
+    }],
+    connections: [],
+  };
+}
+
+function saveGraphForTarget(id = state.graphTargetId) {
+  if (!id || !state.graphEditor) return;
+  const object = state.objects.find((entry) => entry.id === id);
+  if (object) object.graph = state.graphEditor.serialize();
+}
+
+let graphSyncQueue = Promise.resolve();
+
+function syncGraphTarget() {
+  graphSyncQueue = graphSyncQueue.then(async () => {
+    if (!state.graphEditor) return;
+    const object = selectedObject();
+    const nextId = object?.id || null;
+    if (nextId === state.graphTargetId) return;
+    if (state.graphTargetId) saveGraphForTarget(state.graphTargetId);
+    state.graphTargetId = nextId;
+    if (!object) {
+      await state.graphEditor.load({ touched: false, nodes: [], connections: [] });
+      return;
+    }
+    if (!object.graph) object.graph = emptyGraphDoc();
+    await state.graphEditor.load(object.graph);
+  }).catch((error) => console.error(error));
+  return graphSyncQueue;
+}
+
 let graphEditorPromise = null;
 
 function mountGraphEditor() {
@@ -1708,9 +1758,10 @@ function mountGraphEditor() {
   if (!graphEditorPromise) {
     graphEditorPromise = import('./graph-editor.bundle.js')
       .then((module) => module.mountGraph(graphSurface, { onPreview: queueMaterialPreview }))
-      .then((graph) => {
+      .then(async (graph) => {
         state.graphEditor = graph;
         state.graphEditorMounted = true;
+        await syncGraphTarget();
       })
       .catch((error) => {
         console.error(error);
@@ -1731,7 +1782,10 @@ function setWorkbenchPanel(panel) {
   workbenchTimeline.setAttribute('aria-pressed', String(panel === 'timeline'));
   for (const view of views) view.hidden = view.dataset.view !== panel;
   updateGraphTitle();
-  if (panel === 'graph') mountGraphEditor();
+  if (panel === 'graph') {
+    if (state.graphEditor) syncGraphTarget();
+    else mountGraphEditor();
+  }
 }
 
 function setCardCollapsed(card, collapsed) {
@@ -1893,10 +1947,11 @@ function selectedMatrix() {
 function updateInspector() {
   syncInspectorPin();
   updateGraphTitle();
+  if (state.graphEditor) syncGraphTarget();
   if (state.renderMode === "rendered" && state.materialGraphActive && state.lastGraphPreview) {
     const object = selectedObject();
-    if (object?.kind === "shape" && !object.materialScene) queueMaterialPreview(state.lastGraphPreview, { active: true });
-    else if (object && object.kind !== "shape" && !object.materialRaster) queueMaterialPreview(state.lastGraphPreview, { active: true });
+    if (object?.id === state.graphTargetId && object.kind === "shape" && !object.materialScene) queueMaterialPreview(state.lastGraphPreview, { active: true });
+    else if (object?.id === state.graphTargetId && object.kind !== "shape" && !object.materialRaster) queueMaterialPreview(state.lastGraphPreview, { active: true });
   }
   if (state.inspectorDismissed) {
     setInspectorOpen(false);

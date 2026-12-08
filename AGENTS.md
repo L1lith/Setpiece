@@ -599,16 +599,17 @@ Orbit/Camera. Switching lens type re-frames once.
 The scene editor has a collapsed bottom workbench with Graph and Timeline
 tabs. The Graph tab lazily mounts a Rete 2 editor from `app/graph/editor.jsx`,
 bundled to `app/graph-editor.bundle.js` with `npm run build:graph`; the bundle
-is committed so the editor still runs without a build step. The starter graph is
-only a Material output node: it has no input and is intentionally inert. A
-touched graph is a global material, but it is not exported yet. Timeline is
-currently an empty shell. Double-click zoom is disabled in the graph area;
-wheel zoom and right-button drag-to-pan remain. A Rendered/Editor toolbar toggle
-uses `object.materialScene` for primitive shapes and an alpha-bounds tint for
-vector/raster objects, then applies a soft radial light pass to every rendered
-object. Opening the graph or entering Rendered mode does not apply the starter
-graph; only a node, connection or parameter change marks it touched. Graph
-nodes are selected by clicking them; the
+is committed so the editor still runs without a build step. Every scene object
+owns its own material graph. Selecting an object saves the previous graph to its
+owner and loads the selected object graph; a new object starts with its own
+inert graph (only a Material output node), not a copy of the previous graph.
+Graphs are not exported yet. Timeline is currently an empty shell. Double-click
+zoom is disabled in the graph area; wheel zoom and right-button drag-to-pan
+remain. A Rendered/Editor toolbar toggle uses `object.materialScene` for
+primitive shapes and an alpha-bounds tint for vector/raster objects, then
+applies a soft radial light pass to every rendered object. Opening the graph or
+entering Rendered mode does not apply the starter graph. Graph nodes are
+selected by clicking them; the
 selection is outlined, Delete/Backspace removes selected nodes, and the graph
 header provides + Node and Delete buttons for the same actions. Deleting a node
 also removes every connection touching it before removing the node itself.
@@ -622,14 +623,14 @@ the graph rather than a fixed starter chain. Color controls use a custom HSV
 popover with a draggable saturation/value square, hue slider and editable hex
 field; the hex value is always visible in the node. The popover is positioned
 beside the node being edited and closes on an outside pointerdown or Escape.
-Graph connection changes invalidate the preview. An active graph is applied to
-every object, and newly added objects receive it immediately. Disconnecting the
-Material output clears the material and restores the original objects. The
-starter graph therefore has exactly one node and no effect. Vector/raster
-objects keep their original silhouette and are tinted through their alpha
-bounds; primitive shapes receive the material as a full surface texture. The
-node connectors are drawn to the visible socket edges; the node wrapper must
-stay `overflow: visible` so sockets are not clipped. The Add menu also has a
+Graph connection changes invalidate the preview. A graph is active only when its
+Material output color input is connected, and it is applied only to its owning
+object; disconnecting the output clears that object material and restores its
+original rendering. The starter graph therefore has exactly one node and no
+effect. Vector/raster objects keep their original silhouette and are tinted
+through their alpha bounds; primitive shapes receive the material as a full
+surface texture. The node connectors are drawn to the visible socket edges; the
+node wrapper must stay `overflow: visible` so sockets are not clipped. The Add menu also has a
 Primitives > Plane entry: a fixed 100 x 100 SVG-backed scene object, not an
 editable mesh.
 
