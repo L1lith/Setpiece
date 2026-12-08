@@ -764,6 +764,11 @@ export async function mountGraph(container, options = {}) {
       && String(node.controls?.name?.value || '').toLowerCase() === 'foam resolution'
     ));
     const resolution = Math.max(128, Math.min(1024, Math.round(Number(resolutionNode?.controls?.value?.value) || 256)));
+    const heightNode = editor.getNodes().find((node) => (
+      node.kind === 'property'
+      && String(node.controls?.name?.value || '').toLowerCase() === 'wave height'
+    ));
+    const waveHeight = Math.max(0, Number(heightNode?.controls?.value?.value) || 20);
     if (preview.width !== resolution) {
       preview.width = resolution;
       preview.height = resolution;
@@ -804,7 +809,7 @@ export async function mountGraph(container, options = {}) {
         ? compileHeightExpression(graph)
         : null;
       options.onPreview(
-        { width: preview.width, height: preview.height, data: image?.data || null, canvas: previewSurface, heightExpression },
+        { width: preview.width, height: preview.height, data: image?.data || null, canvas: previewSurface, heightExpression, waveHeight },
         { initial: !graphTouched, active },
       );
     }
