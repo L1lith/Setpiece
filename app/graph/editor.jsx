@@ -800,7 +800,15 @@ export async function mountGraph(container, options = {}) {
     }
     ensureWaterLoop();
   };
+  let cameraInteracting = false;
+  document.addEventListener('setpiece-camera-interacting', (event) => {
+    cameraInteracting = Boolean(event.detail?.active);
+  });
   const waterTick = (now) => {
+    if (cameraInteracting) {
+      waterLoop = requestAnimationFrame(waterTick);
+      return;
+    }
     if (!hasAnimation()) {
       waterLoop = 0;
       return;
