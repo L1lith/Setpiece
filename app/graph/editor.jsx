@@ -47,6 +47,7 @@ const sockets = {
   vec2: new ClassicPreset.Socket('vec2'),
   float: new ClassicPreset.Socket('float'),
   color: new ClassicPreset.Socket('color'),
+  vector: new ClassicPreset.Socket('vector'),
 };
 
 const AXES = ['x', 'y', 'z', 'w'];
@@ -68,6 +69,9 @@ const NODE_DEFS = [
   { type: 'brightness', label: 'Brightness / contrast', group: 'Color' },
   { type: 'hueSat', label: 'Hue / saturation', group: 'Color' },
   { type: 'invert', label: 'Invert', group: 'Color' },
+  { type: 'combine', label: 'Combine vector', group: 'Vector' },
+  { type: 'split', label: 'Split vector', group: 'Vector' },
+  { type: 'vectorColor', label: 'Vector to color', group: 'Vector' },
   { type: 'output', label: 'Material output', group: 'Output' },
 ];
 const NODE_LABELS = Object.fromEntries(NODE_DEFS.map((entry) => [entry.type, entry.label]));
@@ -88,8 +92,16 @@ function syncNoisePorts(node, count) {
   for (let index = 0; index < AXES.length; index++) {
     const key = AXES[index];
     if (index < dimensions) {
-      if (!node.hasInput(key)) node.addInput(key, new ClassicPreset.Input(sockets.float, key.toUpperCase()));
-      if (!node.hasOutput(key)) node.addOutput(key, new ClassicPreset.Output(sockets.float, key.toUpperCase()));
+      if (!node.hasInput(key)) {
+        const input = new ClassicPreset.Input(sockets.float, key.toUpperCase());
+        input.index = index;
+        node.addInput(key, input);
+      }
+      if (!node.hasOutput(key)) {
+        const output = new ClassicPreset.Output(sockets.float, key.toUpperCase());
+        output.index = index;
+        node.addOutput(key, output);
+      }
     } else {
       if (node.hasInput(key)) node.removeInput(key);
       if (node.hasOutput(key)) node.removeOutput(key);
@@ -101,9 +113,18 @@ function createNode(type) {
   const node = new ClassicPreset.Node(NODE_LABELS[type]);
   node.kind = type;
   if (type === 'uv') {
-    node.addOutput('uv', new ClassicPreset.Output(sockets.vec2, 'UV'));
-    node.addOutput('x', new ClassicPreset.Output(sockets.float, 'X'));
-    node.addOutput('y', new ClassicPreset.Output(sockets.float, 'Y'));
+    const uv = new ClassicPreset.Output(sockets.vec2, 'UV');
+    uv.index = 0;
+    node.addOutput('uv', uv);
+    const ux = new ClassicPreset.Output(sockets.float, 'X');
+    ux.index = 1;
+    node.addOutput('x', ux);
+    const uy = new ClassicPreset.Output(sockets.float, 'Y');
+    uy.index = 2;
+    node.addOutput('y', uy);
+    const uvec = new ClassicPreset.Output(sockets.vector, 'Vector');
+    uvec.index = 9;
+    node.addOutput('vector', uvec);
   } else if (type === 'time') {
     node.addOutput('value', new ClassicPreset.Output(sockets.float, 'Time'));
   } else if (type === 'value') {
@@ -122,6 +143,9 @@ function createNode(type) {
     numberControl(node, 'dimensions', 2, 'Dimensions', {
       min: 1, max: 4, step: 1, help: 'Number of coordinate inputs and noise output channels (1-4).',
     });
+    const vectorOutput = new ClassicPreset.Output(sockets.vector, 'Vector');
+    vectorOutput.index = 9;
+    node.addOutput('vector', vectorOutput);
     syncNoisePorts(node, 2);
   } else if (type === 'voronoi') {
     node.addInput('uv', new ClassicPreset.Input(sockets.vec2, 'UV'));
@@ -179,6 +203,23 @@ function createNode(type) {
     node.addOutput('color', new ClassicPreset.Output(sockets.color, 'Color'));
   } else if (type === 'invert') {
     node.addInput('color', new ClassicPreset.Input(sockets.color, 'Color'));
+    node.addOutput('color', new ClassicPreset.Output(sockets.color, 'Color'));
+  } else if (type === 'combine') {
+    AXES.forEach((axis, index) => {
+      const input = new ClassicPreset.Input(sockets.float, axis.toUpperCase());
+      input.index = index;
+      node.addInput(axis, input);
+    });
+    node.addOutput('vector', new ClassicPreset.Output(sockets.vector, 'Vector'));
+  } else if (type === 'split') {
+    node.addInput('vector', new ClassicPreset.Input(sockets.vector, 'Vector'));
+    AXES.forEach((axis, index) => {
+      const output = new ClassicPreset.Output(sockets.float, axis.toUpperCase());
+      output.index = index;
+      node.addOutput(axis, output);
+    });
+  } else if (type === 'vectorColor') {
+    node.addInput('vector', new ClassicPreset.Input(sockets.vector, 'Vector'));
     node.addOutput('color', new ClassicPreset.Output(sockets.color, 'Color'));
   } else if (type === 'output') {
     node.addInput('color', new ClassicPreset.Input(sockets.color, 'Color'));
