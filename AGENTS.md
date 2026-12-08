@@ -654,16 +654,19 @@ node wrapper must stay `overflow: visible` so sockets are not clipped. The Add m
 fixed 100 x 100 SVG-backed scene object; a cube is one object with six 100 x 100
 faces composed through the painter order. Neither is an editable mesh. The
 Graph header also opens a Templates menu; choosing a template replaces the
-selected object graph and opens it in fullscreen with a fitted view. Cartoon Water Simulator is a 17-node primitive graph
+selected object graph and opens it in fullscreen with a fitted view. Cartoon Water Simulator is an 18-node primitive graph
 (UV/Time, split/combine vector, flow math, two Voronoi-edge masks and a
 water/foam/vein color mix) using the reference colors and defaults (water
 #0093ff, light foam #ffffff, dark foam #00368c). The edge masks warp their UVs
 with noise and carry the time component from the combined vector, which gives
 the squiggly moving foam borders rather than smooth circular cells. Dark veins
-are mixed first and white foam second, so foam sits above the dark lines. The
-Material output has a color input and an optional alpha input; a Value or
+are mixed first and white foam second, so foam sits above the dark lines. A
+Math max node combines the exposed water opacity with the foam mask, so foam
+stays opaque while the blue body is transparent. The Material output has a
+color input and an optional alpha input; a Value or
 Object property can drive alpha, and the preview, canvas and material raster
-keep RGBA. The template exposes `Water opacity` (default 0.6) through a
+keep RGBA; the WebGL preview uses straight (not premultiplied) alpha so a
+semi-transparent blue does not gain a false green boost. The template exposes `Water opacity` (default 0.6) through a
 property node, which appears in the selected object's inspector and edits the
 live graph. Cube faces use the full textured material only on the top face;
 side faces use a solid blue version sampled from the texture, so the foam

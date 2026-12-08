@@ -71,6 +71,9 @@ function waterPrimitiveGraph() {
         name: { type: 'text', value: 'Water opacity' },
         value: { type: 'number', value: 0.6 },
       }),
+      node('alphaMask', 'math', 'Foam alpha', 1420, 780, {
+        op: { type: 'choice', value: 'max', options: ['add', 'multiply', 'subtract', 'min', 'max'] },
+      }),
     ],
     connections: [
       connection('uv', 'vector', 'split', 'vector'),
@@ -91,7 +94,9 @@ function waterPrimitiveGraph() {
       connection('foamColor', 'color', 'mix2', 'b'),
       connection('foamEdge', 'value', 'mix2', 'factor'),
       connection('mix2', 'color', 'output', 'color'),
-      connection('opacity', 'value', 'output', 'alpha'),
+      connection('opacity', 'value', 'alphaMask', 'a'),
+      connection('foamEdge', 'value', 'alphaMask', 'b'),
+      connection('alphaMask', 'value', 'output', 'alpha'),
     ],
   };
 }

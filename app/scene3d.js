@@ -1314,30 +1314,49 @@ function averageRasterColor(raster) {
   let b = 0;
   let weight = 0;
   let alpha = 0;
-  let blueR = 0;
-  let blueG = 0;
-  let blueB = 0;
-  let blueWeight = 0;
+  const buckets = new Map();
+  const alphaBuckets = new Map();
   const count = data.length / 4;
   for (let index = 0; index < data.length; index += 4) {
     const a = data[index + 3] / 255;
+    if (a > 0.1) {
+      const alphaKey = Math.round(a * 10);
+      alphaBuckets.set(alphaKey, (alphaBuckets.get(alphaKey) || 0) + 1);
+    }
     r += data[index] * a;
     g += data[index + 1] * a;
     b += data[index + 2] * a;
     weight += a;
     alpha += a;
-    if (data[index + 2] > data[index] + 24) {
-      blueR += data[index] * a;
-      blueG += data[index + 1] * a;
-      blueB += data[index + 2] * a;
-      blueWeight += a;
-    }
+    const red = data[index];
+    const green = data[index + 1];
+    const blue = data[index + 2];
+    if (a < 0.35 || (red > 228 && green > 228 && blue > 228)) continue;
+    const key = ((red >> 3) << 10) | ((green >> 3) << 5) | (blue >> 3);
+    const bucket = buckets.get(key) || { count: 0, red: 0, green: 0, blue: 0 };
+    bucket.count += 1;
+    bucket.red += red;
+    bucket.green += green;
+    bucket.blue += blue;
+    buckets.set(key, bucket);
   }
   if (weight <= 0) return { color: [78, 163, 224], alpha: 0.6 };
-  const color = blueWeight > 0
-    ? [blueR, blueG, blueB].map((value) => Math.round(value / blueWeight))
+  let dominant = null;
+  for (const bucket of buckets.values()) {
+    if (!dominant || bucket.count > dominant.count) dominant = bucket;
+  }
+  const color = dominant
+    ? [dominant.red, dominant.green, dominant.blue].map((value) => Math.round(value / dominant.count))
     : [r, g, b].map((value) => Math.round(value / weight));
-  return { color, alpha: alpha / count };
+  let alphaKey = null;
+  let alphaCount = 0;
+  for (const [key, value] of alphaBuckets) {
+    if (value > alphaCount) {
+      alphaKey = key;
+      alphaCount = value;
+    }
+  }
+  return { color, alpha: alphaKey == null ? alpha / count : alphaKey / 10 };
 }
 
 function buildSideMaterial(raster) {
@@ -2467,7 +2486,9 @@ function render(quality) {
       if (entry.object.kind !== 'shape' && entry.object.kind !== 'cube' && entry.object.materialRaster) {
         applyMaterialTint(off, entry.object.materialRaster, width, height);
       }
-      applyRenderedLighting(off, width, height);
+      if (!(entry.object.materialScene && (entry.object.kind === 'shape' || entry.object.kind === 'cube'))) {
+        applyRenderedLighting(off, width, height);
+      }
     }
     images.push({ object: entry.object, off, depth: entry.depth });
     compileMs += result.timings.compile;
@@ -2604,7 +2625,9 @@ function renderExportCanvas({ source = 'orbit', width, height, background = 'tra
       if (entry.object.kind !== 'shape' && entry.object.kind !== 'cube' && entry.object.materialRaster) {
         applyMaterialTint(off, entry.object.materialRaster, w, h);
       }
-      applyRenderedLighting(off, w, h);
+      if (!(entry.object.materialScene && (entry.object.kind === 'shape' || entry.object.kind === 'cube'))) {
+        applyRenderedLighting(off, w, h);
+      }
     }
     context.globalAlpha = clamp(Number(entry.object.opacity ?? 1), 0, 1);
     context.drawImage(off, 0, 0);
