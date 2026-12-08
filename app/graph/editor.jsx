@@ -78,6 +78,7 @@ function numberControl(node, key, initial, label = null, options = {}) {
   if (options.step != null) control.step = options.step;
   if (options.min != null) control.min = options.min;
   if (options.max != null) control.max = options.max;
+  if (options.help) control.help = options.help;
   node.addControl(key, control);
 }
 
@@ -112,9 +113,15 @@ function createNode(type) {
     node.addControl('color', new ColorControl('#8fb7ff'));
     node.addOutput('color', new ClassicPreset.Output(sockets.color, 'Color'));
   } else if (type === 'noise') {
-    numberControl(node, 'scale', 6, 'Scale', { min: 0.01, step: 0.1 });
-    numberControl(node, 'detail', 4, 'Detail', { min: 1, max: 8, step: 1 });
-    numberControl(node, 'dimensions', 2, 'Dimensions', { min: 1, max: 4, step: 1 });
+    numberControl(node, 'scale', 6, 'Scale', {
+      min: 0.01, step: 0.1, help: 'Spatial frequency: higher values make smaller noise features.',
+    });
+    numberControl(node, 'detail', 4, 'Detail', {
+      min: 1, max: 8, step: 1, help: 'Number of octaves: higher values add finer layers of detail.',
+    });
+    numberControl(node, 'dimensions', 2, 'Dimensions', {
+      min: 1, max: 4, step: 1, help: 'Number of coordinate inputs and noise output channels (1-4).',
+    });
     syncNoisePorts(node, 2);
   } else if (type === 'voronoi') {
     node.addInput('uv', new ClassicPreset.Input(sockets.vec2, 'UV'));
@@ -390,7 +397,7 @@ function NumberControlView({ data }) {
   }, [data.value]);
   return (
     <label className="number-control">
-      <span>{data.label}</span>
+      <span title={data.help || undefined}>{data.label}</span>
       <input
         type="number"
         value={text}
