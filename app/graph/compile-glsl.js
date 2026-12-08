@@ -37,10 +37,11 @@ float fbm2(vec2 p, float detail) {
 float perlin2(vec2 p, float detail, float seed) {
   return fbm2(p + vec2(seed * 17.13, seed * 3.7), detail);
 }
-float voronoiEdge2(vec3 p, float phase, float warp, float speed) {
+float voronoiEdge2(vec3 p, float phase, float warp, float speed, vec2 drift) {
   float t = p.z * speed + phase;
   vec2 warped = p.xy + (vec2(fbm2(p.xy * 3.1 + t * 0.19 + phase * 5.3, 3.0),
-                             fbm2(p.xy * 2.7 - t * 0.15 + 7.1 + phase * 2.9, 3.0)) - 0.5) * warp;
+                             fbm2(p.xy * 2.7 - t * 0.15 + 7.1 + phase * 2.9, 3.0)) - 0.5) * warp
+                           + p.z * drift;
   vec2 cell = floor(warped);
   float first = 10.0;
   float second = 10.0;
@@ -139,18 +140,24 @@ function compileNode(graph, node, outputKey, stack) {
     }
     case 'voronoiEdges': {
       const vector = input('uv');
-      const scale = NUMBER(control('scale', 8));
+      const scale = graph.incoming.has(`${node.id}:scale`)
+        ? input('scale')
+        : NUMBER(control('scale', 8));
       const phase = NUMBER(control('phase', 0));
       const warp = NUMBER(control('warp', 0.28));
       const speed = NUMBER(control('speed', 1));
-      return `voronoiEdge2(vec3((${vector}).xy * ${scale}, (${vector}).z), ${phase}, ${warp}, ${speed})`;
+      const driftX = NUMBER(control('driftX', 0));
+      const driftY = NUMBER(control('driftY', 0));
+      return `voronoiEdge2(vec3((${vector}).xy * ${scale}, (${vector}).z), ${phase}, ${warp}, ${speed}, vec2(${driftX}, ${driftY}))`;
     }
     case 'wave': {
       const vector = input('vector');
       const scale = graph.incoming.has(`${node.id}:scale`)
         ? input('scale')
         : NUMBER(control('scale', 3.5));
-      const speed = NUMBER(control('speed', 0.45));
+      const speed = graph.incoming.has(`${node.id}:speed`)
+        ? input('speed')
+        : NUMBER(control('speed', 0.45));
       const amplitude = NUMBER(control('amplitude', 0.8));
       return `clamp(0.5 + ${amplitude} * (sin(((${vector}).x + (${vector}).y) * ${scale} * 6.2831853 + (${vector}).z * ${speed} * 6.2831853) * 0.35 + sin(((${vector}).x * 1.7 - (${vector}).y * 0.8) * ${scale} * 4.2 - (${vector}).z * ${speed} * 4.9) * 0.25), 0.0, 1.0)`;
     }
@@ -220,8 +227,8 @@ void main() {
 
 export function createGraphRenderer() {
   const canvas = document.createElement('canvas');
-  canvas.width = 160;
-  canvas.height = 160;
+  canvas.width = 320;
+  canvas.height = 320;
   const gl = canvas.getContext('webgl2', { preserveDrawingBuffer: true, alpha: true, premultipliedAlpha: false });
   if (!gl) return null;
   const vertexSource = `#version 300 es

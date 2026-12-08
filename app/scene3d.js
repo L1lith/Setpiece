@@ -2831,6 +2831,10 @@ function startWaterFrameLoop() {
       waterFrameLoop = 0;
       return;
     }
+    if (state.dragging || state.modal) {
+      waterFrameLoop = requestAnimationFrame(step);
+      return;
+    }
     requestRender(0.5);
     waterFrameLoop = requestAnimationFrame(step);
   };
@@ -4388,7 +4392,7 @@ function updateModal(event) {
   }
   updateInspector();
   updateModalHud();
-  requestRender(0.62);
+  requestRender(0.35);
 }
 
 function confirmModal() {
@@ -4870,7 +4874,7 @@ canvas.addEventListener('pointermove', (event) => {
       state.view.target = target;
     }
   }
-  requestRender(0.62);
+  requestRender(0.35);
 });
 
 function endDrag(event) {
@@ -4905,7 +4909,7 @@ canvas.addEventListener('wheel', (event) => {
     const factor = Math.exp(-event.deltaY * 0.0015);
     state.view.zoom = clamp(state.view.zoom * factor, 0.01, 12);
   }
-  requestRender(0.5);
+  requestRender(0.35);
   clearTimeout(state.wheelTimer);
   state.wheelTimer = setTimeout(() => requestRender(1), 140);
 }, { passive: false });
