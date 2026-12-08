@@ -194,10 +194,10 @@ function ColorControlView({ data }) {
         setOpen(false);
       }
     };
-    document.addEventListener('pointerdown', close);
+    document.addEventListener('pointerdown', close, true);
     document.addEventListener('keydown', key);
     return () => {
-      document.removeEventListener('pointerdown', close);
+      document.removeEventListener('pointerdown', close, true);
       document.removeEventListener('keydown', key);
     };
   }, [open]);
@@ -220,10 +220,23 @@ function ColorControlView({ data }) {
 
   const openPicker = () => {
     const rect = swatchRef.current.getBoundingClientRect();
-    setPosition({
-      left: Math.max(8, Math.min(window.innerWidth - 220, rect.left - 8)),
-      top: Math.max(8, Math.min(window.innerHeight - 286, rect.bottom + 8)),
-    });
+    const node = swatchRef.current.closest('[data-testid="node"]');
+    const nodeRect = node?.getBoundingClientRect() || rect;
+    const width = 204;
+    const height = 210;
+    const gap = 8;
+    let left = nodeRect.right + gap;
+    let top = nodeRect.top + (nodeRect.height - height) / 2;
+    if (left + width > window.innerWidth - gap) {
+      left = nodeRect.left - width - gap;
+    }
+    if (left < gap) {
+      left = Math.max(gap, Math.min(window.innerWidth - width - gap, nodeRect.left + (nodeRect.width - width) / 2));
+      top = nodeRect.bottom + gap;
+      if (top + height > window.innerHeight - gap) top = nodeRect.top - height - gap;
+    }
+    top = Math.max(gap, Math.min(window.innerHeight - height - gap, top));
+    setPosition({ left, top });
     setOpen((current) => !current);
   };
 

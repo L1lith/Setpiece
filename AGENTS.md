@@ -623,7 +623,8 @@ brightness/contrast, hue/saturation, invert and material output. The CPU
 evaluator follows connections from the material output, so previews reflect
 the graph rather than a fixed starter chain. Color controls use a custom HSV
 popover with a draggable saturation/value square, hue slider and editable hex
-field; the hex value is always visible in the node. The Add menu also has a
+field; the hex value is always visible in the node. The popover is positioned
+beside the node being edited and closes on an outside pointerdown or Escape. The Add menu also has a
 Primitives > Plane entry: a fixed 100 x 100 SVG-backed scene object, not an
 editable mesh.
 
