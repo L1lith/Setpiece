@@ -98,11 +98,13 @@ function evaluateNode(graph, node, x, y, cache, stack, outputKey) {
       const time = Array.isArray(input) ? number(input[2], 0) : 0;
       result = sampleVoronoiEdge(
         u, v,
-        number(control(node, 'scale', 8), 8),
+        number(get('scale'), number(control(node, 'scale', 8), 8)),
         time,
         number(control(node, 'phase', 0), 0),
         number(control(node, 'warp', 0.28), 0.28),
         number(control(node, 'speed', 1), 1),
+        number(control(node, 'driftX', 0), 0),
+        number(control(node, 'driftY', 0), 0),
       );
       break;
     }
@@ -244,7 +246,7 @@ function evaluateNode(graph, node, x, y, cache, stack, outputKey) {
       const [u, v] = uv(vector ?? [x, y]);
       const time = Array.isArray(vector) ? number(vector[2], 0) : graphTime;
       const scale = number(get('scale'), number(control(node, 'scale', 3.5), 3.5));
-      const speed = number(control(node, 'speed', 0.45), 0.45);
+      const speed = number(get('speed'), number(control(node, 'speed', 0.45), 0.45));
       const amplitude = number(control(node, 'amplitude', 0.8), 0.8);
       const primary = Math.sin((u + v) * scale * Math.PI * 2 + time * speed * Math.PI * 2);
       const cross = Math.sin((u * 1.7 - v * 0.8) * scale * 4.2 - time * speed * 4.9);

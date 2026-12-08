@@ -656,14 +656,18 @@ fixed 100 x 100 SVG-backed scene object; a cube is one object with six 100 x 100
 faces composed through the painter order. Neither is an editable mesh. The
 On startup the scene adds a cube, selects it, mounts the graph editor and applies the Cartoon Water Simulator template in Rendered mode; this is the repeatable browser smoke test. The Graph header also opens a Templates menu; choosing a template replaces the
 selected object graph and loads a fitted view in the existing graph panel; it
-does not enter fullscreen. Cartoon Water Simulator is a 22-node primitive graph
+does not enter fullscreen. Cartoon Water Simulator is a 24-node primitive graph
 (UV/Time, split/combine vector, flow math, two Voronoi-edge masks and a
 water/foam/vein color mix) using the reference colors and defaults (water
 #0093ff, light foam #ffffff, dark foam #00368c). The edge masks warp their UVs
 with noise and carry the time component from the combined vector, which gives
 the squiggly moving foam borders rather than smooth circular cells. Foam and
-vein nodes have independent phase, warp and motion-speed controls, so their
-outlines do not slide in lockstep. The mesh height is faded to zero at the top
+vein nodes have independent phase, warp, motion-speed and drift controls, so
+their outlines move and warp independently. The graph preview is 320 x 320 to
+keep foam detail; `Foam scale` exposes the cell frequency. The inspector
+exposes `Wave scale`, `Wave speed`, `Foam scale` and `Water opacity`. Wave UVs
+are multiplied by the object scale, so enlarging a cube adds proportionately
+more waves instead of making each wave larger. The mesh height is faded to zero at the top
 rim, keeping the displaced surface joined to the cube sides; foam opacity is
 boosted and faded with water opacity so low-opacity objects do not leave opaque
 foam behind. Wave and foam scale are exposed as `Wave scale` property nodes in
@@ -674,10 +678,11 @@ the displaced surface rather than a flat plane with a separate effect on top.
 Other cube faces use the same solid water color. For speed, the mesh is one
 WebGL2 draw call restricted to its screen bounds, color/alpha textures pass
 from the graph canvas without readback, cube sides and static objects are
-cached until camera or material changes, and water updates render at 0.5
-viewport quality. The graph preview updates at 20 Hz while the surface shader
+cached until camera or material changes, water updates render at 0.5, and
+camera dragging/zooming drops to 0.35. The graph preview updates at 20 Hz while the surface shader
 animates continuously. An FPS meter sits above the axis gizmo; Settings toggles
-it and stores the preference. Dark veins
+it and stores the preference. Pinned inspector cards stay interactive and do
+not duplicate when their subject is selected again. Dark veins
 are mixed first and white foam second, so foam sits above the dark lines. A
 Math max node combines the exposed water opacity with the foam mask, so foam
 stays opaque while the blue body is transparent. The Material output has a

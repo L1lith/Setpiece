@@ -38,8 +38,8 @@ function waterPrimitiveGraph() {
       node('split', 'split', 'Split vector', 300, 40, {}, {
         modes: { input: 'vector', output: 'components' },
       }),
-      math('flowX', 'Flow X', 300, 250, 'multiply', 0.004),
-      math('flowY', 'Flow Y', 300, 430, 'multiply', 0.002),
+      math('flowX', 'Flow X', 300, 250, 'multiply', 0),
+      math('flowY', 'Flow Y', 300, 430, 'multiply', 0),
       math('addX', 'Add X', 580, 80, 'add'),
       math('addY', 'Add Y', 580, 320, 'add'),
       node('combine', 'combine', 'Combine vector', 860, 180, {}, {
@@ -50,6 +50,8 @@ function waterPrimitiveGraph() {
         warp: { type: 'number', value: 0.34 },
         phase: { type: 'number', value: 0 },
         speed: { type: 'number', value: 0.55 },
+        driftX: { type: 'number', value: 0.02 },
+        driftY: { type: 'number', value: 0.006 },
       }),
       node('veinEdge', 'voronoiEdges', 'Dark veins', 1140, 200, {
         scale: { type: 'number', value: 4 },
@@ -70,6 +72,14 @@ function waterPrimitiveGraph() {
         factor: { type: 'number', value: 0.5 },
       }),
       output(1700, 350),
+      node('waveSpeed', 'property', 'Wave speed', 860, 960, {
+        name: { type: 'text', value: 'Wave speed' },
+        value: { type: 'number', value: 0.45 },
+      }),
+      node('foamScale', 'property', 'Foam scale', 1140, 980, {
+        name: { type: 'text', value: 'Foam scale' },
+        value: { type: 'number', value: 12 },
+      }),
       node('waveScale', 'property', 'Wave scale', 860, 820, {
         name: { type: 'text', value: 'Wave scale' },
         value: { type: 'number', value: 3.0 },
@@ -107,6 +117,8 @@ function waterPrimitiveGraph() {
       connection('combine', 'vector', 'foamEdge', 'uv'),
       connection('combine', 'vector', 'wave', 'vector'),
       connection('waveScale', 'value', 'wave', 'scale'),
+      connection('waveSpeed', 'value', 'wave', 'speed'),
+      connection('foamScale', 'value', 'foamEdge', 'scale'),
       connection('combine', 'vector', 'veinEdge', 'uv'),
       connection('waterColor', 'color', 'mix1', 'a'),
       connection('darkColor', 'color', 'mix1', 'b'),
