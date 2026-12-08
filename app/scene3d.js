@@ -1452,6 +1452,9 @@ function createTexturedMeshRenderer() {
       void main() {
         vec2 uv = a_uv;
         float height = clamp(${expression}, 0.0, 1.0);
+        float edge = smoothstep(0.0, 0.15, uv.x) * smoothstep(0.0, 0.15, uv.y)
+          * smoothstep(0.0, 0.15, 1.0 - uv.x) * smoothstep(0.0, 0.15, 1.0 - uv.y);
+        height = mix(0.5, height, edge);
         vec2 position = a_position + a_displacement * ((height - 0.5) * u_amplitude);
         v_uv = vec2(a_uv.x, 1.0 - a_uv.y);
         vec2 local = position - u_offset;
@@ -1676,15 +1679,10 @@ function sampleCanvasColor(canvas) {
   const sample = document.createElement("canvas");
   sample.width = canvas.width;
   sample.height = canvas.height;
-  const context = sample.getContext("2d");
+  const context = sample.getContext("2d", { willReadFrequently: true });
   context.drawImage(canvas, 0, 0);
-  const pixel = context.getImageData(
-    Math.floor(canvas.width / 2),
-    Math.floor(canvas.height / 2),
-    1,
-    1,
-  ).data;
-  return { color: [pixel[0], pixel[1], pixel[2]], alpha: pixel[3] / 255 };
+  const image = context.getImageData(0, 0, canvas.width, canvas.height);
+  return averageRasterColor({ width: canvas.width, height: canvas.height, data: image.data });
 }
 
 function queueMaterialPreview(raster, { initial = false, active = false } = {}) {

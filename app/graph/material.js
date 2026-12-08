@@ -189,8 +189,8 @@ export function samplePerlinN(coords, scale = 6, detail = 4, seed = 0) {
   return norm ? sum / norm : 0;
 }
 
-export function sampleVoronoiEdge(x, y, scale = 6, time = 0, phase = 0, warp = 0.28) {
-  const t = time + phase;
+export function sampleVoronoiEdge(x, y, scale = 6, time = 0, phase = 0, warp = 0.28, speed = 1) {
+  const t = time * speed + phase;
   const warpX = (samplePerlin(x * 3.1 + t * 0.19 + phase * 5.3, y * 3.1 - t * 0.07, 3.2, 3) - 0.5) * warp;
   const warpY = (samplePerlin(x * 2.7 - t * 0.15 + 7.1 + phase * 2.9, y * 2.7 + t * 0.11, 3.2, 3) - 0.5) * warp;
   const px = (x + warpX) * scale;
