@@ -1456,7 +1456,7 @@ function createTexturedMeshRenderer() {
       gl.viewport(0, 0, width, height);
       gl.clearColor(0, 0, 0, 0);
       gl.clear(gl.COLOR_BUFFER_BIT);
-      const data = new Float32Array(triangles.length * 6);
+      const data = new Float32Array(triangles.length * 12);
       let offset = 0;
       for (const triangle of triangles) {
         for (const point of triangle.points) {
