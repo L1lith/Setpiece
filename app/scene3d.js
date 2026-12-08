@@ -1782,6 +1782,7 @@ function setWorkbenchPanel(panel) {
   workbenchTimeline.setAttribute('aria-pressed', String(panel === 'timeline'));
   for (const view of views) view.hidden = view.dataset.view !== panel;
   updateGraphTitle();
+  if (panel !== 'graph') state.graphEditor?.exitFullscreen?.();
   if (panel === 'graph') {
     if (state.graphEditor) syncGraphTarget();
     else mountGraphEditor();

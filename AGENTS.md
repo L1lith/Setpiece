@@ -603,7 +603,10 @@ is committed so the editor still runs without a build step. Every scene object
 owns its own material graph. Selecting an object saves the previous graph to its
 owner and loads the selected object graph; a new object starts with its own
 inert graph (only a Material output node), not a copy of the previous graph.
-Graphs are not exported yet. Timeline is currently an empty shell. Double-click
+Graphs are not exported yet. Timeline is currently an empty shell. The graph
+header has a Fullscreen button; it expands the workbench to the viewport,
+becomes Exit fullscreen, hides the dock tabs and grows the material preview from
+64 to 128 px. Escape exits fullscreen without closing the graph. Double-click
 zoom is disabled in the graph area; wheel zoom and right-button drag-to-pan
 remain. A Rendered/Editor toolbar toggle uses `object.materialScene` for
 primitive shapes and an alpha-bounds tint for vector/raster objects, then
