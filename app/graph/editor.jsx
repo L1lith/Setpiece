@@ -1059,6 +1059,15 @@ export async function mountGraph(container, options = {}) {
     return true;
   };
 
+  const applyTemplate = async (id) => {
+    const template = GRAPH_TEMPLATES.find((entry) => entry.id === id);
+    if (!template) return false;
+    await load(template.graph, { fit: true });
+    graphTouched = true;
+    refresh();
+    return true;
+  };
+
   const getProperties = () => editor.getNodes()
     .filter((node) => node.kind === 'property')
     .map((node) => ({
@@ -1077,7 +1086,7 @@ export async function mountGraph(container, options = {}) {
 
   return {
     editor, area, addNode, deleteSelected, connect, serialize, load,
-    getProperties, setProperty,
+    applyTemplate, getProperties, setProperty,
     exitFullscreen: () => setFullscreen(false),
   };
 }

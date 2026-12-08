@@ -653,7 +653,7 @@ surface texture. The node connectors are drawn to the visible socket edges; the
 node wrapper must stay `overflow: visible` so sockets are not clipped. The Add menu has Primitives > Plane and Primitives > Cube entries. A plane is a
 fixed 100 x 100 SVG-backed scene object; a cube is one object with six 100 x 100
 faces composed through the painter order. Neither is an editable mesh. The
-Graph header also opens a Templates menu; choosing a template replaces the
+On startup the scene adds a cube, selects it, mounts the graph editor and applies the Cartoon Water Simulator template in Rendered mode; this is the repeatable browser smoke test. The Graph header also opens a Templates menu; choosing a template replaces the
 selected object graph and loads a fitted view in the existing graph panel; it
 does not enter fullscreen. Cartoon Water Simulator is a 19-node primitive graph
 (UV/Time, split/combine vector, flow math, two Voronoi-edge masks and a

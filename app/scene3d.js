@@ -5104,11 +5104,29 @@ window.addEventListener('keydown', (event) => {
   }
 }, true);
 
+async function startWaterDemo() {
+  const cube = addCubePrimitive();
+  if (!cube) return;
+  await mountGraphEditor();
+  if (!state.graphEditor) return;
+  selectObject(cube.id);
+  await syncGraphTarget();
+  await state.graphEditor.applyTemplate("cartoon-water");
+  setRenderMode("rendered");
+  updateInspector();
+  requestRender(1);
+  window.__waterDemoReady = true;
+}
+
 resize();
 addDocument(DOCUMENTS[0].path, { history: false })
   .then(() => {
     window.__viewerReady = true;
     window.__sceneReady = true;
+    startWaterDemo().catch((error) => {
+      console.error(error);
+      window.__waterDemoError = error.message;
+    });
   })
   .catch((error) => {
     window.__viewerError = error.message;
