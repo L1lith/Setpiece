@@ -188,3 +188,29 @@ export function samplePerlinN(coords, scale = 6, detail = 4, seed = 0) {
   }
   return norm ? sum / norm : 0;
 }
+
+export function sampleVoronoiEdge(x, y, scale = 6) {
+  const px = x * scale;
+  const py = y * scale;
+  const ix = Math.floor(px);
+  const iy = Math.floor(py);
+  let first = Infinity;
+  let second = Infinity;
+  for (let oy = -1; oy <= 1; oy++) {
+    for (let ox = -1; ox <= 1; ox++) {
+      const cx = ix + ox;
+      const cy = iy + oy;
+      const fx = cx + hash2(cx, cy);
+      const fy = cy + hash2(cx + 19, cy - 37);
+      const distance = Math.hypot(px - fx, py - fy);
+      if (distance < first) {
+        second = first;
+        first = distance;
+      } else if (distance < second) {
+        second = distance;
+      }
+    }
+  }
+  const border = Math.max(0, Math.min(1, (second - first) / 0.16));
+  return 1 - border * border * (3 - 2 * border);
+}

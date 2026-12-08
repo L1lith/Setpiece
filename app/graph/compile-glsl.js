@@ -37,6 +37,22 @@ float fbm2(vec2 p, float detail) {
 float perlin2(vec2 p, float detail, float seed) {
   return fbm2(p + vec2(seed * 17.13, seed * 3.7), detail);
 }
+float voronoiEdge2(vec2 p) {
+  vec2 cell = floor(p);
+  float first = 10.0;
+  float second = 10.0;
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      vec2 neighbor = vec2(float(x), float(y));
+      vec2 point = cell + neighbor + vec2(hash21(cell + neighbor), hash21(cell + neighbor + 19.0));
+      float distance = length(p - point);
+      if (distance < first) { second = first; first = distance; }
+      else if (distance < second) { second = distance; }
+    }
+  }
+  float border = clamp((second - first) / 0.16, 0.0, 1.0);
+  return 1.0 - border * border * (3.0 - 2.0 * border);
+}
 float voronoi2(vec2 p) {
   vec2 cell = floor(p);
   float nearest = 1.0;
@@ -117,6 +133,10 @@ function compileNode(graph, node, outputKey, stack) {
     case 'voronoi': {
       const vector = input('uv');
       return `voronoi2((${vector}).xy * ${NUMBER(control('scale', 6))})`;
+    }
+    case 'voronoiEdges': {
+      const vector = input('uv');
+      return `voronoiEdge2((${vector}).xy * ${NUMBER(control('scale', 8))})`;
     }
     case 'checker': {
       const vector = input('uv');

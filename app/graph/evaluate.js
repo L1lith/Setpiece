@@ -6,6 +6,7 @@ import {
   rgbToHsv,
   samplePerlinN,
   sampleVoronoi,
+  sampleVoronoiEdge,
 } from './material.js';
 import { sampleWater, waterParamsFromControls } from './water.js';
 
@@ -89,6 +90,11 @@ function evaluateNode(graph, node, x, y, cache, stack, outputKey) {
     case 'voronoi': {
       const [u, v] = uv(get('uv') ?? [x, y]);
       result = sampleVoronoi(u, v, number(control(node, 'scale', 6), 6));
+      break;
+    }
+    case 'voronoiEdges': {
+      const [u, v] = uv(get('uv') ?? [x, y]);
+      result = sampleVoronoiEdge(u, v, number(control(node, 'scale', 8), 8));
       break;
     }
     case 'checker': {

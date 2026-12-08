@@ -34,40 +34,39 @@ function waterPrimitiveGraph() {
     touched: true,
     nodes: [
       uv(20, 40),
-      time(20, 210),
-      node('split', 'split', 'Split vector', 230, 40, {}, {
+      time(20, 600),
+      node('split', 'split', 'Split vector', 300, 40, {}, {
         modes: { input: 'vector', output: 'components' },
       }),
-      math('flowX', 'Flow X', 440, 0, 'multiply', 0.05),
-      math('flowY', 'Flow Y', 440, 120, 'multiply', 0.025),
-      math('addX', 'Add X', 640, 30, 'add'),
-      math('addY', 'Add Y', 640, 150, 'add'),
-      node('combine', 'combine', 'Combine vector', 840, 90, {}, {
+      math('flowX', 'Flow X', 300, 250, 'multiply', 0.05),
+      math('flowY', 'Flow Y', 300, 430, 'multiply', 0.025),
+      math('addX', 'Add X', 580, 80, 'add'),
+      math('addY', 'Add Y', 580, 320, 'add'),
+      node('combine', 'combine', 'Combine vector', 860, 180, {}, {
         modes: { input: 'components', output: 'vector' },
       }),
-      node('noise', 'noise', 'Perlin noise', 1040, 20, {
-        scale: { type: 'number', value: 6 },
-        detail: { type: 'number', value: 4 },
-        dimensions: { type: 'number', value: 2 },
-      }, {
-        dimensions: 2,
-        modes: { input: 'vector', output: 'components' },
-      }),
-      node('voronoi', 'voronoi', 'Voronoi', 1040, 190, {
+      node('foamEdge', 'voronoiEdges', 'Foam edges', 1140, 20, {
         scale: { type: 'number', value: 8 },
       }),
-      node('waterRamp', 'ramp', 'Water ramp', 1260, 20, {
-        dark: { type: 'color', value: '#00368c' },
-        light: { type: 'color', value: '#0093ff' },
+      node('veinEdge', 'voronoiEdges', 'Dark veins', 1140, 200, {
+        scale: { type: 'number', value: 4 },
       }),
-      node('foamRamp', 'ramp', 'Foam ramp', 1260, 190, {
-        dark: { type: 'color', value: '#00368c' },
-        light: { type: 'color', value: '#ffffff' },
+      node('waterColor', 'color', 'Water color', 1140, 340, {
+        color: { type: 'color', value: '#0093ff' },
       }),
-      node('mix', 'mixColor', 'Mix water + foam', 1480, 90, {
+      node('foamColor', 'color', 'Light foam', 1140, 500, {
+        color: { type: 'color', value: '#ffffff' },
+      }),
+      node('darkColor', 'color', 'Dark foam', 1140, 660, {
+        color: { type: 'color', value: '#00368c' },
+      }),
+      node('mix1', 'mixColor', 'Water + foam', 1420, 200, {
         factor: { type: 'number', value: 0.5 },
       }),
-      output(1700, 90),
+      node('mix2', 'mixColor', 'Add dark veins', 1420, 500, {
+        factor: { type: 'number', value: 0.5 },
+      }),
+      output(1700, 350),
     ],
     connections: [
       connection('uv', 'vector', 'split', 'vector'),
@@ -79,23 +78,25 @@ function waterPrimitiveGraph() {
       connection('flowY', 'value', 'addY', 'b'),
       connection('addX', 'value', 'combine', 'x'),
       connection('addY', 'value', 'combine', 'y'),
-      connection('combine', 'vector', 'noise', 'vector'),
-      connection('combine', 'vector', 'voronoi', 'uv'),
-      connection('noise', 'x', 'waterRamp', 'value'),
-      connection('voronoi', 'value', 'foamRamp', 'value'),
-      connection('waterRamp', 'color', 'mix', 'a'),
-      connection('foamRamp', 'color', 'mix', 'b'),
-      connection('voronoi', 'value', 'mix', 'factor'),
-      connection('mix', 'color', 'output', 'color'),
+      connection('combine', 'vector', 'foamEdge', 'uv'),
+      connection('combine', 'vector', 'veinEdge', 'uv'),
+      connection('waterColor', 'color', 'mix1', 'a'),
+      connection('foamColor', 'color', 'mix1', 'b'),
+      connection('foamEdge', 'value', 'mix1', 'factor'),
+      connection('mix1', 'color', 'mix2', 'a'),
+      connection('darkColor', 'color', 'mix2', 'b'),
+      connection('veinEdge', 'value', 'mix2', 'factor'),
+      connection('mix2', 'color', 'output', 'color'),
     ],
   };
 }
+
 
 export const GRAPH_TEMPLATES = [
   {
     id: 'cartoon-water',
     name: 'Cartoon Water Simulator',
-    description: 'Flowing vector water with layered Perlin and Voronoi foam bands.',
+    description: 'Flowing Voronoi water with white foam borders and dark veins.',
     graph: waterPrimitiveGraph(),
   },
   {
