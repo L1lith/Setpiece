@@ -1446,17 +1446,19 @@ function createTexturedMeshRenderer() {
       in vec2 a_displacement;
       uniform vec2 u_resolution;
       uniform vec2 u_offset;
+      uniform vec2 u_uv_scale;
       uniform float u_time;
       uniform float u_amplitude;
       out vec2 v_uv;
       void main() {
-        vec2 uv = a_uv;
+        vec2 rawUv = a_uv;
+        vec2 uv = rawUv * u_uv_scale;
         float height = clamp(${expression}, 0.0, 1.0);
-        float edge = smoothstep(0.0, 0.15, uv.x) * smoothstep(0.0, 0.15, uv.y)
-          * smoothstep(0.0, 0.15, 1.0 - uv.x) * smoothstep(0.0, 0.15, 1.0 - uv.y);
+        float edge = smoothstep(0.0, 0.15, rawUv.x) * smoothstep(0.0, 0.15, rawUv.y)
+          * smoothstep(0.0, 0.15, 1.0 - rawUv.x) * smoothstep(0.0, 0.15, 1.0 - rawUv.y);
         height = mix(0.5, height, edge);
         vec2 position = a_position + a_displacement * ((height - 0.5) * u_amplitude);
-        v_uv = vec2(a_uv.x, 1.0 - a_uv.y);
+        v_uv = vec2(rawUv.x, 1.0 - rawUv.y);
         vec2 local = position - u_offset;
         vec2 clip = vec2(local.x / u_resolution.x * 2.0 - 1.0, 1.0 - local.y / u_resolution.y * 2.0);
         gl_Position = vec4(clip, 0.0, 1.0);
@@ -1478,6 +1480,7 @@ function createTexturedMeshRenderer() {
       displacement: gl.getAttribLocation(program, "a_displacement"),
       resolution: gl.getUniformLocation(program, "u_resolution"),
       offset: gl.getUniformLocation(program, "u_offset"),
+      uvScale: gl.getUniformLocation(program, "u_uv_scale"),
       time: gl.getUniformLocation(program, "u_time"),
       amplitude: gl.getUniformLocation(program, "u_amplitude"),
       sampler: gl.getUniformLocation(program, "u_texture"),
@@ -1486,7 +1489,7 @@ function createTexturedMeshRenderer() {
   };
 
   return {
-    render(triangles, source, width, height, heightExpression, time, amplitude, offsetX, offsetY, textureVersion) {
+    render(triangles, source, width, height, heightExpression, time, amplitude, offsetX, offsetY, textureVersion, uvScaleX, uvScaleY) {
       if (programKey !== heightExpression) {
         if (!buildProgram(heightExpression)) return null;
         programKey = heightExpression || "";
@@ -1521,6 +1524,7 @@ function createTexturedMeshRenderer() {
       gl.vertexAttribPointer(locations.displacement, 2, gl.FLOAT, false, 24, 16);
       gl.uniform2f(locations.resolution, width, height);
       gl.uniform2f(locations.offset, offsetX, offsetY);
+      gl.uniform2f(locations.uvScale, uvScaleX, uvScaleY);
       gl.uniform1f(locations.time, time);
       gl.uniform1f(locations.amplitude, amplitude);
       gl.activeTexture(gl.TEXTURE0);
@@ -1627,6 +1631,7 @@ function drawTexturedTopMesh(context, object, entry, camera, raster, heightExpre
       x,
       y,
       object.materialTextureVersion || 0,
+      ...decompose(entry.object.matrix).scale.slice(0, 2),
     );
     if (surface) {
       context.drawImage(surface, x, y);
@@ -2297,18 +2302,88 @@ function bindPinnedCard(card, subject) {
   });
 }
 
+function pinnedCardFor(subject) {
+  return [...inspectorStack.querySelectorAll('.inspector.pinned')].find((card) => (
+    card.dataset.subjectKind === subject.kind
+    && (subject.kind !== 'object' || card.dataset.subjectId === subject.id)
+  )) || null;
+}
+
+function bindPinnedControls(card, subject) {
+  if (subject.kind !== 'object') return;
+  const object = state.objects.find((entry) => entry.id === subject.id);
+  if (!object) return;
+  const valueOf = (key, fallback = 0) => {
+    const input = card.querySelector(`[data-pinned-id="${key}"]`);
+    return input ? Number(input.value) || fallback : fallback;
+  };
+  const updateTransform = () => {
+    const current = decompose(object.matrix);
+    object.matrix = composeMatrix(
+      [valueOf('pos-x'), valueOf('pos-y'), valueOf('pos-z')],
+      [valueOf('rot-x'), valueOf('rot-y'), valueOf('rot-z')],
+      [valueOf('scale-x', current.scale[0]) || 0.001,
+        valueOf('scale-y', current.scale[1]) || 0.001,
+        valueOf('scale-z', current.scale[2]) || 0.001],
+    );
+    requestRender(1);
+  };
+  const updateOpacity = (input) => {
+    const percent = clamp(Number(input.value) || 0, 0, 100);
+    object.opacity = percent / 100;
+    for (const id of ['opacity-range', 'opacity-input']) {
+      const peer = card.querySelector(`[data-pinned-id="${id}"]`);
+      if (peer && peer !== input) peer.value = String(Math.round(percent));
+    }
+    requestRender(1);
+  };
+  const updateProperty = (input) => {
+    const propertyId = input.dataset.propertyId;
+    if (!propertyId) return;
+    if (state.graphTargetId === subject.id && state.graphEditor) {
+      state.graphEditor.setProperty(propertyId, Number(input.value));
+    } else if (object.graph?.nodes) {
+      const node = object.graph.nodes.find((entry) => entry.id === propertyId);
+      if (node) {
+        node.controls = node.controls || {};
+        node.controls.value = { type: 'number', value: Number(input.value) };
+        requestRender(1);
+      }
+    }
+  };
+  const handle = (event) => {
+    const input = event.target.closest('input');
+    if (!input) return;
+    const pinnedId = input.dataset.pinnedId;
+    if (pinnedId === 'opacity-range' || pinnedId === 'opacity-input') updateOpacity(input);
+    else if (pinnedId && /^(pos|rot|scale)-[xyz]$/.test(pinnedId)) updateTransform();
+    else if (pinnedId === 'render-priority') {
+      object.renderPriority = Number(input.value) || 0;
+      requestRender(1);
+    } else if (input.dataset.propertyId) updateProperty(input);
+  };
+  card.addEventListener('input', handle);
+  card.addEventListener('change', handle);
+}
+
 function pinInspector() {
   if (!state.selected || inspector.hidden) return;
   const subject = { ...state.selected };
+  const existing = pinnedCardFor(subject);
+  if (existing) {
+    existing.classList.remove('collapsed');
+    return;
+  }
   const card = inspector.cloneNode(true);
   card.removeAttribute('id');
   card.removeAttribute('hidden');
   card.classList.add('pinned');
-  card.querySelectorAll('[id]').forEach((node) => node.removeAttribute('id'));
+  card.querySelectorAll('[id]').forEach((node) => {
+    if (node.matches('input, select')) node.dataset.pinnedId = node.id;
+    node.removeAttribute('id');
+  });
   card.dataset.subjectKind = subject.kind;
   if (subject.kind === 'object') card.dataset.subjectId = subject.id;
-  const body = card.querySelector('.inspector-body');
-  if (body) body.inert = true;
   const pin = card.querySelector('.inspector-pin');
   if (pin) {
     pin.setAttribute('aria-pressed', 'true');
@@ -2316,6 +2391,7 @@ function pinInspector() {
     pin.title = 'Unpin inspector';
   }
   bindPinnedCard(card, subject);
+  bindPinnedControls(card, subject);
   inspectorStack.insertBefore(card, inspector);
   state.inspectorDismissed = true;
   setInspectorOpen(false);
@@ -2332,7 +2408,7 @@ function selectObject(id, { additive = false } = {}) {
     clearSelection();
     return;
   }
-  state.inspectorDismissed = false;
+  state.inspectorDismissed = Boolean(pinnedCardFor({ kind: 'object', id }));
   if (!additive) {
     state.selectedIds = [id];
     state.selected = { kind: 'object', id };
@@ -2352,7 +2428,7 @@ function selectObject(id, { additive = false } = {}) {
 }
 
 function selectCamera({ additive = false } = {}) {
-  state.inspectorDismissed = false;
+  state.inspectorDismissed = Boolean(pinnedCardFor({ kind: 'camera' }));
   if (!additive) state.selectedIds = [];
   state.selected = { kind: 'camera' };
   updateObjectList();
