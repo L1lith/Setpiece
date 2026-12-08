@@ -72,6 +72,10 @@ function waterPrimitiveGraph() {
         factor: { type: 'number', value: 0.5 },
       }),
       output(1700, 350),
+      node('foamSpeed', 'property', 'Foam speed', 1140, 1400, {
+        name: { type: 'text', value: 'Foam speed' },
+        value: { type: 'number', value: 1 },
+      }),
       node('waveHeight', 'property', 'Wave height', 1140, 1260, {
         name: { type: 'text', value: 'Wave height' },
         value: { type: 'number', value: 20 },
@@ -123,6 +127,8 @@ function waterPrimitiveGraph() {
       connection('addX', 'value', 'combine', 'x'),
       connection('addY', 'value', 'combine', 'y'),
       connection('time', 'value', 'combine', 'z'),
+      connection('foamSpeed', 'value', 'foamEdge', 'speed'),
+      connection('foamSpeed', 'value', 'veinEdge', 'speed'),
       connection('combine', 'vector', 'foamEdge', 'uv'),
       connection('combine', 'vector', 'wave', 'vector'),
       connection('waveScale', 'value', 'wave', 'scale'),

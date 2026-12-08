@@ -212,6 +212,7 @@ function createNode(type) {
   } else if (type === 'voronoiEdges') {
     node.addInput('uv', new ClassicPreset.Input(sockets.vector, 'UV'));
     node.addInput('scale', new ClassicPreset.Input(sockets.float, 'Scale'));
+    node.addInput('speed', new ClassicPreset.Input(sockets.float, 'Speed'));
     numberControl(node, 'scale', 8, 'Scale');
     numberControl(node, 'warp', 0.28, 'Warp', { min: 0, max: 1, step: 0.01 });
     numberControl(node, 'phase', 0, 'Phase', { step: 0.1 });

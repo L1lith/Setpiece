@@ -102,7 +102,7 @@ function evaluateNode(graph, node, x, y, cache, stack, outputKey) {
         time,
         number(control(node, 'phase', 0), 0),
         number(control(node, 'warp', 0.28), 0.28),
-        number(control(node, 'speed', 1), 1),
+        number(control(node, 'speed', 1), 1) * number(get('speed'), 1),
         number(control(node, 'driftX', 0), 0),
         number(control(node, 'driftY', 0), 0),
       );

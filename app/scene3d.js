@@ -1563,8 +1563,9 @@ function drawTexturedTopMesh(context, object, entry, camera, raster, heightExpre
   })();
   const size = 100;
   const segments = 24;
-  const scaleZ = Math.abs(decompose(entry.object.matrix).scale[2]) || 1;
-  const amplitude = (object.materialWaveHeight || 20) / scaleZ;
+  const objectScale = decompose(entry.object.matrix).scale;
+  const heightScale = Math.abs(entry.object.kind === 'cube' ? objectScale[1] : objectScale[2]) || 1;
+  const amplitude = (object.materialWaveHeight || 20) / heightScale;
   const points = [];
   for (let iy = 0; iy <= segments; iy++) {
     points[iy] = [];
