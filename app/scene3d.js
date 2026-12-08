@@ -16,7 +16,6 @@ import { renderFrame } from '../engine/src/frame.js';
 import { createCamera, userSpaceOf, artworkPlacement, planeUnprojector } from '../engine/src/camera.js';
 import { planeDepth } from '../engine/src/project.js';
 import * as M4 from '../engine/src/mat4.js';
-import { createMaterialRaster } from './graph/material.js';
 
 const DOCUMENTS = [
   { path: 'user/1796378247323-Deepsandlogo.svg', label: 'Deepsand logo' },
@@ -155,6 +154,7 @@ const state = {
   materialPreviewRaster: null,
   lastGraphPreview: null,
   materialPreviewScheduled: false,
+  materialGraphTouched: false,
   camera: {
     matrix: M4.translate(0, 0, -520),
     fov: 48,
@@ -1270,17 +1270,18 @@ function setRenderMode(mode) {
   requestRender(1);
 }
 
-function defaultMaterialPreview() {
-  return { width: 160, height: 160, data: createMaterialRaster(160, 160) };
-}
-
 function ensureSelectedMaterial() {
-  if (!state.objects.some((object) => object.kind === "shape")) return;
-  queueMaterialPreview(state.lastGraphPreview || defaultMaterialPreview());
+  if (!state.materialGraphTouched || !state.lastGraphPreview) return;
+  const object = selectedObject();
+  if (!object) return;
+  if (object.kind === "shape" && !object.materialScene) queueMaterialPreview(state.lastGraphPreview);
+  else if (object.kind !== "shape" && !object.materialRaster) queueMaterialPreview(state.lastGraphPreview);
 }
 
-function queueMaterialPreview(raster) {
+function queueMaterialPreview(raster, { initial = false } = {}) {
   state.lastGraphPreview = raster;
+  if (initial) return;
+  state.materialGraphTouched = true;
   state.materialPreviewRaster = raster;
   if (state.materialPreviewScheduled) return;
   state.materialPreviewScheduled = true;
@@ -1291,6 +1292,7 @@ function queueMaterialPreview(raster) {
     const href = "graph-material";
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><image href="${href}" x="0" y="0" width="100" height="100" preserveAspectRatio="none"/></svg>`;
     for (const object of state.objects) {
+      object.materialRaster = image;
       if (object.kind !== "shape") continue;
       object.materialDoc = parseSvg(svg);
       object.materialScene = buildScene(object.materialDoc, {
@@ -1301,6 +1303,50 @@ function queueMaterialPreview(raster) {
     }
     requestRender(1);
   });
+}
+
+function applyMaterialTint(surface, raster, w, h) {
+  const context = surface.getContext("2d", { willReadFrequently: true });
+  const image = context.getImageData(0, 0, w, h);
+  const data = image.data;
+  const texture = raster?.data;
+  if (!texture) return;
+  let minX = w;
+  let minY = h;
+  let maxX = -1;
+  let maxY = -1;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (data[(y * w + x) * 4 + 3] <= 8) continue;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+  }
+  if (maxX < minX || maxY < minY) return;
+  const textureWidth = raster.width;
+  const textureHeight = raster.height;
+  const spanX = Math.max(1, maxX - minX);
+  const spanY = Math.max(1, maxY - minY);
+  for (let y = minY; y <= maxY; y++) {
+    for (let x = minX; x <= maxX; x++) {
+      const index = (y * w + x) * 4;
+      if (data[index + 3] <= 8) continue;
+      const u = (x - minX) / spanX;
+      const v = (y - minY) / spanY;
+      const tx = Math.max(0, Math.min(textureWidth - 1, Math.round(u * (textureWidth - 1))));
+      const ty = Math.max(0, Math.min(textureHeight - 1, Math.round(v * (textureHeight - 1))));
+      const sample = (ty * textureWidth + tx) * 4;
+      const luminance = (data[index] * 0.2126 + data[index + 1] * 0.7152 + data[index + 2] * 0.0722) / 255;
+      const shade = 0.35 + 0.65 * luminance;
+      const strength = 0.72;
+      data[index] = data[index] * (1 - strength) + texture[sample] * shade * strength;
+      data[index + 1] = data[index + 1] * (1 - strength) + texture[sample + 1] * shade * strength;
+      data[index + 2] = data[index + 2] * (1 - strength) + texture[sample + 2] * shade * strength;
+    }
+  }
+  context.putImageData(image, 0, 0);
 }
 
 function applyRenderedLighting(surface, w, h) {
@@ -1834,11 +1880,10 @@ function selectedMatrix() {
 function updateInspector() {
   syncInspectorPin();
   updateGraphTitle();
-  if (state.renderMode === "rendered") {
+  if (state.renderMode === "rendered" && state.materialGraphTouched && state.lastGraphPreview) {
     const object = selectedObject();
-    if (object?.kind === "shape" && !object.materialScene) {
-      queueMaterialPreview(state.lastGraphPreview || defaultMaterialPreview());
-    }
+    if (object?.kind === "shape" && !object.materialScene) queueMaterialPreview(state.lastGraphPreview);
+    else if (object && object.kind !== "shape" && !object.materialRaster) queueMaterialPreview(state.lastGraphPreview);
   }
   if (state.inspectorDismissed) {
     setInspectorOpen(false);
@@ -2165,7 +2210,12 @@ function render(quality) {
     off.width = width;
     off.height = height;
     off.getContext('2d').putImageData(new ImageData(result.image.data, width, height), 0, 0);
-    if (state.renderMode === 'rendered') applyRenderedLighting(off, width, height);
+    if (state.renderMode === 'rendered') {
+      if (entry.object.kind !== 'shape' && entry.object.materialRaster) {
+        applyMaterialTint(off, entry.object.materialRaster, width, height);
+      }
+      applyRenderedLighting(off, width, height);
+    }
     images.push({ object: entry.object, off, depth: entry.depth });
     compileMs += result.timings.compile;
     rasterMs += result.timings.raster;
@@ -2292,7 +2342,12 @@ function renderExportCanvas({ source = 'orbit', width, height, background = 'tra
     off.width = w;
     off.height = h;
     off.getContext('2d').putImageData(new ImageData(result.image.data, w, h), 0, 0);
-    if (state.renderMode === 'rendered') applyRenderedLighting(off, w, h);
+    if (state.renderMode === 'rendered') {
+      if (entry.object.kind !== 'shape' && entry.object.materialRaster) {
+        applyMaterialTint(off, entry.object.materialRaster, w, h);
+      }
+      applyRenderedLighting(off, w, h);
+    }
     context.globalAlpha = clamp(Number(entry.object.opacity ?? 1), 0, 1);
     context.drawImage(off, 0, 0);
     context.globalAlpha = 1;
@@ -4416,7 +4471,7 @@ window.__scene3d = {
         size: object.size,
         bounds: objectWorldBounds(object),
         baked: object.baked,
-        material: Boolean(object.materialScene),
+        material: Boolean(object.materialScene || object.materialRaster),
         texture: object.texture ? [object.texture.width, object.texture.height] : null,
       })),
       camera: {
