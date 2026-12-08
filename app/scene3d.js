@@ -150,10 +150,10 @@ const state = {
   inspectorDismissed: false,
   workbenchPanel: null,
   graphEditorMounted: false,
+  graphEditor: null,
   renderMode: 'editor',
   materialPreviewRaster: null,
   lastGraphPreview: null,
-  materialPreviewObjectId: null,
   materialPreviewScheduled: false,
   camera: {
     matrix: M4.translate(0, 0, -520),
@@ -1270,34 +1270,35 @@ function setRenderMode(mode) {
   requestRender(1);
 }
 
+function defaultMaterialPreview() {
+  return { width: 160, height: 160, data: createMaterialRaster(160, 160) };
+}
+
 function ensureSelectedMaterial() {
-  const object = selectedObject();
-  if (!object || object.kind !== "shape" || object.materialScene) return;
-  if (state.lastGraphPreview) queueMaterialPreview(state.lastGraphPreview);
-  else queueMaterialPreview({ width: 160, height: 160, data: createMaterialRaster(160, 160) });
+  if (!state.objects.some((object) => object.kind === "shape")) return;
+  queueMaterialPreview(state.lastGraphPreview || defaultMaterialPreview());
 }
 
 function queueMaterialPreview(raster) {
   state.lastGraphPreview = raster;
-  const object = selectedObject();
-  if (!object || object.kind !== "shape") return;
   state.materialPreviewRaster = raster;
-  state.materialPreviewObjectId = object.id;
   if (state.materialPreviewScheduled) return;
   state.materialPreviewScheduled = true;
   requestAnimationFrame(() => {
     state.materialPreviewScheduled = false;
-    const target = state.objects.find((entry) => entry.id === state.materialPreviewObjectId);
     const image = state.materialPreviewRaster;
-    if (!target || target.kind !== "shape" || !image) return;
+    if (!image) return;
     const href = "graph-material";
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><image href="${href}" x="0" y="0" width="100" height="100" preserveAspectRatio="none"/></svg>`;
-    target.materialDoc = parseSvg(svg);
-    target.materialScene = buildScene(target.materialDoc, {
-      viewMatrix: [1, 0, 0, 1, 0, 0],
-      space: "user",
-      decodeImage: (key) => (key === href ? image : null),
-    });
+    for (const object of state.objects) {
+      if (object.kind !== "shape") continue;
+      object.materialDoc = parseSvg(svg);
+      object.materialScene = buildScene(object.materialDoc, {
+        viewMatrix: [1, 0, 0, 1, 0, 0],
+        space: "user",
+        decodeImage: (key) => (key === href ? image : null),
+      });
+    }
     requestRender(1);
   });
 }
@@ -1648,7 +1649,8 @@ function mountGraphEditor() {
   if (!graphEditorPromise) {
     graphEditorPromise = import('./graph-editor.bundle.js')
       .then((module) => module.mountGraph(graphSurface, { onPreview: queueMaterialPreview }))
-      .then(() => {
+      .then((graph) => {
+        state.graphEditor = graph;
         state.graphEditorMounted = true;
       })
       .catch((error) => {
@@ -1832,9 +1834,11 @@ function selectedMatrix() {
 function updateInspector() {
   syncInspectorPin();
   updateGraphTitle();
-  if (state.renderMode === "rendered" && state.lastGraphPreview) {
+  if (state.renderMode === "rendered") {
     const object = selectedObject();
-    if (object?.kind === "shape" && !object.materialScene) queueMaterialPreview(state.lastGraphPreview);
+    if (object?.kind === "shape" && !object.materialScene) {
+      queueMaterialPreview(state.lastGraphPreview || defaultMaterialPreview());
+    }
   }
   if (state.inspectorDismissed) {
     setInspectorOpen(false);
@@ -4222,6 +4226,9 @@ window.__scene3d = {
   },
   setRenderMode(mode) {
     setRenderMode(mode);
+  },
+  graph() {
+    return state.graphEditor;
   },
   select(id, additive = false) {
     if (id === 'camera') selectCamera({ additive: Boolean(additive) });
