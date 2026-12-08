@@ -55,9 +55,14 @@ function evaluateNode(graph, node, x, y, cache, stack, outputKey) {
     case 'noise': {
       const axes = ['x', 'y', 'z', 'w'];
       const dimensions = Math.max(1, Math.min(4, Math.round(number(control(node, 'dimensions', 2), 2))));
+      const vectorInput = node.modes?.input === 'vector' ? get('vector') : null;
+      const base = vectorInput && Array.isArray(vectorInput)
+        ? vectorInput.slice(0, dimensions)
+        : axes.slice(0, dimensions).map((axis) => number(get(axis), 0));
+      while (base.length < dimensions) base.push(0);
       const sample = (channel) => {
-        const coords = axes.slice(0, dimensions).map((axis, index) => (
-          number(get(axis), 0) + channel * 17.13 + index * 3.7
+        const coords = base.map((value, index) => (
+          number(value, 0) + channel * 17.13 + index * 3.7
         ));
         return samplePerlinN(
           coords,
@@ -161,19 +166,43 @@ function evaluateNode(graph, node, x, y, cache, stack, outputKey) {
       result = rgbToHex(hexToRgb(color(get('color'), '#808080')).map((channel) => 255 - channel));
       break;
     }
-    case 'combine':
-      result = ['x', 'y', 'z', 'w'].map((axis) => number(get(axis), 0));
+    case 'combine': {
+      const inputMode = node.modes?.input || 'components';
+      const outputMode = node.modes?.output || 'vector';
+      const vectorInput = get('vector');
+      const vector = inputMode === 'vector' && Array.isArray(vectorInput)
+        ? vectorInput.slice(0, 4)
+        : ['x', 'y', 'z', 'w'].map((axis) => number(get(axis), 0));
+      while (vector.length < 4) vector.push(0);
+      if (outputMode === 'vector') {
+        result = vector;
+      } else {
+        const index = ['x', 'y', 'z', 'w'].indexOf(outputKey);
+        result = index >= 0 ? vector[index] : undefined;
+      }
       break;
+    }
     case 'split': {
-      const value = get('vector');
-      const vector = Array.isArray(value) ? value : [];
-      const index = ['x', 'y', 'z', 'w'].indexOf(outputKey);
-      result = index >= 0 ? number(vector[index], 0) : undefined;
+      const inputMode = node.modes?.input || 'vector';
+      const outputMode = node.modes?.output || 'components';
+      const vectorInput = get('vector');
+      const vector = inputMode === 'vector' && Array.isArray(vectorInput)
+        ? vectorInput.slice(0, 4)
+        : ['x', 'y', 'z', 'w'].map((axis) => number(get(axis), 0));
+      if (outputMode === 'vector') {
+        result = vector;
+      } else {
+        const index = ['x', 'y', 'z', 'w'].indexOf(outputKey);
+        result = index >= 0 ? number(vector[index], 0) : undefined;
+      }
       break;
     }
     case 'vectorColor': {
-      const value = get('vector');
-      const vector = Array.isArray(value) ? value : [];
+      const inputMode = node.modes?.input || 'vector';
+      const vectorInput = get('vector');
+      const vector = inputMode === 'vector' && Array.isArray(vectorInput)
+        ? vectorInput.slice(0, 3)
+        : ['x', 'y', 'z'].map((axis) => number(get(axis), 0));
       result = rgbToHex([0, 1, 2].map((index) => clamp(number(vector[index], 0), 0, 1) * 255));
       break;
     }
