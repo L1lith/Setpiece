@@ -623,11 +623,13 @@ checker, linear gradient, math, map range, mix value, color ramp, mix color,
 brightness/contrast, hue/saturation, invert and material output. The CPU
 evaluator follows connections from the material output, so previews reflect
 the graph rather than a fixed starter chain. Perlin noise has labeled Scale,
-Detail and Dimensions controls. Dimensions is clamped to 1-4 and dynamically
-adds or removes X/Y/Z/W input and output sockets; reducing it removes
-connections to the discarded sockets. Each output channel samples a
-decorrelated N-dimensional value-noise field, and the UV node exposes X/Y float
-outputs for wiring into scalar inputs. Color controls use a custom HSV
+Detail and Dimensions controls above its port rows. Scale is spatial frequency
+(higher values make smaller features); Detail is the octave count (higher values
+add finer layers). Dimensions is clamped to 1-4 and dynamically adds or removes
+X/Y/Z/W input and output sockets; reducing it removes connections to the
+discarded sockets. Hovering a field label shows the same explanation. Each
+output channel samples a decorrelated N-dimensional value-noise field, and the
+UV node exposes X/Y float outputs for wiring into scalar inputs. Color controls use a custom HSV
 popover with a draggable saturation/value square, hue slider and editable hex
 field; the hex value is always visible in the node. The popover is positioned
 beside the node being edited and closes on an outside pointerdown or Escape.
