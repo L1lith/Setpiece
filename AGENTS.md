@@ -617,11 +617,11 @@ selection is outlined, Delete/Backspace removes selected nodes, and the graph
 header provides + Node and Delete buttons for the same actions. Deleting a node
 also removes every connection touching it before removing the node itself.
 
-The node library has 23 entries in Input/Pattern/Math/Color/Vector/Water/Output
+The node library has 24 entries in Input/Pattern/Math/Color/Vector/Water/Output
 groups: texture coordinates, time, value, constant color, Perlin noise,
 Voronoi, checker, linear gradient, math, map range, mix value, color ramp,
 mix color, brightness/contrast, hue/saturation, invert, combine vector, split
-vector, vector to color, Voronoi edges, water surface, object property and material output. The CPU
+vector, vector to color, Voronoi edges, surface wave, water surface, object property and material output. The CPU
 evaluator follows connections from the material output, so previews reflect
 the graph rather than a fixed starter chain. Perlin noise has labeled Scale,
 Detail and Dimensions controls above its port rows; controls occupy full-width
@@ -654,12 +654,18 @@ node wrapper must stay `overflow: visible` so sockets are not clipped. The Add m
 fixed 100 x 100 SVG-backed scene object; a cube is one object with six 100 x 100
 faces composed through the painter order. Neither is an editable mesh. The
 Graph header also opens a Templates menu; choosing a template replaces the
-selected object graph and opens it in fullscreen with a fitted view. Cartoon Water Simulator is an 18-node primitive graph
+selected object graph and opens it in fullscreen with a fitted view. Cartoon Water Simulator is a 19-node primitive graph
 (UV/Time, split/combine vector, flow math, two Voronoi-edge masks and a
 water/foam/vein color mix) using the reference colors and defaults (water
 #0093ff, light foam #ffffff, dark foam #00368c). The edge masks warp their UVs
 with noise and carry the time component from the combined vector, which gives
-the squiggly moving foam borders rather than smooth circular cells. Dark veins
+the squiggly moving foam borders rather than smooth circular cells. Foam and
+vein nodes have independent phase and warp controls, so their outlines do not
+slide in lockstep. A Surface wave node emits height from the combined UV/time
+vector; the height input drives a textured mesh displacement (a 24x24 grid
+projected through the camera) plus normal relief shading on planes and on the
+cube top face in rendered mode. Other cube faces stay solid blue, so the
+geometry and foam are not repeated on every side. Dark veins
 are mixed first and white foam second, so foam sits above the dark lines. A
 Math max node combines the exposed water opacity with the foam mask, so foam
 stays opaque while the blue body is transparent. The Material output has a

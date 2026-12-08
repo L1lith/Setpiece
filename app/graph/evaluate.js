@@ -20,7 +20,7 @@ const number = (value, fallback = 0) => {
 const color = (value, fallback = '#101820') => (
   typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value) ? value : fallback
 );
-const uv = (value) => (Array.isArray(value) && value.length === 2 ? value : [0, 0]);
+const uv = (value) => (Array.isArray(value) && value.length >= 2 ? [value[0], value[1]] : [0, 0]);
 
 function inputFor(graph, node, key, x, y, cache, stack) {
   const connection = graph.incoming.get(`${node.id}:${key}`);
@@ -96,7 +96,13 @@ function evaluateNode(graph, node, x, y, cache, stack, outputKey) {
       const input = get('uv') ?? [x, y];
       const [u, v] = uv(input);
       const time = Array.isArray(input) ? number(input[2], 0) : 0;
-      result = sampleVoronoiEdge(u, v, number(control(node, 'scale', 8), 8), time);
+      result = sampleVoronoiEdge(
+        u, v,
+        number(control(node, 'scale', 8), 8),
+        time,
+        number(control(node, 'phase', 0), 0),
+        number(control(node, 'warp', 0.28), 0.28),
+      );
       break;
     }
     case 'checker': {
@@ -224,10 +230,26 @@ function evaluateNode(graph, node, x, y, cache, stack, outputKey) {
       break;
     }
     case 'output':
-      result = outputKey === 'alpha'
-        ? clamp(number(get('alpha'), 1), 0, 1)
-        : color(get('color'), '#101820');
+      if (outputKey === 'alpha') {
+        result = clamp(number(get('alpha'), 1), 0, 1);
+      } else if (outputKey === 'height') {
+        result = clamp(number(get('height'), 0.5), 0, 1);
+      } else {
+        result = color(get('color'), '#101820');
+      }
       break;
+    case 'wave': {
+      const vector = get('vector');
+      const [u, v] = uv(vector ?? [x, y]);
+      const time = Array.isArray(vector) ? number(vector[2], 0) : graphTime;
+      const scale = number(control(node, 'scale', 3.5), 3.5);
+      const speed = number(control(node, 'speed', 0.45), 0.45);
+      const amplitude = number(control(node, 'amplitude', 0.8), 0.8);
+      const primary = Math.sin((u + v) * scale * Math.PI * 2 + time * speed * Math.PI * 2);
+      const cross = Math.sin((u * 1.7 - v * 0.8) * scale * 4.2 - time * speed * 4.9);
+      result = clamp(0.5 + amplitude * (primary * 0.35 + cross * 0.25), 0, 1);
+      break;
+    }
     case 'property':
       result = number(control(node, 'value', 0), 0);
       break;
@@ -274,4 +296,20 @@ export function renderGraphPreview(graph, canvas, { time = 0 } = {}) {
     }
   }
   ctx.putImageData(image, 0, 0);
+}
+
+export function renderGraphHeight(graph, width, height, { time = 0 } = {}) {
+  graphTime = time;
+  const output = [...graph.nodes.values()].find((node) => node.kind === 'output');
+  const values = new Float32Array(width * height);
+  if (!output) return values;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const cache = new Map();
+      values[y * width + x] = evaluateNode(
+        graph, output, x / width, y / height, cache, new Set(), 'height',
+      );
+    }
+  }
+  return values;
 }
