@@ -600,18 +600,15 @@ The scene editor has a collapsed bottom workbench with Graph and Timeline
 tabs. The Graph tab lazily mounts a Rete 2 editor from `app/graph/editor.jsx`,
 bundled to `app/graph-editor.bundle.js` with `npm run build:graph`; the bundle
 is committed so the editor still runs without a build step. The starter graph is
-Texture coordinates -> Perlin noise -> Color ramp -> Material output and its CPU
-preview keeps the graph visibly useful before the runtime compiler exists. The
-graph is not yet attached to the selected object or exported; that is the next
-phase. Timeline is currently an empty shell. Double-click zoom is disabled
-in the graph area; wheel zoom and right-button drag-to-pan remain. A Rendered/Editor
-toolbar toggle selects `object.materialScene` for shape objects and applies a
-soft radial light pass to every rendered object, so the graph preview is visible
-on the selected plane instead of only in the node header. Enabling Rendered lazy-mounts
-the graph if no preview exists, so a plane is textured even when Graph was never
-opened. `app/graph/material.js` generates a synchronous default raster, which
-means the first Rendered toggle paints a textured plane immediately instead of
-waiting for the Rete bundle. Graph nodes are selected by clicking them; the
+only a Material output node: it has no input and is intentionally inert. A
+touched graph is a global material, but it is not exported yet. Timeline is
+currently an empty shell. Double-click zoom is disabled in the graph area;
+wheel zoom and right-button drag-to-pan remain. A Rendered/Editor toolbar toggle
+uses `object.materialScene` for primitive shapes and an alpha-bounds tint for
+vector/raster objects, then applies a soft radial light pass to every rendered
+object. Opening the graph or entering Rendered mode does not apply the starter
+graph; only a node, connection or parameter change marks it touched. Graph
+nodes are selected by clicking them; the
 selection is outlined, Delete/Backspace removes selected nodes, and the graph
 header provides + Node and Delete buttons for the same actions. Deleting a node
 also removes every connection touching it before removing the node itself.
@@ -625,13 +622,14 @@ the graph rather than a fixed starter chain. Color controls use a custom HSV
 popover with a draggable saturation/value square, hue slider and editable hex
 field; the hex value is always visible in the node. The popover is positioned
 beside the node being edited and closes on an outside pointerdown or Escape.
-Graph connection changes invalidate the preview. The starter graph is only a
-preview until the user changes a node, connection or parameter; simply opening
-the graph or entering Rendered mode does not alter scene objects. Once touched,
-the material is applied to every object (including vector and raster objects)
-and newly added objects receive it immediately. Vector/raster objects keep
-their original silhouette and are tinted through their alpha bounds; primitive
-shapes receive the material as a full surface texture. The Add menu also has a
+Graph connection changes invalidate the preview. An active graph is applied to
+every object, and newly added objects receive it immediately. Disconnecting the
+Material output clears the material and restores the original objects. The
+starter graph therefore has exactly one node and no effect. Vector/raster
+objects keep their original silhouette and are tinted through their alpha
+bounds; primitive shapes receive the material as a full surface texture. The
+node connectors are drawn to the visible socket edges; the node wrapper must
+stay `overflow: visible` so sockets are not clipped. The Add menu also has a
 Primitives > Plane entry: a fixed 100 x 100 SVG-backed scene object, not an
 editable mesh.
 

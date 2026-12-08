@@ -359,12 +359,7 @@ function ChoiceControlView({ data }) {
 }
 
 function buildInitialGraph() {
-  return {
-    uv: createNode('uv'),
-    noise: createNode('noise'),
-    ramp: createNode('ramp'),
-    output: createNode('output'),
-  };
+  return { output: createNode('output') };
 }
 
 function makeButton(label) {
@@ -411,20 +406,13 @@ export async function mountGraph(container, options = {}) {
 
   const nodes = buildInitialGraph();
   const positions = {
-    uv: { x: 24, y: 70 },
-    noise: { x: 220, y: 46 },
-    ramp: { x: 430, y: 46 },
-    output: { x: 640, y: 100 },
+    output: { x: 330, y: 84 },
   };
 
   for (const [key, node] of Object.entries(nodes)) {
     await editor.addNode(node);
     await area.translate(node.id, positions[key]);
   }
-
-  await editor.addConnection(new ClassicPreset.Connection(nodes.uv, 'uv', nodes.noise, 'uv'));
-  await editor.addConnection(new ClassicPreset.Connection(nodes.noise, 'value', nodes.ramp, 'value'));
-  await editor.addConnection(new ClassicPreset.Connection(nodes.ramp, 'color', nodes.output, 'color'));
 
   const head = container.closest('.graph-view')?.querySelector('.graph-head');
   const preview = document.createElement('canvas');
@@ -500,16 +488,30 @@ export async function mountGraph(container, options = {}) {
     graphTouched = true;
     updateDeleteState();
     refresh();
+    return node;
+  };
+
+  const outputConnected = () => {
+    const output = editor.getNodes().find((node) => node.kind === 'output');
+    return Boolean(output && editor.getConnections().some(
+      (connection) => connection.target === output.id && connection.targetInput === 'color',
+    ));
   };
 
   refresh = () => {
     if (refreshFrame) return;
     refreshFrame = requestAnimationFrame(() => {
       refreshFrame = 0;
-      renderGraphPreview(buildGraph(editor), preview);
+      const graph = buildGraph(editor);
+      const active = outputConnected();
+      if (active) renderGraphPreview(graph, preview);
+      else preview.getContext('2d').clearRect(0, 0, preview.width, preview.height);
       if (options.onPreview) {
         const image = preview.getContext('2d').getImageData(0, 0, preview.width, preview.height);
-        options.onPreview({ width: preview.width, height: preview.height, data: image.data }, { initial: !graphTouched });
+        options.onPreview(
+          { width: preview.width, height: preview.height, data: image.data },
+          { initial: !graphTouched, active },
+        );
       }
     });
   };
@@ -556,5 +558,15 @@ export async function mountGraph(container, options = {}) {
 
   refresh();
   await area.area.zoom(0.78);
-  return { editor, area, addNode, deleteSelected };
+  const connect = async (source, sourceOutput, target, targetInput) => {
+    const sourceNode = editor.getNode(source);
+    const targetNode = editor.getNode(target);
+    if (!sourceNode || !targetNode) return false;
+    await editor.addConnection(new ClassicPreset.Connection(
+      sourceNode, sourceOutput, targetNode, targetInput,
+    ));
+    return true;
+  };
+
+  return { editor, area, addNode, deleteSelected, connect };
 }
