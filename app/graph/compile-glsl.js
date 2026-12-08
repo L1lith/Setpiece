@@ -200,7 +200,7 @@ export function createGraphRenderer() {
   const canvas = document.createElement('canvas');
   canvas.width = 160;
   canvas.height = 160;
-  const gl = canvas.getContext('webgl2', { preserveDrawingBuffer: true, alpha: true, premultipliedAlpha: true });
+  const gl = canvas.getContext('webgl2', { preserveDrawingBuffer: true, alpha: true, premultipliedAlpha: false });
   if (!gl) return null;
   const vertexSource = `#version 300 es
     in vec2 a_position;
