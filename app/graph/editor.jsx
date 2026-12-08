@@ -653,8 +653,6 @@ export async function mountGraph(container, options = {}) {
     item.title = template.description;
     item.addEventListener('click', async () => {
       templateMenu.hidden = true;
-      setFullscreen(true);
-      await new Promise((resolve) => requestAnimationFrame(resolve));
       await load(template.graph, { fit: true });
       graphTouched = true;
       refresh();
@@ -784,10 +782,10 @@ export async function mountGraph(container, options = {}) {
     if (options.onPreview) {
       const image = preview.getContext('2d').getImageData(0, 0, preview.width, preview.height);
       const height = active && heightConnected()
-        ? renderGraphHeight(graph, preview.width, preview.height, { time })
+        ? renderGraphHeight(graph, 64, 64, { time })
         : null;
       options.onPreview(
-        { width: preview.width, height: preview.height, data: image.data, surfaceHeight: height },
+        { width: preview.width, height: preview.height, data: image.data, surfaceHeight: height, surfaceHeightWidth: height ? 64 : 0, surfaceHeightHeight: height ? 64 : 0 },
         { initial: !graphTouched, active },
       );
     }
