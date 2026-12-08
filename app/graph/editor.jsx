@@ -434,7 +434,9 @@ export async function mountGraph(container, options = {}) {
     await area.translate(node.id, positions[key]);
   }
 
-  const head = container.closest('.graph-view')?.querySelector('.graph-head');
+  const graphView = container.closest('.graph-view');
+  const workbench = container.closest('.workbench');
+  const head = graphView?.querySelector('.graph-head');
   const preview = document.createElement('canvas');
   preview.className = 'graph-preview';
   preview.width = 160;
@@ -446,7 +448,18 @@ export async function mountGraph(container, options = {}) {
   const addButton = makeButton('+ Node');
   const deleteButton = makeButton('Delete');
   deleteButton.disabled = true;
-  actions.append(addButton, deleteButton);
+  const fullscreenButton = makeButton('Fullscreen');
+  actions.append(addButton, deleteButton, fullscreenButton);
+
+  const setFullscreen = (value) => {
+    const next = Boolean(value);
+    workbench?.classList.toggle('graph-fullscreen', next);
+    graphView?.classList.toggle('fullscreen', next);
+    fullscreenButton.textContent = next ? 'Exit fullscreen' : 'Fullscreen';
+    fullscreenButton.setAttribute('aria-pressed', String(next));
+    fullscreenButton.title = next ? 'Exit fullscreen' : 'Fullscreen graph editor';
+    requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
+  };
 
   const menu = document.createElement('div');
   menu.className = 'node-menu';
@@ -603,6 +616,9 @@ export async function mountGraph(container, options = {}) {
     return context;
   });
 
+  fullscreenButton.addEventListener('click', () => {
+    setFullscreen(!workbench?.classList.contains('graph-fullscreen'));
+  });
   addButton.addEventListener('click', (event) => {
     event.stopPropagation();
     menu.hidden = !menu.hidden;
@@ -623,6 +639,13 @@ export async function mountGraph(container, options = {}) {
     }
   });
   document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && workbench?.classList.contains('graph-fullscreen')) {
+      if (document.querySelector('.color-popover')) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setFullscreen(false);
+      return;
+    }
     if (event.key !== 'Delete' && event.key !== 'Backspace') return;
     if (!container.offsetParent) return;
     if (event.target.closest?.('input, textarea, select, .color-popover')) return;
@@ -642,5 +665,5 @@ export async function mountGraph(container, options = {}) {
     return true;
   };
 
-  return { editor, area, addNode, deleteSelected, connect, serialize, load };
+  return { editor, area, addNode, deleteSelected, connect, serialize, load, exitFullscreen: () => setFullscreen(false) };
 }
