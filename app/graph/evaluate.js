@@ -55,20 +55,27 @@ function evaluateNode(graph, node, x, y, cache, stack, outputKey) {
     case 'noise': {
       const axes = ['x', 'y', 'z', 'w'];
       const dimensions = Math.max(1, Math.min(4, Math.round(number(control(node, 'dimensions', 2), 2))));
-      const channel = Math.max(0, axes.indexOf(outputKey));
-      if (channel >= dimensions) {
+      const sample = (channel) => {
+        const coords = axes.slice(0, dimensions).map((axis, index) => (
+          number(get(axis), 0) + channel * 17.13 + index * 3.7
+        ));
+        return samplePerlinN(
+          coords,
+          number(control(node, 'scale', 6), 6),
+          number(control(node, 'detail', 4), 4),
+          channel * 131 + 17,
+        );
+      };
+      if (outputKey === 'vector') {
+        result = Array.from({ length: dimensions }, (_, index) => sample(index));
+        break;
+      }
+      const channel = axes.indexOf(outputKey);
+      if (channel < 0 || channel >= dimensions) {
         result = undefined;
         break;
       }
-      const coords = axes.slice(0, dimensions).map((axis, index) => (
-        number(get(axis), 0) + channel * 17.13 + index * 3.7
-      ));
-      result = samplePerlinN(
-        coords,
-        number(control(node, 'scale', 6), 6),
-        number(control(node, 'detail', 4), 4),
-        channel * 131 + 17,
-      );
+      result = sample(channel);
       break;
     }
     case 'voronoi': {
@@ -152,6 +159,22 @@ function evaluateNode(graph, node, x, y, cache, stack, outputKey) {
     }
     case 'invert': {
       result = rgbToHex(hexToRgb(color(get('color'), '#808080')).map((channel) => 255 - channel));
+      break;
+    }
+    case 'combine':
+      result = ['x', 'y', 'z', 'w'].map((axis) => number(get(axis), 0));
+      break;
+    case 'split': {
+      const value = get('vector');
+      const vector = Array.isArray(value) ? value : [];
+      const index = ['x', 'y', 'z', 'w'].indexOf(outputKey);
+      result = index >= 0 ? number(vector[index], 0) : undefined;
+      break;
+    }
+    case 'vectorColor': {
+      const value = get('vector');
+      const vector = Array.isArray(value) ? value : [];
+      result = rgbToHex([0, 1, 2].map((index) => clamp(number(vector[index], 0), 0, 1) * 255));
       break;
     }
     case 'output':

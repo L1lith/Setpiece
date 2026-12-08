@@ -617,19 +617,23 @@ selection is outlined, Delete/Backspace removes selected nodes, and the graph
 header provides + Node and Delete buttons for the same actions. Deleting a node
 also removes every connection touching it before removing the node itself.
 
-The node library has 17 entries in Input/Pattern/Math/Color/Output groups:
-texture coordinates, time, value, constant color, Perlin noise, Voronoi,
-checker, linear gradient, math, map range, mix value, color ramp, mix color,
-brightness/contrast, hue/saturation, invert and material output. The CPU
+The node library has 20 entries in Input/Pattern/Math/Color/Vector/Output
+groups: texture coordinates, time, value, constant color, Perlin noise,
+Voronoi, checker, linear gradient, math, map range, mix value, color ramp,
+mix color, brightness/contrast, hue/saturation, invert, combine vector, split
+vector, vector to color and material output. The CPU
 evaluator follows connections from the material output, so previews reflect
 the graph rather than a fixed starter chain. Perlin noise has labeled Scale,
-Detail and Dimensions controls above its port rows. Scale is spatial frequency
+Detail and Dimensions controls above its port rows; controls occupy full-width
+rows while input/output port pairs share rows on their own sides. Scale is spatial frequency
 (higher values make smaller features); Detail is the octave count (higher values
 add finer layers). Dimensions is clamped to 1-4 and dynamically adds or removes
 X/Y/Z/W input and output sockets; reducing it removes connections to the
 discarded sockets. Hovering a field label shows the same explanation. Each
-output channel samples a decorrelated N-dimensional value-noise field, and the
-UV node exposes X/Y float outputs for wiring into scalar inputs. Color controls use a custom HSV
+output channel samples a decorrelated N-dimensional value-noise field. The
+Perlin node also emits a combined Vector output, and Combine vector, Split
+vector and Vector to color move that value through the graph. The UV node
+exposes X/Y float outputs for wiring into scalar inputs. Color controls use a custom HSV
 popover with a draggable saturation/value square, hue slider and editable hex
 field; the hex value is always visible in the node. The popover is positioned
 beside the node being edited and closes on an outside pointerdown or Escape.
