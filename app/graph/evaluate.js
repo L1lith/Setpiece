@@ -93,8 +93,10 @@ function evaluateNode(graph, node, x, y, cache, stack, outputKey) {
       break;
     }
     case 'voronoiEdges': {
-      const [u, v] = uv(get('uv') ?? [x, y]);
-      result = sampleVoronoiEdge(u, v, number(control(node, 'scale', 8), 8));
+      const input = get('uv') ?? [x, y];
+      const [u, v] = uv(input);
+      const time = Array.isArray(input) ? number(input[2], 0) : 0;
+      result = sampleVoronoiEdge(u, v, number(control(node, 'scale', 8), 8), time);
       break;
     }
     case 'checker': {
