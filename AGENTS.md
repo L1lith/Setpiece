@@ -654,12 +654,15 @@ node wrapper must stay `overflow: visible` so sockets are not clipped. The Add m
 fixed 100 x 100 SVG-backed scene object; a cube is one object with six 100 x 100
 faces composed through the painter order. Neither is an editable mesh. The
 Graph header also opens a Templates menu; choosing a template replaces the
-selected object graph. Cartoon Water Simulator is a UV/Time/Water-surface graph
-using the reference shader colors and defaults (water #0093ff, light foam
-#ffffff, dark foam #00368c) with a WebGL2 preview shader. The water preview is
-animated at ~30 Hz and copied into the material texture; the CPU path remains a
-fallback for WebGL2-less environments. The other presets are Toon Gradient,
-Procedural Cloud Field, Checker Foam and Lava Flow.
+selected object graph. Cartoon Water Simulator is a 14-node primitive graph
+(UV/Time, split/combine vector, math flow offsets, Perlin, Voronoi, two color
+ramps and a color mix) using the reference colors and defaults (water #0093ff,
+light foam #ffffff, dark foam #00368c). Supported graphs are compiled to a
+WebGL2 fragment shader by `app/graph/compile-glsl.js`; unsupported nodes fall
+back to the CPU evaluator. Animation is capped at ~10 Hz so the still-CPU 3D
+compositor is not saturated by the water texture updates. The standalone Water
+surface node remains available with its own WebGL2 shader. The other presets
+are Toon Gradient, Procedural Cloud Field, Checker Foam and Lava Flow.
 
 The part editor (`app/3d.html`) remains separate: it is for moving parts inside
 one document and keeps the shared-pivot multi-selection from the previous step.
