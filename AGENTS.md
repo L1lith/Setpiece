@@ -625,9 +625,13 @@ the graph rather than a fixed starter chain. Color controls use a custom HSV
 popover with a draggable saturation/value square, hue slider and editable hex
 field; the hex value is always visible in the node. The popover is positioned
 beside the node being edited and closes on an outside pointerdown or Escape.
-Graph connection changes invalidate the preview. A preview update is applied to
-every shape object, not only the selected one, and a shape added while Rendered
-is active receives the last preview (or the synchronous default) immediately. The Add menu also has a
+Graph connection changes invalidate the preview. The starter graph is only a
+preview until the user changes a node, connection or parameter; simply opening
+the graph or entering Rendered mode does not alter scene objects. Once touched,
+the material is applied to every object (including vector and raster objects)
+and newly added objects receive it immediately. Vector/raster objects keep
+their original silhouette and are tinted through their alpha bounds; primitive
+shapes receive the material as a full surface texture. The Add menu also has a
 Primitives > Plane entry: a fixed 100 x 100 SVG-backed scene object, not an
 editable mesh.
 

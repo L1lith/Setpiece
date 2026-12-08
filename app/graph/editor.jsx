@@ -465,6 +465,7 @@ export async function mountGraph(container, options = {}) {
   head?.appendChild(preview);
 
   let refreshFrame = 0;
+  let graphTouched = false;
   let refresh;
   const updateDeleteState = () => {
     deleteButton.disabled = !editor.getNodes().some((node) => node.selected);
@@ -482,6 +483,7 @@ export async function mountGraph(container, options = {}) {
     for (const connection of connections) await editor.removeConnection(connection.id);
     for (const node of selected) await editor.removeNode(node.id);
     if (selected.length) await selector.unselectAll();
+    graphTouched = true;
     updateDeleteState();
     refresh();
   };
@@ -495,6 +497,7 @@ export async function mountGraph(container, options = {}) {
     const y = (rect.height * 0.45 - transform.y) / transform.k - 40 + (count % 4) * 18;
     await area.translate(node.id, { x, y });
     await selectable.select(node.id, false);
+    graphTouched = true;
     updateDeleteState();
     refresh();
   };
@@ -506,7 +509,7 @@ export async function mountGraph(container, options = {}) {
       renderGraphPreview(buildGraph(editor), preview);
       if (options.onPreview) {
         const image = preview.getContext('2d').getImageData(0, 0, preview.width, preview.height);
-        options.onPreview({ width: preview.width, height: preview.height, data: image.data });
+        options.onPreview({ width: preview.width, height: preview.height, data: image.data }, { initial: !graphTouched });
       }
     });
   };
@@ -518,6 +521,7 @@ export async function mountGraph(container, options = {}) {
       || context.type === 'nodecreated'
       || context.type === 'noderemoved'
     ) {
+      graphTouched = true;
       refresh();
     }
     return context;
@@ -528,9 +532,15 @@ export async function mountGraph(container, options = {}) {
     menu.hidden = !menu.hidden;
   });
   deleteButton.addEventListener('click', deleteSelected);
-  container.addEventListener('input', refresh);
+  container.addEventListener('input', () => {
+    graphTouched = true;
+    refresh();
+  });
   container.addEventListener('pointerup', () => setTimeout(updateDeleteState, 0));
-  document.addEventListener('setpiece-graph-change', refresh);
+  document.addEventListener('setpiece-graph-change', () => {
+    graphTouched = true;
+    refresh();
+  });
   document.addEventListener('pointerdown', (event) => {
     if (!menu.hidden && !menu.contains(event.target) && !addButton.contains(event.target)) {
       menu.hidden = true;
