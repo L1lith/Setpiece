@@ -102,6 +102,7 @@ function evaluateNode(graph, node, x, y, cache, stack, outputKey) {
         time,
         number(control(node, 'phase', 0), 0),
         number(control(node, 'warp', 0.28), 0.28),
+        number(control(node, 'speed', 1), 1),
       );
       break;
     }
@@ -242,7 +243,7 @@ function evaluateNode(graph, node, x, y, cache, stack, outputKey) {
       const vector = get('vector');
       const [u, v] = uv(vector ?? [x, y]);
       const time = Array.isArray(vector) ? number(vector[2], 0) : graphTime;
-      const scale = number(control(node, 'scale', 3.5), 3.5);
+      const scale = number(get('scale'), number(control(node, 'scale', 3.5), 3.5));
       const speed = number(control(node, 'speed', 0.45), 0.45);
       const amplitude = number(control(node, 'amplitude', 0.8), 0.8);
       const primary = Math.sin((u + v) * scale * Math.PI * 2 + time * speed * Math.PI * 2);

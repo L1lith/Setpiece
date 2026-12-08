@@ -656,14 +656,18 @@ fixed 100 x 100 SVG-backed scene object; a cube is one object with six 100 x 100
 faces composed through the painter order. Neither is an editable mesh. The
 On startup the scene adds a cube, selects it, mounts the graph editor and applies the Cartoon Water Simulator template in Rendered mode; this is the repeatable browser smoke test. The Graph header also opens a Templates menu; choosing a template replaces the
 selected object graph and loads a fitted view in the existing graph panel; it
-does not enter fullscreen. Cartoon Water Simulator is a 19-node primitive graph
+does not enter fullscreen. Cartoon Water Simulator is a 22-node primitive graph
 (UV/Time, split/combine vector, flow math, two Voronoi-edge masks and a
 water/foam/vein color mix) using the reference colors and defaults (water
 #0093ff, light foam #ffffff, dark foam #00368c). The edge masks warp their UVs
 with noise and carry the time component from the combined vector, which gives
 the squiggly moving foam borders rather than smooth circular cells. Foam and
-vein nodes have independent phase and warp controls, so their outlines do not
-slide in lockstep. A Surface wave node emits height from the combined UV/time
+vein nodes have independent phase, warp and motion-speed controls, so their
+outlines do not slide in lockstep. The mesh height is faded to zero at the top
+rim, keeping the displaced surface joined to the cube sides; foam opacity is
+boosted and faded with water opacity so low-opacity objects do not leave opaque
+foam behind. Wave and foam scale are exposed as `Wave scale` property nodes in
+the inspector. A Surface wave node emits height from the combined UV/time
 vector; the height input is compiled into a GLSL expression evaluated in the
 WebGL2 mesh vertex shader (a 24x24 grid), so the cube top itself is replaced by
 the displaced surface rather than a flat plane with a separate effect on top.

@@ -214,9 +214,11 @@ function createNode(type) {
     numberControl(node, 'scale', 8, 'Scale');
     numberControl(node, 'warp', 0.28, 'Warp', { min: 0, max: 1, step: 0.01 });
     numberControl(node, 'phase', 0, 'Phase', { step: 0.1 });
+    numberControl(node, 'speed', 1, 'Motion', { step: 0.05 });
     node.addOutput('value', new ClassicPreset.Output(sockets.float, 'Edge'));
   } else if (type === 'wave') {
     node.addInput('vector', new ClassicPreset.Input(sockets.vector, 'UV / time'));
+    node.addInput('scale', new ClassicPreset.Input(sockets.float, 'Scale'));
     numberControl(node, 'scale', 3.5, 'Scale', { min: 0.01, step: 0.1 });
     numberControl(node, 'speed', 0.45, 'Speed', { step: 0.05 });
     numberControl(node, 'amplitude', 0.8, 'Amplitude', { min: 0, max: 1, step: 0.01 });
