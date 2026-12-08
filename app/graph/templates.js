@@ -72,6 +72,10 @@ function waterPrimitiveGraph() {
         factor: { type: 'number', value: 0.5 },
       }),
       output(1700, 350),
+      node('foamResolution', 'property', 'Foam resolution', 1140, 1120, {
+        name: { type: 'text', value: 'Foam resolution' },
+        value: { type: 'number', value: 256 },
+      }),
       node('waveSpeed', 'property', 'Wave speed', 860, 960, {
         name: { type: 'text', value: 'Wave speed' },
         value: { type: 'number', value: 0.18 },

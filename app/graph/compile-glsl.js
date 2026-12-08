@@ -259,6 +259,12 @@ export function createGraphRenderer() {
   let position = null;
   let timeLocation = null;
   return {
+    resize(width, height) {
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+      }
+    },
     render(source, time) {
       try {
         if (source !== cachedSource) {

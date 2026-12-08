@@ -759,6 +759,16 @@ export async function mountGraph(container, options = {}) {
     }
   };
   const renderNow = () => {
+    const resolutionNode = editor.getNodes().find((node) => (
+      node.kind === 'property'
+      && String(node.controls?.name?.value || '').toLowerCase() === 'foam resolution'
+    ));
+    const resolution = Math.max(128, Math.min(1024, Math.round(Number(resolutionNode?.controls?.value?.value) || 256)));
+    if (preview.width !== resolution) {
+      preview.width = resolution;
+      preview.height = resolution;
+      graphRenderer?.resize?.(resolution, resolution);
+    }
     const graph = buildGraph(editor);
     const active = outputConnected();
     const time = performance.now() / 1000;
