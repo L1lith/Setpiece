@@ -442,6 +442,10 @@
   .inspector-controls button[aria-pressed="true"] { background: #2a3346; border-color: #3d4f75; color: #fff; }
   .inspector-controls svg { display: block; width: 13px; height: 13px; }
   .field-row { display: grid; grid-template-columns: 48px 1fr 1fr 1fr; gap: 4px; align-items: center; margin: 0 0 6px; }
+  .material-property-row { display: grid; grid-template-columns: 1fr 78px; gap: 6px; align-items: center; margin: 0 0 6px; }
+  .material-property-row > span { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .material-property-row input { width: 100%; }
+  #material-properties:empty { display: none; }
   .field-row > span { color: var(--muted); font-size: 11px; }
   .field-row input, .field-row select {
     min-width: 0;
@@ -1101,6 +1105,7 @@
       <input id="opacity-range" type="range" min="0" max="100" step="1" title="Object opacity">
       <input id="opacity-input" type="number" min="0" max="100" step="1" title="Object opacity percent">
     </div>
+    <div id="material-properties"></div>
     <div class="field-row priority-row" id="priority-row">
       <span>Render Priority</span>
       <input id="render-priority" type="number" step="1" title="Higher priority renders on top">

@@ -60,13 +60,17 @@ function waterPrimitiveGraph() {
       node('darkColor', 'color', 'Dark foam', 1140, 660, {
         color: { type: 'color', value: '#00368c' },
       }),
-      node('mix1', 'mixColor', 'Water + foam', 1420, 200, {
+      node('mix1', 'mixColor', 'Water + dark veins', 1420, 200, {
         factor: { type: 'number', value: 0.5 },
       }),
-      node('mix2', 'mixColor', 'Add dark veins', 1420, 500, {
+      node('mix2', 'mixColor', 'Foam on top', 1420, 500, {
         factor: { type: 'number', value: 0.5 },
       }),
       output(1700, 350),
+      node('opacity', 'property', 'Water opacity', 1700, 620, {
+        name: { type: 'text', value: 'Water opacity' },
+        value: { type: 'number', value: 0.6 },
+      }),
     ],
     connections: [
       connection('uv', 'vector', 'split', 'vector'),
@@ -81,12 +85,13 @@ function waterPrimitiveGraph() {
       connection('combine', 'vector', 'foamEdge', 'uv'),
       connection('combine', 'vector', 'veinEdge', 'uv'),
       connection('waterColor', 'color', 'mix1', 'a'),
-      connection('foamColor', 'color', 'mix1', 'b'),
-      connection('foamEdge', 'value', 'mix1', 'factor'),
+      connection('darkColor', 'color', 'mix1', 'b'),
+      connection('veinEdge', 'value', 'mix1', 'factor'),
       connection('mix1', 'color', 'mix2', 'a'),
-      connection('darkColor', 'color', 'mix2', 'b'),
-      connection('veinEdge', 'value', 'mix2', 'factor'),
+      connection('foamColor', 'color', 'mix2', 'b'),
+      connection('foamEdge', 'value', 'mix2', 'factor'),
       connection('mix2', 'color', 'output', 'color'),
+      connection('opacity', 'value', 'output', 'alpha'),
     ],
   };
 }

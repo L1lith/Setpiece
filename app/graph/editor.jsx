@@ -140,6 +140,7 @@ const NODE_DEFS = [
   { type: 'uv', label: 'Texture coordinates', group: 'Input' },
   { type: 'time', label: 'Time', group: 'Input' },
   { type: 'value', label: 'Value', group: 'Input' },
+  { type: 'property', label: 'Object property', group: 'Input' },
   { type: 'color', label: 'Color', group: 'Input' },
   { type: 'noise', label: 'Perlin noise', group: 'Pattern' },
   { type: 'voronoi', label: 'Voronoi', group: 'Pattern' },
@@ -182,6 +183,12 @@ function createNode(type) {
     node.addOutput('value', new ClassicPreset.Output(sockets.float, 'Time'));
   } else if (type === 'value') {
     numberControl(node, 'value', 0.5);
+    node.addOutput('value', new ClassicPreset.Output(sockets.float, 'Value'));
+  } else if (type === 'property') {
+    const name = new ClassicPreset.InputControl('text', { initial: 'Water opacity' });
+    name.label = 'Property';
+    node.addControl('name', name);
+    numberControl(node, 'value', 0.6, 'Value');
     node.addOutput('value', new ClassicPreset.Output(sockets.float, 'Value'));
   } else if (type === 'color') {
     node.addControl('color', new ColorControl('#8fb7ff', 'Color'));
@@ -277,6 +284,7 @@ function createNode(type) {
     node.addOutput('color', new ClassicPreset.Output(sockets.color, 'Color'));
   } else if (type === 'output') {
     node.addInput('color', new ClassicPreset.Input(sockets.color, 'Color'));
+    node.addInput('alpha', new ClassicPreset.Input(sockets.float, 'Alpha'));
   }
   if (MODE_DEFAULTS[type]) {
     node.modes = { ...MODE_DEFAULTS[type], ...(node.modes || {}) };
@@ -621,6 +629,7 @@ export async function mountGraph(container, options = {}) {
     workbench?.classList.toggle('graph-fullscreen', next);
     graphView?.classList.toggle('fullscreen', next);
     fullscreenButton.textContent = next ? 'Exit fullscreen' : 'Fullscreen';
+    document.dispatchEvent(new CustomEvent('setpiece-graph-fullscreen', { detail: { fullscreen: next } }));
     fullscreenButton.setAttribute('aria-pressed', String(next));
     fullscreenButton.title = next ? 'Exit fullscreen' : 'Fullscreen graph editor';
     requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
@@ -861,6 +870,7 @@ export async function mountGraph(container, options = {}) {
     graphTouched = Boolean(doc.touched);
     updateDeleteState();
     refresh();
+    document.dispatchEvent(new CustomEvent('setpiece-graph-loaded'));
     if (fit) await fitGraph();
   };
 
@@ -1032,5 +1042,25 @@ export async function mountGraph(container, options = {}) {
     return true;
   };
 
-  return { editor, area, addNode, deleteSelected, connect, serialize, load, exitFullscreen: () => setFullscreen(false) };
+  const getProperties = () => editor.getNodes()
+    .filter((node) => node.kind === 'property')
+    .map((node) => ({
+      id: node.id,
+      name: String(node.controls?.name?.value || node.label || 'Property'),
+      value: Number(node.controls?.value?.value ?? 0),
+    }));
+  const setProperty = async (id, value) => {
+    const node = editor.getNode(id);
+    if (!node || node.kind !== 'property') return;
+    node.controls?.value?.setValue(Number(value));
+    await area.update('node', node.id);
+    graphTouched = true;
+    refresh();
+  };
+
+  return {
+    editor, area, addNode, deleteSelected, connect, serialize, load,
+    getProperties, setProperty,
+    exitFullscreen: () => setFullscreen(false),
+  };
 }
