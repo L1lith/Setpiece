@@ -49,6 +49,8 @@ const sockets = {
   color: new ClassicPreset.Socket('color'),
 };
 
+const AXES = ['x', 'y', 'z', 'w'];
+
 const NODE_DEFS = [
   { type: 'uv', label: 'Texture coordinates', group: 'Input' },
   { type: 'time', label: 'Time', group: 'Input' },
@@ -70,8 +72,28 @@ const NODE_DEFS = [
 ];
 const NODE_LABELS = Object.fromEntries(NODE_DEFS.map((entry) => [entry.type, entry.label]));
 
-function numberControl(node, key, initial) {
-  node.addControl(key, new ClassicPreset.InputControl('number', { initial }));
+function numberControl(node, key, initial, label = null, options = {}) {
+  const control = new ClassicPreset.InputControl('number', { initial });
+  if (label) control.label = label;
+  if (options.step != null) control.step = options.step;
+  if (options.min != null) control.min = options.min;
+  if (options.max != null) control.max = options.max;
+  node.addControl(key, control);
+}
+
+function syncNoisePorts(node, count) {
+  const dimensions = Math.max(1, Math.min(4, Math.round(Number(count) || 2)));
+  node.dimensions = dimensions;
+  for (let index = 0; index < AXES.length; index++) {
+    const key = AXES[index];
+    if (index < dimensions) {
+      if (!node.hasInput(key)) node.addInput(key, new ClassicPreset.Input(sockets.float, key.toUpperCase()));
+      if (!node.hasOutput(key)) node.addOutput(key, new ClassicPreset.Output(sockets.float, key.toUpperCase()));
+    } else {
+      if (node.hasInput(key)) node.removeInput(key);
+      if (node.hasOutput(key)) node.removeOutput(key);
+    }
+  }
 }
 
 function createNode(type) {
@@ -79,6 +101,8 @@ function createNode(type) {
   node.kind = type;
   if (type === 'uv') {
     node.addOutput('uv', new ClassicPreset.Output(sockets.vec2, 'UV'));
+    node.addOutput('x', new ClassicPreset.Output(sockets.float, 'X'));
+    node.addOutput('y', new ClassicPreset.Output(sockets.float, 'Y'));
   } else if (type === 'time') {
     node.addOutput('value', new ClassicPreset.Output(sockets.float, 'Time'));
   } else if (type === 'value') {
@@ -88,10 +112,10 @@ function createNode(type) {
     node.addControl('color', new ColorControl('#8fb7ff'));
     node.addOutput('color', new ClassicPreset.Output(sockets.color, 'Color'));
   } else if (type === 'noise') {
-    node.addInput('uv', new ClassicPreset.Input(sockets.vec2, 'UV'));
-    numberControl(node, 'scale', 6);
-    numberControl(node, 'detail', 4);
-    node.addOutput('value', new ClassicPreset.Output(sockets.float, 'Value'));
+    numberControl(node, 'scale', 6, 'Scale', { min: 0.01, step: 0.1 });
+    numberControl(node, 'detail', 4, 'Detail', { min: 1, max: 8, step: 1 });
+    numberControl(node, 'dimensions', 2, 'Dimensions', { min: 1, max: 4, step: 1 });
+    syncNoisePorts(node, 2);
   } else if (type === 'voronoi') {
     node.addInput('uv', new ClassicPreset.Input(sockets.vec2, 'UV'));
     numberControl(node, 'scale', 6);
@@ -359,6 +383,36 @@ function ColorControlView({ data }) {
   );
 }
 
+function NumberControlView({ data }) {
+  const [text, setText] = useState(String(data.value ?? 0));
+  useEffect(() => {
+    setText(String(data.value ?? 0));
+  }, [data.value]);
+  return (
+    <label className="number-control">
+      <span>{data.label}</span>
+      <input
+        type="number"
+        value={text}
+        min={data.min}
+        max={data.max}
+        step={data.step ?? 1}
+        onChange={(event) => {
+          const next = event.target.value;
+          setText(next);
+          const numeric = Number(next);
+          if (next.trim() !== '' && Number.isFinite(numeric)) data.setValue(numeric);
+        }}
+        onBlur={() => {
+          if (!Number.isFinite(Number(text)) || text.trim() === '') {
+            setText(String(data.value ?? 0));
+          }
+        }}
+      />
+    </label>
+  );
+}
+
 function ChoiceControlView({ data }) {
   const [value, setValue] = useState(data.value);
   return (
@@ -408,6 +462,7 @@ export async function mountGraph(container, options = {}) {
     customize: {
       control: (context) => {
         if (context.payload instanceof ColorControl) return ColorControlView;
+        if (context.payload?.type === 'number' && context.payload?.label) return NumberControlView;
         if (context.payload instanceof ChoiceControl) return ChoiceControlView;
         return ReactPresets.classic.Control;
       },
@@ -517,6 +572,7 @@ export async function mountGraph(container, options = {}) {
     const count = editor.getNodes().length;
     const x = (rect.width * 0.5 - transform.x) / transform.k - 90 + (count % 5) * 22;
     const y = (rect.height * 0.45 - transform.y) / transform.k - 40 + (count % 4) * 18;
+    bindNoiseNode(node);
     await area.translate(node.id, { x, y });
     await selectable.select(node.id, false);
     graphTouched = true;
@@ -581,6 +637,8 @@ export async function mountGraph(container, options = {}) {
         if (!NODE_LABELS[entry.kind]) continue;
         const node = createNode(entry.kind);
         applyControlData(node, entry.controls);
+        if (node.kind === 'noise') syncNoisePorts(node, node.controls.dimensions.value);
+        bindNoiseNode(node);
         await editor.addNode(node);
         await area.translate(node.id, entry.position || { x: 0, y: 0 });
         idMap.set(entry.id, node.id);
@@ -600,6 +658,35 @@ export async function mountGraph(container, options = {}) {
     graphTouched = Boolean(doc.touched);
     updateDeleteState();
     refresh();
+  };
+
+  const updateNoiseDimensions = async (node, value) => {
+    const dimensions = Math.max(1, Math.min(4, Math.round(Number(value) || 2)));
+    const control = node.controls?.dimensions;
+    const current = node.dimensions || 2;
+    if (control && control.value !== dimensions) control.value = dimensions;
+    if (dimensions === current) {
+      await area.update('node', node.id);
+      return;
+    }
+    const removed = AXES.slice(dimensions);
+    const connections = editor.getConnections().filter((connection) => (
+      (connection.source === node.id && removed.includes(connection.sourceOutput))
+      || (connection.target === node.id && removed.includes(connection.targetInput))
+    ));
+    for (const connection of connections) await editor.removeConnection(connection.id);
+    syncNoisePorts(node, dimensions);
+    await area.update('node', node.id);
+    graphTouched = true;
+    refresh();
+  };
+
+  const bindNoiseNode = (node) => {
+    if (node.kind !== 'noise' || !node.controls?.dimensions) return;
+    node.controls.dimensions.options = {
+      ...(node.controls.dimensions.options || {}),
+      change: (value) => updateNoiseDimensions(node, value),
+    };
   };
 
   editor.addPipe((context) => {

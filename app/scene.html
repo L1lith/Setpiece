@@ -751,6 +751,20 @@
     font: 11px/1.2 ui-monospace, monospace;
     padding: 5px 6px;
   }
+  .number-control {
+    display: grid;
+    grid-template-columns: 58px minmax(0, 1fr);
+    align-items: center;
+    gap: 5px;
+    padding: 2px 0;
+  }
+  .number-control span {
+    color: #9ba9bd;
+    font-size: 9.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .choice-control {
     width: 100%;
     background: #111419;

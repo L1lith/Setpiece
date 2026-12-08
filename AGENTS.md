@@ -622,7 +622,12 @@ texture coordinates, time, value, constant color, Perlin noise, Voronoi,
 checker, linear gradient, math, map range, mix value, color ramp, mix color,
 brightness/contrast, hue/saturation, invert and material output. The CPU
 evaluator follows connections from the material output, so previews reflect
-the graph rather than a fixed starter chain. Color controls use a custom HSV
+the graph rather than a fixed starter chain. Perlin noise has labeled Scale,
+Detail and Dimensions controls. Dimensions is clamped to 1-4 and dynamically
+adds or removes X/Y/Z/W input and output sockets; reducing it removes
+connections to the discarded sockets. Each output channel samples a
+decorrelated N-dimensional value-noise field, and the UV node exposes X/Y float
+outputs for wiring into scalar inputs. Color controls use a custom HSV
 popover with a draggable saturation/value square, hue slider and editable hex
 field; the hex value is always visible in the node. The popover is positioned
 beside the node being edited and closes on an outside pointerdown or Escape.

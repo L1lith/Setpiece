@@ -4,7 +4,7 @@ import {
   mixRgb,
   rgbToHex,
   rgbToHsv,
-  samplePerlin,
+  samplePerlinN,
   sampleVoronoi,
 } from './material.js';
 
@@ -21,7 +21,9 @@ const uv = (value) => (Array.isArray(value) && value.length === 2 ? value : [0, 
 function inputFor(graph, node, key, x, y, cache, stack) {
   const connection = graph.incoming.get(`${node.id}:${key}`);
   if (!connection) return undefined;
-  return evaluateNode(graph, graph.nodes.get(connection.source), x, y, cache, stack);
+  return evaluateNode(
+    graph, graph.nodes.get(connection.source), x, y, cache, stack, connection.sourceOutput,
+  );
 }
 
 function control(node, key, fallback) {
@@ -29,16 +31,17 @@ function control(node, key, fallback) {
   return value == null ? fallback : value;
 }
 
-function evaluateNode(graph, node, x, y, cache, stack) {
+function evaluateNode(graph, node, x, y, cache, stack, outputKey) {
   if (!node || stack.has(node.id)) return undefined;
-  if (cache.has(node.id)) return cache.get(node.id);
+  const cacheKey = `${node.id}:${outputKey || ''}`;
+  if (cache.has(cacheKey)) return cache.get(cacheKey);
   const nextStack = new Set(stack).add(node.id);
   const get = (key) => inputFor(graph, node, key, x, y, cache, nextStack);
   let result;
 
   switch (node.kind) {
     case 'uv':
-      result = [x, y];
+      result = outputKey === 'x' ? x : outputKey === 'y' ? y : [x, y];
       break;
     case 'time':
       result = 0;
@@ -50,12 +53,21 @@ function evaluateNode(graph, node, x, y, cache, stack) {
       result = color(control(node, 'color', '#ffffff'), '#ffffff');
       break;
     case 'noise': {
-      const [u, v] = uv(get('uv') ?? [x, y]);
-      result = samplePerlin(
-        u,
-        v,
+      const axes = ['x', 'y', 'z', 'w'];
+      const dimensions = Math.max(1, Math.min(4, Math.round(number(control(node, 'dimensions', 2), 2))));
+      const channel = Math.max(0, axes.indexOf(outputKey));
+      if (channel >= dimensions) {
+        result = undefined;
+        break;
+      }
+      const coords = axes.slice(0, dimensions).map((axis, index) => (
+        number(get(axis), 0) + channel * 17.13 + index * 3.7
+      ));
+      result = samplePerlinN(
+        coords,
         number(control(node, 'scale', 6), 6),
         number(control(node, 'detail', 4), 4),
+        channel * 131 + 17,
       );
       break;
     }
@@ -149,7 +161,7 @@ function evaluateNode(graph, node, x, y, cache, stack) {
       result = undefined;
   }
 
-  cache.set(node.id, result);
+  cache.set(cacheKey, result);
   return result;
 }
 
