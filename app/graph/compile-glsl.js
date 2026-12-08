@@ -179,10 +179,19 @@ function compileNode(graph, node, outputKey, stack) {
       if (outputKey === 'alpha') {
         return graph.incoming.has(`${node.id}:alpha`) ? clamp01(input('alpha')) : '1.0';
       }
+      if (outputKey === 'height') {
+        return graph.incoming.has(`${node.id}:height`) ? clamp01(input('height')) : '0.5';
+      }
       return input('color');
     default:
       return null;
   }
+}
+
+export function compileHeightExpression(graph) {
+  const output = [...graph.nodes.values()].find((node) => node.kind === 'output');
+  if (!output || !graph.incoming.has(`${output.id}:height`)) return null;
+  return compileNode(graph, output, 'height', new Set());
 }
 
 export function compileGraphShader(graph) {

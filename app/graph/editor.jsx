@@ -11,9 +11,9 @@ import {
   rgbToHex,
   rgbToHsv,
 } from './material.js';
-import { buildGraph, renderGraphHeight, renderGraphPreview } from './evaluate.js';
+import { buildGraph, renderGraphPreview } from './evaluate.js';
 import { createWaterRenderer, waterParamsFromControls } from './water.js';
-import { compileGraphShader, createGraphRenderer } from './compile-glsl.js';
+import { compileGraphShader, compileHeightExpression, createGraphRenderer } from './compile-glsl.js';
 import { GRAPH_TEMPLATES } from './templates.js';
 
 class NoDoubleClickZoom extends Zoom {
@@ -758,12 +758,14 @@ export async function mountGraph(container, options = {}) {
     const time = performance.now() / 1000;
     const water = editor.getNodes().find((node) => node.kind === 'water');
     let rendered = false;
+    let previewSurface = null;
     if (active && water && waterRenderer) {
       const surface = waterRenderer.render(waterParamsFromControls(water.controls), time);
       if (surface) {
         const context = preview.getContext('2d');
         context.clearRect(0, 0, preview.width, preview.height);
-        context.drawImage(surface, 0, 0, preview.width, preview.height);
+        if (preview.offsetParent) context.drawImage(surface, 0, 0, preview.width, preview.height);
+        previewSurface = surface;
         rendered = true;
       }
     }
@@ -773,19 +775,20 @@ export async function mountGraph(container, options = {}) {
       if (surface) {
         const context = preview.getContext('2d');
         context.clearRect(0, 0, preview.width, preview.height);
-        context.drawImage(surface, 0, 0, preview.width, preview.height);
+        if (preview.offsetParent) context.drawImage(surface, 0, 0, preview.width, preview.height);
+        previewSurface = surface;
         rendered = true;
       }
     }
     if (active && !rendered) renderGraphPreview(graph, preview, { time });
     if (!active) preview.getContext('2d').clearRect(0, 0, preview.width, preview.height);
     if (options.onPreview) {
-      const image = preview.getContext('2d').getImageData(0, 0, preview.width, preview.height);
-      const height = active && heightConnected()
-        ? renderGraphHeight(graph, 64, 64, { time })
+      const image = previewSurface ? null : preview.getContext('2d').getImageData(0, 0, preview.width, preview.height);
+      const heightExpression = active && heightConnected()
+        ? compileHeightExpression(graph)
         : null;
       options.onPreview(
-        { width: preview.width, height: preview.height, data: image.data, surfaceHeight: height, surfaceHeightWidth: height ? 64 : 0, surfaceHeightHeight: height ? 64 : 0 },
+        { width: preview.width, height: preview.height, data: image?.data || null, canvas: previewSurface, heightExpression },
         { initial: !graphTouched, active },
       );
     }
@@ -797,7 +800,7 @@ export async function mountGraph(container, options = {}) {
       return;
     }
     waterLoop = requestAnimationFrame(waterTick);
-    if (now - lastWaterTick < 100) return;
+    if (now - lastWaterTick < 50) return;
     lastWaterTick = now;
     renderNow();
   };
