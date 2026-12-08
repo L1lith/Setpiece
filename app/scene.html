@@ -820,6 +820,42 @@
     order: 3;
     grid-column: 1;
   }
+  .graph-surface [data-testid="node"].has-modes { min-width: 210px; }
+  .graph-surface [data-testid="node"] > .title.has-modes {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .node-mode-toggles {
+    position: absolute;
+    right: 5px;
+    top: 50%;
+    transform: translateY(-50%);
+    display: flex;
+    gap: 3px;
+    z-index: 5;
+  }
+  .node-mode-group {
+    display: flex;
+    gap: 1px;
+    padding: 1px;
+    border: 1px solid #303845;
+    border-radius: 3px;
+    background: #15181d;
+  }
+  .node-mode-btn {
+    width: 15px;
+    height: 13px;
+    padding: 1px;
+    border: 0;
+    border-radius: 2px;
+    background: transparent;
+    color: #7f8b9c;
+    cursor: pointer;
+  }
+  .node-mode-btn:hover { color: #dce6f5; background: #252c36; }
+  .node-mode-btn.active { color: #fff; background: #344563; }
+  .node-mode-btn svg { display: block; width: 11px; height: 11px; }
   .graph-surface [data-testid="node"] [data-testid="title"] {
     color: #edf1f8 !important;
     font-size: 11.5px !important;

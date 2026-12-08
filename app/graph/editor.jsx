@@ -52,6 +52,86 @@ const sockets = {
 
 const AXES = ['x', 'y', 'z', 'w'];
 
+const MODE_ICONS = {
+  vector: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 8h10M9 5l3 3-3 3"/></svg>',
+  components: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M3 4h10M3 8h10M3 12h10"/></svg>',
+};
+
+const MODE_DEFAULTS = {
+  uv: { output: 'vector' },
+  noise: { input: 'vector', output: 'vector' },
+  combine: { input: 'components', output: 'vector' },
+  split: { input: 'vector', output: 'components' },
+  vectorColor: { input: 'vector' },
+};
+
+function axisInput(node, key, index) {
+  const input = new ClassicPreset.Input(sockets.float, key.toUpperCase());
+  input.index = index;
+  node.addInput(key, input);
+}
+
+function axisOutput(node, key, index) {
+  const output = new ClassicPreset.Output(sockets.float, key.toUpperCase());
+  output.index = index;
+  node.addOutput(key, output);
+}
+
+function vectorInput(node, index = 0) {
+  const input = new ClassicPreset.Input(sockets.vector, 'Vector');
+  input.index = index;
+  node.addInput('vector', input);
+}
+
+function vectorOutput(node, index = 9) {
+  const output = new ClassicPreset.Output(sockets.vector, 'Vector');
+  output.index = index;
+  node.addOutput('vector', output);
+}
+
+function rebuildNodeInputs(node) {
+  for (const key of ['vector', ...AXES]) if (node.hasInput(key)) node.removeInput(key);
+  if (node.kind === 'uv') return;
+  const modes = node.modes || {};
+  const dimensions = Math.max(1, Math.min(4, Math.round(Number(node.dimensions) || 2)));
+  if (node.kind === 'noise') {
+    if (modes.input === 'vector') vectorInput(node, 0);
+    else AXES.slice(0, dimensions).forEach((axis, index) => axisInput(node, axis, index));
+  } else if (node.kind === 'combine' || node.kind === 'split') {
+    if (modes.input === 'vector') vectorInput(node, 0);
+    else AXES.forEach((axis, index) => axisInput(node, axis, index));
+  } else if (node.kind === 'vectorColor') {
+    if (modes.input === 'vector') vectorInput(node, 0);
+    else ['x', 'y', 'z'].forEach((axis, index) => axisInput(node, axis, index));
+  }
+}
+
+function rebuildNodeOutputs(node) {
+  for (const key of ['vector', ...AXES, 'color']) if (node.hasOutput(key)) node.removeOutput(key);
+  const modes = node.modes || {};
+  const dimensions = Math.max(1, Math.min(4, Math.round(Number(node.dimensions) || 2)));
+  if (node.kind === 'uv') {
+    if (modes.output === 'vector') vectorOutput(node, 0);
+    else {
+      axisOutput(node, 'x', 0);
+      axisOutput(node, 'y', 1);
+    }
+  } else if (node.kind === 'noise') {
+    if (modes.output === 'vector') vectorOutput(node, 9);
+    else AXES.slice(0, dimensions).forEach((axis, index) => axisOutput(node, axis, index));
+  } else if (node.kind === 'combine' || node.kind === 'split') {
+    if (modes.output === 'vector') vectorOutput(node, 0);
+    else AXES.forEach((axis, index) => axisOutput(node, axis, index));
+  } else if (node.kind === 'vectorColor') {
+    node.addOutput('color', new ClassicPreset.Output(sockets.color, 'Color'));
+  }
+}
+
+function applyNodePorts(node) {
+  rebuildNodeInputs(node);
+  rebuildNodeOutputs(node);
+}
+
 const NODE_DEFS = [
   { type: 'uv', label: 'Texture coordinates', group: 'Input' },
   { type: 'time', label: 'Time', group: 'Input' },
@@ -86,45 +166,12 @@ function numberControl(node, key, initial, label = null, options = {}) {
   node.addControl(key, control);
 }
 
-function syncNoisePorts(node, count) {
-  const dimensions = Math.max(1, Math.min(4, Math.round(Number(count) || 2)));
-  node.dimensions = dimensions;
-  for (let index = 0; index < AXES.length; index++) {
-    const key = AXES[index];
-    if (index < dimensions) {
-      if (!node.hasInput(key)) {
-        const input = new ClassicPreset.Input(sockets.float, key.toUpperCase());
-        input.index = index;
-        node.addInput(key, input);
-      }
-      if (!node.hasOutput(key)) {
-        const output = new ClassicPreset.Output(sockets.float, key.toUpperCase());
-        output.index = index;
-        node.addOutput(key, output);
-      }
-    } else {
-      if (node.hasInput(key)) node.removeInput(key);
-      if (node.hasOutput(key)) node.removeOutput(key);
-    }
-  }
-}
 
 function createNode(type) {
   const node = new ClassicPreset.Node(NODE_LABELS[type]);
   node.kind = type;
   if (type === 'uv') {
-    const uv = new ClassicPreset.Output(sockets.vec2, 'UV');
-    uv.index = 0;
-    node.addOutput('uv', uv);
-    const ux = new ClassicPreset.Output(sockets.float, 'X');
-    ux.index = 1;
-    node.addOutput('x', ux);
-    const uy = new ClassicPreset.Output(sockets.float, 'Y');
-    uy.index = 2;
-    node.addOutput('y', uy);
-    const uvec = new ClassicPreset.Output(sockets.vector, 'Vector');
-    uvec.index = 9;
-    node.addOutput('vector', uvec);
+    // Ports are generated from the requested representation.
   } else if (type === 'time') {
     node.addOutput('value', new ClassicPreset.Output(sockets.float, 'Time'));
   } else if (type === 'value') {
@@ -143,10 +190,7 @@ function createNode(type) {
     numberControl(node, 'dimensions', 2, 'Dimensions', {
       min: 1, max: 4, step: 1, help: 'Number of coordinate inputs and noise output channels (1-4).',
     });
-    const vectorOutput = new ClassicPreset.Output(sockets.vector, 'Vector');
-    vectorOutput.index = 9;
-    node.addOutput('vector', vectorOutput);
-    syncNoisePorts(node, 2);
+    node.dimensions = 2;
   } else if (type === 'voronoi') {
     node.addInput('uv', new ClassicPreset.Input(sockets.vec2, 'UV'));
     numberControl(node, 'scale', 6);
@@ -205,24 +249,17 @@ function createNode(type) {
     node.addInput('color', new ClassicPreset.Input(sockets.color, 'Color'));
     node.addOutput('color', new ClassicPreset.Output(sockets.color, 'Color'));
   } else if (type === 'combine') {
-    AXES.forEach((axis, index) => {
-      const input = new ClassicPreset.Input(sockets.float, axis.toUpperCase());
-      input.index = index;
-      node.addInput(axis, input);
-    });
-    node.addOutput('vector', new ClassicPreset.Output(sockets.vector, 'Vector'));
+    node.modes = { ...MODE_DEFAULTS.combine };
   } else if (type === 'split') {
-    node.addInput('vector', new ClassicPreset.Input(sockets.vector, 'Vector'));
-    AXES.forEach((axis, index) => {
-      const output = new ClassicPreset.Output(sockets.float, axis.toUpperCase());
-      output.index = index;
-      node.addOutput(axis, output);
-    });
+    node.modes = { ...MODE_DEFAULTS.split };
   } else if (type === 'vectorColor') {
-    node.addInput('vector', new ClassicPreset.Input(sockets.vector, 'Vector'));
-    node.addOutput('color', new ClassicPreset.Output(sockets.color, 'Color'));
+    node.modes = { ...MODE_DEFAULTS.vectorColor };
   } else if (type === 'output') {
     node.addInput('color', new ClassicPreset.Input(sockets.color, 'Color'));
+  }
+  if (MODE_DEFAULTS[type]) {
+    node.modes = { ...MODE_DEFAULTS[type], ...(node.modes || {}) };
+    applyNodePorts(node);
   }
   return node;
 }
@@ -623,6 +660,7 @@ export async function mountGraph(container, options = {}) {
     bindNoiseNode(node);
     await area.translate(node.id, { x, y });
     await selectable.select(node.id, false);
+    decorateNode(node);
     graphTouched = true;
     updateDeleteState();
     refresh();
@@ -661,6 +699,7 @@ export async function mountGraph(container, options = {}) {
       id: node.id,
       kind: node.kind,
       label: node.label,
+      modes: node.modes ? { ...node.modes } : undefined,
       position: { ...(area.nodeViews.get(node.id)?.position || { x: 0, y: 0 }) },
       controls: Object.fromEntries(
         Object.entries(node.controls || {})
@@ -685,10 +724,15 @@ export async function mountGraph(container, options = {}) {
         if (!NODE_LABELS[entry.kind]) continue;
         const node = createNode(entry.kind);
         applyControlData(node, entry.controls);
-        if (node.kind === 'noise') syncNoisePorts(node, node.controls.dimensions.value);
+        if (MODE_DEFAULTS[entry.kind]) {
+          node.modes = { ...MODE_DEFAULTS[entry.kind], ...(entry.modes || {}) };
+          if (node.kind === 'noise') node.dimensions = node.controls.dimensions.value;
+          applyNodePorts(node);
+        }
         bindNoiseNode(node);
         await editor.addNode(node);
         await area.translate(node.id, entry.position || { x: 0, y: 0 });
+        decorateNode(node);
         idMap.set(entry.id, node.id);
       }
       for (const connection of doc.connections || []) {
@@ -723,8 +767,9 @@ export async function mountGraph(container, options = {}) {
       || (connection.target === node.id && removed.includes(connection.targetInput))
     ));
     for (const connection of connections) await editor.removeConnection(connection.id);
-    syncNoisePorts(node, dimensions);
+    syncNoiseDimensions(node, dimensions);
     await area.update('node', node.id);
+    decorateNode(node);
     graphTouched = true;
     refresh();
   };
@@ -735,6 +780,64 @@ export async function mountGraph(container, options = {}) {
       ...(node.controls.dimensions.options || {}),
       change: (value) => updateNoiseDimensions(node, value),
     };
+  };
+
+  const decorateNode = (node, retry = false) => {
+    const view = area.nodeViews.get(node.id);
+    const element = view?.element.querySelector('[data-testid="node"]');
+    if (!element) {
+      if (!retry) requestAnimationFrame(() => decorateNode(node, true));
+      return;
+    }
+    const title = element.querySelector('.title');
+    if (!title) return;
+    element.classList.add('has-modes');
+    title.classList.add('has-modes');
+    title.querySelector('.node-mode-toggles')?.remove();
+    const modes = node.modes || {};
+    if (!modes.input && !modes.output) return;
+    const holder = document.createElement('div');
+    holder.className = 'node-mode-toggles';
+    for (const side of ['input', 'output']) {
+      if (!modes[side]) continue;
+      const group = document.createElement('div');
+      group.className = 'node-mode-group';
+      group.title = side === 'input' ? 'Input sockets' : 'Output sockets';
+      for (const mode of ['vector', 'components']) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = `node-mode-btn`;
+        button.classList.toggle('active', modes[side] === mode);
+        button.innerHTML = MODE_ICONS[mode];
+        button.title = mode === 'vector'
+          ? `Use vector ${side}`
+          : `Use component ${side}s`;
+        button.setAttribute('aria-label', button.title);
+        button.addEventListener('pointerdown', (event) => event.stopPropagation());
+        button.addEventListener('click', (event) => {
+          event.stopPropagation();
+          changeMode(node, side, mode);
+        });
+        group.appendChild(button);
+      }
+      holder.appendChild(group);
+    }
+    title.appendChild(holder);
+  };
+
+  const changeMode = async (node, side, mode) => {
+    if (!node.modes?.[side] || node.modes[side] === mode) return;
+    const connections = editor.getConnections().filter((connection) => (
+      side === 'input' ? connection.target === node.id : connection.source === node.id
+    ));
+    for (const connection of connections) await editor.removeConnection(connection.id);
+    node.modes[side] = mode;
+    if (side === 'input') rebuildNodeInputs(node);
+    else rebuildNodeOutputs(node);
+    await area.update('node', node.id);
+    graphTouched = true;
+    decorateNode(node);
+    refresh();
   };
 
   editor.addPipe((context) => {
