@@ -111,7 +111,8 @@ node tools/shot.mjs out/scene.png --app=app/scene.html \
   --add=3d/g1-tilted-plane.svg --home
 node tools/shot.mjs out/scene-camera.png --app=app/scene.html \
   --add=3d/g1-tilted-plane.svg --home --select-camera --frame-camera --camera-view
-node tools/serve.mjs 4173                     # static server; frees 4173 first (--no-kill to refuse)
+npm run serve                                 # port 4173; frees it, then opens the scene editor
+node tools/serve.mjs 4173 --no-open           # fixed port, headless (--no-kill to refuse)
 ```
 
 ## Non-negotiables, learned the hard way
@@ -663,14 +664,16 @@ with noise and carry the time component from the combined vector, which gives
 the squiggly moving foam borders rather than smooth circular cells. Foam and
 vein nodes have independent phase and warp controls, so their outlines do not
 slide in lockstep. A Surface wave node emits height from the combined UV/time
-vector; the height input drives a textured mesh displacement (a 24x24 grid
-projected through the camera) plus normal relief shading on planes and on the
-cube top face in rendered mode. Other cube faces stay solid blue, so the
-geometry and foam are not repeated on every side. For speed, the mesh is one
-WebGL2 draw call, the height map is sampled at 64 x 64, static object renders
-are cached until the camera or transform changes, and water updates render at
-0.7 viewport quality. Color and alpha are compiled to GLSL; the height field
-remains CPU-computed because it feeds the vertex positions. Dark veins
+vector; the height input is compiled into a GLSL expression evaluated in the
+WebGL2 mesh vertex shader (a 24x24 grid), so the cube top itself is replaced by
+the displaced surface rather than a flat plane with a separate effect on top.
+Other cube faces use the same solid water color. For speed, the mesh is one
+WebGL2 draw call restricted to its screen bounds, color/alpha textures pass
+from the graph canvas without readback, cube sides and static objects are
+cached until camera or material changes, and water updates render at 0.5
+viewport quality. The graph preview updates at 20 Hz while the surface shader
+animates continuously. An FPS meter sits above the axis gizmo; Settings toggles
+it and stores the preference. Dark veins
 are mixed first and white foam second, so foam sits above the dark lines. A
 Math max node combines the exposed water opacity with the foam mask, so foam
 stays opaque while the blue body is transparent. The Material output has a

@@ -47,7 +47,7 @@ function snapToStep(value, step) {
 
 
 const canvas = document.getElementById('view');
-const ctx2d = canvas.getContext('2d', { alpha: false });
+const ctx2d = canvas.getContext('2d', { alpha: false, desynchronized: true });
 const sceneMeta = document.getElementById('scene-meta');
 const sourceSelect = document.getElementById('source');
 const addButton = document.getElementById('add-object');
@@ -75,6 +75,10 @@ const opacityRow = document.getElementById('opacity-row');
 const opacityRange = document.getElementById('opacity-range');
 const opacityInput = document.getElementById('opacity-input');
 const materialProperties = document.getElementById('material-properties');
+const fpsMeter = document.getElementById('fps-meter');
+const settingsOpenButton = document.getElementById('settings-open');
+const settingsPopover = document.getElementById('settings-popover');
+const fpsToggle = document.getElementById('fps-toggle');
 const priorityRow = document.getElementById('priority-row');
 const priorityInput = document.getElementById('render-priority');
 const modalHud = document.getElementById('modal-hud');
@@ -1359,8 +1363,8 @@ function averageRasterColor(raster) {
   return { color, alpha: alphaKey == null ? alpha / count : alphaKey / 10 };
 }
 
-function buildSideMaterial(raster) {
-  const { color, alpha } = averageRasterColor(raster);
+function buildSideMaterial(raster, sample = null) {
+  const { color, alpha } = sample || averageRasterColor(raster);
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><rect width="100" height="100" fill="rgb(${color[0]},${color[1]},${color[2]})" opacity="${alpha.toFixed(3)}"/></svg>`;
   const doc = parseSvg(svg);
   return buildScene(doc, { viewMatrix: [1, 0, 0, 1, 0, 0], space: "user" });
@@ -1412,21 +1416,12 @@ function createTexturedMeshRenderer() {
     gl.shaderSource(shader, source);
     gl.compileShader(shader);
     if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      console.error(gl.getShaderInfoLog(shader));
       gl.deleteShader(shader);
       return null;
     }
     return shader;
   };
-  const vertex = compile(gl.VERTEX_SHADER, `#version 300 es
-    in vec2 a_position;
-    in vec2 a_uv;
-    uniform vec2 u_resolution;
-    out vec2 v_uv;
-    void main() {
-      v_uv = vec2(a_uv.x, 1.0 - a_uv.y);
-      vec2 clip = vec2(a_position.x / u_resolution.x * 2.0 - 1.0, 1.0 - a_position.y / u_resolution.y * 2.0);
-      gl_Position = vec4(clip, 0.0, 1.0);
-    }`);
   const fragment = compile(gl.FRAGMENT_SHADER, `#version 300 es
     precision highp float;
     in vec2 v_uv;
@@ -1435,20 +1430,64 @@ function createTexturedMeshRenderer() {
     void main() {
       outColor = texture(u_texture, v_uv);
     }`);
-  if (!vertex || !fragment) return null;
-  const program = gl.createProgram();
-  gl.attachShader(program, vertex);
-  gl.attachShader(program, fragment);
-  gl.linkProgram(program);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
+  if (!fragment) return null;
   const buffer = gl.createBuffer();
   const texture = gl.createTexture();
-  const position = gl.getAttribLocation(program, "a_position");
-  const uv = gl.getAttribLocation(program, "a_uv");
-  const resolution = gl.getUniformLocation(program, "u_resolution");
-  const sampler = gl.getUniformLocation(program, "u_texture");
+  let program = null;
+  let programKey = "";
+  let locations = null;
+  let lastTextureVersion = -1;
+
+  const buildProgram = (heightExpression) => {
+    const expression = heightExpression || "0.5";
+    const vertex = compile(gl.VERTEX_SHADER, `#version 300 es
+      in vec2 a_position;
+      in vec2 a_uv;
+      in vec2 a_displacement;
+      uniform vec2 u_resolution;
+      uniform vec2 u_offset;
+      uniform float u_time;
+      uniform float u_amplitude;
+      out vec2 v_uv;
+      void main() {
+        vec2 uv = a_uv;
+        float height = clamp(${expression}, 0.0, 1.0);
+        vec2 position = a_position + a_displacement * ((height - 0.5) * u_amplitude);
+        v_uv = vec2(a_uv.x, 1.0 - a_uv.y);
+        vec2 local = position - u_offset;
+        vec2 clip = vec2(local.x / u_resolution.x * 2.0 - 1.0, 1.0 - local.y / u_resolution.y * 2.0);
+        gl_Position = vec4(clip, 0.0, 1.0);
+      }`);
+    if (!vertex) return false;
+    const next = gl.createProgram();
+    gl.attachShader(next, vertex);
+    gl.attachShader(next, fragment);
+    gl.linkProgram(next);
+    if (!gl.getProgramParameter(next, gl.LINK_STATUS)) {
+      console.error(gl.getProgramInfoLog(next));
+      return false;
+    }
+    if (program) gl.deleteProgram(program);
+    program = next;
+    locations = {
+      position: gl.getAttribLocation(program, "a_position"),
+      uv: gl.getAttribLocation(program, "a_uv"),
+      displacement: gl.getAttribLocation(program, "a_displacement"),
+      resolution: gl.getUniformLocation(program, "u_resolution"),
+      offset: gl.getUniformLocation(program, "u_offset"),
+      time: gl.getUniformLocation(program, "u_time"),
+      amplitude: gl.getUniformLocation(program, "u_amplitude"),
+      sampler: gl.getUniformLocation(program, "u_texture"),
+    };
+    return true;
+  };
+
   return {
-    render(triangles, source, width, height) {
+    render(triangles, source, width, height, heightExpression, time, amplitude, offsetX, offsetY, textureVersion) {
+      if (programKey !== heightExpression) {
+        if (!buildProgram(heightExpression)) return null;
+        programKey = heightExpression || "";
+      }
       if (canvas.width !== width || canvas.height !== height) {
         canvas.width = width;
         canvas.height = height;
@@ -1456,7 +1495,7 @@ function createTexturedMeshRenderer() {
       gl.viewport(0, 0, width, height);
       gl.clearColor(0, 0, 0, 0);
       gl.clear(gl.COLOR_BUFFER_BIT);
-      const data = new Float32Array(triangles.length * 12);
+      const data = new Float32Array(triangles.length * 18);
       let offset = 0;
       for (const triangle of triangles) {
         for (const point of triangle.points) {
@@ -1464,25 +1503,35 @@ function createTexturedMeshRenderer() {
           data[offset++] = point.y;
           data[offset++] = point.u;
           data[offset++] = point.v;
+          data[offset++] = point.dx;
+          data[offset++] = point.dy;
         }
       }
       gl.useProgram(program);
       gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
       gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
-      gl.enableVertexAttribArray(position);
-      gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 16, 0);
-      gl.enableVertexAttribArray(uv);
-      gl.vertexAttribPointer(uv, 2, gl.FLOAT, false, 16, 8);
-      gl.uniform2f(resolution, width, height);
+      gl.enableVertexAttribArray(locations.position);
+      gl.vertexAttribPointer(locations.position, 2, gl.FLOAT, false, 24, 0);
+      gl.enableVertexAttribArray(locations.uv);
+      gl.vertexAttribPointer(locations.uv, 2, gl.FLOAT, false, 24, 8);
+      gl.enableVertexAttribArray(locations.displacement);
+      gl.vertexAttribPointer(locations.displacement, 2, gl.FLOAT, false, 24, 16);
+      gl.uniform2f(locations.resolution, width, height);
+      gl.uniform2f(locations.offset, offsetX, offsetY);
+      gl.uniform1f(locations.time, time);
+      gl.uniform1f(locations.amplitude, amplitude);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, texture);
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.uniform1i(sampler, 0);
+      if (textureVersion !== lastTextureVersion) {
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        lastTextureVersion = textureVersion;
+      }
+      gl.uniform1i(locations.sampler, 0);
       gl.drawArrays(gl.TRIANGLES, 0, triangles.length * 3);
       return canvas;
     },
@@ -1495,8 +1544,8 @@ function getTexturedMeshRenderer() {
   return texturedMeshRenderer;
 }
 
-function drawTexturedTopMesh(context, object, entry, camera, raster, heightMap) {
-  if (!heightMap?.length) return;
+function drawTexturedTopMesh(context, object, entry, camera, raster, heightExpression) {
+  if (!heightExpression) return;
   const texture = object.materialTopTexture || (() => {
     const canvas = document.createElement("canvas");
     canvas.width = raster.width;
@@ -1507,28 +1556,27 @@ function drawTexturedTopMesh(context, object, entry, camera, raster, heightMap) 
   })();
   const size = 100;
   const segments = 24;
-  const heightWidth = object.materialHeightWidth || raster.width;
-  const heightRows = object.materialHeightHeight || raster.height;
-  const amplitude = 18;
+  const amplitude = 30;
   const points = [];
   for (let iy = 0; iy <= segments; iy++) {
     points[iy] = [];
     for (let ix = 0; ix <= segments; ix++) {
       const x = (ix / segments) * size;
       const y = (iy / segments) * size;
-      const hx = Math.min(heightWidth - 1, Math.floor((x / size) * heightWidth));
-      const hy = Math.min(heightRows - 1, Math.floor((y / size) * heightRows));
-      const height = heightMap[hy * heightWidth + hx] ?? 0.5;
-      const z = (height - 0.5) * amplitude;
-      const world = M4.transformPoint(entry.root, x, y, z);
-      const view = M4.transform(camera.view, world[0], world[1], world[2]);
-      const projected = camera.projectView(view[0], view[1], view[2]);
+      const baseWorld = M4.transformPoint(entry.root, x, y, 0);
+      const baseView = M4.transform(camera.view, baseWorld[0], baseWorld[1], baseWorld[2]);
+      const baseProjected = camera.projectView(baseView[0], baseView[1], baseView[2]);
+      const upWorld = M4.transformPoint(entry.root, x, y, 1);
+      const upView = M4.transform(camera.view, upWorld[0], upWorld[1], upWorld[2]);
+      const upProjected = camera.projectView(upView[0], upView[1], upView[2]);
       points[iy][ix] = {
-        x: projected[0],
-        y: projected[1],
-        z: view[2],
+        x: baseProjected[0],
+        y: baseProjected[1],
+        z: baseView[2],
         u: ix / segments,
         v: iy / segments,
+        dx: upProjected[0] - baseProjected[0],
+        dy: upProjected[1] - baseProjected[1],
       };
     }
   }
@@ -1546,11 +1594,39 @@ function drawTexturedTopMesh(context, object, entry, camera, raster, heightMap) 
   triangles.sort((a, b) => b.depth - a.depth);
   const meshRenderer = getTexturedMeshRenderer();
   if (meshRenderer) {
-    const surface = meshRenderer.render(triangles, texture, context.canvas.width, context.canvas.height);
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const triangle of triangles) {
+      for (const point of triangle.points) {
+        minX = Math.min(minX, point.x);
+        minY = Math.min(minY, point.y);
+        maxX = Math.max(maxX, point.x);
+        maxY = Math.max(maxY, point.y);
+      }
+    }
+    const pad = 8;
+    const x = Math.max(0, Math.floor(minX - pad));
+    const y = Math.max(0, Math.floor(minY - pad));
+    const right = Math.min(context.canvas.width, Math.ceil(maxX + pad));
+    const bottom = Math.min(context.canvas.height, Math.ceil(maxY + pad));
+    const width = Math.max(1, right - x);
+    const height = Math.max(1, bottom - y);
+    const surface = meshRenderer.render(
+      triangles,
+      texture,
+      width,
+      height,
+      heightExpression,
+      performance.now() / 1000,
+      amplitude,
+      x,
+      y,
+      object.materialTextureVersion || 0,
+    );
     if (surface) {
-      context.save();
-      context.drawImage(surface, 0, 0);
-      context.restore();
+      context.drawImage(surface, x, y);
       return;
     }
   }
@@ -1595,6 +1671,22 @@ function drawTexturedTopMesh(context, object, entry, camera, raster, heightMap) 
   context.restore();
 }
 
+function sampleCanvasColor(canvas) {
+  if (!canvas) return null;
+  const sample = document.createElement("canvas");
+  sample.width = canvas.width;
+  sample.height = canvas.height;
+  const context = sample.getContext("2d");
+  context.drawImage(canvas, 0, 0);
+  const pixel = context.getImageData(
+    Math.floor(canvas.width / 2),
+    Math.floor(canvas.height / 2),
+    1,
+    1,
+  ).data;
+  return { color: [pixel[0], pixel[1], pixel[2]], alpha: pixel[3] / 255 };
+}
+
 function queueMaterialPreview(raster, { initial = false, active = false } = {}) {
   const targetId = state.graphTargetId;
   state.lastGraphPreview = raster;
@@ -1621,27 +1713,46 @@ function queueMaterialPreview(raster, { initial = false, active = false } = {}) 
     const image = state.materialPreviewRaster;
     const object = state.objects.find((entry) => entry.id === state.materialPreviewTargetId);
     if (!image || !object) return;
-    const relief = image.surfaceHeight
-      ? applyRelief(image, image.surfaceHeight, image.surfaceHeightWidth, image.surfaceHeightHeight)
-      : image;
-    object.materialRaster = relief;
-    object.materialHeight = image.surfaceHeight || null;
-    object.materialHeightWidth = image.surfaceHeightWidth || 0;
-    object.materialHeightHeight = image.surfaceHeightHeight || 0;
-    object.materialTopTexture = null;
+    const relief = image;
+    object.materialRaster = image;
+    object.materialHeight = null;
+    object.materialHeightExpression = image.heightExpression || null;
+    object.materialTopTexture = image.canvas || null;
+    object.materialTextureVersion = (object.materialTextureVersion || 0) + 1;
     if (object.kind === "shape" || object.kind === "cube") {
-      const href = "graph-material";
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><image href="${href}" x="0" y="0" width="100" height="100" preserveAspectRatio="none"/></svg>`;
-      object.materialDoc = parseSvg(svg);
-      object.materialScene = buildScene(object.materialDoc, {
-        viewMatrix: [1, 0, 0, 1, 0, 0],
-        space: "user",
-        decodeImage: (key) => (key === href ? relief : null),
-      });
-      if (object.kind === "cube" || object.kind === "shape") object.materialSideScene = buildSideMaterial(image);
-      else delete object.materialSideScene;
+      const now = performance.now();
+      if (!object.materialSideSample || now - (object.materialSideSampleAt || 0) > 1000) {
+        object.materialSideSample = image.data
+          ? averageRasterColor(image)
+          : (sampleCanvasColor(image.canvas) || { color: [0, 147, 255], alpha: 0.6 });
+        object.materialSideSampleAt = now;
+      }
+      const side = object.materialSideSample;
+      const sideSignature = `${side.color.join(',')}|${side.alpha.toFixed(3)}`;
+      if (object.materialSideSignature !== sideSignature) {
+        object.materialSideScene = buildSideMaterial(null, side);
+        object.materialSideSignature = sideSignature;
+        object.materialSideVersion = (object.materialSideVersion || 0) + 1;
+      }
+      if (!image.heightExpression) {
+        const href = "graph-material";
+        const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><image href="${href}" x="0" y="0" width="100" height="100" preserveAspectRatio="none"/></svg>`;
+        object.materialDoc = parseSvg(svg);
+        object.materialScene = buildScene(object.materialDoc, {
+          viewMatrix: [1, 0, 0, 1, 0, 0],
+          space: "user",
+          decodeImage: (key) => (key === href ? relief : null),
+        });
+      } else {
+        object.materialScene = null;
+        object.materialDoc = null;
+      }
+    } else {
+      delete object.materialSideScene;
     }
-    requestRender(image.surfaceHeight ? 0.7 : 1);
+    state.waterRenderActive = Boolean(image.heightExpression);
+    if (state.waterRenderActive) startWaterFrameLoop();
+    requestRender(image.heightExpression ? 0.5 : 1);
   });
 }
 
@@ -1943,7 +2054,7 @@ function setActiveFov(value) {
   else state.view.fov = next;
   if (cameraSelected()) updateInspector();
   syncLensControls();
-  requestRender(0.7);
+  requestRender(0.5);
 }
 
 function setActiveWarp(value) {
@@ -1952,7 +2063,7 @@ function setActiveWarp(value) {
   else state.view.warp = next;
   if (cameraSelected()) updateInspector();
   syncLensControls();
-  requestRender(0.7);
+  requestRender(0.5);
 }
 
 function syncToolbar() {
@@ -2591,7 +2702,7 @@ cameraWarpRange.addEventListener('input', () => {
   state.camera.warp = clamp(Number(cameraWarpRange.value) / 100, 0, 1);
   cameraWarpOutput.textContent = `${Math.round(state.camera.warp * 100)}%`;
   syncLensControls();
-  requestRender(0.7);
+  requestRender(0.5);
 });
 cameraWarpRange.addEventListener('change', () => requestRender(1));
 
@@ -2600,7 +2711,7 @@ cameraFovRange.addEventListener('input', () => {
   state.camera.fov = clamp(next, 20, 180);
   fovInput.value = String(Math.round(state.camera.fov));
   syncLensControls();
-  requestRender(0.7);
+  requestRender(0.5);
 });
 cameraFovRange.addEventListener('change', () => requestRender(1));
 
@@ -2626,6 +2737,38 @@ document.getElementById('frame-camera').addEventListener('click', frameCamera);
 
 // --- render ----------------------------------------------------------------
 
+let renderedFrameTimes = [];
+function recordRenderedFrame() {
+  const now = performance.now();
+  renderedFrameTimes.push(now);
+  if (renderedFrameTimes.length > 240) renderedFrameTimes = renderedFrameTimes.slice(-120);
+}
+function updateFpsMeter() {
+  if (!fpsMeter) return;
+  const now = performance.now();
+  renderedFrameTimes = renderedFrameTimes.filter((time) => now - time < 1000);
+  fpsMeter.textContent = `${renderedFrameTimes.length} FPS`;
+}
+let waterFrameLoop = 0;
+function startWaterFrameLoop() {
+  if (waterFrameLoop) return;
+  const step = () => {
+    if (!state.waterRenderActive) {
+      waterFrameLoop = 0;
+      return;
+    }
+    requestRender(0.5);
+    waterFrameLoop = requestAnimationFrame(step);
+  };
+  waterFrameLoop = requestAnimationFrame(step);
+}
+
+function setFpsMeterVisible(visible) {
+  if (!fpsMeter) return;
+  fpsMeter.hidden = !visible;
+  if (fpsToggle) fpsToggle.checked = visible;
+  try { localStorage.setItem('setpiece-fps-meter', visible ? 'on' : 'off'); } catch {}
+}
 function requestRender(quality = 1) {
   if (!state.objects.length && !state.last) {
     // The empty scene still needs a first paint for the grid and camera icon.
@@ -2702,62 +2845,89 @@ function render(quality) {
   let draws = 0;
   const gaps = new Set();
   for (const entry of sorted) {
-    const topMesh = state.renderMode === 'rendered' && entry.object.materialHeight && entry.object.materialRaster
+    const topMesh = state.renderMode === 'rendered' && entry.object.materialHeightExpression && entry.object.materialRaster
       && ((entry.object.kind === 'cube' && entry.side === 'top')
-        || (entry.object.kind === 'shape' && entry.object.materialScene));
-    const scene = topMesh
-      ? (entry.object.materialSideScene || entry.scene)
-      : entry.object.kind === 'cube'
-        ? (state.renderMode === 'rendered' && entry.object.materialScene
-          ? (entry.side === 'top' ? entry.object.materialScene : (entry.object.materialSideScene || entry.object.materialScene))
-          : entry.scene)
-        : sceneForObject(entry.object);
-    const cacheable = !entry.object.materialScene && !entry.object.materialRaster
-      && !entry.object.materialHeight && entry.object.kind !== 'cube';
+        || (entry.object.kind === 'shape' && entry.object.materialRaster));
+    const sideCacheable = entry.object.kind === 'cube' && entry.side !== 'top' && entry.object.materialSideScene;
+    const plainCacheable = !entry.object.materialScene && !entry.object.materialRaster
+      && !entry.object.materialHeight && !entry.object.materialHeightExpression && entry.object.kind !== 'cube';
+    const cacheable = !topMesh && (sideCacheable || plainCacheable);
     const cacheKey = cacheable
-      ? `${state.renderMode}|${width}x${height}|${camera.view.join(',')}|${entry.object.matrix.join(',')}|${entry.root.join(',')}`
+      ? `${state.renderMode}|${width}x${height}|${camera.view.join(',')}|${entry.object.matrix.join(',')}|${entry.root.join(',')}|${entry.side || ''}|${entry.object.materialSideVersion || 0}`
       : '';
-    const cached = cacheable ? entry.object.renderCache : null;
-    if (cached && cached.key === cacheKey) {
+    const cacheStore = cacheable
+      ? (entry.object.renderCacheMap || (entry.object.renderCacheMap = new Map()))
+      : null;
+    const cached = cacheStore ? cacheStore.get(cacheKey) : null;
+    if (cached) {
       images.push({ object: entry.object, off: cached.canvas, depth: entry.depth });
       draws += cached.draws;
       continue;
     }
-    const result = renderFrame(scene, {
-      camera,
-      width,
-      height,
-      background: null,
-      rootPlacement: entry.root,
-    });
-    const off = document.createElement('canvas');
-    off.width = width;
-    off.height = height;
-    off.getContext('2d').putImageData(new ImageData(result.image.data, width, height), 0, 0);
+
+    let off = null;
+    let entryDraws = 0;
+    let entryCompile = 0;
+    let entryRaster = 0;
     if (topMesh) {
-      drawTexturedTopMesh(off.getContext('2d'), entry.object, entry, camera, entry.object.materialRaster, entry.object.materialHeight);
-    }
-    if (state.renderMode === 'rendered') {
-      if (entry.object.kind !== 'shape' && entry.object.kind !== 'cube' && entry.object.materialRaster) {
-        applyMaterialTint(off, entry.object.materialRaster, width, height);
+      if (!entry.object.materialTopCanvas
+        || entry.object.materialTopCanvas.width !== width
+        || entry.object.materialTopCanvas.height !== height) {
+        entry.object.materialTopCanvas = document.createElement('canvas');
+        entry.object.materialTopCanvas.width = width;
+        entry.object.materialTopCanvas.height = height;
       }
-      if (!(entry.object.materialScene && (entry.object.kind === 'shape' || entry.object.kind === 'cube'))) {
-        applyRenderedLighting(off, width, height);
+      off = entry.object.materialTopCanvas;
+      const meshContext = off.getContext('2d');
+      meshContext.clearRect(0, 0, width, height);
+      drawTexturedTopMesh(meshContext, entry.object, entry, camera, entry.object.materialRaster, entry.object.materialHeightExpression);
+      entryDraws = 1;
+    } else {
+      const hasCubeMaterial = entry.object.kind === 'cube'
+        && state.renderMode === 'rendered' && (entry.object.materialScene || entry.object.materialSideScene);
+      const scene = hasCubeMaterial
+        ? (entry.side === 'top'
+          ? (entry.object.materialScene || entry.object.materialSideScene || entry.scene)
+          : (entry.object.materialSideScene || entry.object.materialScene || entry.scene))
+        : sceneForObject(entry.object);
+      const result = renderFrame(scene, {
+        camera,
+        width,
+        height,
+        background: null,
+        rootPlacement: entry.root,
+      });
+      off = document.createElement('canvas');
+      off.width = width;
+      off.height = height;
+      off.getContext('2d').putImageData(new ImageData(result.image.data, width, height), 0, 0);
+      if (state.renderMode === 'rendered') {
+        if (entry.object.kind !== 'shape' && entry.object.kind !== 'cube' && entry.object.materialRaster) {
+          applyMaterialTint(off, entry.object.materialRaster, width, height);
+        }
+        if (!((entry.object.materialScene || entry.object.materialSideScene)
+          && (entry.object.kind === 'shape' || entry.object.kind === 'cube'))) {
+          applyRenderedLighting(off, width, height);
+        }
+      }
+      entryDraws = result.compiled.commands.filter(
+        (command) => command.op === 'fill' || command.op === 'image',
+      ).length;
+      entryCompile = result.timings.compile;
+      entryRaster = result.timings.raster;
+      for (const diagnostic of result.compiled.diagnostics) {
+        if (diagnostic.feature && diagnostic.feature !== 'image') gaps.add(diagnostic.feature);
       }
     }
-    const entryDraws = result.compiled.commands.filter(
-      (command) => command.op === 'fill' || command.op === 'image',
-    ).length;
+
     if (cacheable) {
-      entry.object.renderCache = { key: cacheKey, canvas: off, draws: entryDraws };
+      if (cacheStore.size > 24) cacheStore.clear();
+      cacheStore.set(cacheKey, { canvas: off, draws: entryDraws });
     }
     images.push({ object: entry.object, off, depth: entry.depth });
-    compileMs += result.timings.compile;
-    rasterMs += result.timings.raster;
+    compileMs += entryCompile;
+    rasterMs += entryRaster;
     draws += entryDraws;
-    for (const diagnostic of result.compiled.diagnostics) {
-      if (diagnostic.feature && diagnostic.feature !== 'image') gaps.add(diagnostic.feature);
-    }
   }
 
   state.last = { region, camera, images, width, height };
@@ -2765,6 +2935,7 @@ function render(quality) {
   state.lastRegion = region;
   state.renderMs = compileMs + rasterMs;
   paint();
+  recordRenderedFrame();
   updateStats(draws, compileMs, rasterMs, gaps.size);
 }
 
@@ -2864,7 +3035,7 @@ function renderExportCanvas({ source = 'orbit', width, height, background = 'tra
   let compileMs = 0;
   let rasterMs = 0;
   for (const entry of sceneEntriesForCamera(camera)) {
-    const topMesh = state.renderMode === 'rendered' && entry.object.materialHeight && entry.object.materialRaster
+    const topMesh = state.renderMode === 'rendered' && entry.object.materialHeightExpression && entry.object.materialRaster
       && ((entry.object.kind === 'cube' && entry.side === 'top')
         || (entry.object.kind === 'shape' && entry.object.materialScene));
     const scene = topMesh
@@ -3099,7 +3270,7 @@ function animateViewSnap(apply, done) {
     const raw = clamp((now - snap.start) / VIEW_SNAP_DURATION, 0, 1);
     apply(easeInOutCubic(raw));
     if (raw < 1) {
-      requestRender(0.7);
+      requestRender(0.5);
       snap.raf = requestAnimationFrame(step);
     } else {
       viewSnap = null;
@@ -4660,7 +4831,7 @@ canvas.addEventListener('wheel', (event) => {
     const factor = Math.exp(-event.deltaY * 0.0015);
     state.view.zoom = clamp(state.view.zoom * factor, 0.01, 12);
   }
-  requestRender(0.7);
+  requestRender(0.5);
   clearTimeout(state.wheelTimer);
   state.wheelTimer = setTimeout(() => requestRender(1), 140);
 }, { passive: false });
@@ -5117,6 +5288,23 @@ async function startWaterDemo() {
   requestRender(1);
   window.__waterDemoReady = true;
 }
+
+let fpsMeterPreference = true;
+try { fpsMeterPreference = localStorage.getItem('setpiece-fps-meter') !== 'off'; } catch {}
+setFpsMeterVisible(fpsMeterPreference);
+setInterval(updateFpsMeter, 500);
+settingsOpenButton?.addEventListener('click', (event) => {
+  event.stopPropagation();
+  settingsPopover.hidden = !settingsPopover.hidden;
+  settingsOpenButton.setAttribute('aria-expanded', String(!settingsPopover.hidden));
+});
+fpsToggle?.addEventListener('change', () => setFpsMeterVisible(fpsToggle.checked));
+document.addEventListener('pointerdown', (event) => {
+  if (!settingsPopover || settingsPopover.hidden) return;
+  if (settingsPopover.contains(event.target) || settingsOpenButton?.contains(event.target)) return;
+  settingsPopover.hidden = true;
+  settingsOpenButton?.setAttribute('aria-expanded', 'false');
+});
 
 resize();
 addDocument(DOCUMENTS[0].path, { history: false })
