@@ -1563,7 +1563,7 @@ function drawTexturedTopMesh(context, object, entry, camera, raster, heightExpre
   })();
   const size = 100;
   const segments = 24;
-  const amplitude = 30;
+  const amplitude = 24;
   const points = [];
   for (let iy = 0; iy <= segments; iy++) {
     points[iy] = [];
@@ -4826,6 +4826,10 @@ function resize() {
   requestRender(1);
 }
 
+function setCameraInteracting(active) {
+  document.dispatchEvent(new CustomEvent('setpiece-camera-interacting', { detail: { active } }));
+}
+
 canvas.addEventListener('pointerdown', (event) => {
   cancelViewSnap();
   if (state.modal) {
@@ -4840,6 +4844,7 @@ canvas.addEventListener('pointerdown', (event) => {
   state.orbit = state.view.mode !== 'camera' && !state.panning;
   state.moved = 0;
   canvas.classList.add('dragging');
+  setCameraInteracting(true);
 });
 
 window.addEventListener('pointermove', (event) => {
@@ -4883,6 +4888,7 @@ function endDrag(event) {
   state.dragging = null;
   state.orbit = false;
   state.panning = false;
+  setCameraInteracting(false);
   canvas.classList.remove('dragging');
   if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
   if (wasClick) pickAt(event);
@@ -4909,9 +4915,13 @@ canvas.addEventListener('wheel', (event) => {
     const factor = Math.exp(-event.deltaY * 0.0015);
     state.view.zoom = clamp(state.view.zoom * factor, 0.01, 12);
   }
+  setCameraInteracting(true);
   requestRender(0.35);
   clearTimeout(state.wheelTimer);
-  state.wheelTimer = setTimeout(() => requestRender(1), 140);
+  state.wheelTimer = setTimeout(() => {
+    setCameraInteracting(false);
+    requestRender(1);
+  }, 140);
 }, { passive: false });
 
 window.addEventListener('keydown', (event) => {

@@ -47,11 +47,11 @@ function waterPrimitiveGraph() {
       }),
       node('foamEdge', 'voronoiEdges', 'Foam edges', 1140, 20, {
         scale: { type: 'number', value: 8 },
-        warp: { type: 'number', value: 0.34 },
+        warp: { type: 'number', value: 0.5 },
         phase: { type: 'number', value: 0 },
-        speed: { type: 'number', value: 0.55 },
-        driftX: { type: 'number', value: 0.02 },
-        driftY: { type: 'number', value: 0.006 },
+        speed: { type: 'number', value: 0.25 },
+        driftX: { type: 'number', value: 0.006 },
+        driftY: { type: 'number', value: 0.003 },
       }),
       node('veinEdge', 'voronoiEdges', 'Dark veins', 1140, 200, {
         scale: { type: 'number', value: 4 },
@@ -74,7 +74,7 @@ function waterPrimitiveGraph() {
       output(1700, 350),
       node('waveSpeed', 'property', 'Wave speed', 860, 960, {
         name: { type: 'text', value: 'Wave speed' },
-        value: { type: 'number', value: 0.45 },
+        value: { type: 'number', value: 0.18 },
       }),
       node('foamScale', 'property', 'Foam scale', 1140, 980, {
         name: { type: 'text', value: 'Foam scale' },
@@ -90,8 +90,8 @@ function waterPrimitiveGraph() {
       }),
       node('wave', 'wave', 'Surface waves', 860, 600, {
         scale: { type: 'number', value: 3.0 },
-        speed: { type: 'number', value: 0.45 },
-        amplitude: { type: 'number', value: 0.35 },
+        speed: { type: 'number', value: 0.18 },
+        amplitude: { type: 'number', value: 0.3 },
       }),
       node('alphaBoost', 'math', 'Opacity boost', 1140, 760, {
         op: { type: 'choice', value: 'multiply', options: ['add', 'multiply', 'subtract', 'min', 'max'] },
@@ -114,11 +114,13 @@ function waterPrimitiveGraph() {
       connection('flowY', 'value', 'addY', 'b'),
       connection('addX', 'value', 'combine', 'x'),
       connection('addY', 'value', 'combine', 'y'),
+      connection('time', 'value', 'combine', 'z'),
       connection('combine', 'vector', 'foamEdge', 'uv'),
       connection('combine', 'vector', 'wave', 'vector'),
       connection('waveScale', 'value', 'wave', 'scale'),
       connection('waveSpeed', 'value', 'wave', 'speed'),
       connection('foamScale', 'value', 'foamEdge', 'scale'),
+      connection('foamScale', 'value', 'veinEdge', 'scale'),
       connection('combine', 'vector', 'veinEdge', 'uv'),
       connection('waterColor', 'color', 'mix1', 'a'),
       connection('darkColor', 'color', 'mix1', 'b'),

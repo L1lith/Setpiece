@@ -41,6 +41,7 @@ float voronoiEdge2(vec3 p, float phase, float warp, float speed, vec2 drift) {
   float t = p.z * speed + phase;
   vec2 warped = p.xy + (vec2(fbm2(p.xy * 3.1 + t * 0.19 + phase * 5.3, 3.0),
                              fbm2(p.xy * 2.7 - t * 0.15 + 7.1 + phase * 2.9, 3.0)) - 0.5) * warp
+                           + vec2(sin(p.y * 18.0 + t * 0.9), cos(p.x * 15.0 - t * 0.75 + phase)) * 0.018
                            + p.z * drift;
   vec2 cell = floor(warped);
   float first = 10.0;
