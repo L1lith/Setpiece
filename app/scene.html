@@ -822,17 +822,24 @@
   }
   .graph-surface [data-testid="node"].has-modes { min-width: 210px; }
   .graph-surface [data-testid="node"] > .title.has-modes {
-    white-space: nowrap;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .node-title-text {
+    min-width: 0;
+    flex: 1 1 auto;
     overflow: hidden;
     text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .node-mode-toggles {
-    position: absolute;
-    right: 5px;
-    top: 50%;
-    transform: translateY(-50%);
+    position: static;
     display: flex;
+    flex: 0 0 auto;
     gap: 3px;
+    margin-left: auto;
     z-index: 5;
   }
   .node-mode-group {

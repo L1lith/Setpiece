@@ -628,8 +628,10 @@ Detail and Dimensions controls above its port rows; controls occupy full-width
 rows while input/output port pairs share rows on their own sides. Nodes with
 vector-capable ports carry tiny representation buttons in the title bar:
 vector vs component sockets for the input and output sides independently.
-Switching one side removes only that side connections. Perlin defaults to a
-vector input and vector output; UV defaults to vector output. Scale is spatial frequency
+Switching one side removes only that side connections. The buttons sit in the
+title row flex flow, not absolutely over the node, so a taller node cannot put
+them over its ports. Perlin defaults to a vector input and vector output; UV
+defaults to vector output. Scale is spatial frequency
 (higher values make smaller features); Detail is the octave count (higher values
 add finer layers). Dimensions is clamped to 1-4 and dynamically adds or removes
 X/Y/Z/W input and output sockets; reducing it removes connections to the
