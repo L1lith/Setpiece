@@ -796,6 +796,14 @@ export async function mountGraph(container, options = {}) {
     title.querySelector('.node-mode-toggles')?.remove();
     const modes = node.modes || {};
     if (!modes.input && !modes.output) return;
+    let label = title.querySelector('.node-title-text');
+    if (!label) {
+      label = document.createElement('span');
+      label.className = 'node-title-text';
+      label.textContent = title.textContent.trim();
+      title.textContent = '';
+      title.appendChild(label);
+    }
     const holder = document.createElement('div');
     holder.className = 'node-mode-toggles';
     for (const side of ['input', 'output']) {
