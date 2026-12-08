@@ -154,7 +154,7 @@ const state = {
   materialPreviewRaster: null,
   lastGraphPreview: null,
   materialPreviewScheduled: false,
-  materialGraphTouched: false,
+  materialGraphActive: false,
   camera: {
     matrix: M4.translate(0, 0, -520),
     fov: 48,
@@ -1271,17 +1271,30 @@ function setRenderMode(mode) {
 }
 
 function ensureSelectedMaterial() {
-  if (!state.materialGraphTouched || !state.lastGraphPreview) return;
+  if (!state.materialGraphActive || !state.lastGraphPreview) return;
   const object = selectedObject();
   if (!object) return;
-  if (object.kind === "shape" && !object.materialScene) queueMaterialPreview(state.lastGraphPreview);
-  else if (object.kind !== "shape" && !object.materialRaster) queueMaterialPreview(state.lastGraphPreview);
+  if (object.kind === "shape" && !object.materialScene) queueMaterialPreview(state.lastGraphPreview, { active: true });
+  else if (object.kind !== "shape" && !object.materialRaster) queueMaterialPreview(state.lastGraphPreview, { active: true });
 }
 
-function queueMaterialPreview(raster, { initial = false } = {}) {
+function clearMaterialFromObjects() {
+  for (const object of state.objects) {
+    delete object.materialDoc;
+    delete object.materialScene;
+    delete object.materialRaster;
+  }
+}
+
+function queueMaterialPreview(raster, { initial = false, active = false } = {}) {
   state.lastGraphPreview = raster;
   if (initial) return;
-  state.materialGraphTouched = true;
+  state.materialGraphActive = Boolean(active);
+  if (!active) {
+    clearMaterialFromObjects();
+    requestRender(1);
+    return;
+  }
   state.materialPreviewRaster = raster;
   if (state.materialPreviewScheduled) return;
   state.materialPreviewScheduled = true;
@@ -1880,10 +1893,10 @@ function selectedMatrix() {
 function updateInspector() {
   syncInspectorPin();
   updateGraphTitle();
-  if (state.renderMode === "rendered" && state.materialGraphTouched && state.lastGraphPreview) {
+  if (state.renderMode === "rendered" && state.materialGraphActive && state.lastGraphPreview) {
     const object = selectedObject();
-    if (object?.kind === "shape" && !object.materialScene) queueMaterialPreview(state.lastGraphPreview);
-    else if (object && object.kind !== "shape" && !object.materialRaster) queueMaterialPreview(state.lastGraphPreview);
+    if (object?.kind === "shape" && !object.materialScene) queueMaterialPreview(state.lastGraphPreview, { active: true });
+    else if (object && object.kind !== "shape" && !object.materialRaster) queueMaterialPreview(state.lastGraphPreview, { active: true });
   }
   if (state.inspectorDismissed) {
     setInspectorOpen(false);
