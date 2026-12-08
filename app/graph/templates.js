@@ -38,8 +38,8 @@ function waterPrimitiveGraph() {
       node('split', 'split', 'Split vector', 300, 40, {}, {
         modes: { input: 'vector', output: 'components' },
       }),
-      math('flowX', 'Flow X', 300, 250, 'multiply', 0.05),
-      math('flowY', 'Flow Y', 300, 430, 'multiply', 0.025),
+      math('flowX', 'Flow X', 300, 250, 'multiply', 0.02),
+      math('flowY', 'Flow Y', 300, 430, 'multiply', 0.012),
       math('addX', 'Add X', 580, 80, 'add'),
       math('addY', 'Add Y', 580, 320, 'add'),
       node('combine', 'combine', 'Combine vector', 860, 180, {}, {
@@ -47,6 +47,8 @@ function waterPrimitiveGraph() {
       }),
       node('foamEdge', 'voronoiEdges', 'Foam edges', 1140, 20, {
         scale: { type: 'number', value: 8 },
+        warp: { type: 'number', value: 0.34 },
+        phase: { type: 'number', value: 0 },
       }),
       node('veinEdge', 'voronoiEdges', 'Dark veins', 1140, 200, {
         scale: { type: 'number', value: 4 },
@@ -71,6 +73,11 @@ function waterPrimitiveGraph() {
         name: { type: 'text', value: 'Water opacity' },
         value: { type: 'number', value: 0.6 },
       }),
+      node('wave', 'wave', 'Surface waves', 860, 600, {
+        scale: { type: 'number', value: 3.0 },
+        speed: { type: 'number', value: 0.45 },
+        amplitude: { type: 'number', value: 0.35 },
+      }),
       node('alphaMask', 'math', 'Foam alpha', 1420, 780, {
         op: { type: 'choice', value: 'max', options: ['add', 'multiply', 'subtract', 'min', 'max'] },
       }),
@@ -86,6 +93,7 @@ function waterPrimitiveGraph() {
       connection('addX', 'value', 'combine', 'x'),
       connection('addY', 'value', 'combine', 'y'),
       connection('combine', 'vector', 'foamEdge', 'uv'),
+      connection('combine', 'vector', 'wave', 'vector'),
       connection('combine', 'vector', 'veinEdge', 'uv'),
       connection('waterColor', 'color', 'mix1', 'a'),
       connection('darkColor', 'color', 'mix1', 'b'),
@@ -97,6 +105,7 @@ function waterPrimitiveGraph() {
       connection('opacity', 'value', 'alphaMask', 'a'),
       connection('foamEdge', 'value', 'alphaMask', 'b'),
       connection('alphaMask', 'value', 'output', 'alpha'),
+      connection('wave', 'value', 'output', 'height'),
     ],
   };
 }

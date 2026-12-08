@@ -1366,6 +1366,123 @@ function buildSideMaterial(raster) {
   return buildScene(doc, { viewMatrix: [1, 0, 0, 1, 0, 0], space: "user" });
 }
 
+function applyRelief(raster, height) {
+  if (!height?.length) return raster;
+  const { width, height: rows, data } = raster;
+  if (!width || !rows || height.length !== width * rows) return raster;
+  const out = new Uint8ClampedArray(data);
+  const light = normalize3([-0.45, -0.6, 0.82]);
+  const strength = 7.5;
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < width; x++) {
+      const index = y * width + x;
+      const left = height[y * width + Math.max(0, x - 1)];
+      const right = height[y * width + Math.min(width - 1, x + 1)];
+      const up = height[Math.max(0, y - 1) * width + x];
+      const down = height[Math.min(rows - 1, y + 1) * width + x];
+      const nx = (left - right) * strength;
+      const ny = (up - down) * strength;
+      const normal = normalize3([nx, ny, 1]);
+      const diffuse = normal[0] * light[0] + normal[1] * light[1] + normal[2] * light[2];
+      const shade = clamp(0.58 + diffuse * 0.58, 0.35, 1.3);
+      const half = normalize3([light[0], light[1], light[2] + 1]);
+      const specular = Math.pow(Math.max(0, normal[0] * half[0] + normal[1] * half[1] + normal[2] * half[2]), 20) * 18;
+      const sourceX = Math.max(0, Math.min(width - 1, x - Math.round((left - right) * strength * 1.1)));
+      const sourceY = Math.max(0, Math.min(rows - 1, y - Math.round((up - down) * strength * 1.1)));
+      const source = (sourceY * width + sourceX) * 4;
+      const offset = index * 4;
+      out[offset] = clamp(data[source] * shade + specular, 0, 255);
+      out[offset + 1] = clamp(data[source + 1] * shade + specular, 0, 255);
+      out[offset + 2] = clamp(data[source + 2] * shade + specular, 0, 255);
+    }
+  }
+  return { width, height: rows, data: out };
+}
+
+function drawTexturedTopMesh(context, object, entry, camera, raster, heightMap) {
+  if (!heightMap?.length) return;
+  const texture = object.materialTopTexture || (() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = raster.width;
+    canvas.height = raster.height;
+    canvas.getContext("2d").putImageData(new ImageData(raster.data, raster.width, raster.height), 0, 0);
+    object.materialTopTexture = canvas;
+    return canvas;
+  })();
+  const size = 100;
+  const segments = 24;
+  const heightWidth = raster.width;
+  const heightRows = raster.height;
+  const amplitude = 18;
+  const points = [];
+  for (let iy = 0; iy <= segments; iy++) {
+    points[iy] = [];
+    for (let ix = 0; ix <= segments; ix++) {
+      const x = (ix / segments) * size;
+      const y = (iy / segments) * size;
+      const hx = Math.min(heightWidth - 1, Math.floor((x / size) * heightWidth));
+      const hy = Math.min(heightRows - 1, Math.floor((y / size) * heightRows));
+      const height = heightMap[hy * heightWidth + hx] ?? 0.5;
+      const z = (height - 0.5) * amplitude;
+      const world = M4.transformPoint(entry.root, x, y, z);
+      const view = M4.transform(camera.view, world[0], world[1], world[2]);
+      const projected = camera.projectView(view[0], view[1], view[2]);
+      points[iy][ix] = {
+        x: projected[0],
+        y: projected[1],
+        z: view[2],
+        u: (ix / segments) * raster.width,
+        v: (iy / segments) * raster.height,
+      };
+    }
+  }
+  const triangles = [];
+  for (let iy = 0; iy < segments; iy++) {
+    for (let ix = 0; ix < segments; ix++) {
+      const a = points[iy][ix];
+      const b = points[iy][ix + 1];
+      const c = points[iy + 1][ix + 1];
+      const d = points[iy + 1][ix];
+      triangles.push({ points: [a, b, c], depth: (a.z + b.z + c.z) / 3 });
+      triangles.push({ points: [a, c, d], depth: (a.z + c.z + d.z) / 3 });
+    }
+  }
+  triangles.sort((a, b) => b.depth - a.depth);
+  context.save();
+  context.imageSmoothingEnabled = true;
+  for (const triangle of triangles) {
+    const [a, b, c] = triangle.points;
+    if (![a.x, a.y, b.x, b.y, c.x, c.y].every(Number.isFinite)) continue;
+    const dx1 = b.u - a.u;
+    const dy1 = b.v - a.v;
+    const dx2 = c.u - a.u;
+    const dy2 = c.v - a.v;
+    const determinant = dx1 * dy2 - dx2 * dy1;
+    if (Math.abs(determinant) < 1e-6) continue;
+    const X1 = b.x - a.x;
+    const Y1 = b.y - a.y;
+    const X2 = c.x - a.x;
+    const Y2 = c.y - a.y;
+    const ma = (X1 * dy2 - X2 * dy1) / determinant;
+    const mb = (Y1 * dy2 - Y2 * dy1) / determinant;
+    const mc = (X2 * dx1 - X1 * dx2) / determinant;
+    const md = (Y2 * dx1 - Y1 * dx2) / determinant;
+    const me = a.x - ma * a.u - mc * a.v;
+    const mf = a.y - mb * a.u - md * a.v;
+    context.save();
+    context.beginPath();
+    context.moveTo(a.x, a.y);
+    context.lineTo(b.x, b.y);
+    context.lineTo(c.x, c.y);
+    context.closePath();
+    context.clip();
+    context.setTransform(ma, mb, mc, md, me, mf);
+    context.drawImage(texture, 0, 0);
+    context.restore();
+  }
+  context.restore();
+}
+
 function queueMaterialPreview(raster, { initial = false, active = false } = {}) {
   const targetId = state.graphTargetId;
   state.lastGraphPreview = raster;
@@ -1392,7 +1509,10 @@ function queueMaterialPreview(raster, { initial = false, active = false } = {}) 
     const image = state.materialPreviewRaster;
     const object = state.objects.find((entry) => entry.id === state.materialPreviewTargetId);
     if (!image || !object) return;
-    object.materialRaster = image;
+    const relief = image.surfaceHeight ? applyRelief(image, image.surfaceHeight) : image;
+    object.materialRaster = relief;
+    object.materialHeight = image.surfaceHeight || null;
+    object.materialTopTexture = null;
     if (object.kind === "shape" || object.kind === "cube") {
       const href = "graph-material";
       const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><image href="${href}" x="0" y="0" width="100" height="100" preserveAspectRatio="none"/></svg>`;
@@ -1400,9 +1520,9 @@ function queueMaterialPreview(raster, { initial = false, active = false } = {}) 
       object.materialScene = buildScene(object.materialDoc, {
         viewMatrix: [1, 0, 0, 1, 0, 0],
         space: "user",
-        decodeImage: (key) => (key === href ? image : null),
+        decodeImage: (key) => (key === href ? relief : null),
       });
-      if (object.kind === "cube") object.materialSideScene = buildSideMaterial(image);
+      if (object.kind === "cube" || object.kind === "shape") object.materialSideScene = buildSideMaterial(image);
       else delete object.materialSideScene;
     }
     requestRender(1);
@@ -2466,11 +2586,16 @@ function render(quality) {
   let draws = 0;
   const gaps = new Set();
   for (const entry of sorted) {
-    const scene = entry.object.kind === 'cube'
-      ? (state.renderMode === 'rendered' && entry.object.materialScene
-        ? (entry.side === 'top' ? entry.object.materialScene : (entry.object.materialSideScene || entry.object.materialScene))
-        : entry.scene)
-      : sceneForObject(entry.object);
+    const topMesh = state.renderMode === 'rendered' && entry.object.materialHeight && entry.object.materialRaster
+      && ((entry.object.kind === 'cube' && entry.side === 'top')
+        || (entry.object.kind === 'shape' && entry.object.materialScene));
+    const scene = topMesh
+      ? (entry.object.materialSideScene || entry.scene)
+      : entry.object.kind === 'cube'
+        ? (state.renderMode === 'rendered' && entry.object.materialScene
+          ? (entry.side === 'top' ? entry.object.materialScene : (entry.object.materialSideScene || entry.object.materialScene))
+          : entry.scene)
+        : sceneForObject(entry.object);
     const result = renderFrame(scene, {
       camera,
       width,
@@ -2482,6 +2607,9 @@ function render(quality) {
     off.width = width;
     off.height = height;
     off.getContext('2d').putImageData(new ImageData(result.image.data, width, height), 0, 0);
+    if (topMesh) {
+      drawTexturedTopMesh(off.getContext('2d'), entry.object, entry, camera, entry.object.materialRaster, entry.object.materialHeight);
+    }
     if (state.renderMode === 'rendered') {
       if (entry.object.kind !== 'shape' && entry.object.kind !== 'cube' && entry.object.materialRaster) {
         applyMaterialTint(off, entry.object.materialRaster, width, height);
@@ -2605,11 +2733,16 @@ function renderExportCanvas({ source = 'orbit', width, height, background = 'tra
   let compileMs = 0;
   let rasterMs = 0;
   for (const entry of sceneEntriesForCamera(camera)) {
-    const scene = entry.object.kind === 'cube'
-      ? (state.renderMode === 'rendered' && entry.object.materialScene
-        ? (entry.side === 'top' ? entry.object.materialScene : (entry.object.materialSideScene || entry.object.materialScene))
-        : entry.scene)
-      : sceneForObject(entry.object);
+    const topMesh = state.renderMode === 'rendered' && entry.object.materialHeight && entry.object.materialRaster
+      && ((entry.object.kind === 'cube' && entry.side === 'top')
+        || (entry.object.kind === 'shape' && entry.object.materialScene));
+    const scene = topMesh
+      ? (entry.object.materialSideScene || entry.scene)
+      : entry.object.kind === 'cube'
+        ? (state.renderMode === 'rendered' && entry.object.materialScene
+          ? (entry.side === 'top' ? entry.object.materialScene : (entry.object.materialSideScene || entry.object.materialScene))
+          : entry.scene)
+        : sceneForObject(entry.object);
     const result = renderFrame(scene, {
       camera,
       width: w,
@@ -2621,6 +2754,9 @@ function renderExportCanvas({ source = 'orbit', width, height, background = 'tra
     off.width = w;
     off.height = h;
     off.getContext('2d').putImageData(new ImageData(result.image.data, w, h), 0, 0);
+    if (topMesh) {
+      drawTexturedTopMesh(off.getContext('2d'), entry.object, entry, camera, entry.object.materialRaster, entry.object.materialHeight);
+    }
     if (state.renderMode === 'rendered') {
       if (entry.object.kind !== 'shape' && entry.object.kind !== 'cube' && entry.object.materialRaster) {
         applyMaterialTint(off, entry.object.materialRaster, w, h);

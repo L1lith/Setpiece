@@ -11,7 +11,7 @@ import {
   rgbToHex,
   rgbToHsv,
 } from './material.js';
-import { buildGraph, renderGraphPreview } from './evaluate.js';
+import { buildGraph, renderGraphHeight, renderGraphPreview } from './evaluate.js';
 import { createWaterRenderer, waterParamsFromControls } from './water.js';
 import { compileGraphShader, createGraphRenderer } from './compile-glsl.js';
 import { GRAPH_TEMPLATES } from './templates.js';
@@ -146,6 +146,7 @@ const NODE_DEFS = [
   { type: 'voronoi', label: 'Voronoi', group: 'Pattern' },
   { type: 'voronoiEdges', label: 'Voronoi edges', group: 'Pattern' },
   { type: 'checker', label: 'Checker', group: 'Pattern' },
+  { type: 'wave', label: 'Surface wave', group: 'Pattern' },
   { type: 'gradient', label: 'Linear gradient', group: 'Pattern' },
   { type: 'math', label: 'Math', group: 'Math' },
   { type: 'maprange', label: 'Map range', group: 'Math' },
@@ -211,7 +212,15 @@ function createNode(type) {
   } else if (type === 'voronoiEdges') {
     node.addInput('uv', new ClassicPreset.Input(sockets.vector, 'UV'));
     numberControl(node, 'scale', 8, 'Scale');
+    numberControl(node, 'warp', 0.28, 'Warp', { min: 0, max: 1, step: 0.01 });
+    numberControl(node, 'phase', 0, 'Phase', { step: 0.1 });
     node.addOutput('value', new ClassicPreset.Output(sockets.float, 'Edge'));
+  } else if (type === 'wave') {
+    node.addInput('vector', new ClassicPreset.Input(sockets.vector, 'UV / time'));
+    numberControl(node, 'scale', 3.5, 'Scale', { min: 0.01, step: 0.1 });
+    numberControl(node, 'speed', 0.45, 'Speed', { step: 0.05 });
+    numberControl(node, 'amplitude', 0.8, 'Amplitude', { min: 0, max: 1, step: 0.01 });
+    node.addOutput('value', new ClassicPreset.Output(sockets.float, 'Height'));
   } else if (type === 'checker') {
     node.addInput('uv', new ClassicPreset.Input(sockets.vector, 'UV'));
     numberControl(node, 'scale', 8);
@@ -285,6 +294,7 @@ function createNode(type) {
   } else if (type === 'output') {
     node.addInput('color', new ClassicPreset.Input(sockets.color, 'Color'));
     node.addInput('alpha', new ClassicPreset.Input(sockets.float, 'Alpha'));
+    node.addInput('height', new ClassicPreset.Input(sockets.float, 'Height'));
   }
   if (MODE_DEFAULTS[type]) {
     node.modes = { ...MODE_DEFAULTS[type], ...(node.modes || {}) };
@@ -725,6 +735,12 @@ export async function mountGraph(container, options = {}) {
       (connection) => connection.target === output.id && connection.targetInput === 'color',
     ));
   };
+  const heightConnected = () => {
+    const output = editor.getNodes().find((node) => node.kind === 'output');
+    return Boolean(output && editor.getConnections().some(
+      (connection) => connection.target === output.id && connection.targetInput === 'height',
+    ));
+  };
 
   let waterLoop = 0;
   let lastWaterTick = 0;
@@ -767,8 +783,11 @@ export async function mountGraph(container, options = {}) {
     if (!active) preview.getContext('2d').clearRect(0, 0, preview.width, preview.height);
     if (options.onPreview) {
       const image = preview.getContext('2d').getImageData(0, 0, preview.width, preview.height);
+      const height = active && heightConnected()
+        ? renderGraphHeight(graph, preview.width, preview.height, { time })
+        : null;
       options.onPreview(
-        { width: preview.width, height: preview.height, data: image.data },
+        { width: preview.width, height: preview.height, data: image.data, surfaceHeight: height },
         { initial: !graphTouched, active },
       );
     }

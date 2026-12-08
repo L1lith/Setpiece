@@ -37,9 +37,10 @@ float fbm2(vec2 p, float detail) {
 float perlin2(vec2 p, float detail, float seed) {
   return fbm2(p + vec2(seed * 17.13, seed * 3.7), detail);
 }
-float voronoiEdge2(vec3 p) {
-  vec2 warped = p.xy + (vec2(fbm2(p.xy * 3.1 + p.z * 0.11, 3.0),
-                             fbm2(p.xy * 2.7 - p.z * 0.09 + 7.1, 3.0)) - 0.5) * 0.22;
+float voronoiEdge2(vec3 p, float phase, float warp) {
+  float t = p.z + phase;
+  vec2 warped = p.xy + (vec2(fbm2(p.xy * 3.1 + t * 0.19 + phase * 5.3, 3.0),
+                             fbm2(p.xy * 2.7 - t * 0.15 + 7.1 + phase * 2.9, 3.0)) - 0.5) * warp;
   vec2 cell = floor(warped);
   float first = 10.0;
   float second = 10.0;
@@ -139,7 +140,16 @@ function compileNode(graph, node, outputKey, stack) {
     case 'voronoiEdges': {
       const vector = input('uv');
       const scale = NUMBER(control('scale', 8));
-      return `voronoiEdge2(vec3((${vector}).xy * ${scale}, (${vector}).z))`;
+      const phase = NUMBER(control('phase', 0));
+      const warp = NUMBER(control('warp', 0.28));
+      return `voronoiEdge2(vec3((${vector}).xy * ${scale}, (${vector}).z), ${phase}, ${warp})`;
+    }
+    case 'wave': {
+      const vector = input('vector');
+      const scale = NUMBER(control('scale', 3.5));
+      const speed = NUMBER(control('speed', 0.45));
+      const amplitude = NUMBER(control('amplitude', 0.8));
+      return `clamp(0.5 + ${amplitude} * (sin(((${vector}).x + (${vector}).y) * ${scale} * 6.2831853 + (${vector}).z * ${speed} * 6.2831853) * 0.35 + sin(((${vector}).x * 1.7 - (${vector}).y * 0.8) * ${scale} * 4.2 - (${vector}).z * ${speed} * 4.9) * 0.25), 0.0, 1.0)`;
     }
     case 'checker': {
       const vector = input('uv');
