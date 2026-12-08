@@ -146,7 +146,9 @@ function compileNode(graph, node, outputKey, stack) {
         : NUMBER(control('scale', 8));
       const phase = NUMBER(control('phase', 0));
       const warp = NUMBER(control('warp', 0.28));
-      const speed = NUMBER(control('speed', 1));
+      const speed = graph.incoming.has(`${node.id}:speed`)
+        ? `(${NUMBER(control('speed', 1))} * (${input('speed')}))`
+        : NUMBER(control('speed', 1));
       const driftX = NUMBER(control('driftX', 0));
       const driftY = NUMBER(control('driftY', 0));
       return `voronoiEdge2(vec3((${vector}).xy * ${scale}, (${vector}).z), ${phase}, ${warp}, ${speed}, vec2(${driftX}, ${driftY}))`;
