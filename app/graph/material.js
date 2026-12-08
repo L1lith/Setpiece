@@ -145,3 +145,46 @@ export function sampleVoronoi(x, y, scale = 6) {
   }
   return Math.min(1, nearest);
 }
+
+function hashCoords(coords, seed) {
+  let h = (seed | 0) ^ 0x9e3779b9;
+  for (const value of coords) {
+    h = Math.imul(h ^ (value | 0), 374761393);
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+  }
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+}
+
+/** Value-noise FBM in 1-4 dimensions; coords is an array of scalars. */
+export function samplePerlinN(coords, scale = 6, detail = 4, seed = 0) {
+  const dimensions = Math.max(1, Math.min(4, coords.length));
+  const points = coords.slice(0, dimensions).map((value) => (Number(value) || 0) * scale);
+  let sum = 0;
+  let amplitude = 0.5;
+  let norm = 0;
+  let frequency = 1;
+  for (let octave = 0; octave < detail; octave++) {
+    const scaled = points.map((value) => value * frequency);
+    const floors = scaled.map((value) => Math.floor(value));
+    const fractions = scaled.map((value, index) => smooth(value - floors[index]));
+    const corners = 1 << dimensions;
+    let values = [];
+    for (let corner = 0; corner < corners; corner++) {
+      const cell = floors.map((value, index) => value + ((corner >> index) & 1));
+      values.push(hashCoords(cell, seed + octave * 131));
+    }
+    for (let dimension = 0; dimension < dimensions; dimension++) {
+      const t = fractions[dimension];
+      const next = [];
+      for (let i = 0; i < values.length; i += 2) {
+        next.push(values[i] * (1 - t) + values[i + 1] * t);
+      }
+      values = next;
+    }
+    sum += values[0] * amplitude;
+    norm += amplitude;
+    amplitude *= 0.5;
+    frequency *= 2;
+  }
+  return norm ? sum / norm : 0;
+}
