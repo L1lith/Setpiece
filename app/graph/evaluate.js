@@ -7,6 +7,9 @@ import {
   samplePerlinN,
   sampleVoronoi,
 } from './material.js';
+import { sampleWater, waterParamsFromControls } from './water.js';
+
+let graphTime = 0;
 
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 const number = (value, fallback = 0) => {
@@ -44,7 +47,7 @@ function evaluateNode(graph, node, x, y, cache, stack, outputKey) {
       result = outputKey === 'x' ? x : outputKey === 'y' ? y : [x, y];
       break;
     case 'time':
-      result = 0;
+      result = graphTime;
       break;
     case 'value':
       result = number(control(node, 'value', 0));
@@ -166,6 +169,12 @@ function evaluateNode(graph, node, x, y, cache, stack, outputKey) {
       result = rgbToHex(hexToRgb(color(get('color'), '#808080')).map((channel) => 255 - channel));
       break;
     }
+    case 'water': {
+      const [u, v] = uv(get('uv') ?? [x, y]);
+      const time = number(get('time'), graphTime);
+      result = sampleWater(u, v, time, waterParamsFromControls(node.controls));
+      break;
+    }
     case 'combine': {
       const inputMode = node.modes?.input || 'components';
       const outputMode = node.modes?.output || 'vector';
@@ -226,7 +235,8 @@ export function buildGraph(editor) {
   return { nodes, incoming };
 }
 
-export function renderGraphPreview(graph, canvas) {
+export function renderGraphPreview(graph, canvas, { time = 0 } = {}) {
+  graphTime = time;
   const ctx = canvas.getContext('2d');
   const width = canvas.width;
   const height = canvas.height;

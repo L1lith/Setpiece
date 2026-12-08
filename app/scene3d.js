@@ -347,6 +347,10 @@ const planeOption = document.createElement('option');
 planeOption.value = 'primitive:plane';
 planeOption.textContent = 'Plane';
 primitiveGroup.appendChild(planeOption);
+const cubeOption = document.createElement('option');
+cubeOption.value = 'primitive:cube';
+cubeOption.textContent = 'Cube';
+primitiveGroup.appendChild(cubeOption);
 sourceSelect.appendChild(primitiveGroup);
 
 // --- small vector / matrix helpers -----------------------------------------
@@ -517,10 +521,24 @@ function objectRoot(object, camera = null) {
 }
 
 function objectCorners(object, camera = null) {
+  if (object.kind === 'cube') {
+    const root = objectDisplayMatrix(object, camera);
+    return [
+      [-50, -50, -50], [50, -50, -50], [50, 50, -50], [-50, 50, -50],
+      [-50, -50, 50], [50, -50, 50], [50, 50, 50], [-50, 50, 50],
+    ].map(([x, y, z]) => M4.transformPoint(root, x, y, z));
+  }
   const root = objectRoot(object, camera);
   const [uw, uh] = object.size;
   return [[0, 0], [uw, 0], [uw, uh], [0, uh]]
     .map(([x, y]) => M4.transformPoint(root, x, y));
+}
+
+function cubeFaceRoot(object, face, camera) {
+  return M4.multiply(
+    M4.multiply(objectDisplayMatrix(object, camera), face.matrix),
+    artworkPlacement(face.doc),
+  );
 }
 
 function objectCenter(object) {
@@ -1276,8 +1294,8 @@ function ensureSelectedMaterial() {
   if (!state.materialGraphActive || !state.lastGraphPreview) return;
   const object = selectedObject();
   if (!object || object.id !== state.graphTargetId) return;
-  if (object.kind === "shape" && !object.materialScene) queueMaterialPreview(state.lastGraphPreview, { active: true });
-  else if (object.kind !== "shape" && !object.materialRaster) queueMaterialPreview(state.lastGraphPreview, { active: true });
+  if ((object.kind === "shape" || object.kind === "cube") && !object.materialScene) queueMaterialPreview(state.lastGraphPreview, { active: true });
+  else if (object.kind !== "shape" && object.kind !== "cube" && !object.materialRaster) queueMaterialPreview(state.lastGraphPreview, { active: true });
 }
 
 function clearMaterialFromObject(object) {
@@ -1313,7 +1331,7 @@ function queueMaterialPreview(raster, { initial = false, active = false } = {}) 
     const object = state.objects.find((entry) => entry.id === state.materialPreviewTargetId);
     if (!image || !object) return;
     object.materialRaster = image;
-    if (object.kind === "shape") {
+    if (object.kind === "shape" || object.kind === "cube") {
       const href = "graph-material";
       const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><image href="${href}" x="0" y="0" width="100" height="100" preserveAspectRatio="none"/></svg>`;
       object.materialDoc = parseSvg(svg);
@@ -1382,6 +1400,53 @@ function applyRenderedLighting(surface, w, h) {
   context.fillStyle = light;
   context.fillRect(0, 0, w, h);
   context.restore();
+}
+
+function createCubeFace(fill, rotation) {
+  const source = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><rect width="100" height="100" fill="${fill}"/></svg>`;
+  const doc = parseSvg(source);
+  const scene = buildScene(doc, { viewMatrix: [1, 0, 0, 1, 0, 0], space: "user" });
+  return {
+    doc,
+    scene,
+    size: [100, 100],
+    matrix: M4.multiply(rotation, M4.translate(0, 0, 50)),
+  };
+}
+
+function addCubePrimitive() {
+  const historyBefore = captureHistorySnapshot(true);
+  const rotations = {
+    front: M4.identity(),
+    back: M4.rotateY(180),
+    left: M4.rotateY(-90),
+    right: M4.rotateY(90),
+    top: M4.rotateX(-90),
+    bottom: M4.rotateX(90),
+  };
+  const faces = Object.fromEntries(
+    Object.entries(rotations).map(([side, rotation]) => [side, createCubeFace("#4e8caa", rotation)]),
+  );
+  const position = imagePlacement(100);
+  const object = {
+    id: `object${++state.objectSeq}`,
+    name: uniqueName("Cube"),
+    path: "primitive/cube",
+    doc: faces.front.doc,
+    scene: faces.front.scene,
+    renderScene: faces.front.scene,
+    faces,
+    baked: false,
+    texture: null,
+    size: [100, 100, 100],
+    matrix: M4.translate(position[0], position[1], position[2]),
+    renderPriority: 0,
+    opacity: 1,
+    faceCamera: { x: false, y: false, z: false, mode: "active" },
+    kind: "cube",
+    kindLabel: "CUBE",
+  };
+  return insertNewObject(object, { historyBefore });
 }
 
 async function addDocument(path, options = {}) {
@@ -1951,8 +2016,8 @@ function updateInspector() {
   if (state.graphEditor) syncGraphTarget();
   if (state.renderMode === "rendered" && state.materialGraphActive && state.lastGraphPreview) {
     const object = selectedObject();
-    if (object?.id === state.graphTargetId && object.kind === "shape" && !object.materialScene) queueMaterialPreview(state.lastGraphPreview, { active: true });
-    else if (object?.id === state.graphTargetId && object.kind !== "shape" && !object.materialRaster) queueMaterialPreview(state.lastGraphPreview, { active: true });
+    if (object?.id === state.graphTargetId && (object.kind === "shape" || object.kind === "cube") && !object.materialScene) queueMaterialPreview(state.lastGraphPreview, { active: true });
+    else if (object?.id === state.graphTargetId && object.kind !== "shape" && object.kind !== "cube" && !object.materialRaster) queueMaterialPreview(state.lastGraphPreview, { active: true });
   }
   if (state.inspectorDismissed) {
     setInspectorOpen(false);
@@ -2234,9 +2299,33 @@ function requestRender(quality = 1) {
 
 function sceneEntriesForCamera(camera) {
   return state.objects
-    .map((object) => {
+    .flatMap((object) => {
+      if (object.kind === 'cube' && object.faces) {
+        const base = objectDisplayMatrix(object, camera);
+        return Object.entries(object.faces).map(([side, face]) => {
+          const world = M4.multiply(base, face.matrix);
+          const center = [world[12], world[13], world[14]];
+          const normal = [world[8], world[9], world[10]];
+          const centerView = M4.transform(camera.view, center[0], center[1], center[2]);
+          const normalView = [
+            camera.view[0] * normal[0] + camera.view[4] * normal[1] + camera.view[8] * normal[2],
+            camera.view[1] * normal[0] + camera.view[5] * normal[1] + camera.view[9] * normal[2],
+            camera.view[2] * normal[0] + camera.view[6] * normal[1] + camera.view[10] * normal[2],
+          ];
+          if (camera.nearClip !== false && normalView[0] * centerView[0] + normalView[1] * centerView[1] + normalView[2] * centerView[2] >= 0) return null;
+          const viewZ = viewZOf(camera, center);
+          return {
+            object,
+            side,
+            scene: face.scene,
+            depth: camera.nearClip === false ? Math.abs(viewZ) : viewZ,
+            priority: Number(object.renderPriority) || 0,
+            root: cubeFaceRoot(object, face, camera),
+          };
+        }).filter(Boolean);
+      }
       const viewZ = viewZOf(camera, objectCenter(object));
-      return {
+      return [{
         object,
         // A 360 lens has no meaningful front/back cull, and view-space z is
         // negative behind the camera. Order by absolute plane distance instead
@@ -2244,7 +2333,7 @@ function sceneEntriesForCamera(camera) {
         depth: camera.nearClip === false ? Math.abs(viewZ) : viewZ,
         priority: Number(object.renderPriority) || 0,
         root: objectRoot(object, camera),
-      };
+      }];
     })
     .filter((entry) => camera.nearClip === false || entry.depth > camera.near)
     // Priority is the primary order: higher values paint later/on top even
@@ -2268,7 +2357,10 @@ function render(quality) {
   let draws = 0;
   const gaps = new Set();
   for (const entry of sorted) {
-    const result = renderFrame(sceneForObject(entry.object), {
+    const scene = entry.object.kind === 'cube'
+      ? (state.renderMode === 'rendered' && entry.object.materialScene ? entry.object.materialScene : entry.scene)
+      : sceneForObject(entry.object);
+    const result = renderFrame(scene, {
       camera,
       width,
       height,
@@ -2280,7 +2372,7 @@ function render(quality) {
     off.height = height;
     off.getContext('2d').putImageData(new ImageData(result.image.data, width, height), 0, 0);
     if (state.renderMode === 'rendered') {
-      if (entry.object.kind !== 'shape' && entry.object.materialRaster) {
+      if (entry.object.kind !== 'shape' && entry.object.kind !== 'cube' && entry.object.materialRaster) {
         applyMaterialTint(off, entry.object.materialRaster, width, height);
       }
       applyRenderedLighting(off, width, height);
@@ -2400,7 +2492,10 @@ function renderExportCanvas({ source = 'orbit', width, height, background = 'tra
   let compileMs = 0;
   let rasterMs = 0;
   for (const entry of sceneEntriesForCamera(camera)) {
-    const result = renderFrame(sceneForObject(entry.object), {
+    const scene = entry.object.kind === 'cube'
+      ? (state.renderMode === 'rendered' && entry.object.materialScene ? entry.object.materialScene : entry.scene)
+      : sceneForObject(entry.object);
+    const result = renderFrame(scene, {
       camera,
       width: w,
       height: h,
@@ -2412,7 +2507,7 @@ function renderExportCanvas({ source = 'orbit', width, height, background = 'tra
     off.height = h;
     off.getContext('2d').putImageData(new ImageData(result.image.data, w, h), 0, 0);
     if (state.renderMode === 'rendered') {
-      if (entry.object.kind !== 'shape' && entry.object.materialRaster) {
+      if (entry.object.kind !== 'shape' && entry.object.kind !== 'cube' && entry.object.materialRaster) {
         applyMaterialTint(off, entry.object.materialRaster, w, h);
       }
       applyRenderedLighting(off, w, h);
@@ -4328,6 +4423,7 @@ addButton.addEventListener('click', async () => {
   try {
     addButton.disabled = true;
     if (sourceSelect.value === 'primitive:plane') addPlanePrimitive();
+    else if (sourceSelect.value === 'primitive:cube') addCubePrimitive();
     else await addDocument(sourceSelect.value);
   } catch (error) {
     badgeEl.textContent = `add failed: ${error.message}`;
