@@ -833,6 +833,7 @@ export async function mountGraph(container, options = {}) {
       for (const entry of doc.nodes || []) {
         if (!NODE_LABELS[entry.kind]) continue;
         const node = createNode(entry.kind);
+        if (entry.label) node.label = entry.label;
         applyControlData(node, entry.controls);
         if (MODE_DEFAULTS[entry.kind]) {
           node.modes = { ...MODE_DEFAULTS[entry.kind], ...(entry.modes || {}) };

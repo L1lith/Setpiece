@@ -655,9 +655,11 @@ fixed 100 x 100 SVG-backed scene object; a cube is one object with six 100 x 100
 faces composed through the painter order. Neither is an editable mesh. The
 Graph header also opens a Templates menu; choosing a template replaces the
 selected object graph and opens it in fullscreen with a fitted view. Cartoon Water Simulator is a 16-node primitive graph
-(UV/Time, split/combine vector, math flow offsets, Perlin, Voronoi, two color
-ramps and a color mix) using the reference colors and defaults (water #0093ff,
-light foam #ffffff, dark foam #00368c). Supported graphs are compiled to a
+(UV/Time, split/combine vector, flow math, two Voronoi-edge masks and a
+water/foam/vein color mix) using the reference colors and defaults (water
+#0093ff, light foam #ffffff, dark foam #00368c). The edge masks warp their UVs
+with noise and carry the time component from the combined vector, which gives
+the squiggly moving foam borders rather than smooth circular cells. Supported graphs are compiled to a
 WebGL2 fragment shader by `app/graph/compile-glsl.js`; unsupported nodes fall
 back to the CPU evaluator. Animation is capped at ~10 Hz so the still-CPU 3D
 compositor is not saturated by the water texture updates. The standalone Water
