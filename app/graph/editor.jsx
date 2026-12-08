@@ -143,6 +143,7 @@ const NODE_DEFS = [
   { type: 'color', label: 'Color', group: 'Input' },
   { type: 'noise', label: 'Perlin noise', group: 'Pattern' },
   { type: 'voronoi', label: 'Voronoi', group: 'Pattern' },
+  { type: 'voronoiEdges', label: 'Voronoi edges', group: 'Pattern' },
   { type: 'checker', label: 'Checker', group: 'Pattern' },
   { type: 'gradient', label: 'Linear gradient', group: 'Pattern' },
   { type: 'math', label: 'Math', group: 'Math' },
@@ -200,6 +201,10 @@ function createNode(type) {
     node.addInput('uv', new ClassicPreset.Input(sockets.vector, 'UV'));
     numberControl(node, 'scale', 6);
     node.addOutput('value', new ClassicPreset.Output(sockets.float, 'Value'));
+  } else if (type === 'voronoiEdges') {
+    node.addInput('uv', new ClassicPreset.Input(sockets.vector, 'UV'));
+    numberControl(node, 'scale', 8, 'Scale');
+    node.addOutput('value', new ClassicPreset.Output(sockets.float, 'Edge'));
   } else if (type === 'checker') {
     node.addInput('uv', new ClassicPreset.Input(sockets.vector, 'UV'));
     numberControl(node, 'scale', 8);
@@ -629,6 +634,8 @@ export async function mountGraph(container, options = {}) {
     item.title = template.description;
     item.addEventListener('click', async () => {
       templateMenu.hidden = true;
+      setFullscreen(true);
+      await new Promise((resolve) => requestAnimationFrame(resolve));
       await load(template.graph, { fit: true });
       graphTouched = true;
       refresh();

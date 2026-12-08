@@ -606,7 +606,7 @@ inert graph (only a Material output node), not a copy of the previous graph.
 Graphs are not exported yet. Timeline is currently an empty shell. The graph
 header has a Fullscreen button; it expands the workbench to the viewport,
 becomes Exit fullscreen, hides the dock tabs and grows the material preview from
-64 to 128 px. Escape exits fullscreen without closing the graph. Double-click
+64 to 128 px while leaving the top toolbar accessible. Escape exits fullscreen without closing the graph. Double-click
 zoom is disabled in the graph area; wheel zoom and right-button drag-to-pan
 remain. A Rendered/Editor toolbar toggle uses `object.materialScene` for
 primitive shapes and an alpha-bounds tint for vector/raster objects, then
@@ -617,11 +617,11 @@ selection is outlined, Delete/Backspace removes selected nodes, and the graph
 header provides + Node and Delete buttons for the same actions. Deleting a node
 also removes every connection touching it before removing the node itself.
 
-The node library has 21 entries in Input/Pattern/Math/Color/Vector/Water/Output
+The node library has 22 entries in Input/Pattern/Math/Color/Vector/Water/Output
 groups: texture coordinates, time, value, constant color, Perlin noise,
 Voronoi, checker, linear gradient, math, map range, mix value, color ramp,
 mix color, brightness/contrast, hue/saturation, invert, combine vector, split
-vector, vector to color, water surface and material output. The CPU
+vector, vector to color, Voronoi edges, water surface and material output. The CPU
 evaluator follows connections from the material output, so previews reflect
 the graph rather than a fixed starter chain. Perlin noise has labeled Scale,
 Detail and Dimensions controls above its port rows; controls occupy full-width
@@ -654,7 +654,7 @@ node wrapper must stay `overflow: visible` so sockets are not clipped. The Add m
 fixed 100 x 100 SVG-backed scene object; a cube is one object with six 100 x 100
 faces composed through the painter order. Neither is an editable mesh. The
 Graph header also opens a Templates menu; choosing a template replaces the
-selected object graph. Cartoon Water Simulator is a 14-node primitive graph
+selected object graph and opens it in fullscreen with a fitted view. Cartoon Water Simulator is a 16-node primitive graph
 (UV/Time, split/combine vector, math flow offsets, Perlin, Voronoi, two color
 ramps and a color mix) using the reference colors and defaults (water #0093ff,
 light foam #ffffff, dark foam #00368c). Supported graphs are compiled to a
