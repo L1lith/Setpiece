@@ -511,6 +511,18 @@ export async function mountGraph(container, options = {}) {
     });
   };
 
+  editor.addPipe((context) => {
+    if (
+      context.type === 'connectioncreated'
+      || context.type === 'connectionremoved'
+      || context.type === 'nodecreated'
+      || context.type === 'noderemoved'
+    ) {
+      refresh();
+    }
+    return context;
+  });
+
   addButton.addEventListener('click', (event) => {
     event.stopPropagation();
     menu.hidden = !menu.hidden;
