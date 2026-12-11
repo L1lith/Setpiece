@@ -35,11 +35,61 @@
     flex: 0 0 292px;
     background: var(--panel);
     border-right: 1px solid var(--line);
+    overflow: hidden;
+    transition: width .24s cubic-bezier(.2,.7,.2,1),
+      flex-basis .24s cubic-bezier(.2,.7,.2,1),
+      border-right-width .24s ease;
+    min-height: 0;
+  }
+  aside.collapsed {
+    width: 0;
+    flex-basis: 0;
+    border-right-width: 0;
+  }
+  .sidebar-content {
+    width: 292px;
+    height: 100%;
     display: flex;
     flex-direction: column;
     min-height: 0;
+    transition: opacity .16s ease, transform .24s cubic-bezier(.2,.7,.2,1);
   }
-  header.app { padding: 16px 16px 13px; border-bottom: 1px solid var(--line); }
+  aside.collapsed .sidebar-content {
+    opacity: 0;
+    transform: translateX(-16px);
+    pointer-events: none;
+  }
+  .sidebar-toggle {
+    position: fixed;
+    top: 11px;
+    left: 252px;
+    z-index: 30;
+    width: 30px;
+    height: 28px;
+    display: grid;
+    place-items: center;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: rgba(20,21,24,.92);
+    color: var(--muted);
+    cursor: pointer;
+    backdrop-filter: blur(6px);
+    transition: left .24s cubic-bezier(.2,.7,.2,1), color .14s ease,
+      background .14s ease, border-color .14s ease;
+  }
+  .sidebar-toggle:hover {
+    color: var(--text);
+    border-color: #3b4a66;
+    background: #1b1f27;
+  }
+  .sidebar-toggle svg {
+    width: 15px;
+    height: 15px;
+    transition: transform .24s cubic-bezier(.2,.7,.2,1);
+  }
+  body.sidebar-collapsed .sidebar-toggle { left: 8px; }
+  body.sidebar-collapsed .sidebar-toggle svg { transform: rotate(180deg); }
+  header.app { padding: 16px 48px 13px 16px; border-bottom: 1px solid var(--line); }
   header.app h1 { margin: 0; font-size: 13px; font-weight: 600; letter-spacing: .01em; }
   header.app p { margin: 3px 0 0; color: var(--muted); font-size: 11.5px; }
 
@@ -80,32 +130,173 @@
     text-transform: uppercase;
   }
   .section-head span:last-child { color: var(--faint); letter-spacing: 0; text-transform: none; font-variant-numeric: tabular-nums; }
-  .objects { overflow: auto; padding: 0 8px 8px; flex: 1 1 auto; min-height: 96px; }
-  .object {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    width: 100%;
-    text-align: left;
-    padding: 7px 9px;
-    margin: 1px 0;
-    border: 0;
+  .objects { position: relative; overflow: auto; padding: 0 8px 8px; flex: 1 1 auto; min-height: 96px; }
+  .scene-head { padding-bottom: 7px; }
+  .scene-head-actions { display: flex; align-items: center; gap: 5px; }
+  .scene-head-actions .mini {
+    border: 1px solid var(--line);
+    background: #191b1f;
+    color: var(--muted);
+    border-radius: 4px;
+    padding: 2px 5px;
+    font: inherit;
+    font-size: 9.5px;
+    letter-spacing: .02em;
+    text-transform: none;
+    cursor: pointer;
+  }
+  .scene-head-actions .mini:hover:not(:disabled) { background: #23262b; color: var(--text); }
+  .scene-head-actions .mini:disabled { opacity: .3; cursor: default; }
+
+  .scene-name {
+    display: block;
+    width: calc(100% + 8px);
+    margin: -2px -4px 2px;
+    padding: 2px 4px;
+    border: 1px solid transparent;
     border-radius: 5px;
     background: transparent;
     color: var(--text);
     font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: .01em;
+    outline: none;
+  }
+  .scene-name:hover { border-color: var(--line); background: #1b1d21; }
+  .scene-name:focus { border-color: #3b4a66; background: #14161a; }
+  .rename-input {
+    flex: 0 1 auto;
+    min-width: 60px;
+    padding: 2px 5px;
+    border: 1px solid #3b4a66;
+    border-radius: 4px;
+    background: #111318;
+    color: var(--text);
+    font: inherit;
+    font-size: 12px;
+    outline: none;
+  }
+
+  .object {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    width: 100%;
+    margin: 1px 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text);
     font-size: 12.5px;
-    cursor: pointer;
     white-space: nowrap;
   }
   .object:hover { background: #1c1e22; }
   .object[aria-current="true"] { background: var(--accent-soft); color: #fff; }
   .object[aria-current="true"].primary { box-shadow: inset 2px 0 0 var(--accent); }
+  .object .row-hit {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 6px 6px 6px 0;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
   .object .swatch { width: 7px; height: 7px; border-radius: 50%; background: #4a4d55; flex: 0 0 auto; }
   .object.camera .swatch { background: #c9a85b; }
   .object .key { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; }
   .object .kind { color: var(--faint); font-size: 9.5px; letter-spacing: .06em; text-transform: uppercase; }
   .object[aria-current="true"] .kind { color: #9db4e6; }
+  .object.eye-off .key, .object.eye-off .kind, .object.eye-off .swatch { opacity: .38; }
+  .object.dragging { opacity: .45; }
+  .object.drop-target { background: rgba(77,128,239,.10); }
+  .objects.drop-target { box-shadow: inset 0 0 0 1px rgba(77,128,239,.55); }
+  .drop-indicator {
+    position: absolute;
+    height: 10px;
+    pointer-events: none;
+    z-index: 20;
+  }
+  .drop-indicator svg { width: 100%; height: 10px; overflow: visible; }
+  .drop-indicator path {
+    fill: none;
+    stroke: #9bb8ff;
+    stroke-width: 2;
+    stroke-linecap: round;
+    filter: drop-shadow(0 0 2px rgba(76,128,255,.55));
+  }
+  .object .eye-spacer { width: 19px; flex: 0 0 auto; }
+  .object .eye, .object .disclosure {
+    flex: 0 0 auto;
+    width: 19px;
+    height: 19px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--faint);
+    cursor: pointer;
+  }
+  .object .eye:hover, .object .disclosure:hover { background: #25292f; color: var(--text); }
+  .object .eye svg { width: 13px; height: 13px; }
+  .object .disclosure {
+    width: 24px;
+    height: 24px;
+    color: var(--faint);
+    margin-right: -2px;
+  }
+  .object .disclosure svg {
+    width: 15px;
+    height: 15px;
+    transition: transform .16s ease;
+  }
+  .object.group.collapsed .disclosure svg { transform: rotate(-90deg); }
+  .object.group { background: #17191d; border: 1px solid #24272d; }
+  .object.group:hover { background: #1d2025; }
+  .object.group[aria-current="true"] { background: #222b3d; border-color: #35415a; }
+  .object.group .row-hit {
+    flex: 0 1 auto;
+    padding-left: 2px;
+    padding-right: 3px;
+    font-weight: 600;
+  }
+  .object.group .row-hit .key { flex: 0 1 auto; }
+  .object.group .disclosure { margin-right: 0; }
+  .object.group { cursor: pointer; }
+  .object.group .row-spacer { flex: 1 1 auto; cursor: pointer; }
+  .object.group .row-count { color: var(--faint); flex: 0 0 auto; cursor: pointer; }
+  .object.child .row-hit { padding-left: 0; }
+  .object.child .swatch { width: 6px; height: 6px; }
+  .object.group .kind { color: #7d8798; }
+
+  .group-children {
+    display: grid;
+    grid-template-rows: 1fr;
+    opacity: 1;
+    transition: grid-template-rows .18s ease, opacity .18s ease;
+  }
+  .group-children.collapsed {
+    grid-template-rows: 0fr;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .group-children-inner { min-height: 0; overflow: hidden; }
+
+  .collapse-section { border-top: 1px solid var(--line); }
+  .collapse-section > summary { cursor: pointer; list-style: none; user-select: none; }
+  .collapse-section > summary::-webkit-details-marker { display: none; }
+  .collapse-section > summary::after { content: '▸'; color: var(--faint); margin-left: 2px; font-size: 10px; }
+  .collapse-section[open] > summary::after { content: '▾'; }
+  .collapse-section .keys, .collapse-section .stats { border-top: 0; }
 
 
   .axis-x { color: var(--x); }
@@ -126,6 +317,26 @@
     color: var(--muted);
     font-size: 11px;
   }
+  .align-mode-row { display: flex; gap: 4px; margin: 1px 0 7px; }
+  .align-toggle {
+    width: 28px;
+    height: 24px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    background: #191b1f;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .align-toggle:hover { background: #23262b; color: var(--text); }
+  .align-toggle[aria-pressed="true"] {
+    background: #24324a;
+    border-color: #3a4a68;
+    color: #fff;
+  }
+  .align-toggle svg { width: 17px; height: 17px; }
   .align-relative select {
     min-width: 0;
     background: #1b1d21;
@@ -354,6 +565,7 @@
     position: absolute;
     top: 12px;
     right: 12px;
+    z-index: 30;
     display: flex;
     gap: 5px;
     align-items: center;
@@ -380,6 +592,74 @@
   .toolbar button:disabled, .zoom button:disabled { opacity: .35; cursor: default; background: transparent; }
   .toolbar button[aria-pressed="true"] { background: #2a3346; color: #fff; }
   .toolbar .sep { width: 1px; align-self: stretch; background: var(--line); margin: 2px 2px; }
+  .tool-cluster {
+    display: flex;
+    gap: 1px;
+    padding: 2px;
+    border-radius: 6px;
+    background: #15171b;
+    border: 1px solid #292c32;
+  }
+  .tool-cluster button { padding: 4px 8px; }
+  .toolbar .tool-icon {
+    width: 27px;
+    height: 27px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+  }
+  .toolbar .tool-icon svg { width: 14px; height: 14px; display: block; }
+  .toolbar .tool-primary {
+    background: var(--accent);
+    color: #fff;
+    padding: 5px 11px;
+  }
+  .toolbar .tool-primary:hover { background: #4d80ef; color: #fff; }
+  .toolbar .tool-text { padding: 5px 9px; }
+
+  .lens-popover {
+    position: absolute;
+    top: calc(100% + 6px);
+    /* Keep the quick lens controls left of the 300px inspector column. */
+    right: 314px;
+    width: 258px;
+    padding: 9px 11px 11px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: rgba(20,21,24,.97);
+    box-shadow: 0 12px 32px rgba(0,0,0,.42);
+    backdrop-filter: blur(12px);
+  }
+  .lens-popover[hidden] { display: none; }
+  body.lens-popover-open #camera-fov-slider-row,
+  body.lens-popover-open #camera-warp-row { display: none; }
+  .lens-popover .lens-type {
+    display: flex;
+    margin: 0 0 7px;
+    padding: 2px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: #15171b;
+  }
+  .lens-popover .lens-type button { flex: 1 1 0; padding: 4px 0; }
+  .lens-popover .popover-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin: 0 0 7px;
+    color: var(--text);
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .lens-popover .popover-head span:last-child {
+    color: var(--faint);
+    font-size: 10px;
+    font-weight: 400;
+    letter-spacing: .05em;
+    text-transform: uppercase;
+  }
+  .lens-popover .lens-control { padding: 4px 0 7px; }
+  .lens-popover .lens-control:last-child { padding-bottom: 0; }
 
   .inspector-stack {
     position: absolute;
@@ -493,6 +773,20 @@
   .camera-fit-row input[type="number"] { width: 100%; min-width: 0; }
   .fit-margin { display: flex; align-items: center; gap: 5px; }
   .fit-margin b { color: var(--faint); font-weight: 400; font-size: 11px; }
+  .fit-actions { display: flex; gap: 6px; }
+  .inspector .actions #fit-keep { flex: 1 1 auto; }
+  .inspector .actions button.fit-toggle {
+    flex: 0 0 auto;
+    padding: 0 10px;
+    border: 1px solid var(--line);
+    background: #181b20;
+    color: var(--muted);
+  }
+  .inspector .actions button.fit-toggle[aria-pressed="true"] {
+    border-color: #4d80ef;
+    background: #202b40;
+    color: #e3ecff;
+  }
   .camera-fit-title {
     margin: 10px 0 4px;
     color: var(--faint);
@@ -529,9 +823,114 @@
   }
   .settings-popover[hidden] { display: none; }
   .settings-popover label { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; cursor: pointer; }
+  .project-control { position: relative; }
+  .project-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 20;
+    min-width: 176px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 4px;
+    background: rgba(20,21,24,.98);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    box-shadow: 0 10px 28px rgba(0,0,0,.4);
+  }
+  .project-menu[hidden] { display: none; }
+  .project-menu button { width: 100%; text-align: left; padding: 7px 9px; border-radius: 5px; }
+  .project-menu .project-sep { height: 1px; background: var(--line); margin: 3px 2px; }
+  .project-mode {
+    position: relative;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0;
+    padding: 2px;
+    margin: 0 0 3px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: #14161a;
+  }
+  .project-mode-thumb {
+    position: absolute;
+    z-index: 0;
+    top: 2px;
+    left: 2px;
+    width: calc(50% - 2px);
+    height: 24px;
+    border-radius: 4px;
+    background: #2a303a;
+    transition: transform .16s ease;
+  }
+  .project-mode[data-mode="folder"] .project-mode-thumb { transform: translateX(100%); }
+  .project-mode button {
+    position: relative;
+    z-index: 1;
+    height: 24px;
+    padding: 0 6px;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 10.5px;
+    line-height: 1;
+    text-align: center;
+  }
+  .project-mode button[aria-checked="true"] { color: var(--text); }
+  .project-mode button.locked { color: #6f7682; cursor: not-allowed; }
+  .project-mode button.locked:hover { background: transparent; color: #6f7682; }
+  .project-mode-lock {
+    position: absolute;
+    z-index: 2;
+    right: 7px;
+    top: 14px;
+    transform: translateY(-50%);
+    display: inline-flex;
+    color: #8b93a0;
+    cursor: help;
+    outline: none;
+  }
+  .project-mode-lock[hidden] { display: none; }
+  .project-mode-lock:focus-visible { color: var(--text); }
+  .project-mode-tip {
+    grid-column: 1 / -1;
+    display: none;
+    margin: 4px 2px 1px;
+    padding: 6px 7px 0;
+    border-top: 1px solid var(--line);
+    color: var(--text);
+    font-size: 11px;
+    line-height: 1.35;
+    text-align: left;
+  }
+  .project-mode-lock:hover + .project-mode-tip,
+  .project-mode-lock:focus + .project-mode-tip,
+  .project-mode:has(button.locked:hover) .project-mode-tip,
+  .project-mode:has(button.locked:focus) .project-mode-tip { display: block; }
+  .project-status {
+    margin: 5px 0 0;
+    padding: 5px 7px;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    background: rgba(28,32,39,.72);
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 1.35;
+  }
+  .project-status[hidden] { display: none; }
+  .project-status.error {
+    color: #ffb9ad;
+    border-color: rgba(255,120,100,.28);
+    background: rgba(106,34,28,.34);
+  }
   .fps-meter {
     position: absolute;
-    right: 12px;
+    /* Centred over the 120px gizmo at right: 12px; translate by half its own
+       width so the label stays centred as the digit count changes. */
+    right: 72px;
+    transform: translateX(50%);
     bottom: 140px;
     z-index: 6;
     min-width: 56px;
@@ -981,6 +1380,7 @@
     font-variant-numeric: tabular-nums;
   }
   .badge b { color: var(--text); font-weight: 500; }
+  .badge:empty { display: none; }
   .modal-hud {
     position: absolute;
     left: 50%;
@@ -1003,10 +1403,12 @@
 </style>
 </head>
 <body>
-<aside>
+<aside id="sidebar">
+  <div class="sidebar-content">
   <header class="app">
-    <h1>Scene editor</h1>
+    <input id="scene-name" class="scene-name" value="Untitled" aria-label="Scene name" title="Click to rename the scene" spellcheck="false">
     <p id="scene-meta">loading</p>
+    <div id="project-status" class="project-status" hidden></div>
   </header>
   <div class="add-row">
     <select id="source"></select>
@@ -1014,7 +1416,14 @@
     <button id="add-image" title="Add image file">Image</button>
     <input id="image-file" type="file" accept="image/*,.svg" multiple hidden>
   </div>
-  <div class="section-head"><span>Scene</span><span id="object-count"></span></div>
+  <div class="section-head scene-head">
+    <span>Scene</span>
+    <span class="scene-head-actions">
+      <span id="object-count"></span>
+      <button id="group-selected" class="mini" type="button" title="Group selected objects (Ctrl/Cmd+G)">Group</button>
+      <button id="ungroup-selected" class="mini" type="button" title="Ungroup selected objects (Ctrl/Cmd+Shift+G)">Ungroup</button>
+    </span>
+  </div>
   <div class="objects" id="objects"></div>
 
   <details class="align-section" open>
@@ -1028,6 +1437,22 @@
         <option value="origin">Origin</option>
       </select>
     </label>
+    <div class="align-mode-row">
+      <button type="button" id="align-as-group" class="align-toggle" aria-pressed="false" aria-label="Move selection as group" title="Move selection as group">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="5" y="5" width="10" height="10" rx="1.5" stroke-dasharray="2.2 2.2"/>
+          <path d="M10 1.8v2.8M10 15.4v2.8M1.8 10h2.8M15.4 10h2.8"/>
+          <path d="m8.5 3.2 1.5 1.5 1.5-1.5M8.5 16.8l1.5-1.5 1.5 1.5M3.2 8.5 4.7 10l-1.5 1.5M16.8 8.5 15.3 10l1.5 1.5"/>
+        </svg>
+      </button>
+      <button type="button" id="align-preserve-groups" class="align-toggle" aria-pressed="false" aria-label="Preserve group positioning" title="Preserve group positioning">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.3 5.2h5.1l1.4 2h8.9v8.3H2.3Z"/>
+          <rect x="7.3" y="9" width="5.4" height="4.2" rx="1"/>
+          <path d="M8.4 9V7.7a1.6 1.6 0 0 1 3.2 0V9"/>
+        </svg>
+      </button>
+    </div>
     <div class="align-grid" id="align-grid"></div>
     <div class="align-subhead">Distribute</div>
     <div class="dist-grid" id="dist-grid"></div>
@@ -1043,57 +1468,119 @@
   </div>
   </details>
 
-  <div class="section-head"><span>Lens</span><span id="lens-target">Orbit</span></div>
-  <div class="lens-control" id="lens-control">
-    <label id="lens-label" for="lens-strength">FOV</label>
-    <input id="lens-strength" type="range" min="20" max="180" step="1" value="42">
-    <output id="lens-value">42°</output>
+  <details class="collapse-section" id="help-section">
+    <summary class="section-head"><span>Help</span><span>Shortcuts</span></summary>
+    <div class="keys">
+      <div><b>G</b> move &nbsp; <b>R</b> rotate &nbsp; <b>S</b> scale</div>
+      <div><b>X Y Z</b> lock axis &nbsp; <b>Ctrl</b> snap &nbsp; <b>Enter</b> confirm &nbsp; <b>Esc</b> cancel</div>
+      <div><b>Home</b> frame scene &nbsp; <b>Numpad 0</b> camera view</div>
+      <div><b>Shift/Ctrl click</b> multi-select &nbsp; <b>Ctrl/Cmd G</b> group</div>
+      <div><b>Ctrl/Cmd Z</b> undo &nbsp; <b>Ctrl/Cmd Shift Z</b> redo</div>
+    </div>
+  </details>
+  <details class="collapse-section" id="stats-section">
+    <summary class="section-head"><span>Statistics</span><span>Timings</span></summary>
+    <dl class="stats" id="stats"></dl>
+  </details>
   </div>
-  <div class="lens-control" id="lens-warp-control" hidden>
-    <label for="lens-warp">Fisheye</label>
-    <input id="lens-warp" type="range" min="0" max="100" step="1" value="50">
-    <output id="lens-warp-value">50%</output>
-  </div>
-  <div class="keys">
-    <div><b>G</b> move &nbsp; <b>R</b> rotate &nbsp; <b>S</b> scale</div>
-    <div><b>X Y Z</b> lock axis &nbsp; <b>Ctrl</b> snap &nbsp; <b>Enter</b> confirm &nbsp; <b>Esc</b> cancel</div>
-    <div><b>Home</b> frame scene &nbsp; <b>Numpad 0</b> camera view</div>
-    <div><b>Shift/Ctrl click</b> multi-select</div>
-    <div><b>Ctrl/Cmd Z</b> undo &nbsp; <b>Ctrl/Cmd Shift Z</b> redo</div>
-  </div>
-  <dl class="stats" id="stats"></dl>
 </aside>
+<button id="sidebar-toggle" class="sidebar-toggle" type="button" aria-label="Hide sidebar" aria-expanded="true" title="Hide sidebar">
+  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3.5 5.5 8l4.5 4.5"/></svg>
+</button>
 <main>
   <canvas id="view"></canvas>
   <div class="drop-overlay" id="drop-overlay" hidden>Drop image</div>
   <div class="toolbar">
-    <div class="segmented" id="view-mode">
+    <div class="tool-cluster" id="view-mode">
       <button data-view="orbit" aria-pressed="true">Orbit</button>
       <button data-view="camera">Camera</button>
     </div>
-    <div class="sep"></div>
-    <div class="segmented" id="lens">
-      <button data-lens="orthographic">Ortho</button>
-      <button data-lens="perspective" aria-pressed="true">Persp</button>
-      <button data-lens="fisheye">Fish</button>
-    </div>
-    <div class="sep"></div>
-    <button id="home">Home</button>
-    <div class="sep"></div>
-    <button id="undo" title="Undo (Ctrl/Cmd+Z)" disabled>Undo</button>
-    <button id="redo" title="Redo (Ctrl/Cmd+Shift+Z)" disabled>Redo</button>
-    <div class="sep"></div>
-    <div class="segmented" id="render-mode">
+    <button id="lens-settings" class="tool-icon" title="Camera settings for the active view" aria-label="Camera settings" aria-expanded="false">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="1.8" y="4.4" width="12.4" height="8.2" rx="1.8"/>
+        <circle cx="8" cy="8.5" r="2.5"/>
+        <path d="M5.6 4.4 6.5 2.8h3l.9 1.6"/>
+      </svg>
+    </button>
+    <span class="sep"></span>
+    <button id="home" class="tool-icon" title="Frame scene (Home)">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" aria-hidden="true">
+        <path d="M2.2 7.3 8 2.5l5.8 4.8V14h-4v-4.2H6.2V14h-4Z"/>
+      </svg>
+    </button>
+    <button id="undo" class="tool-icon" title="Undo (Ctrl/Cmd+Z)" disabled>
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M5 4.2 2.5 6.7 5 9.2"/><path d="M2.7 6.7h6.1a4 4 0 0 1 0 8H7.2"/>
+      </svg>
+    </button>
+    <button id="redo" class="tool-icon" title="Redo (Ctrl/Cmd+Shift+Z)" disabled>
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="m11 4.2 2.5 2.5L11 9.2"/><path d="M13.3 6.7H7.2a4 4 0 0 0 0 8h1.6"/>
+      </svg>
+    </button>
+    <span class="sep"></span>
+    <div class="tool-cluster" id="render-mode">
       <button data-render="editor" aria-pressed="true">Editor</button>
       <button data-render="rendered">Rendered</button>
     </div>
-    <div class="sep"></div>
-    <button id="settings-open" title="App settings" aria-expanded="false">Settings</button>
-    <button id="export-open" title="Export image">Export</button>
+    <span class="sep"></span>
+    <div class="project-control">
+      <button id="project-menu-button" title="Project" aria-expanded="false">Project</button>
+      <div class="project-menu" id="project-menu" hidden>
+        <div class="project-mode" id="project-mode" data-mode="folder" role="radiogroup" aria-label="Project storage">
+          <span class="project-mode-thumb" aria-hidden="true"></span>
+          <button type="button" data-project-mode="bundle" role="radio" aria-checked="false">Static</button>
+          <button type="button" data-project-mode="folder" role="radio" aria-checked="true" id="project-mode-folder">Folder</button>
+          <span class="project-mode-lock" id="project-mode-lock" tabindex="0" hidden title="Folder saving needs the File System Access API. Use Chrome or Edge.">
+            <svg viewBox="0 0 12 12" width="10" height="10" aria-hidden="true"><rect x="2" y="5" width="8" height="6" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M4 5V3.8a2 2 0 0 1 4 0V5" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>
+          </span>
+          <span class="project-mode-tip" role="tooltip">Folder saving needs the File System Access API. Use Chrome or Edge.</span>
+        </div>
+        <div class="project-sep"></div>
+        <button type="button" data-project="new">New project</button>
+        <button type="button" data-project="open" data-mode-only="folder">Open project…</button>
+        <button type="button" data-project="save" data-mode-only="folder">Save</button>
+        <button type="button" data-project="save-as" data-mode-only="folder">Save as…</button>
+        <button type="button" data-project="reconnect" data-mode-only="folder" id="project-reconnect" hidden>Reconnect project</button>
+        <button type="button" data-project="new-tab" data-mode-only="folder" id="project-new-tab" hidden>Open in a new tab</button>
+        <div class="project-sep" data-mode-only="bundle"></div>
+        <button type="button" data-project="export" data-mode-only="bundle">Export bundle…</button>
+        <button type="button" data-project="import" data-mode-only="bundle">Import bundle…</button>
+      </div>
+    </div>
+    <button id="settings-open" class="tool-icon" title="App settings" aria-label="App settings" aria-expanded="false">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
+        <path d="M2 4h12M2 8h12M2 12h12"/>
+        <circle cx="5.5" cy="4" r="1.6" fill="var(--panel)" stroke="currentColor"/>
+        <circle cx="10.5" cy="8" r="1.6" fill="var(--panel)" stroke="currentColor"/>
+        <circle cx="6.5" cy="12" r="1.6" fill="var(--panel)" stroke="currentColor"/>
+      </svg>
+    </button>
+    <button id="export-open" class="tool-primary" title="Export image">Export</button>
+    <div class="lens-popover" id="lens-popover" hidden>
+      <div class="popover-head"><span>Camera</span><span id="lens-target">Orbit</span></div>
+      <div class="segmented lens-type" id="lens">
+        <button data-lens="orthographic">Ortho</button>
+        <button data-lens="perspective" aria-pressed="true">Persp</button>
+        <button data-lens="fisheye">Fish</button>
+      </div>
+      <div class="lens-control" id="lens-control">
+        <label id="lens-label" for="lens-strength">FOV</label>
+        <input id="lens-strength" type="range" min="5" max="170" step="1" value="42" title="Horizontal field of view">
+        <output id="lens-value">42°</output>
+      </div>
+      <div class="lens-control" id="lens-warp-control" hidden>
+        <label for="lens-warp">Fisheye</label>
+        <input id="lens-warp" type="range" min="0" max="100" step="1" value="50">
+        <output id="lens-warp-value">50%</output>
+      </div>
+    </div>
   </div>
+  <input type="file" id="project-import-input" accept=".zip,.setpiece,.json,application/zip,application/json" hidden>
 
   <div class="settings-popover" id="settings-popover" hidden>
     <label><input type="checkbox" id="fps-toggle" checked> FPS meter</label>
+    <label title="Clicks on a transparent pixel pass through to whatever is visible behind it"><input type="checkbox" id="pick-transparent-toggle" checked> Click through transparency</label>
   </div>
 
   <div class="fps-meter" id="fps-meter" aria-live="polite">0 FPS</div>
@@ -1167,8 +1654,8 @@
     </div>
     <div class="field-row slider-row" id="camera-fov-slider-row" hidden>
       <span id="camera-fov-slider-label">FOV</span>
-      <input id="camera-fov-range" type="range" min="20" max="180" step="1" title="Horizontal field of view">
-      <input id="fov" type="number" step="1" title="Horizontal field of view">
+      <input id="camera-fov-range" type="range" min="5" max="170" step="1" title="Horizontal field of view">
+      <input id="fov" type="number" min="5" max="170" step="1" title="Horizontal field of view">
     </div>
     <div class="field-row slider-row" id="camera-warp-row" hidden>
       <span>Fisheye</span>
@@ -1208,9 +1695,10 @@
           <b>%</b>
         </span>
       </div>
-      <div class="actions">
+      <div class="actions fit-actions">
         <button id="fit-keep" title="Fit the selected objects without changing camera direction or position">Fit</button>
-        <button id="fit-aim" title="Aim the camera at the selection and fit it">Aim &amp; fit</button>
+        <button id="fit-crop-toggle" class="fit-toggle" type="button" aria-pressed="true" title="Trim the camera resolution to the selection aspect">Crop</button>
+        <button id="fit-aim-toggle" class="fit-toggle" type="button" aria-pressed="false" title="Aim the camera at the selection before fitting">Aim</button>
       </div>
       <p class="hint" id="fit-hint"></p>
     </div>
@@ -1253,6 +1741,13 @@
         <select id="export-source">
           <option value="orbit">Orbit view</option>
           <option value="camera">Scene camera</option>
+        </select>
+      </label>
+      <label class="export-row">
+        <span>Render</span>
+        <select id="export-style">
+          <option value="rendered">Rendered style</option>
+          <option value="editor">Editor style</option>
         </select>
       </label>
       <label class="export-row">

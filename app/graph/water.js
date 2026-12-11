@@ -132,6 +132,14 @@ export function createWaterRenderer() {
     const toRgb = (value) => hexToRgb(value).map((channel) => channel / 255);
     return {
       canvas,
+      resize(width, height) {
+        const nextW = Math.max(16, Math.round(width));
+        const nextH = Math.max(16, Math.round(height));
+        if (canvas.width !== nextW || canvas.height !== nextH) {
+          canvas.width = nextW;
+          canvas.height = nextH;
+        }
+      },
       render(params, time) {
         gl.viewport(0, 0, canvas.width, canvas.height);
         gl.useProgram(program);
