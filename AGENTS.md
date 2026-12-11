@@ -43,6 +43,7 @@ app/                   2D viewer (index.html + viewer.js), part editor
                        (svg-images.js), vendored zip codec
                        (vendor/fflate.js), and Rete graph source
                        (graph/editor.jsx + built graph-editor.bundle.js)
+runtime/               retained textured-plane game runtime (WebGL2) + demo scene
 corpus/                test documents, see below
 tools/                 render, batch, parity, compare, isolate, sheet, shot, serve,
                        parts (list/verify/check), 3d (camera views +
@@ -95,6 +96,7 @@ node tools/pick-check.mjs                      # rendered-pixel picking, groups,
 node tools/project-check.mjs                   # scene save/load/bundle/HTTP round-trip
 node tools/svg-image-check.mjs                 # ordinary SVG with embedded raster, both viewers
 node tools/resolution-check.mjs                # view DPR, material/bake/export pixel budgets
+node tools/runtime-check.mjs                   # retained GPU runtime: bake once, 60 FPS camera
 npm run build:graph                           # rebuild the committed Rete bundle
 node tools/3d.mjs corpus/user/X.svg --montage  # camera views -> out/3d/
 node tools/shot.mjs out/viewer.png            # Chromium screenshot
@@ -771,6 +773,47 @@ Each of these was a real bug. Do not reintroduce them.
      the camera axis. The old handler returned immediately in Camera view, so
      the viewport looked frozen. Camera-view drags record one history entry at
      release and update the pinned/active inspector.
+
+102. **The runtime frame loop must not touch vector data.** `runtime/runtime.js`
+     bakes SVG once at load, uploads textures, and draws retained quads. Camera
+     movement only changes uniforms. Any future runtime feature that reparses
+     SVG, calls `renderFrame`, reads the WebGL surface, or allocates per-frame
+     canvases has moved the CPU cost back into the game loop and is not
+     acceptable.
+
+## Retained textured-plane runtime
+
+`runtime/` is the first game-facing renderer, deliberately separate from the
+editor. It loads a `scene.json`, resolves manifest-relative assets, and bakes
+each SVG document once through the CPU reference rasterizer at load time. The
+bake becomes a WebGL2 texture shared by every object that references the same
+asset. The frame loop contains no SVG parsing, CPU path rasterization,
+`getImageData` or GPU readback: it updates camera uniforms and issues one
+textured-quad draw per visible object.
+
+`runtime/runtime.js` supports:
+
+- SVG and raster assets, plus solid `shape` planes
+- perspective and orthographic lenses
+- scene-camera-derived initial placement, with a scene-bounds fit distance
+- left-drag orbit, Shift/middle-drag pan, wheel dolly, Shift-wheel forward/back
+- WASD/QE target movement
+- renderPriority and per-object opacity
+- group visibility inheritance
+- one-time asset bake timing and per-frame draw/stat reporting
+
+The current demo is `runtime/demo/scene.json`; it loads the DeepSand logo from
+the corpus under three transforms. `tools/runtime-check.mjs` loads it, verifies
+one shared texture and three draw calls, and measures idle plus moving-camera
+FPS. A 3-object demo measures 60 FPS with a ~0.1–0.3 ms GPU frame on the
+software backend; load-time bake is ~350 ms.
+
+Limits for this first milestone: cubes/material graphs, fisheye, clips, masks,
+filters and face-camera behaviour are not yet in the runtime. Those remain
+editor features until the WebGPU vector path and explicit material pipeline
+land. The CPU bake is a load-time convenience; a real asset pipeline should
+pre-generate atlas textures or GPU meshes offline.
+
 
 ## Coordinate spaces
 

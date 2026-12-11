@@ -17,7 +17,8 @@
     "check:clip": "node tools/clip-check.mjs",
     "check:project": "node tools/project-check.mjs",
     "check:svg-image": "node tools/svg-image-check.mjs",
-    "check:resolution": "node tools/resolution-check.mjs"
+    "check:resolution": "node tools/resolution-check.mjs",
+    "check:runtime": "node tools/runtime-check.mjs"
   },
   "engines": {
     "node": ">=22"
