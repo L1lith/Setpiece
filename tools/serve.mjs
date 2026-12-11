@@ -1,22 +1,27 @@
 #!/usr/bin/env node
 // Tiny static server for the viewer (no dependencies).
 //
-//   node tools/serve.mjs [port] [--no-kill]
+//   node tools/serve.mjs [port] [--no-open] [--no-kill]
 //
-// The port is freed before listening: an old viewer left running from a
-// previous session is the normal case, and EADDRINUSE reads like a broken tool.
-// Killing is deliberate and forceful, so `--no-kill` refuses instead.
+// The port defaults to 4173 and is freed before listening: an old viewer left
+// running from a previous session is the normal case, and EADDRINUSE reads like
+// a broken tool. Killing is deliberate and forceful, so `--no-kill` refuses
+// instead. Once listening, the scene editor opens in the default browser;
+// `--no-open` is for headless use.
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+
+const DEFAULT_PORT = 4173;
 
 const args = process.argv.slice(2);
 const noKill = args.includes('--no-kill') || args.includes('--keep-port');
+const noOpen = args.includes('--no-open') || args.includes('--no-browser');
 const portArg = args.find((arg) => /^\d+$/.test(arg));
-const port = Number.parseInt(portArg || '4173', 10);
+const port = Number.parseInt(portArg || String(DEFAULT_PORT), 10);
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
-  console.error('usage: node tools/serve.mjs [port] [--no-kill]');
+  console.error('usage: node tools/serve.mjs [port] [--no-open] [--no-kill]');
   process.exit(2);
 }
 
@@ -100,6 +105,20 @@ function freePort() {
 
 if (!noKill) freePort();
 
+/** Open a URL through the platform's default browser. */
+function openInBrowser(url) {
+  const [command, argv] = process.platform === 'win32'
+    ? ['cmd', ['/c', 'start', '', url]]
+    : process.platform === 'darwin'
+      ? ['open', [url]]
+      : ['xdg-open', [url]];
+  const child = spawn(command, argv, { detached: true, stdio: 'ignore' });
+  child.once('error', (error) => {
+    console.error(`could not open ${url} (${error.code || error.message})`);
+  });
+  child.unref();
+}
+
 const handler = async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
@@ -140,9 +159,11 @@ function start(attempt = 0) {
     process.exitCode = 1;
   });
   server.listen(port, () => {
-    console.log(`Scene editor: http://localhost:${port}/app/scene.html`);
+    const sceneUrl = `http://localhost:${port}/app/scene.html`;
+    console.log(`Scene editor: ${sceneUrl}`);
     console.log(`Part editor:  http://localhost:${port}/app/3d.html`);
     console.log(`2D viewer:    http://localhost:${port}/app/index.html`);
+    if (!noOpen) openInBrowser(sceneUrl);
   });
 }
 

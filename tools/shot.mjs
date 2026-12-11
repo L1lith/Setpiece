@@ -28,6 +28,9 @@ const TYPES = {
 
 const browser = await puppeteer.launch({
   headless: true,
+  // A screenshot of a live water animation can starve CDP under SwiftShader.
+  // Fail the step in seconds rather than leaving a hung browser behind.
+  protocolTimeout: 15_000,
   args: [
     '--no-sandbox',
     '--disable-dev-shm-usage',
@@ -41,6 +44,13 @@ const browser = await puppeteer.launch({
 
 try {
   const page = await browser.newPage();
+  page.setDefaultTimeout(15_000);
+  page.setDefaultNavigationTimeout(15_000);
+  // Both scene3d.js and the graph editor read this before the first frame.
+  // Screenshots want one on-demand frame, not a continuous animation loop.
+  await page.evaluateOnNewDocument(() => {
+    window.__SETPIECE_HEADLESS__ = true;
+  });
   await page.setViewport({ width: 1440, height: 900, deviceScaleFactor: 2 });
   const errors = [];
   let captured = false;

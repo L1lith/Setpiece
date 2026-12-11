@@ -16,6 +16,12 @@ import { createWaterRenderer, waterParamsFromControls } from './water.js';
 import { compileGraphShader, compileHeightExpression, createGraphRenderer } from './compile-glsl.js';
 import { GRAPH_TEMPLATES } from './templates.js';
 
+// Screenshot/export automation renders the graph preview on demand; it must
+// not keep a 20 fps water animation alive while Puppeteer is trying to capture
+// the scene or evaluate a measurement.
+const HEADLESS_RENDER = typeof navigator !== 'undefined'
+  && (navigator.webdriver === true || window.__SETPIECE_HEADLESS__ === true);
+
 class NoDoubleClickZoom extends Zoom {
   constructor() {
     super(0.1);
@@ -631,6 +637,10 @@ export async function mountGraph(container, options = {}) {
   preview.setAttribute('aria-label', 'Material preview');
   const waterRenderer = createWaterRenderer();
   const graphRenderer = createGraphRenderer();
+  // The scene editor sets this from the object's projected size. It overrides
+  // the graph's Resolution property so the texture is neither a fixed 256 nor
+  // manually managed, and export can request a larger one than the viewport.
+  let targetResolution = 0;
 
   const actions = document.createElement('div');
   actions.className = 'graph-actions';
@@ -661,7 +671,7 @@ export async function mountGraph(container, options = {}) {
     item.addEventListener('click', async () => {
       templateMenu.hidden = true;
       await load(template.graph, { fit: true });
-      graphTouched = true;
+      markGraphTouched();
       refresh();
     });
     templateMenu.appendChild(item);
@@ -694,6 +704,13 @@ export async function mountGraph(container, options = {}) {
 
   let refreshFrame = 0;
   let graphTouched = false;
+  // The editor's own dirty flag drives the preview; the scene editor also needs
+  // to know when a material graph changed so it can mark the project dirty and
+  // autosave. Loads do not dispatch this event.
+  function markGraphTouched() {
+    graphTouched = true;
+    document.dispatchEvent(new CustomEvent('setpiece-graph-changed'));
+  }
   let loading = false;
   let refresh;
   const updateDeleteState = () => {
@@ -712,7 +729,7 @@ export async function mountGraph(container, options = {}) {
     for (const connection of connections) await editor.removeConnection(connection.id);
     for (const node of selected) await editor.removeNode(node.id);
     if (selected.length) await selector.unselectAll();
-    graphTouched = true;
+    markGraphTouched();
     updateDeleteState();
     refresh();
   };
@@ -728,7 +745,7 @@ export async function mountGraph(container, options = {}) {
     await area.translate(node.id, { x, y });
     await selectable.select(node.id, false);
     decorateNode(node);
-    graphTouched = true;
+    markGraphTouched();
     updateDeleteState();
     refresh();
     return node;
@@ -749,9 +766,19 @@ export async function mountGraph(container, options = {}) {
 
   let waterLoop = 0;
   let lastWaterTick = 0;
+  let lastFlatPreviewAt = -Infinity;
+  let flatGraphRenderer = null;
   const hasWater = () => editor.getNodes().some((node) => node.kind === 'water');
   const hasAnimation = () => editor.getNodes().some((node) => node.kind === 'water' || node.kind === 'time');
   const ensureWaterLoop = () => {
+    if (HEADLESS_RENDER) {
+      // One preview is produced by renderNow; do not schedule the next frame.
+      if (waterLoop) {
+        cancelAnimationFrame(waterLoop);
+        waterLoop = 0;
+      }
+      return;
+    }
     if (hasAnimation() && !waterLoop) {
       waterLoop = requestAnimationFrame(waterTick);
     } else if (!hasAnimation() && waterLoop) {
@@ -760,20 +787,33 @@ export async function mountGraph(container, options = {}) {
     }
   };
   const renderNow = () => {
+    if (loading) return;
     const resolutionNode = editor.getNodes().find((node) => (
       node.kind === 'property'
       && String(node.controls?.name?.value || '').toLowerCase() === 'foam resolution'
     ));
-    const resolution = Math.max(128, Math.min(1024, Math.round(Number(resolutionNode?.controls?.value?.value) || 256)));
+    const propertyResolution = Math.max(128, Math.min(4096, Math.round(Number(resolutionNode?.controls?.value?.value) || 256)));
+    const resolution = Math.max(64, Math.min(4096, Math.round(targetResolution || propertyResolution)));
     const heightNode = editor.getNodes().find((node) => (
       node.kind === 'property'
       && String(node.controls?.name?.value || '').toLowerCase() === 'wave height'
     ));
-    const waveHeight = Math.max(0, Number(heightNode?.controls?.value?.value) || 20);
+    // An explicit 0 is meaningful for both: flat water and fully transparent
+    // water must not be replaced by the default. Only a non-numeric value falls
+    // back, so `Number(x) || default` is wrong here.
+    const rawHeight = Number(heightNode?.controls?.value?.value);
+    const waveHeight = Number.isFinite(rawHeight) ? Math.max(0, rawHeight) : 20;
+    const opacityNode = editor.getNodes().find((node) => (
+      node.kind === 'property'
+      && String(node.controls?.name?.value || '').toLowerCase() === 'water opacity'
+    ));
+    const rawOpacity = Number(opacityNode?.controls?.value?.value);
+    const waterOpacity = Number.isFinite(rawOpacity) ? Math.max(0, Math.min(1, rawOpacity)) : 0.6;
     if (preview.width !== resolution) {
       preview.width = resolution;
       preview.height = resolution;
       graphRenderer?.resize?.(resolution, resolution);
+      waterRenderer?.resize?.(resolution, resolution);
     }
     const graph = buildGraph(editor);
     const active = outputConnected();
@@ -781,14 +821,36 @@ export async function mountGraph(container, options = {}) {
     const water = editor.getNodes().find((node) => node.kind === 'water');
     let rendered = false;
     let previewSurface = null;
+    let waterColor = null;
+    let flatPreview = null;
     if (active && water && waterRenderer) {
-      const surface = waterRenderer.render(waterParamsFromControls(water.controls), time);
+      const waterParams = waterParamsFromControls(water.controls);
+      waterColor = waterParams.water;
+      const surface = waterRenderer.render(waterParams, time);
       if (surface) {
         const context = preview.getContext('2d');
         context.clearRect(0, 0, preview.width, preview.height);
         if (preview.offsetParent) context.drawImage(surface, 0, 0, preview.width, preview.height);
         previewSurface = surface;
         rendered = true;
+      }
+    }
+    if (active && time * 1000 - lastFlatPreviewAt >= 100) {
+      // Render the graph shader at 16x16 for the flat top fallback. The WebGL
+      // readback is tiny at this size, unlike copying the 1024 px material
+      // surface, and keeps the flat texture animated.
+      lastFlatPreviewAt = time * 1000;
+      const shader = compileGraphShader(graph);
+      if (shader) {
+        if (!flatGraphRenderer) flatGraphRenderer = createGraphRenderer();
+        flatGraphRenderer.resize(16, 16);
+        const surface = flatGraphRenderer.render(shader, time);
+        if (surface) {
+          flatPreview = document.createElement('canvas');
+          flatPreview.width = 16;
+          flatPreview.height = 16;
+          flatPreview.getContext('2d').drawImage(surface, 0, 0, 16, 16);
+        }
       }
     }
     if (active && !rendered && graphRenderer) {
@@ -810,17 +872,29 @@ export async function mountGraph(container, options = {}) {
         ? compileHeightExpression(graph)
         : null;
       options.onPreview(
-        { width: preview.width, height: preview.height, data: image?.data || null, canvas: previewSurface, heightExpression, waveHeight },
+        { width: preview.width, height: preview.height, data: image?.data || null, canvas: previewSurface, flatData: flatPreview?.getContext('2d').getImageData(0, 0, 16, 16) || null, heightExpression, waveHeight, waterOpacity, waterColor },
         { initial: !graphTouched, active },
       );
     }
     ensureWaterLoop();
+  };
+
+  const setTargetResolution = (size) => {
+    const next = Math.max(0, Math.min(4096, Math.round(Number(size) || 0)));
+    if (next === targetResolution) return false;
+    targetResolution = next;
+    renderNow();
+    return true;
   };
   let cameraInteracting = false;
   document.addEventListener('setpiece-camera-interacting', (event) => {
     cameraInteracting = Boolean(event.detail?.active);
   });
   const waterTick = (now) => {
+    if (loading) {
+      waterLoop = requestAnimationFrame(waterTick);
+      return;
+    }
     if (cameraInteracting) {
       waterLoop = requestAnimationFrame(waterTick);
       return;
@@ -830,7 +904,7 @@ export async function mountGraph(container, options = {}) {
       return;
     }
     waterLoop = requestAnimationFrame(waterTick);
-    if (now - lastWaterTick < 50) return;
+    if (now - lastWaterTick < 100) return;
     lastWaterTick = now;
     renderNow();
   };
@@ -942,7 +1016,7 @@ export async function mountGraph(container, options = {}) {
     syncNoiseDimensions(node, dimensions);
     await area.update('node', node.id);
     decorateNode(node);
-    graphTouched = true;
+    markGraphTouched();
     refresh();
   };
 
@@ -1015,7 +1089,7 @@ export async function mountGraph(container, options = {}) {
     if (side === 'input') rebuildNodeInputs(node);
     else rebuildNodeOutputs(node);
     await area.update('node', node.id);
-    graphTouched = true;
+    markGraphTouched();
     decorateNode(node);
     refresh();
   };
@@ -1028,7 +1102,7 @@ export async function mountGraph(container, options = {}) {
       || context.type === 'nodecreated'
       || context.type === 'noderemoved'
     ) {
-      graphTouched = true;
+      markGraphTouched();
       refresh();
     }
     return context;
@@ -1049,12 +1123,12 @@ export async function mountGraph(container, options = {}) {
   });
   deleteButton.addEventListener('click', deleteSelected);
   container.addEventListener('input', () => {
-    graphTouched = true;
+    markGraphTouched();
     refresh();
   });
   container.addEventListener('pointerup', () => setTimeout(updateDeleteState, 0));
   document.addEventListener('setpiece-graph-change', () => {
-    graphTouched = true;
+    markGraphTouched();
     refresh();
   });
   document.addEventListener('pointerdown', (event) => {
@@ -1096,7 +1170,7 @@ export async function mountGraph(container, options = {}) {
     const template = GRAPH_TEMPLATES.find((entry) => entry.id === id);
     if (!template) return false;
     await load(template.graph, { fit: true });
-    graphTouched = true;
+    markGraphTouched();
     refresh();
     return true;
   };
@@ -1113,13 +1187,13 @@ export async function mountGraph(container, options = {}) {
     if (!node || node.kind !== 'property') return;
     node.controls?.value?.setValue(Number(value));
     await area.update('node', node.id);
-    graphTouched = true;
+    markGraphTouched();
     refresh();
   };
 
   return {
     editor, area, addNode, deleteSelected, connect, serialize, load,
-    applyTemplate, getProperties, setProperty,
+    applyTemplate, getProperties, setProperty, setTargetResolution,
     exitFullscreen: () => setFullscreen(false),
   };
 }

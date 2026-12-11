@@ -71,7 +71,12 @@ export function parseSvg(src, options = {}) {
   doc.preserveAspectRatio = parsePreserveAspectRatio(attr(root.attrs, 'preserveAspectRatio'));
   doc.version = attr(root.attrs, 'version') || '1.1';
   doc.inkscapeVersion = attr(root.attrs, 'inkscape:version') || attr(root.attrs, 'version');
-  doc.diagnostics = describeDocument(doc);
+  // A feature inventory is not a list of failures. Keep it separate from the
+  // raw diagnostics that buildScene adds when a construct cannot be rendered;
+  // otherwise every document containing an <image> or <text> reports that
+  // feature as "unsupported" even when it draws correctly.
+  doc.features = describeDocument(doc);
+  doc.diagnostics = [];
   return doc;
 }
 
@@ -140,7 +145,9 @@ export function viewBoxTransform(viewBox, width, height, par) {
  */
 export function buildScene(doc, options = {}) {
   const resolver = createStyleResolver(doc);
-  const diagnostics = doc.diagnostics ? [...doc.diagnostics] : [];
+  // Raw unsupported diagnostics only. `doc.features` is the inventory of
+  // constructs present in the document, decoded, or not.
+  const diagnostics = [];
   const rootStyle = resolver.resolve(doc.root, [], null, {
     viewportWidth: doc.viewBox ? doc.viewBox[2] : doc.width,
     viewportHeight: doc.viewBox ? doc.viewBox[3] : doc.height,

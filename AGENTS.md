@@ -28,6 +28,7 @@ engine/src/            shared core, plain ESM, zero dependencies
   parts.js             addressable parts: local transforms, deltas, verify
   mat4.js              4x4 matrices, column-major, view space +Z forward
   camera.js            ortho / perspective / fisheye as project + ray pairs
+  resolution.js        DPR, raster and texture pixel budgets for view/export
   project.js           object -> screen: chord refinement, near clip, lines
   frame.js             browser-safe per-frame loop (parts -> compile -> raster)
   pick.js              screen -> part picking and projected selection bounds
@@ -37,12 +38,17 @@ engine/src/            shared core, plain ESM, zero dependencies
 backends/webgpu/       NOT WRITTEN YET (target: port PathRasterizer.wgsl)
 app/                   2D viewer (index.html + viewer.js), part editor
                        (3d.html + viewer3d.js), scene editor
-                       (scene.html + scene3d.js), and Rete graph source
+                       (scene.html + scene3d.js), project storage
+                       (project.js), browser SVG image decoding
+                       (svg-images.js), vendored zip codec
+                       (vendor/fflate.js), and Rete graph source
                        (graph/editor.jsx + built graph-editor.bundle.js)
 corpus/                test documents, see below
 tools/                 render, batch, parity, compare, isolate, sheet, shot, serve,
                        parts (list/verify/check), 3d (camera views +
-                       self-test), image (embedded-PNG decode hook), inkscape
+                       self-test), camera-check, clip-check, pick-check, project-check,
+                       svg-image-check and resolution-check (bounded browser
+                       checks), image (Node embedded-PNG decode hook), inkscape
                        (reference build selection)
 vendor/ProGPU-main     read-only reference checkout
 vendor/ink14           Inkscape 1.4.2 AppImage + library shim
@@ -83,6 +89,12 @@ node tools/parts.mjs corpus/user/X.svg        # addressable parts, with extent
 node tools/parts.mjs corpus/user/X.svg --verify
 node tools/parts.mjs corpus/user/X.svg --check <part> --at 10,-5 --rotate 20
 node tools/3d.mjs --self-test                  # 3D invariants (see below)
+node tools/camera-check.mjs                    # bounded FOV/fit/alignment assertion suite
+node tools/clip-check.mjs                      # crossing planes must flip per pixel
+node tools/pick-check.mjs                      # rendered-pixel picking, groups, scene names
+node tools/project-check.mjs                   # scene save/load/bundle/HTTP round-trip
+node tools/svg-image-check.mjs                 # ordinary SVG with embedded raster, both viewers
+node tools/resolution-check.mjs                # view DPR, material/bake/export pixel budgets
 npm run build:graph                           # rebuild the committed Rete bundle
 node tools/3d.mjs corpus/user/X.svg --montage  # camera views -> out/3d/
 node tools/shot.mjs out/viewer.png            # Chromium screenshot
@@ -246,9 +258,10 @@ Each of these was a real bug. Do not reintroduce them.
 29. **An editor's selection has to span document siblings, and a multi-selection
     needs one pivot.** The DeepSand shackle, body and stripes look nested but are
     siblings in the SVG, so lifting the body alone leaves the other two behind.
-    Shift-click multi-selection is the answer until a scene document owns
-    explicit groups — and the selected parts must rotate about the union centre,
-    not each about its own centre, or the shackle and body visibly separate.
+    Shift-click multi-selection spans them, and the scene editor now has
+    explicit groups in the outliner; the selected parts must rotate about the
+    union centre, not each about its own centre, or the shackle and body
+    visibly separate.
     `sharedPivot` stores that hinge with the transform so changing the selection
     later does not shift an already-placed part.
 30. **Framing is not a per-frame fit.** Re-fitting the camera to the page on
@@ -402,8 +415,13 @@ Each of these was a real bug. Do not reintroduce them.
 58. **Export renders fresh at the output resolution.** Never resize the main
     canvas or upscale a viewport screenshot. Build the active camera with the
     export width/height, render each object through `renderFrame`, and composite
-    into a detached canvas. A 3840x2160 orbit PNG of the logo takes under a
-    second this way.
+    into a detached canvas. Before rasterising, export raises the active
+    material texture and every baked clip/mask/filter texture to the projected
+    output size (never below the current view texture), then restores the view
+    bake. Default export size is the viewport backing size for orbit and camera
+    resolution x capped DPR for the camera object. A 3840x2160 orbit PNG of the
+    logo takes under a second this way; a water scene is slower because its
+    texture is regenerated at export size.
 59. **Export and the viewport share the same scene order.** Use
     `sceneEntriesForCamera` for both, so render priority, depth culling and
     360-lens handling cannot drift between preview and file.
@@ -415,13 +433,21 @@ Each of these was a real bug. Do not reintroduce them.
 61. **Camera fit works in the camera's own resolution.** Fit perspective from
     the camera-resolution aspect and AABB corners, not from screen pixels;
     changing later export dimensions must not alter the stored FOV. Ortho sets
-    `orthoHeight`; fisheye binary-searches warp because its FOV is fixed.
-62. **Blank fit distance means no translation.** Without a distance, Fit leaves
-    the camera matrix untouched and Aim only rotates in place. An explicit
-    distance is measured from the selection centre along the existing ray;
-    silently re-placing the camera on every default fit would surprise users.
-    Aim also re-centers the projected selection bounds with `rayFromScreen`, so
-    an asymmetric 3D group does not sit low or left of frame.
+    `orthoHeight`. A fisheye is framed by distance: its strength widens the
+    field and its hidden baseline is not a zoom, so a field-only fit left the
+    selection at 60 % of the requested crop. `Aim & fit` dollies along the
+    current forward axis and keeps the authored strength and baseline; the
+    field step is skipped in that mode because narrowing the baseline moved the
+    projected bounds and started a centre/scale feedback loop.
+62. **Blank fit distance means no translation, except a fisheye Aim.** Without
+    a distance, Fit leaves the camera matrix untouched and Aim only rotates in
+    place for perspective and orthographic. A fisheye Aim also solves distance
+    because it has no zoom control; an explicit distance still pins it.
+    An explicit fit distance is measured from the selection centre along the
+    existing ray. Aim re-centers the projected selection bounds with
+    `rayFromScreen`, so an asymmetric 3D group does not sit low or left of
+    frame; centring and field fitting must alternate because each changes the
+    other.
 63. **Camera and object selection can coexist.** Shift/Ctrl-clicking Camera adds
     the camera as the inspector target while preserving `selectedIds`; the fit
     buttons use that array. Camera-primary G/R/S must still transform the camera,
@@ -487,6 +513,265 @@ Each of these was a real bug. Do not reintroduce them.
     That is deterministic at every camera angle and still only ~12 strokes per
     line.
 
+74. **Scene objects composite per pixel only where order can change.** Two
+    crossing planes have no single "on top" order: one is nearer on each side
+    of their intersection line. `compositeEntryCanvases` draws the normal
+    painter-order result directly, then finds the screen rectangles where
+    non-parallel object planes overlap and runs the ray/plane fragment sort only
+    inside those rectangles. Disjoint objects and parallel planes never pay the
+    full-canvas pixel cost. `compositeProblemRects` is the gate; `tools/clip-check.mjs`
+    still proves the crossing-plane flip.
+
+75. **A project is a scene document plus referenced assets, not embedded
+    bytes.** `scene.json` stores manifest IDs and relative `src` paths; the
+    directory (FSA/OPFS) or map URL owns the files. Never serialize absolute
+    host paths, `File`/`FileSystemHandle` objects, parsed scenes, baked
+    textures or material previews. The FSA handle belongs in IndexedDB, not in
+    the map, and a web game resolves the same relative refs against its scene
+    URL; cross-origin asset hosts must send CORS headers.
+    `tools/project-check.mjs` round-trips the format through OPFS, a ZIP bundle
+    and HTTP.
+
+76. **Browser SVG loads need an async predecode pass for `<image>` hrefs.**
+    `buildScene` is synchronous, and the Node PNG decoder is not available in
+    the browser. `app/svg-images.js` scans the parsed document, decodes every
+    data URI or CORS URL through `createImageBitmap`/`HTMLImageElement`, and
+    returns the synchronous `decodeImage` hook. Without it, a normal exported
+    SVG that wraps a traced PNG in `baseProfile="tiny"` builds an empty scene
+    in the scene editor and viewers while the command-line renderer looks
+    correct. Keep `doc.features` (the construct inventory) separate from
+    `doc.diagnostics` (actual failures); otherwise merely containing an image
+    is reported as unsupported. `tools/svg-image-check.mjs` covers both browser
+    pipelines.
+
+77. **Resolution is derived from target pixels, never a fixed constant.**
+    Fixed 256 px graph textures, 1280 px bakes, 4096 px source caps and 4x
+    viewer ceilings were all independently arbitrary. The shared policy in
+    `engine/src/resolution.js` derives view backing size, raster budgets,
+    material texture size and bake size from the actual output. Static views
+    settle at full DPR; only animated water may back off, and only from measured
+    frame cost. Export may spend more time but must not shrink a texture below
+    what the viewport already has. `tools/resolution-check.mjs` records the
+    endpoints.
+
+78. **A render cache key must include every lens parameter that changes the
+    projection.** The object raster cache was keyed by the view matrix, size and
+    object transforms. FOV, fisheye warp and orthographic scale do not appear in
+    the view matrix, so moving the FOV slider or pressing Fit updated the camera
+    and the selection overlay while the artwork stayed at the previous size.
+    This was the "FOV slider sometimes does nothing" bug. Key by lens type,
+    FOV, warp and ortho scale as well as the matrix.
+
+79. **One FOV domain, and camera settings follow the active view.** The orbit
+    and scene cameras, both sliders, modal scale and the fit solver all use
+    `FOV_MIN`/`FOV_MAX` (5..170). A 20..180 slider could not even represent a
+    fitted 5 degree camera, so its handle snapped to 20 without changing the
+    view. The toolbar camera-settings icon sits beside Orbit/Camera, targets that
+    active view, and hides the inspector's duplicate FOV/strength rows while
+    open. Camera-view wheel is not a FOV control; see 82.
+
+80. **The camera is a scene item for alignment and distribution.** It
+    contributes a zero-size world box at its eye. Multi-selection must count it,
+    `Relative to: Last selected` must accept it as the fixed anchor, and
+    Distribute must order it with the objects. Before this, selecting Camera
+    plus objects left the camera out of the count, out of the motion, and made
+    the Last selected anchor a null dereference. Rearrange and overlap packing
+    stay artwork-only.
+
+81. **Frame camera and fisheye framing are distance problems.** Fisheye strength
+    is not a field-of-view control, so the old `radius / tan(fov/2)` formula
+    left a fisheye scene as a small dot inside the disc. Frame camera starts
+    far away and dollies forward to the closest fitting distance. The same rule
+    applies to Aim & fit: preserve the strength and baseline and solve distance.
+
+82. **Camera-view wheel is a dolly, not a lens edit, and it must redraw every
+    cached object.** The old handler divided the camera FOV. That resized the
+    frustum in the orbit view, invalidated the water material texture, and,
+    before the lens key entered the render cache, left static artwork frozen
+    while the dynamic water top kept changing. The wheel now moves the eye
+    along its own forward axis by the distance that produces the same apparent
+    scale change, leaves FOV and frustum shape untouched, and commits one
+    history entry per wheel burst. Shift-wheel is the translation variant: it
+    moves the camera and its orbit target forward/back along the camera
+    direction instead of scaling; wheel-up (`deltaY < 0`) moves backwards, the
+    reversed convention requested by the operator. A real wheel-event assertion checks the
+    artwork extent grows, the FOV stays fixed, and undo advances; a separate
+    assertion checks Shift-wheel changes the eye without changing FOV.
+
+83. **Picking is per rendered pixel, not per bounding rectangle.** The old
+    picker asked which object's plane bounds contained the click and trusted one
+    plane depth per object. It selected the logo through a transparent corner,
+    struggled with the water cube's generated face canvases, and could not order
+    intersecting objects. The renderer now keeps the per-entry raster it just
+    composited (`state.last.entries`); a click samples the entry alpha at that
+    pixel and orders hits by `(renderPriority, ray distance)`, matching the
+    compositor. A click on a transparent pixel therefore passes to what is
+    actually visible behind it.
+
+84. **Click-through transparency is a setting, not a special case in the
+    picker.** It defaults on and is stored in localStorage. With it off, the
+    legacy rectangular plane hit is used so clicking a transparent part still
+    selects the front rectangle. `tools/pick-check.mjs` covers both modes, the
+    water cube, depth vs render priority, and hidden groups.
+
+85. **Visibility is a render AND interaction gate.** `objectVisible()` combines
+    the object's own `visible` flag with every ancestor group's flag. Hidden
+    items must be excluded from `sceneEntriesForCamera`, page/selection
+    outlines, `sceneBounds`/framing, and both picking paths, while staying
+    visible in the outliner. Clicking a group row selects all visible
+    descendants.
+
+86. **Scene groups and the scene name are document data.** `groups` live at the
+    top level of `scene.json`; each object stores `visible` and `group`. Group
+    toggles and per-item eyes are one undo step and serialize with the scene.
+    `name` is in the same document and drives the sanitized export filename, so
+    the file a game loads and the file the editor downloads agree.
+
+87. **Gizmo hit testing must follow what is painted on top.** When an axis is
+    end-on, its + and - balls coincide. The old tie rule always preferred the
+    positive sign, so clicking the visible hollow ball could jump to the
+    opposite view. Endpoints paint farthest-first and nearest-last, the normal
+    painter's order; each arm is drawn immediately before its own ball in that
+    same order, so a far ball cannot cover a near arm while a near arm still
+    covers a far ball. The nearest ball must be the one whose filled centre is
+    visible. Hit testing considers every ball whose drawn circle covers the
+    pointer and chooses the last-painted (smallest view z) one; centre distance
+    is only a fallback. A click on a filled ball at the edge of an overlapping
+    hollow ball therefore keeps that filled side rather than flipping to the
+    hidden opposite. The camera orbit tween also interpolates the eye direction,
+    not the camera's forward vector, so it cannot swing through the scene.
+    `tools/camera-check.mjs` clicks all six orbit ends, X/Y camera ends, both
+    end-on Z balls, and an overlapping pair closer to the hidden centre.
+
+88. **Shift-click in the scene list is a range, not an item toggle.** The
+    anchor is the last plain/range selection; Shift-click selects every row
+    between anchor and target. A group row contributes all visible descendants
+    even when collapsed, and the camera row participates. `cameraInSelection`
+    is separate from the primary `state.selected`, so a camera-to-group range
+    can keep the camera highlighted while a group child is primary. Ctrl/Cmd
+    keeps the older toggle behaviour.
+
+89. **"Move selection as group" and "preserve group positioning" are separate
+    modes.** The first computes one union delta for the whole moving selection
+    and applies it to every entry; Relative to: Last selected excludes the
+    primary anchor, so the rest of a selection can be positioned against
+    something inside it. The second groups selected children by their top-level
+    outliner group: each group contributes one union box and moves as a unit
+    next to ungrouped objects, preserving its nested layout. If the primary
+    anchor is in a group, that top-level group is the fixed anchor. Without
+    either mode the existing per-item alignment still stacks every item on the
+    target edge.
+
+90. **Groups nest, and their outliner geometry says so.** A group has an
+    optional `parentId`; object membership is its immediate `groupId`.
+    `groupMembers` walks descendants, visibility walks the ancestor chain, and
+    ungrouping promotes objects one level. The group row puts a 24 px animated
+    chevron immediately after the label, keeps the item count on the right edge,
+    aligns its label with object labels at the same depth, and indents each
+    nested level by 14 px. The child block is a grid wrapper whose
+    `grid-template-rows` animates between 1fr and 0fr. Double-clicking a group
+    or object label replaces the row hit area with an input of exactly the same
+    width and height; Enter commits and Escape cancels.
+    Object names join the undo key and serialize with the document. Item and
+    group rows are draggable: object drops assign `groupId`, group drops assign
+    `parentId`, root drops clear it, and a group cannot be dropped into itself
+    or a descendant. Grouping a subset of a group
+    creates a child group; grouping across groups finds the deepest
+    common ancestor. Nested `parentId` values are cycle-checked on load.
+
+91. **Outliner order is explicit and drag/drop is positional.** Every group and
+    object has an `order` within its parent (`parentId`/`groupId`); the outliner
+    sorts each parent's groups and objects together by that number. The display
+    list remains independent, so outliner order is not render z-order.
+
+    Dragging carries the whole `selectedIds` set when the source object is
+    selected, or the one group row. The hovered row's upper half targets
+    `{parentId, index}` before it; the lower half targets after it. On a group
+    header the lower half targets first child of that group. `showDropIndicator`
+    draws the curved bracket at `depth * 14 + 26` px, so nesting visibly offsets
+    the insertion line. A drop removes the carried nodes from every source
+    parent, inserts them at the target index, renumbers each affected parent,
+    expands the target group, prunes empty source groups and records one history
+    entry. `canDropListPayload` rejects a group dropped onto itself or any
+    descendant. The API mirrors it with `moveSelectionToGroup(id)` and
+    `moveGroup(id, parentId)`.
+
+92. **A pinned camera card is a live camera target, not a screenshot.** Its
+    Fit button and Crop/Aim toggles read that card's Distance/Margin controls
+    and act on `selectedIds` while `state.selected` remains an object. The Aim
+    toggle makes the single Fit button aim as well; it is not a second button. The active
+    inspector's fit controls may stay hidden; pinned cards update before any
+    `inspectorDismissed`/no-selection early return. `cameraCard` is the only
+    additional condition needed to bypass `cameraSelected()`.
+
+93. **Crop aspect is a camera setting and only ever trims.** `cropAspect`
+    projects the selection, sets the resolution aspect to its pixel aspect,
+    keeps the limiting axis and shrinks the other (clamped 16..4096), then fits
+    the field at that aspect. This equalises the requested margin on both axes.
+    It never enlarges or changes the authored aspect when off. Fisheye skips the
+    crop; its radial projection made iterative crop/dolly correction unstable,
+    so its fit remains distance-driven.
+
+94. **A collapsed sidebar must leave its toggle visible, not hide with the
+    panel.** The 292 px aside clips its content and animates width/flex-basis;
+    the toggle is a fixed sibling so it can move from `left: 252px` to
+    `left: 8px` while the menu disappears. The canvas `ResizeObserver` must
+    wait until the width transition settles (160 ms debounce). Resizing every
+    frame cleared the bitmap and showed a black flash; resizing only at the end
+    leaves the old bitmap stretched for the 240 ms transition, then the final
+    frame is crisp.
+
+95. **The compositor must not pay per-pixel for scenes that cannot cross.**
+    `drawEntriesDirectly` handles painter-order cases; `compositeProblemRects`
+    collects only overlapping different-object pairs with non-parallel planes.
+    The per-pixel loop runs inside those rectangles, not the whole canvas. The
+    old full-canvas ray/plane loop was 50-90 ms for two objects; the direct path
+    is ~1 ms.
+
+96. **Never read a graph surface back just to average a colour.** `sampleCanvasColor`
+    copied a 1024×1024 WebGL canvas to 2D once a second and cost hundreds of ms
+    under software rendering. The water shader now passes its `waterColor` in
+    the preview payload, and the app derives the side sample from it. No live
+    WebGL readback is used for side colour.
+
+97. **Water mesh readback is adaptive and bounded.** The live displaced top is
+    rasterised at no more than 256 px internally and only redrawn while its view
+    key is current. A redraw over 16 ms throttles the next; two over 40 ms
+    disable the live mesh for that object and use a cached flat material textured
+    from a tiny 16×16 graph-shader render (water/froth stays visible). Export
+    ignores the live disable and still renders the displaced mesh. This keeps
+    idle at 60 FPS on the software backend where a 700 ms WebGL readback
+    otherwise made the frame loop run at 1-3 FPS.
+
+98. **Preview quality is chosen for the interaction, not the final frame.**
+    Orbit/camera drags render at 0.15 scale and always request a full render on
+    release. Water material updates run at 10 Hz. The graph preview's own
+    texture budget is unchanged, but its update cadence is 10 Hz so graph
+    evaluation does not consume the 60 FPS frame budget.
+
+99. **Pinned camera property inputs must write back to the camera.** Cloning the
+    inspector removes element IDs, so `applyInspector()` cannot see pinned
+    fields. `bindPinnedCameraControls` binds the `data-pinned-id` Position,
+    Rotation, FOV, resolution and Lens controls and composes the camera matrix.
+    The Lens select was previously display-only, which made the camera type look
+    broken whenever the inspector was pinned.
+
+100. **Changing a lens type must not reframe the scene.** `setLens` changes
+     `camera.lens` (and the lens FOV baseline), then redraws. It must not call
+     `frameCamera()` or `fitScene()`: the first silently rewrote the scene
+     camera's position/rotation, and the latter changed the orbit target and
+     distance. Home / Frame camera stay explicit. Camera-check compares the
+     camera matrix bit-for-bit across Ortho/Perspective switches.
+
+101. **Camera view must support the same pointer navigation as orbit view, but
+     applied to the scene camera.** A plain drag orbits the camera around
+     `state.view.target` (position and rotation both change); Shift-drag or
+     middle-drag translates the camera and target together (position only);
+     wheel remains a forward dolly; Shift-wheel translates forward/back along
+     the camera axis. The old handler returned immediately in Camera view, so
+     the viewport looked frozen. Camera-view drags record one history entry at
+     release and update the pinned/active inspector.
+
 ## Coordinate spaces
 
 Two representations, and it matters which one you are talking about.
@@ -544,13 +829,115 @@ position, rotation, lens, FOV and resolution. `G`/`R`/`S` start modal move,
 rotate and scale; `X`/`Y`/`Z` lock the action to a world axis; Enter or click
 confirms and Esc or right-click cancels. `Home` frames the scene and Numpad 0
 looks through the camera object, letterboxed to that object's resolution.
-Objects are rendered independently with `renderFrame` and composited far-to-near
-by their centre depth; this keeps each object's internal layer/pattern context
-intact, but there is no inter-object z-buffer yet. Objects that use clip, mask
-or filter layers are baked once through the 2D pipeline at 1280 px and then
-projected as a texture: 3D compilation still drops those layer effects, and
-baking is what keeps Skulltula identical to the 2D viewer instead of showing
-its unclipped construction rings.
+Objects are rendered independently with `renderFrame`, which keeps each object's
+internal layer/pattern context intact, and then composited per pixel:
+`compositeEntryCanvases` intersects each view ray with every entry's plane and
+sorts the fragments by `(renderPriority, ray distance)` before blending. That
+is what makes two intersecting planes clip along their real intersection line
+instead of one whole object winning the overlap. The plane depth is exact for
+a flat SVG and for one cube face; the displaced water-top mesh is composited at
+its base top plane, so wave displacement does not move the waterline. Objects
+that use clip, mask or filter layers are baked through the 2D pipeline at a
+resolution derived from their projected size (view cap 2048, export cap 8192)
+and then projected as a texture: 3D compilation still drops those layer
+effects, and baking is what keeps Skulltula identical to the 2D viewer instead
+of showing its unclipped construction rings.
+
+### Project documents and storage
+
+`Project > Save` writes a `scene.json` plus an `assets/` directory. The scene
+document contains the scene name, outliner groups, per-object visibility and
+group membership, the camera, objects, transforms, opacity, render priority,
+face-camera flags, primitive configuration and material graphs. Parsed SVG
+docs, render trees, baked textures, material previews, render caches, selection
+and the undo stack are derived and rebuilt on load.
+
+Assets are referenced by manifest ID, never embedded by default:
+
+```json
+{
+  "format": "setpiece.scene",
+  "version": 1,
+  "name": "Harbour Study",
+  "assets": {
+    "asset1": { "src": "assets/logo.svg", "type": "image/svg+xml" }
+  },
+  "groups": [
+    { "id": "group1", "name": "Foreground", "visible": true, "collapsed": false, "parentId": null, "order": 0 }
+  ],
+  "camera": { "matrix": [16], "lens": "perspective", "fov": 48, "resolution": [1280, 960], "cropAspect": true, "aimFit": false },
+  "objects": [
+    { "id": "object1", "kind": "svg", "asset": "asset1", "matrix": [16], "visible": true, "group": "group1", "order": 0 }
+  ]
+}
+```
+
+`src` is relative to the project root or map URL, or an absolute `https://`
+URL for a CDN-held asset. Relative references are resolved by
+`app/project.js`; the editor uses a directory handle, while the web runtime uses
+`loadSceneFromUrl(url, { assetBase })`, which resolves `assets/...` against the
+scene URL or a supplied asset base. No absolute host paths and no data URLs are
+written by default.
+
+Local storage has two backends behind the same `FileSystemDirectoryHandle`
+operations:
+
+- **File System Access** (`showDirectoryPicker`) writes a real folder. The
+  directory handle is stored in IndexedDB, so a later session can recall it;
+  if the browser reports `prompt`, the Project menu exposes Reconnect and asks
+  for permission on that click.
+- **OPFS** (`navigator.storage.getDirectory`) is the fallback when the picker is
+  unavailable. Assets are still files, just inside the origin's storage.
+- **IndexedDB** is the last resort when both are blocked, for example on a
+  plain-HTTP origin or in a restricted frame. It is reached as a runtime fallback
+  while Folder mode is active; the sidebar labels the project `browser` and says
+  the data is in browser storage.
+
+The Project menu begins with a two-position **Static / Folder** switch. Static
+shows New project, Export bundle and Import bundle; Folder shows New project,
+Open project, Save, Save As, Reconnect and (when embedded) Open in a new tab.
+The switch defaults to Folder when `showDirectoryPicker` exists and to Static
+otherwise, respects a stored choice, and drives `Ctrl/Cmd+S` and `Ctrl/Cmd+O`.
+Autosave and project restore run only in Folder mode.
+
+Firefox and Safari do not implement the File System Access API, so their Folder
+half is locked at Static. The lock icon sits over Folder and expands an inline
+tooltip on hover or focus: folder saving needs the File System Access API, use
+Chrome or Edge. Static mode writes files only through a bundle export/import and
+does not leave a permanent explanatory line in the sidebar; the locked option's
+tooltip is the explanation. FSA and OPFS require a secure context
+(HTTPS or localhost), and a real folder also requires a top-level document; an
+embedded editor shows `Open in a new tab` and a sidebar hint instead of
+pretending the picker worked. The sidebar reports `(folder)` or `(browser)`
+after a save/open; a browser project on a folder-capable origin is prompted to
+use Save As to move it.
+`HEADLESS_RENDER` is only about animation cadence: it must never disable
+autosave or project restore, because the operator's browser/preview can report
+`navigator.webdriver` just like the screenshot harness does.
+The `viewer.local` screenshot origin is not secure, so it uses browser storage;
+`tools/project-check.mjs` covers that insecure origin explicitly. A portable
+bundle is a ZIP built with `fflate` (`scene.json` + `assets/`), downloaded as
+`.setpiece.zip`; import accepts that or a bare scene JSON. `fflate` is vendored
+at `app/vendor/fflate.js` (MIT), so the editor still loads from a plain static
+server with no import map and no build step.
+
+Derived material graphs are regenerated by the editor when the scene is rendered:
+`refreshLoadedMaterials` selects each graph-bearing object and mounts the graph
+editor. A game runtime will need the same evaluator or pre-generated material
+textures; the scene JSON itself is runtime-shaped.
+
+Limits: asset bytes live in the manifest files by design, so an asset that is an
+absolute URL is not copied into a bundle. SVGs with external `<image>`/font
+references still need dependency scanning. A load is atomic: every object and
+asset is built before the live scene is replaced, so a missing asset reports
+`asset not found` and leaves the current project intact; there is no relink
+dialog yet. Material-graph edits dispatch `setpiece-graph-changed`, which marks
+the project dirty and schedules autosave; they are not part of the scene undo
+stack. The transport has no revision/merge handling; autosave is
+last-write-wins. `tools/project-check.mjs`
+covers serialization, OPFS save/reopen, bundle export/import, the FSA path via a
+directory handle, the OPFS fallback, HTTP loading, and the missing-asset guard.
+
 
 The scene viewport grid defaults to the horizontal XZ floor at y=0 only,
 Blender-style. The XY artwork backdrop and YZ side wall are off; all three
@@ -594,8 +981,66 @@ Fisheye has **one** field control: its strength slider. 0% is a rectilinear
 perspective at a fixed 60 degree baseline, 100% is the full 360 sphere, and
 intermediate values grow the rim angle. There is no FOV control for this lens;
 Perspective and Orthographic keep theirs. Both the camera inspector and the
-always-visible Lens panel show the strength slider; the Lens target follows
-Orbit/Camera. Switching lens type re-frames once.
+toolbar Lens popover show the strength slider; opening the popover hides the
+inspector's duplicate FOV/strength rows so only one slider is visible at a time.
+The popover targets the active view: Orbit view edits the orbit camera, Camera
+view edits the scene camera. Opening it selects that camera's settings and hides
+the inspector's duplicate FOV/strength rows, so only one slider is live at a
+time. Switching lens type changes only the projection; the camera matrix and
+orbit target/distance stay put. Home and Frame camera are the explicit reframe
+commands.
+All FOV controls share the 5..170 degree domain used by Fit; a 20..180 range
+used to clamp the handle above a fitted camera's own FOV. Camera-view wheel is a
+dolly, not a second FOV control.
+
+The scene list is a small hierarchy. Every object row has an eye toggle for its
+own visibility. A named group row is laid out as eye, label, then a 24 px
+chevron, with the item count pinned to the right edge. Clicking anywhere on the
+row except the eye or chevron selects the group, including the empty space
+between the name and the count; that empty area uses `cursor: pointer`. The chevron rotates
+through a 160 ms transition while the child block slides closed/open via a
+`grid-template-rows` transition (180 ms, opacity included), so the items do not
+pop out. Child object labels are indented past the group label. Double-click a
+group or object label to open an inline rename input sized to the row hit area;
+the header, count and chevron do not move, Enter commits, Escape cancels, and
+the name is preserved in `scene.json`. Every group and object also carries an
+`order` within its parent, so groups and objects can be interleaved rather than
+all groups being forced above all objects.
+
+Drag any object row (with the current multi-selection) or a group row. The
+hovered row's upper half inserts before that row; its lower half inserts after
+it. The lower half of a group header inserts as that group's first child, with
+the bracket indented one level deeper. A curved bracket shows the exact
+insertion point at the target depth. Dropping on the empty list root appends at
+top level. Group-into-own-descendant drops are refused. Groups nest: a group
+stores `parentId`, grouping a subset of an existing group creates a child
+group, and ungrouping promotes selected objects one level up. Visibility is
+inherited through the ancestor
+chain. Grouping acts on the current `selectedIds`; Ctrl/Cmd+G groups and
+Ctrl/Cmd+Shift+G ungroups. Clicking a group row selects every visible
+descendant, so G/R/S and alignment work on the whole group without a separate
+transform model. Hidden objects and hidden group children stay in the list but
+are excluded from rendering, page/selection outlines, framing and picking.
+Group and per-item visibility are scene data, survive save/load and are one undo
+step per toggle; `window.__scene3d.groupSelected()`, `ungroupSelected()`,
+`setVisible(id, flag)`, `setGroupVisible(id, flag)` and `groups()` expose the
+model for tests.
+
+The scene name is an editable field in the sidebar header, stored as `name` in
+`scene.json`, restored by project/bundle load, and used for image and bundle
+export filenames. Renaming does not rename an open folder, but it is the name a
+game or static export sees.
+
+The top bar is one floating row of grouped controls: Orbit/Camera view mode, a
+camera-settings icon that opens the active camera's lens type, FOV and fisheye
+strength, navigation/history icon buttons, render mode, then Project, Settings
+and Export. The FOV slider no longer lives in the left sidebar and the
+Ortho/Persp/Fish buttons no longer occupy the top row; both are inside the
+popover, positioned left of the inspector column. App settings uses the slider
+icon; camera settings uses a camera-body icon. The sidebar's Help and Statistics
+blocks are collapsed `<details>` sections by default, and the render-time
+readout lives in Statistics instead of a permanent floating badge. The badge is
+now only a transient action message.
 
 The scene editor has a collapsed bottom workbench with Graph and Timeline
 tabs. The Graph tab lazily mounts a Rete 2 editor from `app/graph/editor.jsx`,
@@ -610,10 +1055,11 @@ becomes Exit fullscreen, hides the dock tabs and grows the material preview from
 64 to 128 px while leaving the top toolbar accessible. Escape exits fullscreen without closing the graph. Double-click
 zoom is disabled in the graph area; wheel zoom and right-button drag-to-pan
 remain. A Rendered/Editor toolbar toggle uses `object.materialScene` for
-primitive shapes and an alpha-bounds tint for vector/raster objects, then
-applies a soft radial light pass to every rendered object. Opening the graph or
-entering Rendered mode does not apply the starter graph. Graph nodes are
-selected by clicking them; the
+primitive shapes and an alpha-bounds tint for vector/raster objects. Rendered
+mode is material-driven; there is no synthetic light pass, so an untouched
+vector asset renders identically in both modes and framing it never changes its
+appearance. Opening the graph or entering Rendered mode does not apply the
+starter graph. Graph nodes are selected by clicking them; the
 selection is outlined, Delete/Backspace removes selected nodes, and the graph
 header provides + Node and Delete buttons for the same actions. Deleting a node
 also removes every connection touching it before removing the node itself.
@@ -663,10 +1109,13 @@ water/foam/vein color mix) using the reference colors and defaults (water
 with noise and carry the time component from the combined vector, which gives
 the squiggly moving foam borders rather than smooth circular cells. Foam and
 vein nodes have independent phase, warp, motion-speed and drift controls, so
-their outlines move and warp independently. `Foam resolution` (128-1024, default 256) controls the graph texture
-resolution, while `Foam scale` controls cell frequency. The inspector
-exposes `Wave scale`, `Wave speed`, `Wave height`, `Foam speed`, `Foam scale`, `Foam
-resolution` and `Water opacity`. Wave UVs are multiplied by the object X/Y
+their outlines move and warp independently. `Foam scale` controls cell
+frequency. Graph texture resolution is derived from the object's projected
+pixel size with a 1024 px viewport floor and a 256 px compatibility floor; the
+old `Foam resolution` property is hidden and acts only as that lower floor, not
+a target. The inspector exposes `Wave
+scale`, `Wave speed`, `Wave height`, `Foam speed`, `Foam scale` and `Water
+opacity`. Wave UVs are multiplied by the object X/Y
 scale, so enlarging a cube adds proportionately more waves instead of making
 each wave larger. The height property is divided by the cube's Y scale (or a plane's Z scale)
 before vertex displacement, so changing the cube height does not change
@@ -678,12 +1127,21 @@ the inspector. A Surface wave node emits height from the combined UV/time
 vector; the height input is compiled into a GLSL expression evaluated in the
 WebGL2 mesh vertex shader (a 24x24 grid), so the cube top itself is replaced by
 the displaced surface rather than a flat plane with a separate effect on top.
-Other cube faces use the same solid water color. For speed, the mesh is one
-WebGL2 draw call restricted to its screen bounds, color/alpha textures pass
-from the graph canvas without readback, cube sides and static objects are
-cached until camera or material changes, water updates render at 0.5, and
-camera dragging/zooming drops to 0.35. The graph preview updates at 20 Hz while the surface shader
-animates continuously. An FPS meter sits above the axis gizmo; Settings toggles
+Other cube faces use the same solid water color. The mesh is one WebGL2 draw
+call restricted to its screen bounds, rasterised into a bounded internal
+surface (256 px on its long side) and scaled into the projected rectangle.
+WebGL-surface readback is the dominant cost on software GPUs and can stall
+hardware, so mesh redraws are throttled after a slow one; after two redraws over
+40 ms the live top face switches to a cached flat material carrying a 16×16
+graph-shader texture, so the water colour and foam remain visible while export
+still renders the displaced mesh. Water material updates run at 10 Hz, and camera
+dragging/zooming renders previews at 0.15 scale. Static frames reuse cached
+entry rasters and composite through Canvas2D.
+
+The measured live path after those changes is 60 FPS / ~1 ms render while idle
+on the software backend; a camera-drag preview frame is ~5 ms at the 0.15
+quality. The graph preview updates at 10 Hz while the surface shader animates
+continuously. An FPS meter sits above the axis gizmo; Settings toggles
 it and stores the preference. Pinned inspector cards stay interactive and do
 not duplicate when their subject is selected again. Dark veins
 are mixed first and white foam second, so foam sits above the dark lines. A
@@ -740,10 +1198,16 @@ change to `project.js`, `camera.js`, `pick.js` or the paint sampling path.
 The **Align** section is a collapsible Inkscape-style panel in the sidebar. It
 operates on multiple selected objects:
 
-- Shift/Ctrl/Cmd click an object row or an object in the viewport adds/removes it
-  from the selection. `state.selected` is the **primary/last selected** object;
-  `state.selectedIds` is the full ordered selection. The inspector edits the
-  primary object, while outlines are drawn for every selected object.
+- Click an object row or an object in the viewport to select it. In the scene
+  list, Shift-click selects the range between the previous anchor row and the
+  clicked row; Ctrl/Cmd-click toggles one row. The range includes the camera
+  row and a group row contributes all of its visible children, so camera and
+  grouped objects work like ordinary rows. `state.selected` is the
+  **primary/last selected** item; `state.selectedIds` is the full ordered
+  object selection. `cameraInSelection` is separate from the primary
+  `state.selected`, so a range can contain the camera while a group/object is
+  primary; the camera row stays highlighted and alignment units include it.
+  The inspector edits the primary item and opens on a plain row click.
 - **Relative to** is `Selection`, `Last selected`, or `Origin`. Selection uses
   the union of all selected world bounds; Last selected uses the primary
   object's bounds and leaves that object fixed; Origin uses `0` for the chosen
@@ -763,10 +1227,31 @@ operates on multiple selected objects:
 - **Remove overlaps** packs selected objects along X, Y and Z in order, with
   independent spacing values. The first object on each axis stays put.
 
-The two edge-flush buttons require a moving set plus an anchor; with Relative
-to set to Last selected or Selection the primary object is the anchor and is
-left fixed. Origin makes the anchor a zero-size box at zero. Their tooltips
-name the edge pair, e.g. "Align left edges to right edge of anchor".
+**Move selection as group** is a pressed/unpressed button under Relative to.
+When on, Align and the edge-flush buttons compute one delta from the union of
+the moving items and translate every moving item by it, preserving their
+internal spacing. With Relative to: Last selected the primary/anchor item is
+excluded from the moving set, so the rest of the selection can be positioned
+against it without collapsing the layout. With Relative to: Selection the
+union is the selection itself, so the operation is a no-op; Origin is the
+useful absolute variant.
+
+**Preserve group positioning** is the second compact icon toggle in that row.
+When on, every top-level outliner group in the selection contributes one union
+box to Align/Distribute; all selected descendants move together by that group's
+delta, so nested structure and internal spacing are preserved while the group
+competes as a single item with ungrouped objects and the camera. If the
+primary/anchor is a child of a group, the whole top-level group is the anchor
+and stays fixed. `window.__scene3d.setAlignPreserveGroups` exposes the toggle.
+
+The camera is a first-class alignment item whenever it is part of the
+selectedIds selection (Shift/Ctrl-click Camera). It contributes a zero-size
+box at its eye position, so align centres can place the camera on the group
+centre, Last selected can use the camera as a fixed anchor, and Distribute can
+order it between objects. Its position is updated through the same premultiplied
+world translation as artwork, one undo step, and the panel count includes it.
+Rearranging and overlap packing remain artwork-only because the camera has no
+render priority or geometry.
 
 Alignment is one undo step per command. Distributing and aligning use bounding
 boxes captured before any object is moved; recomputing a union after each move
@@ -774,12 +1259,31 @@ would make the group chase itself. Multi-object G/R/S uses the selection
 bounds centre as the shared pivot, with every object composed from its own
 start matrix.
 
+## Sidebar
+
+The scene-list sidebar has a fixed 30 × 28 px toggle at its top right. It
+collapses the 292 px `<aside>` through a 240 ms width/flex-basis transition;
+the content fades and slides left while the chevron rotates 180 degrees. The
+button is outside the clipped aside, so once collapsed only the button remains
+visible at the top-left, and the viewport takes the reclaimed width. A
+`ResizeObserver` on the canvas is debounced 160 ms after the last size change,
+then rebuilds the backing store at the final width. Resizing on every animation
+frame cleared the canvas faster than the full render could repaint it and read as
+a black flash behind the sliding panel; the old bitmap stretches during the
+transition instead. `window.__scene3d.setSidebarCollapsed(value)` / `toggleSidebar()` and
+`measure().sidebarCollapsed` expose the state for checks.
+
 ## Camera fit to selection
 
 The camera inspector has a **Fit selection** block. To use it while keeping an
 object selection, select the objects first and Shift/Ctrl-click **Camera**; the
 camera becomes the inspector target while `selectedIds` stays populated. A
-normal Camera click clears the object selection.
+normal Camera click clears the object selection. Or pin the Camera inspector:
+the pinned card keeps its own Distance/Margin/Crop inputs and its Fit and
+Fit button and Crop/Aim toggles target the current object selection even after
+the camera row is no longer selected. `updateCameraFitControls()` runs before the inspector's
+pinned/dismissed early returns, so those buttons enable from the object selection
+count, and the pinned hint/result updates too.
 
 - **Distance:** blank keeps the camera where it is. A positive value is world
   distance from the selection centre. In Fit mode the eye moves along the
@@ -787,13 +1291,30 @@ normal Camera click clears the object selection.
   moves along the existing eye-to-centre ray.
 - **Margin:** percent of the view reserved on each side, 0–45. Zero means the
   selection touches the frame edge.
+- **Crop / Match aspect:** on by default. Fit first projects the selected AABBs
+  and changes one camera resolution axis so the resolution aspect matches the
+  selection. The shorter axis is trimmed, never enlarged, then the normal field
+  fit runs at that aspect, so both axes use the requested margin instead of one
+  axis keeping a band of empty space. With it off the authored resolution
+  aspect is preserved. The setting is `camera.cropAspect`, saved in the scene
+  document. Fisheye lenses are framed by dolly and skip this crop, because their
+  radial projection made a resolution/aspect feedback loop unstable.
 - **Fit:** changes only what is necessary to put the selected AABBs in view.
   Camera rotation and, unless a distance is entered, camera position are
-  unchanged. Perspective adjusts FOV, orthographic adjusts `orthoHeight`, and
-  fisheye adjusts warp by binary search.
-- **Aim & fit:** first points the camera at the selection centre, then centers
-  the projected selection bounds and performs the same fit. With distance
-  blank it rotates in place.
+  unchanged. Perspective adjusts FOV, orthographic adjusts `orthoHeight`.
+  A fisheye's strength is not a zoom, so `Aim & fit` with a blank distance also
+  solves the eye distance along the current forward axis; Fit alone still never
+  translates. The authored fisheye strength and baseline are preserved.
+- **Aim toggle:** sits beside Crop on the Fit row. With Aim on, the Fit button
+  first points the camera at the selection centre, then centers the projected
+  selection bounds and performs the same fit. The row is one line: a wide Fit
+  button followed by compact Crop and Aim toggles. `camera.aimFit` stores the
+  toggle choice and is saved with the scene document. With distance
+  blank it rotates in place (and, for a fisheye, moves forward or back to the
+  closest fitting distance). Centring and fitting alternate: centring rotates
+  the camera and changes which field fits, so the final operation is always a
+  fit with a verification pass. The old order fitted first and centred last,
+  which could crop exactly the corners the fit had measured.
 
 Objects with any AABB corner behind the near plane, or requiring more than the
 170 degree perspective maximum, are ignored. The Fit hint reports
@@ -811,13 +1332,15 @@ back from the viewport.
   `Scene camera` uses the camera object's matrix, lens, FOV and resolution
   aspect at the chosen output size.
 - **Size:** arbitrary width and height, each 1–8192 px. Changing source resets
-  the fields to the viewport or camera resolution; both remain editable.
+  the fields to a lossless default: orbit uses the viewport backing-store size;
+  camera uses the camera resolution multiplied by the capped device pixel ratio.
+  Both remain editable.
 - **Format:** PNG (lossless), JPEG (compressed), WebP (compressed). JPEG and
   WebP show a 1–100 quality slider; PNG hides it.
 - **Background:** Transparent, Viewport gradient, White or Black. PNG and WebP
   preserve alpha. JPEG has no alpha, so Transparent becomes White and the
   option is disabled.
-- **Output:** one download named `scene-<source>-<width>x<height>.<ext>`.
+- **Output:** one download named `<scene-name>-<source>-<width>x<height>.<ext>`; the scene name is sanitized for the filesystem. Bundle export uses `<scene-name>.setpiece.zip`.
 
 The export path builds a fresh camera for the output dimensions and allocates a
 fresh RGBA canvas per object, composites in the same depth/render-priority order
@@ -904,7 +1427,8 @@ second object type to the renderer. The object is marked `kind: 'raster'` and
 shows `IMG` in the Scene list.
 
 Display dimensions are capped at 720 px on the longest side; the backing raster
-is capped at 4096 px. The natural aspect ratio is preserved. Images are placed
+is bounded by 8192 px on the longest side and a 24 MP budget. The natural
+aspect ratio is preserved. Images are placed
 to the right of the current scene radius with a proportional gap, then the whole
 scene is framed. Multiple files are inserted in one row and form one undo step.
 
@@ -1001,6 +1525,48 @@ and YZ side wall are off. The switches are separate: `state.gridFloor`,
 menu. `setGridWalls(true)` still enables both vertical planes. The axes remain
 visible.
 
+## Resolution policy
+
+Resolution is derived from the target pixels, not from constants chosen per
+feature. `engine/src/resolution.js` holds the shared budgets:
+
+- `viewPixelRatio()` caps the backing store at 2x device pixel ratio. The scene
+  and part-editor canvases are sized in backing pixels; projection, picking,
+  pan and modal drags convert CSS coordinates by `canvas.width / rect.width`.
+- Static scenes render at quality 1 when idle. Drag, wheel and animation frames
+  may use lower preview qualities, but every interaction ends with a full
+  `requestFullRender()`. Animated water starts at 1 and backs off toward 0.4 only
+  when the previous frame exceeded ~34 ms; it climbs back below ~18 ms. A stopped
+  animation returns to 1.
+- Material graph textures are sized from the active object's projected plane:
+  `max(current, compatibility floor, projected * 1.05)`, with a 1024 px viewport
+  floor, a 2048 px view cap and a 4096 px material export cap (the graph
+  renderer cap). Never downscale a texture during export. The water renderer and graph renderer resize with it. The old
+  `Foam resolution` property is hidden from the inspector and used only as a
+  compatibility floor.
+- Baked clip/mask/filter artwork is re-baked from its source document at the
+  projected size. Full-quality view frames may raise it to 2048 px; export
+  raises every baked object to the export target (up to 8192 px) and restores
+  the view bake afterwards.
+- Source rasters are decoded up to 8192 px on the longest side and a 24 MP
+  budget. Display layout still caps dropped images at 720 CSS px; that is a
+  placement size, not a backing-resolution cap.
+- The 2D viewer's raster ceiling is `min(8, sqrt(16 MP / document area))`, so it
+  follows the document instead of the old fixed 4x/6x caps. Zooms beyond that
+  budget are upsampled; a viewport-cropped raster is the next step.
+- Export renders at the requested output size. Changing source resets the size
+  fields to a lossless default: orbit uses the viewport backing size; camera
+  uses the camera resolution times the capped device pixel ratio. Both fields
+  stay editable. JPEG/WebP quality is the only lossy export control.
+- `tools/resolution-check.mjs` asserts the policy: a DPR-2 scene canvas is
+  2296x1800, the material texture is 1024+ (not 256), export keeps at least that
+  texture, a 1920 export with zoom re-bakes the clip probe to 2176, the 2D
+  viewer budget exceeds the old 4x cap, and the part editor canvas is DPR-sized.
+
+Limitation: export regenerates only the active graph target's material texture;
+other material-bearing objects keep their viewport texture, which is at least
+1024 px. A headless graph renderer would remove that caveat.
+
 ## Testing protocol
 
 Probes first, corpus second, artwork last. A tiny file that isolates one
@@ -1010,7 +1576,8 @@ interpretable.
 - `corpus/probe/` — clip with transform, clip via style, clip-rule evenodd,
   `clipPathUnits`, user-space gradients with `rotate`/`translate`,
   `s1-stroke-closed-edge` (closed-subpath stroke ring), `i1-image-embedded`
-  (data-URI raster, premultiplied sampling, both aspect-fit modes).
+  (data-URI raster, premultiplied sampling, both aspect-fit modes), and
+  `raster-fixture.png` (original-bytes asset used by `project-check`).
 - `corpus/gradients/` — linear/radial/focal/reflect/href-chain/gradientTransform.
 - `corpus/pattern/` — clip on the parent group over a blurred shape, clip on the
   shape itself, and `p3-href-transform` (stock-pattern href, rotated
@@ -1020,16 +1587,77 @@ interpretable.
 - `out/test-images/` — PNG, JPEG and WebP fixtures for the drop/import tests.
 - Alignment probes use three copies of a known-size logo at different X/Y/Z
   offsets; verify X/Y/Z align, centres/spacing distribution, overlap packing and
-  undo. `tools/shot.mjs` exposes `--select-many`, `--object-position`,
-  `--object-align`, `--object-anchor`, `--object-distribute`,
-  `--object-rearrange` and `--object-overlap`.
+  undo. Group mode is checked with Relative to: Last selected: every moving
+  plane gets the same delta, the pairwise spacing is unchanged, and the camera
+  anchor stays fixed. Preserve-group positioning is checked with a two-object
+  group plus an ungrouped object: the group keeps its internal spacing while
+  the object aligns independently, and a group anchor flush leaves the camera
+  fixed. `tools/shot.mjs` exposes `--select-many`,
+  `--object-position`, `--object-align`, `--object-anchor`,
+  `--object-distribute`, `--object-rearrange` and `--object-overlap`.
+- Nested-group checks: `tools/pick-check.mjs` groups all three planes, then
+  groups two of them again to create a child group; asserts `parentId`, the
+  14 px-per-level indentation, the 24 px label-following disclosure and its
+  rotation transition, the child block's open/closed height transition,
+  right-edge item counts, parent visibility hiding descendants, child
+  visibility leaving the parent sibling visible, inline renaming of both groups
+  and objects with an input matched to the row size, and `parentId` surviving
+  scene JSON. Drag/drop checks move a multi-object selection into a nested
+  group, lift a group to the root, nest it again, and prove a group cannot be
+  dropped into its own descendant. Insertion checks hover the upper half of a
+  row and assert the curved bracket exists, then drop and assert the sibling
+  order changed; hovering the lower half of a group header asserts the bracket
+  is indented one level deeper.
+- Sidebar checks: `tools/pick-check.mjs` measures the aside at 292 px, clicks
+  the toggle, sees width shrink part-way through the 240 ms transition, then
+  asserts width 0, content opacity 0, toggle at left 8 px with a rotated
+  chevron, canvas width expanded by the reclaimed space, and the same values
+  after reopening. A mid-transition sample asserts the canvas backing store is
+  unchanged and sample pixels are still lit, covering the black-flash bug.
+- Scene-list selection checks: `tools/pick-check.mjs` checks the group row's
+  empty middle spacer uses a pointer cursor, clicks it and asserts the group
+  children become selected; it clicks
+  the camera row,
+  Shift-clicks an ungrouped object and asserts the whole range is selected;
+  repeats through a group block; and Shift-clicks Camera from an object anchor
+  to prove the camera rejoins the selection with the intervening group children
+  retained.
 - Export checks: PNG alpha at a corner, JPEG MIME/extension, WebP MIME,
   arbitrary odd sizes, both camera sources, and 4K dimensions. `export-file`
   writes the decoded data URL so the result can be inspected directly.
-- Camera-fit checks: blank distance leaves the matrix unchanged in Fit and
-  leaves the eye unchanged in Aim; explicit distance places the eye at that
-  distance from selection centre; margin=0 is tight and margin>0 leaves the
-  expected percentage; undo restores camera and object selection.
+- Camera checks (`node tools/camera-check.mjs`, 197 assertions): the camera
+  settings popover follows the active Orbit/Camera view while the inspector FOV
+  field edits the scene camera; opening the popover hides the duplicate
+  inspector rows; 5 and 170 are representable; a FOV change repaints the
+  viewport artwork (not just the selection overlay);
+  camera-view wheel dollies without changing FOV, grows the artwork and records
+  one undo step; dragging in camera view orbits the scene camera, Shift-drag
+  pans it without rotating it, and Shift-wheel moves it forward without changing
+  FOV; in Orbit view Shift-wheel moves the target while leaving zoom alone;
+  fisheye switches hide FOV and show strength; margin 0/20 fit all AABB
+  corners with the limiting axis on the margin and the bounds centred; blank
+  distance leaves the Fit matrix alone; explicit distance is honoured; 16:9
+  camera resolution drives the aspect when Crop is off; Crop on trims the short
+  axis so camera and selection aspects agree and both margins are used; a pinned
+  Camera card's Fit button and Crop/Aim toggles enable from the current object
+  selection after the camera row is deselected and update the camera; both the
+  pinned and active Lens selectors change `camera.lens`, and a toolbar lens
+  switch changes the lens without moving or rotating the scene camera; orthographic
+  and fisheye fit their own field; fisheye Aim preserves strength and baseline
+  and frames by distance;
+  Frame camera sizes a fisheye scene; the real logo-plus-cube scene exports
+  inside its margin and its alpha bounds agree with the AABB projection;
+  Camera can be multi-selected, counted, aligned as a centre or fixed anchor,
+  and distributed with objects, with one undo restoring both camera and
+  artwork.
+- Gizmo-end checks: for all six orbit balls the resulting eye direction must
+  match the clicked sign; camera-view X/Y do the same, and the end-on Z ball is
+  clicked from both sides. A near-end-on pair is clicked inside the visible top
+  circle but nearer the hidden centre, proving the top ball wins over centre
+  distance; the paint order is also asserted farthest-first. The FPS badge is
+  centred over the 120px gizmo by `right: 72px` plus `translateX(50%)`, so its
+  width can change without drifting.
+
 - Axis-guide checks: sweep yaw/pitch and assert `axisDebug` has three entries
   with finite lengths or a deliberate collapsed marker; no multi-million
   coordinate. Pan the target and confirm all three `axisDebug.mid` points move
@@ -1050,10 +1678,45 @@ interpretable.
   rather than flip, and Z must stay upright behind the object. Moving the
   tracking camera's position must also change `displayMatrix`, including in
   Camera mode while the viewport is in orbit mode.
+- Embedded-raster SVG checks: `node tools/svg-image-check.mjs` uploads
+  `corpus/user/1796935015205-bluemountain.svg` into the scene editor and loads
+  it in the 2D viewer. The file is a `baseProfile="tiny"` wrapper whose visible
+  artwork is one `data:image/png` `<image>`; both pipelines must produce an
+  image node with pixels and must not report `image` as unsupported.
+
+- Picking/group checks: `node tools/pick-check.mjs` clicks real pixels to select
+  the default water cube, click through the logo's transparent rounded corner to
+  the plane behind, verify click-through off selects the front rectangle, check
+  nearest-plane and renderPriority order, group two objects and hide/show the
+  group and one child, reload the serialized group/visibility state, rename the
+  scene in the input and assert `scene.json` and `Harbour-Study-camera-320x240.png`.
+
+- Project checks: `node tools/project-check.mjs` serializes the live scene,
+  saves/reopens it through OPFS, exports/imports a bundle, loads the same
+  `scene.json` over HTTP, exercises the FSA wrapper with a directory handle,
+  checks the OPFS and IndexedDB fallbacks, switches the menu between Static and
+  Folder and reloads to prove the choice persists, drives folder Save As through
+  the menu with a directory handle, checks the locked Folder half and hover
+  tooltip on both an insecure origin and a secure Firefox-like page, asserts
+  reload auto-restores the last project, waits for autosave to write a later
+  transform and reopens it, checks the embedded-view new-tab hint, asserts a
+  missing asset leaves the open scene intact, and asserts a graph edit marks the
+  project dirty while selecting an object does not. A raster fixture in
+  `corpus/probe/` proves original image bytes survive the round-trip.
+
+- Resolution checks: `node tools/resolution-check.mjs` runs a DPR-2 scene,
+  verifies the backing canvas and auto material texture size, exports above the
+  viewport size, re-bakes a clip probe at the projected export size, checks the
+  2D viewer's document-area raster ceiling and the part editor's DPR canvas.
+  The export path may be slow on the CPU backend by design; the check uses
+  2560/1920 outputs to stay bounded.
+
 - `corpus/3d/` — a plane with a user-space gradient ramp, a straight edge and a
   circle: the closed-form facts the 3D checks are built on; `grid-plane.svg`
   is a straight-line grid used to make fisheye curvature and the 0% -> 100%
-  transition visible.
+  transition visible; `clip-red.svg` and `clip-blue.svg` are two opaque
+  crossing planes used by `tools/clip-check.mjs` to prove per-pixel clipping
+  and `renderPriority`.
 - `corpus/blend/` — synthetic `mix-blend-mode: luminosity`.
 - `corpus/inkcape/` — 12 authentic Inkscape documents (tiger, stars, markers,
   filters, blend modes, mesh gradients, text-on-path, flowsample...).
@@ -1080,6 +1743,10 @@ SSIM alone hides structured error.
 - Chromium is available through the global `puppeteer` (`node_modules/puppeteer`
   is a symlink). `tools/shot.mjs` fulfills requests from disk against a synthetic
   origin because the sandbox proxy refuses plain HTTP to localhost.
+- FSA and OPFS require a secure context (HTTPS or localhost). `viewer.local` is
+  not secure, so screenshots can use it but project save/open cannot;
+  `tools/project-check.mjs` therefore drives the editor from
+  `http://localhost` with the same disk-backed request interception.
 - Browser-safe modules must not touch `process` unguarded. `cpu.js` gates its
   trace flag on `typeof process !== 'undefined'`.
 - `/tmp` is no-exec; keep executables and scripts under the workspace.
@@ -1089,15 +1756,21 @@ SSIM alone hides structured error.
 The engine is meant to end up as a 3D editor's renderer and as a runtime for
 scenes shipped inside games. That shapes what comes next, in this order:
 
-1. **Scene document.** A serialisable scene (nodes with ids, 4x4s, geometry
-   refs, materials, cameras, render order) so an editor can open, mutate and
-   save, and a game can load without an SVG parser. The scene editor now has an
-   in-memory object/camera model, but it is app-local: there is no save/load
-   format yet, and undo is absent.
-2. **Depth.** Per-plane painter ordering is in (`planeDepth` + stable sort at
-   each layer level), which fixes parts behind other parts without breaking a
-   flat artwork at an angle. Intersecting planes still need a z channel or
-   per-triangle sorting; that is what a GPU backend wants anyway.
+1. **Scene document.** `scene.json` plus manifest-referenced assets is in. The
+   editor can save/open a project directory (FSA with an OPFS fallback), export
+   and import a bundle, and load the same JSON over HTTP for the game. Remaining:
+   move the serializer/deserializer out of the editor into a shared runtime
+   module, support multiple named cameras, add revision/merge handling, and give
+   the game runtime a material evaluator or pre-generated material textures.
+2. **Depth.** The part tree uses per-plane painter ordering (`planeDepth` +
+   stable sort at each layer level), which fixes parts behind other parts
+   without breaking a flat artwork at an angle. The scene editor composites
+   independent object rasters with a per-pixel ray/plane depth test, so
+   intersecting objects clip at their real intersection line and
+   `renderPriority` still overrides depth. Still missing: per-pixel depth
+   *inside* one entry (a single document with parts at several depths), the
+   displaced water mesh's true surface depth, and a shared rasterizer z channel
+   that a GPU backend can use.
 3. **3D clips, masks and filters.** Route clip geometry through the same
    projector (it is one more object-space path) instead of refusing it.
 4. **Materials and shaders.** Paint kinds today are solid/gradient/pattern/image.
@@ -1135,39 +1808,48 @@ scenes shipped inside games. That shapes what comes next, in this order:
    that reason; the slice path is covered only by inspection.
 6. The node-side 2D renderer still decodes only base64 `data:image/png` URIs
    (`tools/image.mjs`); JPEG/WebP and external hrefs report an `image`
-   diagnostic there. The scene editor now decodes dropped raster files itself
-   and passes a `decodeImage` hook; the plain 2D browser viewer still passes no
-   hook, so `<image>` paints nothing there even though patterns do.
+   diagnostic there. The scene editor, part editor and 2D viewer now predecode
+   embedded hrefs through `app/svg-images.js` (PNG/JPEG/WebP/GIF/SVG, data URLs
+   and CORS HTTP) and pass the synchronous hook into `buildScene`. Relative
+   image hrefs inside a project-folder SVG are not resolved yet; data URIs are.
+   Browsers bound decoded embedded rasters at 8192 px on the long side and a
+   24 MP budget.
 7. Mesh gradients (`inkscape:meshgradient`).
 8. WebGPU backend.
 9. `circle43` paints far fewer pixels than its geometry implies; needs checking
    with a lowered attribution threshold first.
 10. Export is capped at 8192 px per side and renders in one pass; a tiled
     implementation is only needed if scenes grow beyond that memory budget.
-10. Scene objects are composited as independent rasters in centre-depth order.
-    Intersecting objects and parts interleaving across object boundaries need a
-    z-buffer or per-object depth sorting; the part editor's per-plane sort does
-    not apply across objects.
+10. Scene objects now composite per pixel by their entry plane's ray distance,
+    so intersecting objects clip correctly and priority still wins. A single
+    entry is still one depth: a document whose own parts sit at different
+    depths, or the displaced water mesh, uses one plane depth for all of its
+    pixels. The part editor still uses its per-plane sort, because it compiles
+    one scene tree rather than independent object rasters.
 11. Direct world-axis scaling of a rotated object can introduce shear. The
     matrix is correct, but the numeric inspector decomposes TRS and therefore
     shows the closest rotation/scale.
-12. The scene editor has no undo stack, no save/load and no object duplication.
+12. The scene editor has no object duplication. Saving, loading and undo are in.
 13. Fisheye strength spans rectilinear and full sphere. The lens has a fixed
     60 degree perspective baseline, `warp` 0 is that rectilinear view, and
     `warp` 1 is a 360 degree equidistant fisheye. Intermediate settings
     interpolate the rim angle and the radial curve. Do not expose a FOV control
     for this lens: it would fight the strength slider for the same endpoint.
-14. Objects with clip/mask/filter effects are baked at fixed texture resolution
-    in the scene editor. Native 3D clip/mask/filter execution, or a higher
-    re-bake on demand, is still missing.
-15. A 360 lens composites objects by absolute plane distance; there is still no
-    per-pixel z-buffer, so planes that wrap through the rim can overlap in the
-    wrong order. A rear plane directly behind the camera also compresses its
-    details into the outer annulus, as the projection requires.
+14. Objects with clip/mask/filter effects still bake through the 2D pipeline,
+    but the bake is now re-run from the object's projected size (view cap 2048,
+    export cap 8192) instead of staying at 1280. Native 3D effect execution is
+    still missing, as is a z-buffer for intersecting planes.
+15. A 360 lens now uses the same per-pixel ray/plane depth as every other lens,
+    so planes that wrap through the rim order by their actual ray distance.
+    A rear plane directly behind the camera still compresses its details into
+    the outer annulus, as the projection requires.
 16. A plane whose extent contains the exact backward direction crosses the 360
     pole, where every azimuth maps to the rim. Such a fill can self-intersect
     or render empty; off-axis objects behind the camera render correctly. Pole
     seam handling is still missing.
+17. Firefox and Safari cannot write to a user-chosen folder; they are locked to
+    Static bundle mode. Folder auto-save is Chromium-only. A native Tauri shell
+    is the route to filesystem access in those browsers.
 
 ## Conventions
 

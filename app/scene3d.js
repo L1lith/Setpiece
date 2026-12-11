@@ -9,13 +9,59 @@
 //
 // Each object keeps an untouched user-space scene tree and a 4x4 world matrix.
 // Every frame rebuilds the object's render from that matrix, so transforms do
-// not accumulate error. Objects are rendered independently and composited far
-// to near; a z-buffer is still the next step for intersecting objects.
+// not accumulate error. Objects are rendered independently and composited per
+// pixel by (renderPriority, ray distance), so intersecting objects clip along
+// their real intersection.
+//
+// Projects are scene.json plus manifest-referenced asset files; see project.js.
 import { parseSvg, buildScene } from '../engine/src/document.js';
+import { parseColor } from '../engine/src/colors.js';
 import { renderFrame } from '../engine/src/frame.js';
 import { createCamera, userSpaceOf, artworkPlacement, planeUnprojector } from '../engine/src/camera.js';
 import { planeDepth } from '../engine/src/project.js';
 import * as M4 from '../engine/src/mat4.js';
+import { createImageDecoder } from './svg-images.js';
+import {
+  MAX_EXPORT_SIDE,
+  MAX_SOURCE_PIXELS,
+  MAX_SOURCE_SIDE,
+  MAX_VIEW_TEXTURE_SIDE,
+  MAX_MATERIAL_TEXTURE_SIDE,
+  MAX_EXPORT_TEXTURE_SIDE,
+  viewPixelRatio,
+  boundedScale,
+  textureSide,
+} from '../engine/src/resolution.js';
+import {
+  SCENE_FILE,
+  exportBundle as createProjectBundle,
+  forgetProject,
+  importBundle as readProjectBundle,
+  bundleFileName,
+  normalizeProjectPath,
+  openIdbProject,
+  openOpfsProject,
+  pickDirectoryProject,
+  readSceneFile,
+  recallProject,
+  rememberProject,
+  requestProjectPermission,
+  supportsFsa,
+  writeSceneFile,
+} from './project.js';
+
+// Headless screenshot/export runs must render on demand, never animate.
+//
+// Puppeteer sets navigator.webdriver; the test harnesses also set
+// window.__SETPIECE_HEADLESS__ before the first page script runs. A live water
+// frame loop repaints the whole scene at 60 fps, and under SwiftShader that can
+// starve the CDP evaluate/screenshot that is trying to measure or export a
+// frame -- the test then fails as "Runtime.callFunctionOn timed out" with the
+// machine under memory pressure. In headless mode material updates still draw,
+// exports still render, and explicit tests can request a frame; only the
+// continuous animation stops.
+const HEADLESS_RENDER = typeof navigator !== 'undefined'
+  && (navigator.webdriver === true || window.__SETPIECE_HEADLESS__ === true);
 
 const DOCUMENTS = [
   { path: 'user/1796378247323-Deepsandlogo.svg', label: 'Deepsand logo' },
@@ -37,6 +83,12 @@ const AXIS_DEFS = [
 let gizmoHits = [];
 let gizmoHover = null;
 const LENS_FOV = { orthographic: 45, perspective: 42, fisheye: 60 };
+// One FOV domain for the orbit camera, the scene camera, the sliders and the
+// fit solver. The old controls stopped at 20 degrees while wheel zoom and fit
+// went to 5, so a fitted camera could sit below the slider's own minimum and
+// the handle would snap back to 20 without changing the view.
+const FOV_MIN = 5;
+const FOV_MAX = 170;
 const SNAP_STEP = { grab: 1, rotate: 5, scale: 0.1 };
 // Stagger overlapping guides in screen space: X −2 px, Y 0, Z +2 px.
 
@@ -47,12 +99,17 @@ function snapToStep(value, step) {
 
 
 const canvas = document.getElementById('view');
+const sidebar = document.getElementById('sidebar');
+const sidebarToggle = document.getElementById('sidebar-toggle');
 const ctx2d = canvas.getContext('2d', { alpha: false, desynchronized: true });
+const sceneNameInput = document.getElementById('scene-name');
 const sceneMeta = document.getElementById('scene-meta');
 const sourceSelect = document.getElementById('source');
 const addButton = document.getElementById('add-object');
 const objectsEl = document.getElementById('objects');
 const objectCount = document.getElementById('object-count');
+const groupSelectedButton = document.getElementById('group-selected');
+const ungroupSelectedButton = document.getElementById('ungroup-selected');
 const statsEl = document.getElementById('stats');
 const badgeEl = document.getElementById('badge');
 const inspector = document.getElementById('inspector');
@@ -78,7 +135,18 @@ const materialProperties = document.getElementById('material-properties');
 const fpsMeter = document.getElementById('fps-meter');
 const settingsOpenButton = document.getElementById('settings-open');
 const settingsPopover = document.getElementById('settings-popover');
+const projectMenuButton = document.getElementById('project-menu-button');
+const projectMenu = document.getElementById('project-menu');
+const projectReconnectButton = document.getElementById('project-reconnect');
+const projectNewTabButton = document.getElementById('project-new-tab');
+const projectStatusEl = document.getElementById('project-status');
+const projectModeEl = document.getElementById('project-mode');
+const projectModeLock = document.getElementById('project-mode-lock');
+const projectModeFolder = document.getElementById('project-mode-folder');
+const projectModeTip = document.querySelector('.project-mode-tip');
+const projectImportInput = document.getElementById('project-import-input');
 const fpsToggle = document.getElementById('fps-toggle');
+const pickTransparentToggle = document.getElementById('pick-transparent-toggle');
 const priorityRow = document.getElementById('priority-row');
 const priorityInput = document.getElementById('render-priority');
 const modalHud = document.getElementById('modal-hud');
@@ -91,6 +159,8 @@ const lensControl = document.getElementById('lens-control');
 const lensWarpControl = document.getElementById('lens-warp-control');
 const lensWarp = document.getElementById('lens-warp');
 const lensWarpValue = document.getElementById('lens-warp-value');
+const lensSettingsButton = document.getElementById('lens-settings');
+const lensPopover = document.getElementById('lens-popover');
 const cameraFovSliderRow = document.getElementById('camera-fov-slider-row');
 const cameraWarpRow = document.getElementById('camera-warp-row');
 const cameraWarpRange = document.getElementById('camera-warp-range');
@@ -117,11 +187,14 @@ const alignGrid = document.getElementById('align-grid');
 const distGrid = document.getElementById('dist-grid');
 const rearrangeRow = document.getElementById('rearrange-row');
 const alignRelative = document.getElementById('align-relative');
+const alignAsGroupButton = document.getElementById('align-as-group');
+const alignPreserveGroupsButton = document.getElementById('align-preserve-groups');
 const overlapApply = document.getElementById('overlap-apply');
 const overlapInputs = ['x', 'y', 'z'].map((axis) => document.getElementById(`overlap-${axis}`));
 const exportOpenButton = document.getElementById('export-open');
 const exportBackdrop = document.getElementById('export-backdrop');
 const exportSource = document.getElementById('export-source');
+const exportStyle = document.getElementById('export-style');
 const exportWidth = document.getElementById('export-width');
 const exportHeight = document.getElementById('export-height');
 const exportFormat = document.getElementById('export-format');
@@ -135,8 +208,9 @@ const cameraFitControls = document.getElementById('camera-fit-controls');
 const fitDistance = document.getElementById('fit-distance');
 const fitMargin = document.getElementById('fit-margin');
 const fitKeepButton = document.getElementById('fit-keep');
-const fitAimButton = document.getElementById('fit-aim');
+const fitAimToggle = document.getElementById('fit-aim-toggle');
 const fitHint = document.getElementById('fit-hint');
+const fitCropToggle = document.getElementById('fit-crop-toggle');
 const faceCameraRow = document.getElementById('face-camera-row');
 const faceAxisButtons = ['x', 'y', 'z'].map((axis) =>
   document.querySelector(`.face-buttons button[data-axis="${axis}"]`));
@@ -146,11 +220,30 @@ const faceCameraModeRow = document.getElementById('face-camera-mode-row');
 const faceModeButtons = ['active', 'camera'].map((mode) =>
   document.querySelector(`.face-buttons button[data-face-mode="${mode}"]`));
 
+const PROJECT_MODE_KEY = 'setpiece-project-mode';
+
 const state = {
   objects: [],
+  groups: [],
   objectSeq: 0,
+  groupSeq: 0,
+  assetSeq: 0,
+  sceneName: 'Untitled',
+  pickThroughTransparent: true,
+  project: null,
+  projectRecord: null,
+  projectMode: 'folder',
+  projectDirty: false,
+  projectBusy: false,
+  autosaveTimer: null,
+  autosavePending: false,
+  editRevision: 0,
   selected: null, // { kind: 'object', id } | { kind: 'camera' } | null
   selectedIds: [], // object ids; state.selected is the last/primary object
+  cameraInSelection: false,
+  selectionAnchor: null, // { kind:'camera'|'object'|'group', id?/groupId? } for shift-range
+  listRows: [],
+  sidebarCollapsed: false,
   inspectorDismissed: false,
   workbenchPanel: null,
   graphEditorMounted: false,
@@ -160,15 +253,20 @@ const state = {
   lastGraphPreview: null,
   materialPreviewScheduled: false,
   materialPreviewTargetId: null,
+  materialResolutionTimer: null,
+  lastRenderQuality: 1,
   materialGraphActive: false,
   graphTargetId: null,
+  graphLoading: false,
   camera: {
-    matrix: M4.translate(0, 0, -520),
+    matrix: M4.invert(M4.lookAt([-205.1, 125.8, -460.9], [0, 0, 0], [0, 1, 0])),
     fov: 48,
     warp: 0.5,
     lens: 'perspective',
     resolution: [1280, 960],
     orthoHeight: 360,
+    cropAspect: true,
+    aimFit: false,
   },
   view: {
     mode: 'orbit',
@@ -184,6 +282,8 @@ const state = {
   },
   sceneRadius: 120,
   cameraFitInfo: null,
+  alignAsGroup: false,
+  alignPreserveGroups: false,
   axisMarkers: [],
   // Y is up in this scene, so the horizontal floor is XZ at y=0. The XY plane
   // at z=0 is the artwork backdrop, not the floor; keep both vertical planes
@@ -211,6 +311,7 @@ const state = {
     restoring: false,
   },
 };
+state.projectMode = initialProjectMode();
 
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 const rad = (deg) => (deg * Math.PI) / 180;
@@ -238,9 +339,12 @@ function captureHistorySnapshot(includeView = false) {
       faceCamera: { ...(object.faceCamera || { x: false, y: false, z: false, mode: 'active' }) },
     })),
     camera: cloneCameraState(),
+    groups: state.groups.map((group) => ({ ...group })),
+    cameraInSelection: state.cameraInSelection,
     selected: state.selected ? { ...state.selected } : null,
     selectedIds: [...state.selectedIds],
     objectSeq: state.objectSeq,
+    groupSeq: state.groupSeq,
     sceneRadius: state.sceneRadius,
     ...(includeView ? { view: cloneViewState() } : {}),
   };
@@ -251,9 +355,11 @@ function historySnapshotKey(snapshot) {
   return JSON.stringify({
     objects: snapshot.objects.map((object) => {
       const face = object.faceCamera || {};
-      return [object.id, object.matrix.map(clean), object.renderPriority || 0, object.opacity ?? 1,
-        face.x ? 1 : 0, face.y ? 1 : 0, face.z ? 1 : 0, face.mode || 'active'];
+      return [object.id, object.name, object.matrix.map(clean), object.renderPriority || 0, object.opacity ?? 1,
+        face.x ? 1 : 0, face.y ? 1 : 0, face.z ? 1 : 0, face.mode || 'active',
+        object.visible === false ? 0 : 1, object.groupId || '', object.order ?? 0];
     }),
+    groups: (snapshot.groups || []).map((group) => [group.id, group.name, group.visible !== false ? 1 : 0, group.collapsed ? 1 : 0, group.parentId || '', group.order ?? 0]),
     camera: {
       matrix: snapshot.camera.matrix.map(clean),
       fov: snapshot.camera.fov,
@@ -278,6 +384,7 @@ function pushHistory(before) {
   if (state.history.undo.length > state.history.limit) state.history.undo.shift();
   state.history.redo.length = 0;
   syncHistoryButtons();
+  markProjectDirty();
 }
 
 function restoreHistorySnapshot(snapshot) {
@@ -289,7 +396,10 @@ function restoreHistorySnapshot(snapshot) {
     faceCamera: { ...(object.faceCamera || { x: false, y: false, z: false, mode: 'active' }) },
   }));
   state.camera = cloneCameraStateFrom(snapshot.camera);
+  state.groups = (snapshot.groups || []).map((group) => ({ ...group }));
+  state.cameraInSelection = Boolean(snapshot.cameraInSelection);
   state.objectSeq = snapshot.objectSeq;
+  state.groupSeq = snapshot.groupSeq || state.groupSeq;
   state.sceneRadius = snapshot.sceneRadius;
   if (snapshot.view) state.view = { ...snapshot.view, target: [...snapshot.view.target] };
   const selected = snapshot.selected;
@@ -329,6 +439,7 @@ function undoHistory() {
   const previous = state.history.undo.pop();
   state.history.redo.push(current);
   restoreHistorySnapshot(previous);
+  markProjectDirty();
 }
 
 function redoHistory() {
@@ -337,6 +448,7 @@ function redoHistory() {
   const next = state.history.redo.pop();
   state.history.undo.push(current);
   restoreHistorySnapshot(next);
+  markProjectDirty();
 }
 
 
@@ -605,7 +717,147 @@ function selectedObjects() {
     .filter(Boolean);
 }
 
+function groupById(id) {
+  return state.groups.find((group) => group.id === id) || null;
+}
+
+function objectGroup(object) {
+  return object?.groupId ? groupById(object.groupId) : null;
+}
+
+function objectVisible(object) {
+  if (!object || object.visible === false) return false;
+  const seen = new Set();
+  let group = objectGroup(object);
+  while (group) {
+    if (group.visible === false) return false;
+    if (seen.has(group.id)) break;
+    seen.add(group.id);
+    group = group.parentId ? groupById(group.parentId) : null;
+  }
+  return true;
+}
+
+function visibleObjects() {
+  return state.objects.filter(objectVisible);
+}
+
 const cameraSelected = () => state.selected && state.selected.kind === 'camera';
+
+// Alignment and distribution operate on scene items, not only on artwork.
+// The camera is one more world-space object with a position; treating it as a
+// zero-size box at its eye lets "align centres" and "distribute" include it
+// without inventing a frustum-sized bounding box. Before this, selecting the
+// camera together with objects left the camera out of both the count and the
+// motion, and Relative to: Last selected dereferenced a null anchor.
+function primarySelectionEntry() {
+  if (cameraSelected()) return { kind: 'camera', id: 'camera' };
+  const object = selectedObject();
+  return object ? { kind: 'object', id: object.id, object } : null;
+}
+
+function selectionEntries() {
+  const entries = selectedObjects().map((object) => ({
+    kind: 'object',
+    id: object.id,
+    object,
+  }));
+  if (state.cameraInSelection || cameraSelected()) entries.push({ kind: 'camera', id: 'camera' });
+  return entries;
+}
+
+function entryWorldBounds(entry) {
+  if (entry.kind !== 'camera') return objectWorldBounds(entry.object);
+  const position = positionOf(state.camera.matrix);
+  return {
+    min: position,
+    max: position,
+    center: position,
+    size: [0, 0, 0],
+  };
+}
+
+function entriesWorldBounds(entries) {
+  const min = [Infinity, Infinity, Infinity];
+  const max = [-Infinity, -Infinity, -Infinity];
+  for (const entry of entries) {
+    const bounds = entryWorldBounds(entry);
+    for (let axis = 0; axis < 3; axis++) {
+      min[axis] = Math.min(min[axis], bounds.min[axis]);
+      max[axis] = Math.max(max[axis], bounds.max[axis]);
+    }
+  }
+  const center = [(min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2];
+  return { min, max, center, size: [max[0] - min[0], max[1] - min[1], max[2] - min[2]] };
+}
+
+function translateEntryAxis(entry, axis, amount) {
+  if (!Number.isFinite(amount) || Math.abs(amount) < 1e-9) return;
+  const delta = [0, 0, 0];
+  delta[AXIS_INDEX[axis]] = amount;
+  const translation = M4.translate(delta[0], delta[1], delta[2]);
+  if (entry.kind === 'camera') {
+    state.camera.matrix = M4.multiply(translation, state.camera.matrix);
+  } else {
+    entry.object.matrix = M4.multiply(translation, entry.object.matrix);
+  }
+}
+
+
+// Alignment can act on individual objects or on outliner groups as one item.
+// The group toggle keeps every child's relative placement while letting the
+// group participate as a single aligned box next to ungrouped objects.
+function alignmentUnits() {
+  const entries = selectionEntries();
+  if (!state.alignPreserveGroups) {
+    return entries.map((entry) => ({
+      kind: entry.kind,
+      id: entry.kind === 'camera' ? 'camera' : entry.id,
+      entries: [entry],
+    }));
+  }
+  const units = [];
+  const byGroup = new Map();
+  for (const entry of entries) {
+    if (entry.kind === 'camera') {
+      units.push({ kind: 'camera', id: 'camera', entries: [entry] });
+      continue;
+    }
+    // Nested groups move as one top-level block in preserve mode; all of the
+    // internal hierarchy keeps its relative placement.
+    const chain = entry.object ? groupChain(entry.object) : [];
+    const groupId = chain.length ? chain[chain.length - 1].id : null;
+    if (groupId) {
+      let unit = byGroup.get(groupId);
+      if (!unit) {
+        unit = { kind: 'group', id: groupId, entries: [] };
+        byGroup.set(groupId, unit);
+        units.push(unit);
+      }
+      unit.entries.push(entry);
+    } else {
+      units.push({ kind: 'object', id: entry.id, entries: [entry] });
+    }
+  }
+  return units;
+}
+
+function unitWorldBounds(unit) {
+  return entriesWorldBounds(unit.entries);
+}
+
+function translateUnitAxis(unit, axis, amount) {
+  if (!Number.isFinite(amount) || Math.abs(amount) < 1e-9) return;
+  for (const entry of unit.entries) translateEntryAxis(entry, axis, amount);
+}
+
+function unitForEntry(units, entry) {
+  return units.find((unit) => unit.entries.some((candidate) => sameSelectionEntry(candidate, entry))) || null;
+}
+
+function unitsWorldBounds(units) {
+  return entriesWorldBounds(units.flatMap((unit) => unit.entries));
+}
 
 
 // --- alignment -------------------------------------------------------------
@@ -804,9 +1056,13 @@ function buildAlignControls() {
 
 function updateAlignPanel() {
   if (!alignGrid) return;
-  const count = selectedObjects().length;
+  const entries = selectionEntries();
+  const objects = selectedObjects();
+  const count = entries.length;
   if (alignCountEl) alignCountEl.textContent = count ? `${count} selected` : '';
   const relative = alignRelative.value;
+  alignAsGroupButton.setAttribute('aria-pressed', String(state.alignAsGroup));
+  alignPreserveGroupsButton.setAttribute('aria-pressed', String(state.alignPreserveGroups));
   const alignDisabled = count === 0 || (count === 1 && relative !== 'origin');
   alignGrid.querySelectorAll('button[data-align]').forEach((button) => {
     button.disabled = alignDisabled;
@@ -819,10 +1075,10 @@ function updateAlignPanel() {
     button.disabled = count < 3;
   });
   rearrangeRow.querySelectorAll('button[data-rearrange]').forEach((button) => {
-    button.disabled = count === 0;
+    button.disabled = objects.length === 0;
   });
-  overlapApply.disabled = count < 2;
-  overlapInputs.forEach((input) => { input.disabled = count < 2; });
+  overlapApply.disabled = objects.length < 2;
+  overlapInputs.forEach((input) => { input.disabled = objects.length < 2; });
 }
 
 function translateObjectAxis(object, axis, amount) {
@@ -839,82 +1095,111 @@ function finishAlignment(historyBefore) {
   requestRender(1);
 }
 
+function sameSelectionEntry(a, b) {
+  return Boolean(a && b && a.kind === b.kind && a.id === b.id);
+}
+
 function alignSelected(mode, axis) {
-  const objects = selectedObjects();
-  if (!objects.length) return;
+  const units = alignmentUnits();
+  if (!units.length) return;
   const index = AXIS_INDEX[axis];
   const relative = alignRelative.value;
-  const primary = selectedObject();
+  const primary = primarySelectionEntry();
+  const primaryUnit = primary ? unitForEntry(units, primary) : null;
   const targetBounds = relative === 'selection'
-    ? objectsWorldBounds(objects)
-    : relative === 'last' && primary ? objectWorldBounds(primary) : null;
+    ? unitsWorldBounds(units)
+    : relative === 'last' && primaryUnit ? unitWorldBounds(primaryUnit) : null;
+  if (relative !== 'origin' && !targetBounds) return;
   const targetValue = relative === 'origin'
     ? 0
     : mode === 'min' ? targetBounds.min[index]
       : mode === 'max' ? targetBounds.max[index] : targetBounds.center[index];
+  const moving = units.filter((unit) => !(relative === 'last' && unit === primaryUnit));
+  if (!moving.length) return;
   const historyBefore = captureHistorySnapshot();
-  for (const object of objects) {
-    if (relative === 'last' && object === primary) continue;
-    const bounds = objectWorldBounds(object);
+  if (state.alignAsGroup) {
+    // Inkscape's "treat selection as a group": move one block, preserving the
+    // internal layout. With Relative to: Last selected the primary/anchor is
+    // excluded, so the rest of the selection can be positioned against it.
+    const bounds = unitsWorldBounds(moving);
     const value = mode === 'min' ? bounds.min[index]
       : mode === 'max' ? bounds.max[index] : bounds.center[index];
-    translateObjectAxis(object, axis, targetValue - value);
+    const delta = targetValue - value;
+    for (const unit of moving) translateUnitAxis(unit, axis, delta);
+  } else {
+    for (const unit of moving) {
+      const bounds = unitWorldBounds(unit);
+      const value = mode === 'min' ? bounds.min[index]
+        : mode === 'max' ? bounds.max[index] : bounds.center[index];
+      translateUnitAxis(unit, axis, targetValue - value);
+    }
   }
   finishAlignment(historyBefore);
 }
 
 function alignSelectedToAnchor(axis, mode) {
-  const objects = selectedObjects();
-  if (!objects.length) return;
+  const units = alignmentUnits();
+  if (!units.length) return;
   const relative = alignRelative.value;
-  const anchor = selectedObject() || objects[objects.length - 1];
-  if (objects.length < 2 && relative !== 'origin') return;
+  const anchorEntry = primarySelectionEntry() || selectionEntries()[selectionEntries().length - 1];
+  const anchor = unitForEntry(units, anchorEntry);
+  if (!anchor) return;
+  if (units.length < 2 && relative !== 'origin') return;
   const index = AXIS_INDEX[axis];
   const targetBounds = relative === 'origin'
     ? { min: [0, 0, 0], max: [0, 0, 0] }
-    : objectWorldBounds(anchor);
+    : unitWorldBounds(anchor);
+  const moving = units.filter((unit) => !(relative !== 'origin' && unit === anchor));
+  if (!moving.length) return;
   const historyBefore = captureHistorySnapshot();
-  for (const object of objects) {
-    if (relative !== 'origin' && object === anchor) continue;
-    const bounds = objectWorldBounds(object);
-    if (mode === 'min-to-max') {
-      translateObjectAxis(object, axis, targetBounds.max[index] - bounds.min[index]);
-    } else {
-      translateObjectAxis(object, axis, targetBounds.min[index] - bounds.max[index]);
+  if (state.alignAsGroup) {
+    const bounds = unitsWorldBounds(moving);
+    const delta = mode === 'min-to-max'
+      ? targetBounds.max[index] - bounds.min[index]
+      : targetBounds.min[index] - bounds.max[index];
+    for (const unit of moving) translateUnitAxis(unit, axis, delta);
+  } else {
+    for (const unit of moving) {
+      const bounds = unitWorldBounds(unit);
+      if (mode === 'min-to-max') {
+        translateUnitAxis(unit, axis, targetBounds.max[index] - bounds.min[index]);
+      } else {
+        translateUnitAxis(unit, axis, targetBounds.min[index] - bounds.max[index]);
+      }
     }
   }
   finishAlignment(historyBefore);
 }
 
 function distributeSelected(axis, mode) {
-  const objects = selectedObjects();
-  if (objects.length < 3) return;
+  const units = alignmentUnits();
+  if (units.length < 3) return;
   const index = AXIS_INDEX[axis];
   const historyBefore = captureHistorySnapshot();
-  const entries = objects.map((object) => ({ object, bounds: objectWorldBounds(object) }));
-  entries.sort((a, b) => mode === 'center'
+  const items = units.map((unit) => ({ unit, bounds: unitWorldBounds(unit) }));
+  items.sort((a, b) => mode === 'center'
     ? a.bounds.center[index] - b.bounds.center[index]
     : a.bounds.min[index] - b.bounds.min[index]);
   if (mode === 'center') {
-    const first = entries[0].bounds.center[index];
-    const last = entries[entries.length - 1].bounds.center[index];
-    const step = (last - first) / (entries.length - 1);
-    for (let i = 1; i < entries.length - 1; i++) {
-      translateObjectAxis(entries[i].object, axis, first + step * i - entries[i].bounds.center[index]);
+    const first = items[0].bounds.center[index];
+    const last = items[items.length - 1].bounds.center[index];
+    const step = (last - first) / (items.length - 1);
+    for (let i = 1; i < items.length - 1; i++) {
+      translateUnitAxis(items[i].unit, axis, first + step * i - items[i].bounds.center[index]);
     }
   } else {
-    const first = entries[0].bounds.min[index];
-    const last = entries[entries.length - 1].bounds.max[index];
-    const widths = entries.reduce((sum, entry) => sum + entry.bounds.size[index], 0);
-    const gap = (last - first - widths) / (entries.length - 1);
+    const first = items[0].bounds.min[index];
+    const last = items[items.length - 1].bounds.max[index];
+    const widths = items.reduce((sum, item) => sum + item.bounds.size[index], 0);
+    const gap = (last - first - widths) / (items.length - 1);
     let cursor = first;
-    for (let i = 0; i < entries.length; i++) {
-      const object = entries[i].object;
+    for (let i = 0; i < items.length; i++) {
+      const unit = items[i].unit;
       if (i > 0) {
-        const bounds = objectWorldBounds(object);
-        translateObjectAxis(object, axis, cursor + gap - bounds.min[index]);
+        const bounds = unitWorldBounds(unit);
+        translateUnitAxis(unit, axis, cursor + gap - bounds.min[index]);
       }
-      cursor = objectWorldBounds(object).max[index];
+      cursor = unitWorldBounds(unit).max[index];
     }
   }
   finishAlignment(historyBefore);
@@ -984,12 +1269,18 @@ function hasUnsupported3dEffects(node) {
  * clips intact at the cost of fixed raster resolution; simple vector objects
  * still go through the sharp 3D path.
  */
-function bakeObjectScene(doc) {
-  const target = 1280;
-  const scale = target / Math.max(doc.width, doc.height, 1);
+function bakeObjectScene(doc, { decodeImage = null, target = 1280 } = {}) {
+  const longest = Math.max(doc.width, doc.height, 1);
+  const budgetScale = Math.sqrt(MAX_SOURCE_PIXELS / Math.max(1, doc.width * doc.height));
+  const sideScale = MAX_EXPORT_SIDE / longest;
+  const scale = Math.min(
+    Math.max(1, Number(target) || 1280) / longest,
+    budgetScale,
+    sideScale,
+  );
   const texW = Math.max(1, Math.round(doc.width * scale));
   const texH = Math.max(1, Math.round(doc.height * scale));
-  const flat = buildScene(doc, { viewMatrix: [scale, 0, 0, scale, 0, 0] });
+  const flat = buildScene(doc, { viewMatrix: [scale, 0, 0, scale, 0, 0], decodeImage });
   const flatResult = renderFrame(flat, {
     width: texW,
     height: texH,
@@ -1013,7 +1304,8 @@ function bakeObjectScene(doc) {
 }
 
 const IMAGE_DISPLAY_MAX = 720;
-const IMAGE_RASTER_MAX = 4096;
+const IMAGE_RASTER_MAX = MAX_SOURCE_SIDE;
+const IMAGE_RASTER_PIXELS = MAX_SOURCE_PIXELS;
 
 function isSvgFile(file) {
   return file.type === 'image/svg+xml' || /\.svg$/i.test(file.name);
@@ -1057,6 +1349,7 @@ function setupFirstObjectCamera(size) {
 }
 
 function insertNewObject(object, { historyBefore = null, fit = true, select = true } = {}) {
+  if (!Number.isFinite(object.order)) object.order = nextOrder(null);
   state.objects.push(object);
   if (state.objects.length === 1) {
     setupFirstObjectCamera(object.size);
@@ -1093,7 +1386,10 @@ async function decodeRasterFile(file) {
   const sourceWidth = source.width || source.naturalWidth;
   const sourceHeight = source.height || source.naturalHeight;
   if (!(sourceWidth > 0) || !(sourceHeight > 0)) throw new Error(`empty image ${file.name}`);
-  const scale = Math.min(1, IMAGE_RASTER_MAX / Math.max(sourceWidth, sourceHeight));
+  const scale = boundedScale(sourceWidth, sourceHeight, {
+    maxSide: IMAGE_RASTER_MAX,
+    maxPixels: IMAGE_RASTER_PIXELS,
+  });
   const width = Math.max(1, Math.round(sourceWidth * scale));
   const height = Math.max(1, Math.round(sourceHeight * scale));
   const surface = document.createElement('canvas');
@@ -1105,6 +1401,41 @@ async function decodeRasterFile(file) {
   if (objectUrl) URL.revokeObjectURL(objectUrl);
   const imageData = context.getImageData(0, 0, width, height);
   return { width, height, data: imageData.data };
+}
+
+function nextAssetId() {
+  return `asset${++state.assetSeq}`;
+}
+
+function assetBaseName(path, fallback = 'asset') {
+  const name = String(path || '').split(/[\\/]/).pop();
+  return name || fallback;
+}
+
+function textAsset(text, name, mime = 'image/svg+xml', path = null) {
+  return {
+    id: nextAssetId(),
+    name: assetBaseName(name, 'asset.svg'),
+    mime,
+    text,
+    blob: null,
+    src: null,
+    path,
+    persisted: false,
+  };
+}
+
+function blobAsset(blob, name, mime = 'application/octet-stream', path = null) {
+  return {
+    id: nextAssetId(),
+    name: assetBaseName(name, 'asset'),
+    mime: mime || blob.type || 'application/octet-stream',
+    text: null,
+    blob,
+    src: null,
+    path,
+    persisted: false,
+  };
 }
 
 async function createRasterObject(file) {
@@ -1128,6 +1459,7 @@ async function createRasterObject(file) {
     id,
     name: uniqueName(imageFileName(file)),
     path: `image/${file.name}`,
+    asset: blobAsset(file, file.name, file.type || 'image/*', file.name),
     doc,
     scene,
     renderScene: scene,
@@ -1138,6 +1470,8 @@ async function createRasterObject(file) {
     renderPriority: 0,
     opacity: 1,
     faceCamera: { x: false, y: false, z: false, mode: 'active' },
+    visible: true,
+    groupId: null,
     kind: 'raster',
     kindLabel: 'IMG',
     fileName: file.name,
@@ -1148,12 +1482,15 @@ async function createRasterObject(file) {
 async function createSvgFileObject(file) {
   const source = await file.text();
   const doc = parseSvg(source);
-  const scene = buildScene(doc, { viewMatrix: [1, 0, 0, 1, 0, 0], space: 'user' });
+  // A dropped SVG can embed its artwork as a data URI. Decode those rasters
+  // before buildScene; it is synchronous by design.
+  const decodeImage = await createImageDecoder(doc);
+  const scene = buildScene(doc, { viewMatrix: [1, 0, 0, 1, 0, 0], space: 'user', decodeImage });
   const [uw, uh] = userSpaceOf(doc);
   let baked = null;
   if (hasUnsupported3dEffects(scene)) {
     try {
-      baked = bakeObjectScene(doc);
+      baked = bakeObjectScene(doc, { decodeImage });
     } catch (error) {
       console.error('bake failed; falling back to the vector 3D path', error);
     }
@@ -1163,16 +1500,22 @@ async function createSvgFileObject(file) {
     id: `object${++state.objectSeq}`,
     name: uniqueName(imageFileName(file)),
     path: file.name,
+    asset: textAsset(source, file.name, file.type || 'image/svg+xml', file.name),
     doc,
+    sourceDoc: doc,
+    imageDecoder: decodeImage,
     scene,
     renderScene: baked ? baked.scene : scene,
     baked: Boolean(baked),
+    bakeTarget: baked ? 1280 : null,
     texture: baked ? baked.raster : null,
     size: [uw, uh],
     matrix: M4.translate(position[0], position[1], position[2]),
     renderPriority: 0,
     opacity: 1,
     faceCamera: { x: false, y: false, z: false, mode: 'active' },
+    visible: true,
+    groupId: null,
     kind: 'svg',
     kindLabel: 'SVG',
     fileName: file.name,
@@ -1239,7 +1582,18 @@ viewportEl.addEventListener('drop', async (event) => {
   event.preventDefault();
   dragDepth = 0;
   dropOverlay.hidden = true;
-  await addImageFiles(event.dataTransfer.files);
+  const files = [...event.dataTransfer.files];
+  const projectFile = files.find((file) => /(\.setpiece|\.zip)$/i.test(file.name)
+    || (/\.json$/i.test(file.name) && !isImageFile(file) && !isSvgFile(file)));
+  if (projectFile) {
+    try {
+      await importProjectFile(projectFile);
+    } catch (error) {
+      console.error(error);
+    }
+    return;
+  }
+  await addImageFiles(files);
 });
 window.addEventListener('dragend', () => {
   dragDepth = 0;
@@ -1264,6 +1618,7 @@ function addPlanePrimitive() {
     id: `object${++state.objectSeq}`,
     name: uniqueName('Plane'),
     path: 'primitive/plane',
+    planeFill: '#7894b8',
     doc,
     scene,
     renderScene: scene,
@@ -1274,6 +1629,8 @@ function addPlanePrimitive() {
     renderPriority: 0,
     opacity: 1,
     faceCamera: { x: false, y: false, z: false, mode: 'active' },
+    visible: true,
+    groupId: null,
     kind: 'shape',
     kindLabel: 'PLANE',
   };
@@ -1281,9 +1638,145 @@ function addPlanePrimitive() {
 }
 
 function sceneForObject(object) {
-  return state.renderMode === "rendered" && object.materialScene
-    ? object.materialScene
+  return state.renderMode === "rendered" && (object.materialScene || object.materialFlatScene)
+    ? (object.materialScene || object.materialFlatScene)
     : object.renderScene;
+}
+
+function projectedPlaneSize(object, camera) {
+  if (!object || !camera) return 0;
+  const [uw, uh] = object.size || [100, 100];
+  const world = objectDisplayMatrix(object, camera);
+  const corners = [[0, 0], [uw, 0], [uw, uh], [0, uh]]
+    .map(([x, y]) => M4.transformPoint(world, x, y, 0));
+  const projected = corners
+    .map((point) => projectWorld(point, M4.identity(), camera))
+    .filter(Boolean);
+  if (projected.length < 2) return 0;
+  const xs = projected.map((point) => point[0]);
+  const ys = projected.map((point) => point[1]);
+  return Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
+}
+
+/**
+ * Size the active graph's material texture from the object it covers.
+ * The graph editor owns the preview canvas, so this is also where export asks
+ * for a larger texture than the viewport needs.
+ */
+function graphResolutionFloor(object) {
+  const node = object?.graph?.nodes?.find((entry) => (
+    entry.kind === 'property'
+    && /^(foam resolution|minimum texture size)$/i.test(String(entry.controls?.name?.value || '').trim())
+  ));
+  const value = Number(node?.controls?.value?.value);
+  return Number.isFinite(value) ? clamp(Math.round(value), 128, 4096) : 256;
+}
+
+function syncMaterialTextureResolution(maxSide, {
+  camera = state.lastCamera,
+  force = false,
+  min = 256,
+} = {}) {
+  if (!state.graphEditor?.setTargetResolution || !state.graphTargetId || state.graphLoading) return null;
+  if (!force && selectedObject()?.id !== state.graphTargetId) return null;
+  const object = state.objects.find((entry) => entry.id === state.graphTargetId);
+  if (!object || (!object.materialRaster && !object.materialScene)) return null;
+  const projected = projectedPlaneSize(object, camera);
+  if (!(projected > 0)) return null;
+  // Never shrink below the texture already in use: export must not make a
+  // material softer than the viewport merely because the export camera is
+  // farther away.
+  const current = Number(object.materialRaster?.width) || 0;
+  const target = Math.max(
+    current,
+    graphResolutionFloor(object),
+    textureSide(projected * 1.05, {
+      min,
+      max: Math.min(maxSide, MAX_MATERIAL_TEXTURE_SIDE),
+    }),
+  );
+  state.graphEditor.setTargetResolution(target);
+  return { object, target };
+}
+
+function ensureBakedResolution(object, target, { force = false } = {}) {
+  if (!object?.baked || !object.sourceDoc || !object.imageDecoder) return false;
+  const next = Math.min(MAX_EXPORT_SIDE, Math.max(128, Math.round(target)));
+  const current = Number(object.bakeTarget) || 0;
+  if (!force && current >= next * 0.92) return false;
+  if (force && current >= next) return false;
+  const baked = bakeObjectScene(object.sourceDoc, {
+    decodeImage: object.imageDecoder,
+    target: next,
+  });
+  object.renderScene = baked.scene;
+  object.texture = baked.raster;
+  object.bakeTarget = next;
+  return true;
+}
+
+function syncBakedResolutions(maxSide, { camera = state.lastCamera } = {}) {
+  if (!camera) return false;
+  let changed = false;
+  for (const object of state.objects) {
+    if (!object.baked || !object.sourceDoc) continue;
+    const projected = projectedPlaneSize(object, camera);
+    if (!(projected > 0)) continue;
+    const target = textureSide(projected * 1.05, { min: 512, max: maxSide });
+    if (ensureBakedResolution(object, target)) changed = true;
+  }
+  return changed;
+}
+
+function prepareBakedForExport(camera, maxSide) {
+  const restores = [];
+  const targets = [];
+  for (const object of state.objects) {
+    if (!object.baked || !object.sourceDoc) continue;
+    const projected = projectedPlaneSize(object, camera);
+    if (!(projected > 0)) continue;
+    const target = textureSide(projected * 1.05, { min: 512, max: maxSide });
+    const before = {
+      object,
+      renderScene: object.renderScene,
+      texture: object.texture,
+      bakeTarget: object.bakeTarget,
+    };
+    if (ensureBakedResolution(object, target, { force: true })) {
+      restores.push(before);
+      targets.push({ id: object.id, target: object.bakeTarget });
+    }
+  }
+  return {
+    targets,
+    restore() {
+      for (const entry of restores) {
+        entry.object.renderScene = entry.renderScene;
+        entry.object.texture = entry.texture;
+        entry.object.bakeTarget = entry.bakeTarget;
+      }
+    },
+  };
+}
+
+function scheduleMaterialResolutionSync() {
+  if (state.materialResolutionTimer) return;
+  state.materialResolutionTimer = setTimeout(() => {
+    state.materialResolutionTimer = null;
+    syncMaterialTextureResolution(MAX_VIEW_TEXTURE_SIDE, { min: 1024 });
+  }, 80);
+}
+
+async function waitForMaterialResolution(object, target, timeout = 3000) {
+  if (!object || !target) return false;
+  const deadline = performance.now() + timeout;
+  while (performance.now() < deadline) {
+    const raster = object.materialRaster;
+    const width = raster?.width || raster?.canvas?.width || 0;
+    if (width >= Math.min(target * 0.9, 4096)) return true;
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+  }
+  return false;
 }
 
 function setRenderMode(mode) {
@@ -1292,6 +1785,8 @@ function setRenderMode(mode) {
     button.setAttribute("aria-pressed", String(button.dataset.render === state.renderMode));
   }
   if (state.renderMode === "rendered") ensureSelectedMaterial();
+  markProjectDirty();
+  scheduleMaterialResolutionSync();
   requestRender(1);
 }
 
@@ -1308,6 +1803,7 @@ function clearMaterialFromObject(object) {
   delete object.materialScene;
   delete object.materialSideScene;
   delete object.materialRaster;
+  delete object.materialFlatScene;
 }
 
 function averageRasterColor(raster) {
@@ -1321,7 +1817,10 @@ function averageRasterColor(raster) {
   const buckets = new Map();
   const alphaBuckets = new Map();
   const count = data.length / 4;
-  for (let index = 0; index < data.length; index += 4) {
+  const stride = Math.max(1, Math.floor(count / 16384));
+  let sampled = 0;
+  for (let index = 0; index < data.length; index += 4 * stride) {
+    sampled += 1;
     const a = data[index + 3] / 255;
     if (a > 0.1) {
       const alphaKey = Math.round(a * 10);
@@ -1360,7 +1859,7 @@ function averageRasterColor(raster) {
       alphaCount = value;
     }
   }
-  return { color, alpha: alphaKey == null ? alpha / count : alphaKey / 10 };
+  return { color, alpha: alphaKey == null ? alpha / Math.max(1, sampled) : alphaKey / 10 };
 }
 
 function buildSideMaterial(raster, sample = null) {
@@ -1409,7 +1908,7 @@ function applyRelief(raster, height, heightWidth, heightRows) {
 
 function createTexturedMeshRenderer() {
   const canvas = document.createElement("canvas");
-  const gl = canvas.getContext("webgl2", { alpha: true, premultipliedAlpha: false, preserveDrawingBuffer: true });
+  const gl = canvas.getContext("webgl2", { alpha: true, premultipliedAlpha: false, preserveDrawingBuffer: false, antialias: false, depth: false, stencil: false, powerPreference: 'high-performance' });
   if (!gl) return null;
   const compile = (type, source) => {
     const shader = gl.createShader(type);
@@ -1622,21 +2121,39 @@ function drawTexturedTopMesh(context, object, entry, camera, raster, heightExpre
     const bottom = Math.min(context.canvas.height, Math.ceil(maxY + pad));
     const width = Math.max(1, right - x);
     const height = Math.max(1, bottom - y);
+    // WebGL canvas -> 2D canvas readback is the expensive part of the water
+    // surface on software GPUs and can stall hardware too. Rasterise the mesh
+    // at a bounded internal size and scale that surface over the projected
+    // rectangle; wave geometry is smooth, so 384 px is visually sufficient.
+    const MESH_MAX_SIDE = 256;
+    const meshScale = Math.min(1, MESH_MAX_SIDE / Math.max(width, height));
+    const meshWidth = Math.max(1, Math.round(width * meshScale));
+    const meshHeight = Math.max(1, Math.round(height * meshScale));
+    const meshTriangles = meshScale === 1 ? triangles : triangles.map((triangle) => ({
+      depth: triangle.depth,
+      points: triangle.points.map((point) => ({
+        ...point,
+        x: (point.x - x) * meshScale,
+        y: (point.y - y) * meshScale,
+        dx: point.dx * meshScale,
+        dy: point.dy * meshScale,
+      })),
+    }));
     const surface = meshRenderer.render(
-      triangles,
+      meshTriangles,
       texture,
-      width,
-      height,
+      meshWidth,
+      meshHeight,
       heightExpression,
       performance.now() / 1000,
-      amplitude,
-      x,
-      y,
+      amplitude * meshScale,
+      meshScale === 1 ? x : 0,
+      meshScale === 1 ? y : 0,
       object.materialTextureVersion || 0,
       ...decompose(entry.object.matrix).scale.slice(0, 2),
     );
     if (surface) {
-      context.drawImage(surface, x, y);
+      context.drawImage(surface, x, y, width, height);
       return;
     }
   }
@@ -1681,15 +2198,20 @@ function drawTexturedTopMesh(context, object, entry, camera, raster, heightExpre
   context.restore();
 }
 
-function sampleCanvasColor(canvas) {
-  if (!canvas) return null;
-  const sample = document.createElement("canvas");
-  sample.width = canvas.width;
-  sample.height = canvas.height;
-  const context = sample.getContext("2d", { willReadFrequently: true });
-  context.drawImage(canvas, 0, 0);
-  const image = context.getImageData(0, 0, canvas.width, canvas.height);
-  return averageRasterColor({ width: canvas.width, height: canvas.height, data: image.data });
+
+function buildGraphSurfaceScene(relief) {
+  const href = "graph-material";
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><image href="${href}" x="0" y="0" width="100" height="100" preserveAspectRatio="none"/></svg>`;
+  try {
+    return buildScene(parseSvg(svg), {
+      viewMatrix: [1, 0, 0, 1, 0, 0],
+      space: "user",
+      decodeImage: (key) => (key === href ? relief : null),
+    });
+  } catch (error) {
+    console.error('flat material scene failed', error);
+    return null;
+  }
 }
 
 function queueMaterialPreview(raster, { initial = false, active = false } = {}) {
@@ -1722,15 +2244,35 @@ function queueMaterialPreview(raster, { initial = false, active = false } = {}) 
     object.materialRaster = image;
     object.materialHeight = null;
     object.materialHeightExpression = image.heightExpression || null;
-    object.materialWaveHeight = image.waveHeight || 20;
+    const nextWaveHeight = Number(image.waveHeight);
+    object.materialWaveHeight = Number.isFinite(nextWaveHeight) ? nextWaveHeight : 20;
+    const nextWaterOpacity = image.waterOpacity == null ? null : image.waterOpacity;
+    // The side colour is resampled at most once a second, but an opacity edit
+    // must take effect immediately: invalidate the cached sample when it
+    // changes, rather than waiting for the sampler's timer.
+    const opacityChanged = object.materialWaterOpacity !== nextWaterOpacity;
+    object.materialWaterOpacity = nextWaterOpacity;
     object.materialTopTexture = image.canvas || null;
     object.materialTextureVersion = (object.materialTextureVersion || 0) + 1;
     if (object.kind === "shape" || object.kind === "cube") {
       const now = performance.now();
+      if (opacityChanged) object.materialSideSample = null;
       if (!object.materialSideSample || now - (object.materialSideSampleAt || 0) > 1000) {
-        object.materialSideSample = image.data
-          ? averageRasterColor(image)
-          : (sampleCanvasColor(image.canvas) || { color: [0, 147, 255], alpha: 0.6 });
+        let sampledSide;
+        if (image.waterColor) {
+          // The water shader already tells us its base colour. Reading it back
+          // from the WebGL canvas forced a full-surface GPU readback once a
+          // second (hundreds of ms under software WebGL) just to average it.
+          const rgb = parseColor(image.waterColor);
+          sampledSide = { color: rgb ? rgb.slice(0, 3).map((value) => Math.round(value * 255)) : [0, 147, 255], alpha: 1 };
+        } else if (image.data) {
+          sampledSide = averageRasterColor(image);
+        } else {
+          sampledSide = { color: [0, 147, 255], alpha: 0.6 };
+        }
+        object.materialSideSample = object.materialWaterOpacity == null
+          ? sampledSide
+          : { ...sampledSide, alpha: object.materialWaterOpacity };
         object.materialSideSampleAt = now;
       }
       const side = object.materialSideSample;
@@ -1741,24 +2283,31 @@ function queueMaterialPreview(raster, { initial = false, active = false } = {}) 
         object.materialSideVersion = (object.materialSideVersion || 0) + 1;
       }
       if (!image.heightExpression) {
-        const href = "graph-material";
-        const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><image href="${href}" x="0" y="0" width="100" height="100" preserveAspectRatio="none"/></svg>`;
-        object.materialDoc = parseSvg(svg);
-        object.materialScene = buildScene(object.materialDoc, {
-          viewMatrix: [1, 0, 0, 1, 0, 0],
-          space: "user",
-          decodeImage: (key) => (key === href ? relief : null),
-        });
+        object.materialDoc = parseSvg(`<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><image href="graph-material" x="0" y="0" width="100" height="100" preserveAspectRatio="none"/></svg>`);
+        object.materialScene = buildGraphSurfaceScene(relief);
+        object.materialFlatScene = null;
       } else {
         object.materialScene = null;
         object.materialDoc = null;
+        // The graph also supplies a small CPU evaluation of the same surface.
+        // Use it as a flat animated texture when the live top mesh is disabled.
+        // Keep the previous flat scene on previews that only carried the WebGL
+        // surface; otherwise the fallback flickers back to a solid colour.
+        if (image.flatData) {
+          object.materialFlatScene = buildGraphSurfaceScene({
+            width: image.flatData.width,
+            height: image.flatData.height,
+            data: image.flatData.data,
+          });
+        }
       }
     } else {
       delete object.materialSideScene;
     }
     state.waterRenderActive = Boolean(image.heightExpression);
     if (state.waterRenderActive) startWaterFrameLoop();
-    requestRender(image.heightExpression ? 0.5 : 1);
+    scheduleMaterialResolutionSync();
+    requestRender(1);
   });
 }
 
@@ -1806,19 +2355,6 @@ function applyMaterialTint(surface, raster, w, h) {
   context.putImageData(image, 0, 0);
 }
 
-function applyRenderedLighting(surface, w, h) {
-  const context = surface.getContext("2d");
-  context.save();
-  context.globalCompositeOperation = "source-atop";
-  const light = context.createRadialGradient(w * 0.32, h * 0.22, 0, w * 0.32, h * 0.22, Math.max(w, h) * 0.88);
-  light.addColorStop(0, "rgba(255,242,211,0.25)");
-  light.addColorStop(0.5, "rgba(255,242,211,0.06)");
-  light.addColorStop(1, "rgba(0,0,0,0.2)");
-  context.fillStyle = light;
-  context.fillRect(0, 0, w, h);
-  context.restore();
-}
-
 function createCubeFace(fill, rotation) {
   const source = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><rect width="100" height="100" fill="${fill}"/></svg>`;
   const doc = parseSvg(source);
@@ -1826,23 +2362,26 @@ function createCubeFace(fill, rotation) {
   return {
     doc,
     scene,
+    fill,
     size: [100, 100],
     matrix: M4.multiply(rotation, M4.translate(0, 0, 50)),
   };
 }
 
+const CUBE_ROTATIONS = {
+  front: M4.identity(),
+  back: M4.rotateY(180),
+  left: M4.rotateY(-90),
+  right: M4.rotateY(90),
+  top: M4.rotateX(-90),
+  bottom: M4.rotateX(90),
+};
+const CUBE_SIDES = Object.keys(CUBE_ROTATIONS);
+
 function addCubePrimitive() {
   const historyBefore = captureHistorySnapshot(true);
-  const rotations = {
-    front: M4.identity(),
-    back: M4.rotateY(180),
-    left: M4.rotateY(-90),
-    right: M4.rotateY(90),
-    top: M4.rotateX(-90),
-    bottom: M4.rotateX(90),
-  };
   const faces = Object.fromEntries(
-    Object.entries(rotations).map(([side, rotation]) => [side, createCubeFace("#4e8caa", rotation)]),
+    CUBE_SIDES.map((side) => [side, createCubeFace("#4e8caa", CUBE_ROTATIONS[side])]),
   );
   const position = imagePlacement(100);
   const object = {
@@ -1860,6 +2399,8 @@ function addCubePrimitive() {
     renderPriority: 0,
     opacity: 1,
     faceCamera: { x: false, y: false, z: false, mode: "active" },
+    visible: true,
+    groupId: null,
     kind: "cube",
     kindLabel: "CUBE",
   };
@@ -1872,7 +2413,12 @@ async function addDocument(path, options = {}) {
   if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
   const source = await response.text();
   const doc = parseSvg(source);
-  const scene = buildScene(doc, { viewMatrix: [1, 0, 0, 1, 0, 0], space: 'user' });
+  // Corpus documents may embed rasters. Resolve relative image refs against
+  // the document URL as well, so a normal SVG with assets beside it works.
+  const decodeImage = await createImageDecoder(doc, {
+    baseUrl: new URL(`/corpus/${path}`, window.location.href),
+  });
+  const scene = buildScene(doc, { viewMatrix: [1, 0, 0, 1, 0, 0], space: 'user', decodeImage });
   const [uw, uh] = userSpaceOf(doc);
   const size = Math.max(uw, uh) || 1;
   const label = DOCUMENTS.find((entry) => entry.path === path)?.label || path.split('/').pop();
@@ -1886,7 +2432,7 @@ async function addDocument(path, options = {}) {
     badgeEl.textContent = `baking ${label}...`;
     await new Promise((resolve) => setTimeout(resolve, 0));
     try {
-      baked = bakeObjectScene(doc);
+      baked = bakeObjectScene(doc, { decodeImage });
     } catch (error) {
       console.error('bake failed; falling back to the vector 3D path', error);
     }
@@ -1895,16 +2441,25 @@ async function addDocument(path, options = {}) {
     id: `object${++state.objectSeq}`,
     name: uniqueName(label),
     path,
+    kind: 'svg',
+    kindLabel: 'SVG',
+    asset: textAsset(source, assetBaseName(path, 'asset.svg'), 'image/svg+xml', path),
     doc,
+    sourceDoc: doc,
+    imageDecoder: decodeImage,
     scene,
     renderScene: baked ? baked.scene : scene,
     baked: Boolean(baked),
+    bakeTarget: baked ? 1280 : null,
     texture: baked ? baked.raster : null,
     size: [uw, uh],
     matrix: M4.translate(position[0], position[1], position[2]),
     renderPriority: 0,
     opacity: 1,
     faceCamera: { x: false, y: false, z: false, mode: 'active' },
+    visible: true,
+    groupId: null,
+    order: nextOrder(null),
   };
   state.objects.push(object);
   if (state.objects.length === 1) {
@@ -1947,6 +2502,7 @@ function deleteSelectedObject() {
   if (!doomed.size) return;
   const historyBefore = captureHistorySnapshot(true);
   state.objects = state.objects.filter((entry) => !doomed.has(entry.id));
+  pruneEmptyGroups();
   state.selected = null;
   state.selectedIds = [];
   updateObjectList();
@@ -1964,7 +2520,7 @@ function sceneBounds() {
   let maxX = -Infinity;
   let maxY = -Infinity;
   let maxZ = -Infinity;
-  for (const object of state.objects) {
+  for (const object of visibleObjects()) {
     for (const [x, y, z] of objectCorners(object)) {
       if (x < minX) minX = x;
       if (x > maxX) maxX = x;
@@ -2007,23 +2563,42 @@ function fitScene() {
 
 // --- cameras ---------------------------------------------------------------
 
+// Which camera the toolbar camera-settings popover edits. It follows the
+// active view, so the button beside Orbit/Camera always exposes that camera's
+// lens and field. The scene-camera inspector keeps its own FOV fields; opening
+// the popover hides those duplicate rows, so only one slider is live at once.
+function lensTargetKind() {
+  return state.view.mode === 'camera' ? 'camera' : 'orbit';
+}
+
+const lensTargetIsCamera = () => lensTargetKind() === 'camera';
+
 function activeLens() {
-  return state.view.mode === 'camera' ? state.camera.lens : state.view.lens;
+  return lensTargetIsCamera() ? state.camera.lens : state.view.lens;
 }
 
 function activeFov() {
-  return state.view.mode === 'camera' ? state.camera.fov : state.view.fov;
+  return lensTargetIsCamera() ? state.camera.fov : state.view.fov;
 }
 
 function activeWarp() {
-  return state.view.mode === 'camera' ? state.camera.warp : state.view.warp;
+  return lensTargetIsCamera() ? state.camera.warp : state.view.warp;
+}
+
+function setFovInputBounds() {
+  for (const input of [lensStrength, cameraFovRange]) {
+    input.min = String(FOV_MIN);
+    input.max = String(FOV_MAX);
+  }
+  fovInput.min = String(FOV_MIN);
+  fovInput.max = String(FOV_MAX);
 }
 
 function syncLensControls() {
   const lens = activeLens();
   const orthographic = lens === 'orthographic';
   const fisheye = lens === 'fisheye';
-  lensTarget.textContent = state.view.mode === 'camera' ? 'Camera' : 'Orbit';
+  lensTarget.textContent = lensTargetIsCamera() ? 'Camera' : 'Orbit';
   lensLabel.textContent = 'FOV';
   // Fisheye has one field control: its strength. The perspective baseline and
   // the 360 rim are both fixed inside the lens, so a second FOV slider would
@@ -2054,10 +2629,17 @@ function syncLensControls() {
   cameraWarpOutput.textContent = `${Math.round(state.camera.warp * 100)}%`;
 }
 
+setFovInputBounds();
+
 function setActiveFov(value) {
-  const next = clamp(Number(value) || 42, 20, 180);
-  if (state.view.mode === 'camera') state.camera.fov = next;
-  else state.view.fov = next;
+  const numeric = Number(value);
+  const next = clamp(Number.isFinite(numeric) ? numeric : 42, FOV_MIN, FOV_MAX);
+  if (lensTargetIsCamera()) {
+    state.camera.fov = next;
+    markProjectDirty();
+  } else {
+    state.view.fov = next;
+  }
   if (cameraSelected()) updateInspector();
   syncLensControls();
   requestRender(0.5);
@@ -2065,8 +2647,12 @@ function setActiveFov(value) {
 
 function setActiveWarp(value) {
   const next = clamp(Number(value), 0, 1);
-  if (state.view.mode === 'camera') state.camera.warp = next;
-  else state.view.warp = next;
+  if (lensTargetIsCamera()) {
+    state.camera.warp = next;
+    markProjectDirty();
+  } else {
+    state.view.warp = next;
+  }
   if (cameraSelected()) updateInspector();
   syncLensControls();
   requestRender(0.5);
@@ -2187,6 +2773,16 @@ function setInspectorOpen(open) {
   viewportEl.classList.toggle('inspector-open', open);
 }
 
+function setSidebarCollapsed(collapsed) {
+  state.sidebarCollapsed = Boolean(collapsed);
+  sidebar.classList.toggle('collapsed', state.sidebarCollapsed);
+  document.body.classList.toggle('sidebar-collapsed', state.sidebarCollapsed);
+  sidebarToggle.setAttribute('aria-expanded', String(!state.sidebarCollapsed));
+  const label = state.sidebarCollapsed ? 'Show sidebar' : 'Hide sidebar';
+  sidebarToggle.title = label;
+  sidebarToggle.setAttribute('aria-label', label);
+}
+
 function updateGraphTitle() {
   const object = selectedObject();
   graphTitle.textContent = object ? `Material · ${object.name}` : 'Material graph';
@@ -2223,14 +2819,19 @@ function syncGraphTarget() {
     if (nextId === state.graphTargetId) return;
     if (state.graphTargetId) saveGraphForTarget(state.graphTargetId);
     state.graphTargetId = nextId;
-    if (!object) {
-      await state.graphEditor.load({ touched: false, nodes: [], connections: [] });
-      updateMaterialProperties();
-      return;
+    state.graphLoading = true;
+    try {
+      if (!object) {
+        await state.graphEditor.load({ touched: false, nodes: [], connections: [] });
+        updateMaterialProperties();
+        return;
+      }
+      if (!object.graph) object.graph = emptyGraphDoc();
+      await state.graphEditor.load(object.graph);
+      updateMaterialProperties(selectedObject());
+    } finally {
+      state.graphLoading = false;
     }
-    if (!object.graph) object.graph = emptyGraphDoc();
-    await state.graphEditor.load(object.graph);
-    updateMaterialProperties(selectedObject());
   }).catch((error) => console.error(error));
   return graphSyncQueue;
 }
@@ -2312,6 +2913,110 @@ function pinnedCardFor(subject) {
   )) || null;
 }
 
+function pinnedCameraCards() {
+  return [...inspectorStack.querySelectorAll('.inspector.pinned[data-subject-kind="camera"]')];
+}
+
+function updateFitPanel(card, active) {
+  const panel = active ? cameraFitControls : card.querySelector('[data-pinned-panel="fit"]');
+  if (!panel) return;
+  const fitButton = active ? fitKeepButton : panel.querySelector('[data-pinned-action="fit-keep"]');
+  const hint = active ? fitHint : panel.querySelector('[data-pinned-id="fit-hint"]');
+  const crop = active ? fitCropToggle : panel.querySelector('[data-pinned-action="fit-crop-toggle"]');
+  const aim = active ? fitAimToggle : panel.querySelector('[data-pinned-action="fit-aim-toggle"]');
+  const count = selectedObjects().length;
+  if (fitButton) fitButton.disabled = count === 0;
+  if (hint) {
+    hint.textContent = count
+      ? (state.cameraFitInfo || `${count} selected`)
+      : 'Select objects, then click Fit';
+  }
+  if (crop) crop.setAttribute('aria-pressed', String(state.camera.cropAspect !== false));
+  if (aim) aim.setAttribute('aria-pressed', String(state.camera.aimFit === true));
+}
+
+function syncCameraFitToggles() {
+  const crop = state.camera.cropAspect !== false;
+  const aim = state.camera.aimFit === true;
+  fitCropToggle?.setAttribute('aria-pressed', String(crop));
+  fitAimToggle?.setAttribute('aria-pressed', String(aim));
+  for (const card of pinnedCameraCards()) {
+    card.querySelector('[data-pinned-action="fit-crop-toggle"]')
+      ?.setAttribute('aria-pressed', String(crop));
+    card.querySelector('[data-pinned-action="fit-aim-toggle"]')
+      ?.setAttribute('aria-pressed', String(aim));
+  }
+}
+
+function syncPinnedCameraCard(card) {
+  const parts = decompose(state.camera.matrix);
+  const set = (id, value) => {
+    const input = card.querySelector(`[data-pinned-id="${id}"]`);
+    if (input) input.value = String(value);
+  };
+  parts.position.forEach((value, index) => set(['pos-x', 'pos-y', 'pos-z'][index], roundText(value)));
+  parts.rotation.forEach((value, index) => set(['rot-x', 'rot-y', 'rot-z'][index], roundText(value)));
+  set('fov', Math.round(state.camera.fov));
+  set('res-w', state.camera.resolution[0]);
+  set('res-h', state.camera.resolution[1]);
+  const lens = card.querySelector('[data-pinned-id="camera-lens"]');
+  if (lens) lens.value = state.camera.lens;
+  updateFitPanel(card, false);
+}
+
+function applyPinnedCameraInputs(card) {
+  const value = (id) => card.querySelector(`[data-pinned-id="${id}"]`);
+  const position = ['pos-x', 'pos-y', 'pos-z'].map((id) => Number(value(id)?.value) || 0);
+  const rotation = ['rot-x', 'rot-y', 'rot-z'].map((id) => Number(value(id)?.value) || 0);
+  const lens = value('camera-lens')?.value || state.camera.lens;
+  const resolution = [
+    clamp(Math.round(Number(value('res-w')?.value) || state.camera.resolution[0]), 16, 4096),
+    clamp(Math.round(Number(value('res-h')?.value) || state.camera.resolution[1]), 16, 4096),
+  ];
+  const fov = lens === 'fisheye'
+    ? 60
+    : clamp(Number(value('fov')?.value) || state.camera.fov, FOV_MIN, FOV_MAX);
+  const historyBefore = captureHistorySnapshot();
+  state.camera.matrix = composeMatrix(position, rotation, [1, 1, 1]);
+  state.camera.lens = lens;
+  state.camera.fov = fov;
+  if (lens === 'fisheye' && state.camera.warp == null) state.camera.warp = 0.5;
+  state.camera.resolution = resolution;
+  syncToolbar();
+  updateInspector();
+  syncPinnedCameraCard(card);
+  pushHistory(historyBefore);
+  markProjectDirty();
+  requestRender(1);
+}
+
+function bindPinnedCameraControls(card, subject) {
+  if (subject.kind !== 'camera') return;
+  for (const id of ['pos-x', 'pos-y', 'pos-z', 'rot-x', 'rot-y', 'rot-z', 'fov', 'res-w', 'res-h']) {
+    card.querySelector(`[data-pinned-id="${id}"]`)
+      ?.addEventListener('change', () => applyPinnedCameraInputs(card));
+  }
+  card.querySelector('[data-pinned-id="camera-lens"]')
+    ?.addEventListener('change', () => applyPinnedCameraInputs(card));
+  card.querySelector('[data-pinned-action="fit-keep"]')
+    ?.addEventListener('click', () => fitCameraToSelection({
+      aim: state.camera.aimFit === true,
+      cameraCard: card,
+    }));
+  card.querySelector('[data-pinned-action="fit-crop-toggle"]')
+    ?.addEventListener('click', () => {
+      state.camera.cropAspect = state.camera.cropAspect === false;
+      syncCameraFitToggles();
+      markProjectDirty();
+    });
+  card.querySelector('[data-pinned-action="fit-aim-toggle"]')
+    ?.addEventListener('click', () => {
+      state.camera.aimFit = state.camera.aimFit !== true;
+      syncCameraFitToggles();
+      markProjectDirty();
+    });
+}
+
 function bindPinnedControls(card, subject) {
   if (subject.kind !== 'object') return;
   const object = state.objects.find((entry) => entry.id === subject.id);
@@ -2329,6 +3034,7 @@ function bindPinnedControls(card, subject) {
         valueOf('scale-y', current.scale[1]) || 0.001,
         valueOf('scale-z', current.scale[2]) || 0.001],
     );
+    markProjectDirty();
     requestRender(1);
   };
   const updateOpacity = (input) => {
@@ -2338,6 +3044,7 @@ function bindPinnedControls(card, subject) {
       const peer = card.querySelector(`[data-pinned-id="${id}"]`);
       if (peer && peer !== input) peer.value = String(Math.round(percent));
     }
+    markProjectDirty();
     requestRender(1);
   };
   const updateProperty = (input) => {
@@ -2350,6 +3057,7 @@ function bindPinnedControls(card, subject) {
       if (node) {
         node.controls = node.controls || {};
         node.controls.value = { type: 'number', value: Number(input.value) };
+        markProjectDirty();
         requestRender(1);
       }
     }
@@ -2382,7 +3090,9 @@ function pinInspector() {
   card.removeAttribute('hidden');
   card.classList.add('pinned');
   card.querySelectorAll('[id]').forEach((node) => {
-    if (node.matches('input, select')) node.dataset.pinnedId = node.id;
+    if (node.matches('input, select, .hint')) node.dataset.pinnedId = node.id;
+    if (node.matches('button')) node.dataset.pinnedAction = node.id;
+    if (node.id === 'camera-fit-controls') node.dataset.pinnedPanel = 'fit';
     node.removeAttribute('id');
   });
   card.dataset.subjectKind = subject.kind;
@@ -2395,6 +3105,7 @@ function pinInspector() {
   }
   bindPinnedCard(card, subject);
   bindPinnedControls(card, subject);
+  bindPinnedCameraControls(card, subject);
   inspectorStack.insertBefore(card, inspector);
   state.inspectorDismissed = true;
   setInspectorOpen(false);
@@ -2412,7 +3123,9 @@ function selectObject(id, { additive = false } = {}) {
     return;
   }
   state.inspectorDismissed = Boolean(pinnedCardFor({ kind: 'object', id }));
+  state.selectionAnchor = { kind: 'object', id };
   if (!additive) {
+    state.cameraInSelection = false;
     state.selectedIds = [id];
     state.selected = { kind: 'object', id };
   } else if (state.selectedIds.includes(id)) {
@@ -2432,6 +3145,8 @@ function selectObject(id, { additive = false } = {}) {
 
 function selectCamera({ additive = false } = {}) {
   state.inspectorDismissed = Boolean(pinnedCardFor({ kind: 'camera' }));
+  state.selectionAnchor = { kind: 'camera' };
+  state.cameraInSelection = true;
   if (!additive) state.selectedIds = [];
   state.selected = { kind: 'camera' };
   updateObjectList();
@@ -2442,19 +3157,702 @@ function selectCamera({ additive = false } = {}) {
 function clearSelection() {
   state.selected = null;
   state.selectedIds = [];
+  state.cameraInSelection = false;
+  state.selectionAnchor = null;
   updateObjectList();
   updateInspector();
   requestRender(1);
 }
 
+function eyeIcon(visible) {
+  return `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">`
+    + `<path d="M1.6 8S3.8 3.9 8 3.9 14.4 8 14.4 8s-2.2 4.1-6.4 4.1S1.6 8 1.6 8Z"/>`
+    + `<circle cx="8" cy="8" r="1.9"/>`
+    + (visible ? '' : '<path d="m2.2 2.2 11.6 11.6"/>')
+    + '</svg>';
+}
+
+function makeEyeButton(visible, label, onToggle) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'eye';
+  button.title = `${visible ? 'Hide' : 'Show'} ${label}`;
+  button.setAttribute('aria-label', button.title);
+  button.setAttribute('aria-pressed', String(visible));
+  button.innerHTML = eyeIcon(visible);
+  button.addEventListener('click', (event) => {
+    event.stopPropagation();
+    onToggle(!visible);
+  });
+  return button;
+}
+
+function selectionContainsAll(ids) {
+  return ids.length > 0 && ids.every((id) => state.selectedIds.includes(id));
+}
+
+function selectObjectSet(ids, { additive = false, primary = null } = {}) {
+  const valid = ids.filter((id) => state.objects.some((object) => object.id === id));
+  if (!valid.length) return;
+  if (additive && selectionContainsAll(valid)) {
+    state.selectedIds = state.selectedIds.filter((id) => !valid.includes(id));
+  } else if (additive) {
+    state.selectedIds = [...state.selectedIds, ...valid.filter((id) => !state.selectedIds.includes(id))];
+  } else {
+    state.selectedIds = [...new Set(valid)];
+  }
+  const last = primary && state.selectedIds.includes(primary)
+    ? primary
+    : state.selectedIds[state.selectedIds.length - 1];
+  state.selected = last ? { kind: 'object', id: last } : null;
+  updateObjectList();
+  updateInspector();
+  requestRender(1);
+}
+
+let lastListClick = null;
+
+function listClickIsDouble(kind, id) {
+  const key = `${kind}:${id}`;
+  const now = performance.now();
+  const previous = lastListClick;
+  lastListClick = { key, time: now };
+  return Boolean(previous && previous.key === key && now - previous.time < 420);
+}
+
+function beginRowRename(kind, id) {
+  const row = objectsEl.querySelector(`.object[data-id="${id}"]`);
+  const hit = row?.querySelector('.row-hit');
+  if (!row || !hit) return;
+  const name = kind === 'group'
+    ? groupById(id)?.name
+    : state.objects.find((object) => object.id === id)?.name;
+  if (!name) return;
+  const hitRect = hit.getBoundingClientRect();
+  const nameRect = hit.querySelector('.key')?.getBoundingClientRect();
+  const hitStyle = getComputedStyle(hit);
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'rename-input';
+  input.value = name;
+  input.spellcheck = false;
+  input.style.boxSizing = 'border-box';
+  input.style.width = `${Math.max(40, hitRect.width)}px`;
+  input.style.height = `${Math.max(20, hitRect.height)}px`;
+  input.style.fontSize = hitStyle.fontSize;
+  input.style.fontWeight = hitStyle.fontWeight;
+  input.style.lineHeight = hitStyle.lineHeight;
+  if (nameRect) {
+    input.style.paddingLeft = `${Math.max(4, nameRect.left - hitRect.left)}px`;
+    input.style.paddingRight = `${Math.max(4, hitRect.right - nameRect.right)}px`;
+  }
+  input.addEventListener('click', (event) => event.stopPropagation());
+  input.addEventListener('pointerdown', (event) => event.stopPropagation());
+  let done = false;
+  const finish = (commit) => {
+    if (done) return;
+    done = true;
+    const next = input.value.trim();
+    if (commit && next && next !== name) {
+      if (kind === 'group') renameGroup(id, next);
+      else renameObject(id, next);
+    } else {
+      updateObjectList();
+    }
+  };
+  input.addEventListener('blur', () => finish(true));
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      finish(true);
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      finish(false);
+    }
+  });
+  row.draggable = false;
+  row.replaceChild(input, hit);
+  input.focus();
+  input.select();
+}
+
+let listDragPayload = null;
+
+function groupIsDescendantOf(groupId, ancestorId) {
+  let group = groupById(groupId);
+  const seen = new Set();
+  while (group && !seen.has(group.id)) {
+    if (group.id === ancestorId) return true;
+    seen.add(group.id);
+    group = group.parentId ? groupById(group.parentId) : null;
+  }
+  return false;
+}
+
+function canDropListPayload(payload, targetGroupId) {
+  if (!payload) return false;
+  if (targetGroupId && !groupById(targetGroupId)) return false;
+  if (payload.kind === 'group') {
+    if (payload.id === targetGroupId) return false;
+    if (targetGroupId && groupIsDescendantOf(targetGroupId, payload.id)) return false;
+  }
+  return true;
+}
+
+function clearDragState() {
+  objectsEl.classList.remove('drop-target');
+  objectsEl.querySelectorAll('.object.dragging, .object.drop-target').forEach((row) => {
+    row.classList.remove('dragging', 'drop-target');
+  });
+  hideDropIndicator();
+}
+
+
+function listEntryKey(entry) {
+  if (!entry) return '';
+  if (entry.kind === 'camera') return 'camera';
+  if (entry.kind === 'group') return `group:${entry.groupId}`;
+  return `object:${entry.id}`;
+}
+
+function listEntryIds(entry) {
+  if (!entry) return [];
+  if (entry.kind === 'camera') return [];
+  if (entry.kind === 'group') {
+    return groupMembers(entry.groupId, { onlyVisible: true }).map((object) => object.id);
+  }
+  return [entry.id];
+}
+
+function findListRow(entry) {
+  const key = listEntryKey(entry);
+  return state.listRows.findIndex((row) => listEntryKey(row) === key);
+}
+
+function finishListSelection(entries, primary) {
+  const ids = entries.flatMap(listEntryIds);
+  state.selectedIds = [...new Set(ids)];
+  state.cameraInSelection = entries.some((entry) => entry.kind === 'camera');
+  state.inspectorDismissed = primary?.kind === 'camera'
+    ? Boolean(pinnedCardFor({ kind: 'camera' }))
+    : primary?.kind === 'object'
+      ? Boolean(pinnedCardFor({ kind: 'object', id: primary.id }))
+      : false;
+  if (primary?.kind === 'camera') {
+    state.selected = { kind: 'camera' };
+  } else if (primary?.kind === 'group') {
+    const groupIds = listEntryIds(primary);
+    const lastGroupId = groupIds[groupIds.length - 1]
+      || state.selectedIds[state.selectedIds.length - 1];
+    state.selected = lastGroupId ? { kind: 'object', id: lastGroupId } : null;
+  } else if (primary?.kind === 'object' && state.selectedIds.includes(primary.id)) {
+    state.selected = { kind: 'object', id: primary.id };
+  } else {
+    const last = state.selectedIds[state.selectedIds.length - 1];
+    state.selected = last ? { kind: 'object', id: last } : null;
+  }
+  updateObjectList();
+  updateInspector();
+  requestRender(1);
+}
+
+function toggleListEntry(entry) {
+  if (entry.kind === 'camera') {
+    state.cameraInSelection = !state.cameraInSelection;
+    if (!state.cameraInSelection) {
+      if (state.selected?.kind === 'camera') {
+        const last = state.selectedIds[state.selectedIds.length - 1];
+        state.selected = last ? { kind: 'object', id: last } : null;
+      }
+    } else {
+      state.selected = { kind: 'camera' };
+    }
+    updateObjectList();
+    updateInspector();
+    requestRender(1);
+    return;
+  }
+  const ids = listEntryIds(entry);
+  if (!ids.length) return;
+  if (ids.every((id) => state.selectedIds.includes(id))) {
+    state.selectedIds = state.selectedIds.filter((id) => !ids.includes(id));
+  } else {
+    state.selectedIds = [...state.selectedIds, ...ids.filter((id) => !state.selectedIds.includes(id))];
+  }
+  const last = state.selectedIds[state.selectedIds.length - 1];
+  state.selected = last ? { kind: 'object', id: last } : null;
+  updateObjectList();
+  updateInspector();
+  requestRender(1);
+}
+
+function selectSingleListEntry(entry) {
+  if (entry.kind === 'camera') {
+    finishListSelection([entry], entry);
+    return;
+  }
+  finishListSelection([entry], entry);
+}
+
+function selectListEntry(entry, event) {
+  const range = event.shiftKey && !event.metaKey && !event.ctrlKey;
+  const toggle = event.metaKey || event.ctrlKey;
+  if (range) {
+    const anchorIndex = findListRow(state.selectionAnchor);
+    const clickedIndex = findListRow(entry);
+    if (anchorIndex >= 0 && clickedIndex >= 0) {
+      // File-manager range: everything between the anchor row and the clicked
+      // row. A group row contributes all of its visible children even when the
+      // group is collapsed, so shift-selecting across groups behaves normally.
+      const start = Math.min(anchorIndex, clickedIndex);
+      const end = Math.max(anchorIndex, clickedIndex);
+      const rows = state.listRows.slice(start, end + 1);
+      finishListSelection(rows, entry);
+      return;
+    }
+  }
+  if (toggle) {
+    toggleListEntry(entry);
+    state.selectionAnchor = entry;
+    return;
+  }
+  selectSingleListEntry(entry);
+  state.selectionAnchor = entry;
+}
+
+function groupMembers(groupId, { onlyVisible = false } = {}) {
+  const members = [];
+  const seen = new Set();
+  const walk = (parentId) => {
+    if (seen.has(parentId)) return;
+    seen.add(parentId);
+    for (const entry of childrenOf(parentId)) {
+      if (entry.kind === 'group') walk(entry.node.id);
+      else if (!onlyVisible || objectVisible(entry.node)) members.push(entry.node);
+    }
+  };
+  walk(groupId);
+  return members;
+}
+
+function groupChain(object) {
+  const chain = [];
+  const seen = new Set();
+  let group = objectGroup(object);
+  while (group && !seen.has(group.id)) {
+    chain.push(group);
+    seen.add(group.id);
+    group = group.parentId ? groupById(group.parentId) : null;
+  }
+  return chain;
+}
+
+function uniqueGroupName(base = 'Group') {
+  const names = new Set(state.groups.map((group) => group.name));
+  if (!names.has(base)) return base;
+  let index = 2;
+  while (names.has(`${base} ${index}`)) index += 1;
+  return `${base} ${index}`;
+}
+
+function groupHasContent(groupId, seen = new Set()) {
+  if (seen.has(groupId)) return false;
+  seen.add(groupId);
+  if (state.objects.some((object) => object.groupId === groupId)) return true;
+  return state.groups.some((group) => group.parentId === groupId
+    && groupHasContent(group.id, seen));
+}
+
+function pruneEmptyGroups() {
+  state.groups = state.groups.filter((group) => groupHasContent(group.id));
+}
+
+function commonGroupAncestor(objects) {
+  if (!objects.length) return null;
+  const chains = objects.map((object) => groupChain(object).map((group) => group.id).reverse());
+  if (chains.some((chain) => !chain.length)) return null;
+  let common = null;
+  for (let index = 0; index < chains[0].length; index++) {
+    const id = chains[0][index];
+    if (chains.every((chain) => chain[index] === id)) common = id;
+    else break;
+  }
+  return common;
+}
+
+function groupSelectedObjects() {
+  const objects = selectedObjects();
+  if (!objects.length) return;
+  const historyBefore = captureHistorySnapshot();
+  const parentId = commonGroupAncestor(objects);
+  const selectedOrders = objects
+    .map((object) => object.order)
+    .filter((order) => Number.isFinite(order));
+  const group = {
+    id: `group${++state.groupSeq}`,
+    name: uniqueGroupName(),
+    visible: true,
+    collapsed: false,
+    parentId,
+    order: selectedOrders.length ? Math.min(...selectedOrders) : nextOrder(parentId),
+  };
+  state.groups.push(group);
+  objects.forEach((object, index) => {
+    object.groupId = group.id;
+    object.order = index;
+  });
+  pruneEmptyGroups();
+  updateObjectList();
+  updateInspector();
+  pushHistory(historyBefore);
+  requestRender(1);
+}
+
+function ungroupSelectedObjects() {
+  const grouped = selectedObjects().filter((object) => object.groupId);
+  if (!grouped.length) return;
+  const historyBefore = captureHistorySnapshot();
+  for (const object of grouped) {
+    const group = groupById(object.groupId);
+    object.groupId = group?.parentId || null;
+  }
+  pruneEmptyGroups();
+  updateObjectList();
+  updateInspector();
+  pushHistory(historyBefore);
+  requestRender(1);
+}
+
+function setObjectVisible(id, visible) {
+  const object = state.objects.find((entry) => entry.id === id);
+  if (!object || (object.visible !== false) === visible) return;
+  const historyBefore = captureHistorySnapshot();
+  object.visible = Boolean(visible);
+  if (!objectVisible(object)) {
+    state.selectedIds = state.selectedIds.filter((selectedId) => selectedId !== id);
+    if (state.selected?.kind === 'object' && state.selected.id === id) {
+      const last = state.selectedIds[state.selectedIds.length - 1];
+      state.selected = last ? { kind: 'object', id: last } : null;
+    }
+  }
+  updateObjectList();
+  updateInspector();
+  pushHistory(historyBefore);
+  requestRender(1);
+}
+
+function setGroupVisible(id, visible) {
+  const group = groupById(id);
+  if (!group || (group.visible !== false) === visible) return;
+  const historyBefore = captureHistorySnapshot();
+  group.visible = Boolean(visible);
+  if (!visible) {
+    const hiddenIds = new Set(groupMembers(id).map((object) => object.id));
+    state.selectedIds = state.selectedIds.filter((selectedId) => !hiddenIds.has(selectedId));
+    if (state.selected?.kind === 'object' && hiddenIds.has(state.selected.id)) {
+      const last = state.selectedIds[state.selectedIds.length - 1];
+      state.selected = last ? { kind: 'object', id: last } : null;
+    }
+  }
+  updateObjectList();
+  updateInspector();
+  pushHistory(historyBefore);
+  requestRender(1);
+}
+
+function toggleGroupCollapsed(id) {
+  const group = groupById(id);
+  if (!group) return;
+  group.collapsed = !group.collapsed;
+  markProjectDirty();
+  const row = objectsEl.querySelector(`.object.group[data-id="${id}"]`);
+  const children = row?.nextElementSibling;
+  if (!row || !children?.classList.contains('group-children')) {
+    updateObjectList();
+    return;
+  }
+  row.classList.toggle('collapsed', group.collapsed);
+  row.querySelector('.disclosure')?.setAttribute('aria-expanded', String(!group.collapsed));
+  children.classList.toggle('collapsed', group.collapsed);
+}
+
+function renameGroup(id, name) {
+  const group = groupById(id);
+  const next = String(name || '').trim();
+  if (!group || !next || group.name === next) return;
+  const historyBefore = captureHistorySnapshot();
+  group.name = next;
+  updateObjectList();
+  pushHistory(historyBefore);
+  markProjectDirty();
+}
+
+function renameObject(id, name) {
+  const object = state.objects.find((entry) => entry.id === id);
+  const next = String(name || '').trim();
+  if (!object || !next || object.name === next) return;
+  const historyBefore = captureHistorySnapshot();
+  object.name = next;
+  object.name = uniqueNameWithin(next, object.id);
+  updateObjectList();
+  updateInspector();
+  pushHistory(historyBefore);
+  markProjectDirty();
+}
+
+function uniqueNameWithin(name, selfId) {
+  const names = new Set(state.objects
+    .filter((object) => object.id !== selfId)
+    .map((object) => object.name));
+  if (!names.has(name)) return name;
+  let index = 2;
+  while (names.has(`${name} ${index}`)) index += 1;
+  return `${name} ${index}`;
+}
+
+function updateGroupButtons() {
+  groupSelectedButton.disabled = state.selectedIds.length === 0;
+  ungroupSelectedButton.disabled = !selectedObjects().some((object) => object.groupId);
+}
+
+function nodeParentId(kind, node) {
+  return (kind === 'group' ? node.parentId : node.groupId) || null;
+}
+
+function ensureNodeOrders() {
+  const parents = new Set([null, ...state.groups.map((group) => group.id)]);
+  for (const parentId of parents) {
+    const key = parentId || null;
+    const entries = [
+      ...state.groups
+        .filter((group) => (group.parentId || null) === key)
+        .map((group) => ({ kind: 'group', node: group })),
+      ...state.objects
+        .filter((object) => (object.groupId || null) === key)
+        .map((object) => ({ kind: 'object', node: object })),
+    ];
+    const seen = new Set();
+    let valid = entries.length > 0;
+    for (const entry of entries) {
+      if (!Number.isFinite(entry.node.order) || seen.has(entry.node.order)) {
+        valid = false;
+        break;
+      }
+      seen.add(entry.node.order);
+    }
+    if (valid) continue;
+    const ordered = entries
+      .map((entry, index) => ({ entry, index }))
+      .sort((a, b) => {
+        const ao = Number.isFinite(a.entry.node.order) ? a.entry.node.order : Infinity;
+        const bo = Number.isFinite(b.entry.node.order) ? b.entry.node.order : Infinity;
+        return ao === bo ? a.index - b.index : ao - bo;
+      });
+    ordered.forEach((item, index) => {
+      item.entry.node.order = index;
+    });
+  }
+}
+
+function childrenOf(parentId, { skipEnsure = false } = {}) {
+  if (!skipEnsure) ensureNodeOrders();
+  const key = parentId || null;
+  return [
+    ...state.groups
+      .filter((group) => (group.parentId || null) === key)
+      .map((group) => ({ kind: 'group', node: group })),
+    ...state.objects
+      .filter((object) => (object.groupId || null) === key)
+      .map((object) => ({ kind: 'object', node: object })),
+  ].sort((a, b) => a.node.order - b.node.order);
+}
+
+function nextOrder(parentId) {
+  ensureNodeOrders();
+  const children = childrenOf(parentId, { skipEnsure: true });
+  return children.length ? children[children.length - 1].node.order + 1 : 0;
+}
+
+let dropIndicatorEl = null;
+let listDropPosition = null;
+
+function entryKey(entry) {
+  return `${entry.kind}:${entry.node.id}`;
+}
+
+function orderedEntryIndex(parentId, kind, id) {
+  return childrenOf(parentId).findIndex((entry) => entry.kind === kind && entry.node.id === id);
+}
+
+function rowDropPosition(event, row, entry) {
+  const depth = Number(row.dataset.depth) || 0;
+  const rect = row.getBoundingClientRect();
+  const after = event.clientY >= rect.top + rect.height / 2;
+  if (entry.kind === 'group') {
+    const group = entry.node;
+    if (after) {
+      return { parentId: group.id, index: 0, depth: depth + 1, top: rect.bottom + 1 };
+    }
+    return {
+      parentId: group.parentId || null,
+      index: orderedEntryIndex(group.parentId || null, 'group', group.id),
+      depth,
+      top: rect.top,
+    };
+  }
+  const object = entry.node;
+  const parentId = object.groupId || null;
+  const index = orderedEntryIndex(parentId, 'object', object.id);
+  return {
+    parentId,
+    index: Math.max(0, index) + (after ? 1 : 0),
+    depth,
+    top: after ? rect.bottom + 1 : rect.top,
+  };
+}
+
+function rootDropPosition() {
+  const rows = objectsEl.querySelectorAll('.object');
+  const last = rows[rows.length - 1];
+  return {
+    parentId: null,
+    index: childrenOf(null).length,
+    depth: 0,
+    top: last ? last.getBoundingClientRect().bottom + 1 : objectsEl.getBoundingClientRect().top + 6,
+  };
+}
+
+function showDropIndicator(position) {
+  if (!position) return;
+  listDropPosition = position;
+  if (!dropIndicatorEl || !dropIndicatorEl.isConnected) {
+    dropIndicatorEl = document.createElement('div');
+    dropIndicatorEl.className = 'drop-indicator';
+    dropIndicatorEl.innerHTML = '<svg viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden="true"><path d="M1 9 C1 3 4 1 10 1 H90 C96 1 99 3 99 9"/></svg>';
+    objectsEl.appendChild(dropIndicatorEl);
+  }
+  const objectsRect = objectsEl.getBoundingClientRect();
+  const left = 8 + position.depth * 14 + 18;
+  const width = Math.max(60, objectsEl.clientWidth - left - 8);
+  dropIndicatorEl.style.left = `${left}px`;
+  dropIndicatorEl.style.width = `${width}px`;
+  dropIndicatorEl.style.top = `${position.top - objectsRect.top + objectsEl.scrollTop - 10}px`;
+}
+
+function hideDropIndicator() {
+  listDropPosition = null;
+  dropIndicatorEl?.remove();
+  dropIndicatorEl = null;
+}
+
+function attachRowDropTarget(row, entry) {
+  row.addEventListener('dragover', (event) => {
+    const coarseTarget = entry.kind === 'group' ? entry.node.id : entry.node.groupId;
+    if (!canDropListPayload(listDragPayload, coarseTarget)) return;
+    const position = rowDropPosition(event, row, entry);
+    if (!canDropListPayload(listDragPayload, position.parentId)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    row.classList.add('drop-target');
+    showDropIndicator(position);
+  });
+  row.addEventListener('dragleave', (event) => {
+    if (!row.contains(event.relatedTarget)) row.classList.remove('drop-target');
+  });
+  row.addEventListener('drop', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    row.classList.remove('drop-target');
+    applyListDropAt(listDragPayload, listDropPosition || rowDropPosition(event, row, entry));
+  });
+}
+
+function renumberEntries(entries) {
+  entries.forEach((entry, index) => {
+    entry.node.order = index;
+  });
+}
+
+function applyListDropAt(payload, position) {
+  if (!payload || !position || !canDropListPayload(payload, position.parentId)) {
+    clearDragState();
+    return;
+  }
+  const targetParentId = position.parentId || null;
+  if (targetParentId && !groupById(targetParentId)) {
+    clearDragState();
+    return;
+  }
+  const moving = payload.kind === 'group'
+    ? [{ kind: 'group', node: groupById(payload.id) }].filter((entry) => entry.node)
+    : state.objects
+      .filter((object) => (payload.ids || []).includes(object.id))
+      .map((object) => ({ kind: 'object', node: object }));
+  if (!moving.length) {
+    clearDragState();
+    return;
+  }
+  const historyBefore = captureHistorySnapshot();
+  const movingKeys = new Set(moving.map(entryKey));
+  const isMoving = (entry) => movingKeys.has(entryKey(entry));
+  const sourceParents = new Set(moving.map((entry) => nodeParentId(entry.kind, entry.node)));
+  const targetCurrent = childrenOf(targetParentId);
+  let insertIndex = Number.isInteger(position.index) ? position.index : targetCurrent.length;
+  insertIndex = Math.max(0, Math.min(insertIndex, targetCurrent.length));
+  insertIndex -= targetCurrent.slice(0, insertIndex).filter(isMoving).length;
+  const targetList = targetCurrent.filter((entry) => !isMoving(entry));
+  insertIndex = Math.max(0, Math.min(insertIndex, targetList.length));
+  targetList.splice(insertIndex, 0, ...moving);
+  for (const entry of moving) {
+    if (entry.kind === 'group') entry.node.parentId = targetParentId;
+    else entry.node.groupId = targetParentId;
+  }
+  for (const parentId of sourceParents) {
+    if ((parentId || null) === targetParentId) continue;
+    renumberEntries(childrenOf(parentId));
+  }
+  renumberEntries(targetList);
+  const targetGroup = targetParentId ? groupById(targetParentId) : null;
+  if (targetGroup) targetGroup.collapsed = false;
+  pruneEmptyGroups();
+  listDragPayload = null;
+  clearDragState();
+  updateObjectList();
+  updateInspector();
+  pushHistory(historyBefore);
+  requestRender(1);
+}
+
+function applyListDrop(payload, targetGroupId = null) {
+  const parentId = targetGroupId || null;
+  applyListDropAt(payload, {
+    parentId,
+    index: childrenOf(parentId).length,
+    depth: 0,
+    top: 0,
+  });
+}
+
 function updateObjectList() {
   state.cameraFitInfo = null;
+  ensureNodeOrders();
   objectsEl.innerHTML = '';
-  objectCount.textContent = String(state.objects.length + 1);
-  const cameraButton = document.createElement('button');
-  cameraButton.className = 'object camera';
-  cameraButton.dataset.id = 'camera';
-  cameraButton.setAttribute('aria-current', String(cameraSelected()));
+  dropIndicatorEl = null;
+  objectCount.textContent = `${state.objects.length + 1} ${state.objects.length + 1 === 1 ? 'item' : 'items'}`;
+  const listRows = [];
+
+  const cameraRow = document.createElement('div');
+  cameraRow.className = 'object camera';
+  cameraRow.dataset.id = 'camera';
+  cameraRow.setAttribute('aria-current', String(state.cameraInSelection || cameraSelected()));
+  cameraRow.classList.toggle('primary', cameraSelected());
+  const cameraSpacer = document.createElement('span');
+  cameraSpacer.className = 'eye-spacer';
+  const cameraHit = document.createElement('button');
+  cameraHit.type = 'button';
+  cameraHit.className = 'row-hit';
+  cameraHit.title = 'Shift/Ctrl-click to keep the current object selection';
   const cameraSwatch = document.createElement('span');
   cameraSwatch.className = 'swatch';
   const cameraName = document.createElement('span');
@@ -2463,19 +3861,39 @@ function updateObjectList() {
   const cameraKind = document.createElement('span');
   cameraKind.className = 'kind';
   cameraKind.textContent = 'CAM';
-  cameraButton.append(cameraSwatch, cameraName, cameraKind);
-  cameraButton.title = 'Shift/Ctrl-click to keep the current object selection';
-  cameraButton.addEventListener('click', (event) => selectCamera({
-    additive: event.shiftKey || event.metaKey || event.ctrlKey,
-  }));
-  objectsEl.appendChild(cameraButton);
+  cameraHit.append(cameraSwatch, cameraName, cameraKind);
+  cameraHit.addEventListener('click', (event) => selectListEntry({ kind: 'camera' }, event));
+  cameraRow.append(cameraSpacer, cameraHit);
+  objectsEl.appendChild(cameraRow);
+  listRows.push({ kind: 'camera' });
 
-  for (const object of state.objects) {
-    const button = document.createElement('button');
-    button.className = 'object';
-    button.dataset.id = object.id;
-    button.setAttribute('aria-current', String(state.selectedIds.includes(object.id)));
-    button.classList.toggle('primary', state.selected?.kind === 'object' && state.selected.id === object.id);
+  const appendObjectRow = (object, { inGroup = false, depth = 0, container = objectsEl } = {}) => {
+    const row = document.createElement('div');
+    row.className = `object${inGroup ? ' child' : ''}`;
+    row.dataset.id = object.id;
+    row.dataset.depth = String(depth);
+    row.style.paddingLeft = `${depth * 14}px`;
+    row.draggable = true;
+    row.addEventListener('dragstart', (event) => {
+      const ids = state.selectedIds.includes(object.id) && state.selectedIds.length
+        ? [...state.selectedIds]
+        : [object.id];
+      listDragPayload = { kind: 'objects', ids };
+      row.classList.add('dragging');
+      if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('text/plain', `objects:${ids.join(',')}`);
+      }
+    });
+    row.addEventListener('dragend', clearDragState);
+    attachRowDropTarget(row, { kind: 'object', node: object });
+    row.setAttribute('aria-current', String(state.selectedIds.includes(object.id)));
+    row.classList.toggle('primary', state.selected?.kind === 'object' && state.selected.id === object.id);
+    row.classList.toggle('eye-off', !objectVisible(object));
+    row.append(makeEyeButton(object.visible !== false, object.name, (visible) => setObjectVisible(object.id, visible)));
+    const hit = document.createElement('button');
+    hit.type = 'button';
+    hit.className = 'row-hit';
     const swatch = document.createElement('span');
     swatch.className = 'swatch';
     const name = document.createElement('span');
@@ -2484,16 +3902,128 @@ function updateObjectList() {
     const kind = document.createElement('span');
     kind.className = 'kind';
     kind.textContent = object.kindLabel || 'SVG';
-    button.append(swatch, name, kind);
-    button.addEventListener('click', (event) => selectObject(object.id, {
-      additive: event.shiftKey || event.metaKey || event.ctrlKey,
-    }));
-    objectsEl.appendChild(button);
+    hit.append(swatch, name, kind);
+    hit.addEventListener('click', (event) => {
+      if (!event.shiftKey && !event.metaKey && !event.ctrlKey && listClickIsDouble('object', object.id)) {
+        beginRowRename('object', object.id);
+        return;
+      }
+      selectListEntry({ kind: 'object', id: object.id }, event);
+    });
+    row.append(hit);
+    container.appendChild(row);
+    listRows.push({ kind: 'object', id: object.id });
+  };
+
+  const appendGroup = (group, depth = 0, container = objectsEl) => {
+    const members = groupMembers(group.id);
+    if (!members.length && !state.groups.some((child) => child.parentId === group.id)) return;
+    const ids = members.map((object) => object.id);
+    const row = document.createElement('div');
+    row.className = 'object group';
+    row.dataset.id = group.id;
+    row.dataset.group = 'true';
+    row.dataset.depth = String(depth);
+    row.style.paddingLeft = `${depth * 14}px`;
+    row.draggable = true;
+    row.addEventListener('dragstart', (event) => {
+      listDragPayload = { kind: 'group', id: group.id };
+      row.classList.add('dragging');
+      if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('text/plain', `group:${group.id}`);
+      }
+    });
+    row.addEventListener('dragend', clearDragState);
+    attachRowDropTarget(row, { kind: 'group', node: group });
+    row.setAttribute('aria-current', String(selectionContainsAll(ids)));
+    row.classList.toggle('eye-off', group.visible === false);
+    const eye = makeEyeButton(group.visible !== false, group.name, (visible) => setGroupVisible(group.id, visible));
+    const hit = document.createElement('button');
+    hit.type = 'button';
+    hit.className = 'row-hit';
+    const swatch = document.createElement('span');
+    swatch.className = 'swatch';
+    const name = document.createElement('span');
+    name.className = 'key';
+    name.textContent = group.name;
+    hit.append(swatch, name);
+    hit.title = 'Select the group';
+    hit.addEventListener('click', (event) => {
+      if (!event.shiftKey && !event.metaKey && !event.ctrlKey && listClickIsDouble('group', group.id)) {
+        beginRowRename('group', group.id);
+        return;
+      }
+      selectListEntry({ kind: 'group', groupId: group.id }, event);
+    });
+    const disclosure = document.createElement('button');
+    disclosure.type = 'button';
+    disclosure.className = 'disclosure';
+    disclosure.innerHTML = '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2.5 4.5 3.5 3 3.5-3"/></svg>';
+    disclosure.title = group.collapsed ? 'Expand group' : 'Collapse group';
+    disclosure.setAttribute('aria-label', disclosure.title);
+    disclosure.setAttribute('aria-expanded', String(!group.collapsed));
+    disclosure.addEventListener('click', (event) => {
+      event.stopPropagation();
+      toggleGroupCollapsed(group.id);
+    });
+    row.classList.toggle('collapsed', group.collapsed);
+    const spacer = document.createElement('span');
+    spacer.className = 'row-spacer';
+    const count = document.createElement('span');
+    count.className = 'kind row-count';
+    count.textContent = `${members.length} ${members.length === 1 ? 'item' : 'items'}`;
+    row.append(eye, hit, disclosure, spacer, count);
+    row.addEventListener('click', (event) => {
+      if (event.target.closest('.row-hit, .eye, .disclosure, button, input, select')) return;
+      if (!event.shiftKey && !event.metaKey && !event.ctrlKey && listClickIsDouble('group', group.id)) {
+        beginRowRename('group', group.id);
+        return;
+      }
+      selectListEntry({ kind: 'group', groupId: group.id }, event);
+    });
+    container.appendChild(row);
+    listRows.push({ kind: 'group', groupId: group.id });
+    const childrenWrap = document.createElement('div');
+    childrenWrap.className = 'group-children';
+    childrenWrap.classList.toggle('collapsed', group.collapsed);
+    const childrenInner = document.createElement('div');
+    childrenInner.className = 'group-children-inner';
+    childrenWrap.appendChild(childrenInner);
+    container.appendChild(childrenWrap);
+    for (const child of childrenOf(group.id)) {
+      if (child.kind === 'group') appendGroup(child.node, depth + 1, childrenInner);
+      else appendObjectRow(child.node, { inGroup: true, depth: depth + 1, container: childrenInner });
+    }
+  };
+
+  for (const child of childrenOf(null)) {
+    if (child.kind === 'group') appendGroup(child.node, 0, objectsEl);
+    else appendObjectRow(child.node, { container: objectsEl });
   }
+
+  state.listRows = listRows;
   const primaryRow = objectsEl.querySelector('.object.primary');
   if (primaryRow) primaryRow.scrollIntoView({ block: 'nearest' });
+  updateGroupButtons();
   updateAlignPanel();
 }
+
+objectsEl.addEventListener('dragover', (event) => {
+  if (event.target !== objectsEl || !canDropListPayload(listDragPayload, null)) return;
+  event.preventDefault();
+  objectsEl.classList.add('drop-target');
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+  showDropIndicator(rootDropPosition());
+});
+objectsEl.addEventListener('dragleave', (event) => {
+  if (event.target === objectsEl) objectsEl.classList.remove('drop-target');
+});
+objectsEl.addEventListener('drop', (event) => {
+  if (event.target !== objectsEl) return;
+  event.preventDefault();
+  applyListDropAt(listDragPayload, listDropPosition || rootDropPosition());
+});
 
 function selectedMatrix() {
   const object = selectedObject();
@@ -2503,7 +4033,11 @@ function selectedMatrix() {
 function updateMaterialProperties(object = selectedObject()) {
   if (!materialProperties) return;
   const target = object && state.graphTargetId === object.id ? state.graphEditor : null;
-  const properties = target?.getProperties?.() || [];
+  // Resolution is derived from the object's projected size. Keep older
+  // documents' Foam resolution property as an internal floor, not a knob.
+  const properties = (target?.getProperties?.() || []).filter(
+    (property) => !/^(foam resolution|minimum texture size)$/i.test(String(property.name || '').trim()),
+  );
   if (!properties.length) {
     materialProperties.replaceChildren();
     materialProperties.dataset.signature = '';
@@ -2539,6 +4073,7 @@ function updateMaterialProperties(object = selectedObject()) {
 
 function updateInspector() {
   syncInspectorPin();
+  updateCameraFitControls();
   updateGraphTitle();
   if (state.graphEditor) syncGraphTarget();
   if (state.renderMode === "rendered" && state.materialGraphActive && state.lastGraphPreview) {
@@ -2593,7 +4128,6 @@ function updateInspector() {
   syncLensControls();
   document.getElementById('delete-target').disabled = !object;
   document.getElementById('frame-camera-row').hidden = !camera;
-  updateCameraFitControls();
   selectionHint.textContent = object
     ? 'G move · R rotate · S scale · X/Y/Z axis'
     : 'Numpad 0 to view · G/R move and turn';
@@ -2630,7 +4164,7 @@ function applyInspector() {
     const current = decompose(state.camera.matrix);
     const nextFov = state.camera.lens === 'fisheye'
       ? 60
-      : clamp(Number(fovInput.value) || state.camera.fov, 20, 180);
+      : clamp(Number(fovInput.value) || state.camera.fov, FOV_MIN, FOV_MAX);
     const nextResolution = [
       clamp(Math.round(Number(resWInput.value) || state.camera.resolution[0]), 16, 4096),
       clamp(Math.round(Number(resHInput.value) || state.camera.resolution[1]), 16, 4096),
@@ -2648,7 +4182,7 @@ function applyInspector() {
     object.renderPriority = Math.trunc(Number(priorityInput.value) || 0);
   } else if (camera) {
     state.camera.matrix = composeMatrix(position, rotation, [1, 1, 1]);
-    state.camera.fov = clamp(Number(fovInput.value) || state.camera.fov, 20, 180);
+    state.camera.fov = clamp(Number(fovInput.value) || state.camera.fov, FOV_MIN, FOV_MAX);
     state.camera.resolution = [
       clamp(Math.round(Number(resWInput.value) || state.camera.resolution[0]), 16, 4096),
       clamp(Math.round(Number(resHInput.value) || state.camera.resolution[1]), 16, 4096),
@@ -2715,7 +4249,11 @@ faceModeButtons.forEach((button) => {
   button.addEventListener('click', () => setFaceCameraMode(button.dataset.faceMode));
 });
 
-document.addEventListener('setpiece-graph-change', () => updateMaterialProperties());
+document.addEventListener('setpiece-graph-change', () => {
+  updateMaterialProperties();
+  markProjectDirty();
+});
+document.addEventListener('setpiece-graph-changed', () => markProjectDirty());
 document.addEventListener('setpiece-graph-loaded', () => updateMaterialProperties());
 document.addEventListener('setpiece-graph-fullscreen', (event) => {
   if (!event.detail?.fullscreen) updateInspector();
@@ -2778,6 +4316,7 @@ lensWarp.addEventListener('change', () => requestRender(1));
 cameraWarpRange.addEventListener('input', () => {
   state.camera.warp = clamp(Number(cameraWarpRange.value) / 100, 0, 1);
   cameraWarpOutput.textContent = `${Math.round(state.camera.warp * 100)}%`;
+  markProjectDirty();
   syncLensControls();
   requestRender(0.5);
 });
@@ -2785,8 +4324,9 @@ cameraWarpRange.addEventListener('change', () => requestRender(1));
 
 cameraFovRange.addEventListener('input', () => {
   const next = Number(cameraFovRange.value);
-  state.camera.fov = clamp(next, 20, 180);
+  state.camera.fov = clamp(next, FOV_MIN, FOV_MAX);
   fovInput.value = String(Math.round(state.camera.fov));
+  markProjectDirty();
   syncLensControls();
   requestRender(0.5);
 });
@@ -2827,9 +4367,22 @@ function updateFpsMeter() {
   fpsMeter.textContent = `${renderedFrameTimes.length} FPS`;
 }
 let waterFrameLoop = 0;
+let waterQuality = 1;
+let waterFrameEma = 0;
+let waterQualityCheckedAt = 0;
 function startWaterFrameLoop() {
   if (waterFrameLoop) return;
+  // Headless runs draw one frame and stop. Exports and material updates call
+  // this again when they need a fresh frame, but a 60 fps repaint must not run
+  // while CDP is trying to evaluate a measurement or capture a screenshot.
+  if (HEADLESS_RENDER) {
+    requestRender(1);
+    return;
+  }
+  waterQuality = 1;
   const step = () => {
+    state.waterSteps = (state.waterSteps || 0) + 1;
+    state.waterLastStepAt = performance.now();
     if (!state.waterRenderActive) {
       waterFrameLoop = 0;
       return;
@@ -2838,7 +4391,19 @@ function startWaterFrameLoop() {
       waterFrameLoop = requestAnimationFrame(step);
       return;
     }
-    requestRender(0.5);
+    // Animated water is the one place where full resolution can cost more than
+    // a frame budget. The heavy mesh frame and the cached frames between water
+    // ticks alternate, so per-frame feedback oscillates forever and changes the
+    // mesh canvas size every frame. Use a slow EMA and only step down.
+    waterFrameEma = waterFrameEma ? waterFrameEma * 0.85 + state.renderMs * 0.15 : state.renderMs;
+    const now = performance.now();
+    if (now - waterQualityCheckedAt > 500) {
+      waterQualityCheckedAt = now;
+      if (waterFrameEma > 30 && waterQuality > 0.4) {
+        waterQuality = Math.max(0.4, waterQuality * 0.85);
+      }
+    }
+    requestRender(waterQuality);
     waterFrameLoop = requestAnimationFrame(step);
   };
   waterFrameLoop = requestAnimationFrame(step);
@@ -2868,6 +4433,7 @@ function requestRender(quality = 1) {
 
 function sceneEntriesForCamera(camera) {
   return state.objects
+    .filter(objectVisible)
     .flatMap((object) => {
       if (object.kind === 'cube' && object.faces) {
         const base = objectDisplayMatrix(object, camera);
@@ -2911,13 +4477,232 @@ function sceneEntriesForCamera(camera) {
     .sort((a, b) => (a.priority - b.priority) || (b.depth - a.depth));
 }
 
+/**
+ * The plane an entry's raster lies on, in view space.
+ *
+ * Every scene entry is a flat SVG (or one cube face), so its surface is z = 0
+ * in the entry's root space. Transforming that plane once per entry is enough:
+ * the compositor intersects the view ray with it per pixel instead of trusting
+ * one whole-object depth.
+ */
+function entryViewPlane(root, camera) {
+  const m = M4.multiply(camera.view, root);
+  return {
+    x: m[12],
+    y: m[13],
+    z: m[14],
+    nx: m[8],
+    ny: m[9],
+    nz: m[10],
+  };
+}
+
+/** Ray parameter at which a view-space ray meets a plane, or null. */
+function planeRayT(plane, origin, direction) {
+  const denom = plane.nx * direction[0] + plane.ny * direction[1] + plane.nz * direction[2];
+  if (Math.abs(denom) < 1e-9) return null;
+  const t = (
+    plane.nx * (plane.x - origin[0])
+    + plane.ny * (plane.y - origin[1])
+    + plane.nz * (plane.z - origin[2])
+  ) / denom;
+  return t > 1e-6 ? t : null;
+}
+
+/**
+ * Composite entry rasters with a depth test per pixel.
+ *
+ * Sorting whole entries cannot represent two surfaces that intersect: one of
+ * them would win every overlapping pixel. Here each pixel gathers its own
+ * fragments, sorts them by (renderPriority, ray distance), and blends far to
+ * near. That is what makes a plane crossing another plane, or a logo passing
+ * through a water body, cut at the actual intersection instead of at an
+ * arbitrary object boundary.
+ *
+ * Priority stays the primary key so the existing whole-object override
+ * semantics survive; depth only decides the order inside one priority group.
+ * Equal depths keep the order supplied by sceneEntriesForCamera, which is the
+ * document/painter order for coplanar shapes.
+ */
+function projectedObjectRect(object, camera, width, height) {
+  const bounds = objectWorldBounds(object);
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const point of boundsCorners(bounds)) {
+    const v = M4.transform(camera.view, point[0], point[1], point[2]);
+    if (camera.nearClip !== false && v[2] <= camera.near) continue;
+    const projected = camera.projectView(v[0], v[1], v[2]);
+    if (!Number.isFinite(projected[0]) || !Number.isFinite(projected[1])) continue;
+    minX = Math.min(minX, projected[0]);
+    minY = Math.min(minY, projected[1]);
+    maxX = Math.max(maxX, projected[0]);
+    maxY = Math.max(maxY, projected[1]);
+  }
+  if (!Number.isFinite(minX)) return null;
+  return {
+    minX: clamp(minX, 0, width),
+    minY: clamp(minY, 0, height),
+    maxX: clamp(maxX, 0, width),
+    maxY: clamp(maxY, 0, height),
+  };
+}
+
+function rectsOverlap(a, b) {
+  return a && b && a.minX < b.maxX && b.minX < a.maxX && a.minY < b.maxY && b.minY < a.maxY;
+}
+
+
+function drawEntriesDirectly(images, width, height) {
+  if (images.length === 1) return images[0].off;
+  const out = document.createElement('canvas');
+  out.width = width;
+  out.height = height;
+  const context = out.getContext('2d');
+  for (const image of images) {
+    context.globalAlpha = clamp(Number(image.object.opacity ?? 1), 0, 1);
+    context.drawImage(image.off, 0, 0, width, height);
+  }
+  context.globalAlpha = 1;
+  return out;
+}
+
+function compositeProblemRects(images, width, height, camera) {
+  if (images.length <= 1) return [];
+  const objectRects = new Map();
+  for (const image of images) {
+    if (!objectRects.has(image.object.id)) {
+      objectRects.set(image.object.id, projectedObjectRect(image.object, camera, width, height));
+    }
+  }
+  const rects = new Map();
+  for (let i = 0; i < images.length; i++) {
+    const a = images[i];
+    const ra = objectRects.get(a.object.id);
+    for (let j = i + 1; j < images.length; j++) {
+      const b = images[j];
+      if (a.object.id === b.object.id) continue;
+      const rb = objectRects.get(b.object.id);
+      if (!ra || !rb || !rectsOverlap(ra, rb)) continue;
+      const pa = entryViewPlane(a.root, camera);
+      const pb = entryViewPlane(b.root, camera);
+      const dot = pa.nx * pb.nx + pa.ny * pb.ny + pa.nz * pb.nz;
+      if (Math.abs(dot) >= 0.999) continue;
+      const x0 = Math.max(0, Math.floor(Math.max(ra.minX, rb.minX)));
+      const y0 = Math.max(0, Math.floor(Math.max(ra.minY, rb.minY)));
+      const x1 = Math.min(width, Math.ceil(Math.min(ra.maxX, rb.maxX)));
+      const y1 = Math.min(height, Math.ceil(Math.min(ra.maxY, rb.maxY)));
+      if (x1 > x0 && y1 > y0) rects.set(`${x0},${y0},${x1},${y1}`, { x: x0, y: y0, width: x1 - x0, height: y1 - y0 });
+    }
+  }
+  return [...rects.values()];
+}
+
+function compositeEntryCanvases(images, width, height, camera) {
+  if (!images.length) {
+    const empty = document.createElement('canvas');
+    empty.width = width;
+    empty.height = height;
+    return empty;
+  }
+  const out = drawEntriesDirectly(images, width, height);
+  const problemRects = images.length > 1 ? compositeProblemRects(images, width, height, camera) : [];
+  if (!problemRects.length) {
+    state.compositeFast = true;
+    return out;
+  }
+  state.compositeFast = false;
+
+  const context = out.getContext('2d', { willReadFrequently: true });
+  const ray = { origin: [0, 0, 0], direction: [0, 0, 0] };
+  const fragDepth = new Float64Array(images.length);
+  const fragPriority = new Int32Array(images.length);
+  const fragEntry = new Int32Array(images.length);
+
+  for (const rect of problemRects) {
+    const target = context.getImageData(rect.x, rect.y, rect.width, rect.height);
+    const dst = target.data;
+    const entries = images.map((image) => ({
+      data: image.off.getContext('2d', { willReadFrequently: true })
+        .getImageData(rect.x, rect.y, rect.width, rect.height).data,
+      plane: entryViewPlane(image.root, camera),
+      priority: Number(image.priority) || 0,
+      opacity: clamp(Number(image.object.opacity ?? 1), 0, 1),
+    }));
+
+    for (let y = 0; y < rect.height; y++) {
+      for (let x = 0; x < rect.width; x++) {
+        const pixel = (y * rect.width + x) * 4;
+        if (camera.rayFromScreenInto) {
+          camera.rayFromScreenInto(rect.x + x + 0.5, rect.y + y + 0.5, ray);
+        } else {
+          const fallback = camera.rayFromScreen(rect.x + x + 0.5, rect.y + y + 0.5);
+          ray.origin = fallback.origin;
+          ray.direction = fallback.direction;
+        }
+        let count = 0;
+        for (let e = 0; e < entries.length; e++) {
+          const entry = entries[e];
+          if (entry.data[pixel + 3] === 0) continue;
+          const t = planeRayT(entry.plane, ray.origin, ray.direction);
+          if (t == null) continue;
+          let k = count++;
+          while (
+            k > 0
+            && (
+              fragPriority[k - 1] > entry.priority
+              || (fragPriority[k - 1] === entry.priority && fragDepth[k - 1] < t)
+            )
+          ) {
+            fragPriority[k] = fragPriority[k - 1];
+            fragDepth[k] = fragDepth[k - 1];
+            fragEntry[k] = fragEntry[k - 1];
+            k--;
+          }
+          fragPriority[k] = entry.priority;
+          fragDepth[k] = t;
+          fragEntry[k] = e;
+        }
+        if (!count) continue;
+
+        let pr = 0;
+        let pg = 0;
+        let pb = 0;
+        let pa = 0;
+        for (let k = 0; k < count; k++) {
+          const entry = entries[fragEntry[k]];
+          const sa = (entry.data[pixel + 3] / 255) * entry.opacity;
+          if (sa <= 0) continue;
+          const inv = 1 - sa;
+          pr = (entry.data[pixel] / 255) * sa + pr * inv;
+          pg = (entry.data[pixel + 1] / 255) * sa + pg * inv;
+          pb = (entry.data[pixel + 2] / 255) * sa + pb * inv;
+          pa = sa + pa * inv;
+        }
+        if (pa <= 0) continue;
+        dst[pixel] = Math.round(clamp(pr / pa, 0, 1) * 255);
+        dst[pixel + 1] = Math.round(clamp(pg / pa, 0, 1) * 255);
+        dst[pixel + 2] = Math.round(clamp(pb / pa, 0, 1) * 255);
+        dst[pixel + 3] = Math.round(clamp(pa, 0, 1) * 255);
+      }
+    }
+    context.putImageData(target, rect.x, rect.y);
+  }
+  return out;
+}
+
 function render(quality) {
+  state.renderCount = (state.renderCount || 0) + 1;
   const region = viewRegion();
   const width = Math.max(1, Math.round(region.w * quality));
   const height = Math.max(1, Math.round(region.h * quality));
   const camera = state.view.mode === 'camera'
     ? buildCameraObjectCamera(width, height)
     : buildOrbitCamera(width, height);
+  // A baked clip/mask/filter plane is a fixed-resolution texture. Raise it
+  // only on full-quality frames, so dragging stays responsive.
+  if (quality >= 0.99) syncBakedResolutions(MAX_VIEW_TEXTURE_SIDE, { camera });
   const sorted = sceneEntriesForCamera(camera);
 
   const images = [];
@@ -2926,22 +4711,41 @@ function render(quality) {
   let draws = 0;
   const gaps = new Set();
   for (const entry of sorted) {
-    const topMesh = state.renderMode === 'rendered' && entry.object.materialHeightExpression && entry.object.materialRaster
+    const topMesh = state.renderMode === 'rendered' && !state.dragging && !state.modal
+      && !entry.object.materialTopMeshDisabled
+      && entry.object.materialHeightExpression && entry.object.materialRaster
       && ((entry.object.kind === 'cube' && entry.side === 'top')
         || (entry.object.kind === 'shape' && entry.object.materialRaster));
     const sideCacheable = entry.object.kind === 'cube' && entry.side !== 'top' && entry.object.materialSideScene;
+    const flatTopCacheable = entry.object.kind === 'cube' && entry.side === 'top'
+      && (entry.object.materialTopMeshDisabled || state.dragging || state.modal)
+      && entry.object.materialSideScene;
     const plainCacheable = !entry.object.materialScene && !entry.object.materialRaster
       && !entry.object.materialHeight && !entry.object.materialHeightExpression && entry.object.kind !== 'cube';
-    const cacheable = !topMesh && (sideCacheable || plainCacheable);
+    const cacheable = !topMesh && (sideCacheable || flatTopCacheable || plainCacheable);
+    // FOV, warp and orthographic scale do not appear in the view matrix, so a
+    // cache keyed only by the matrix reuses rasters drawn at the previous lens
+    // setting. That made the FOV slider and camera Fit move the selection
+    // outlines while the artwork inside them stayed at the old size.
+    const lensKey = camera.type === 'orthographic'
+      ? `ortho|${camera.fov}|${camera.scale}`
+      : `${camera.type}|${camera.fov}|${camera.warp ?? ''}`;
     const cacheKey = cacheable
-      ? `${state.renderMode}|${width}x${height}|${camera.view.join(',')}|${entry.object.matrix.join(',')}|${entry.root.join(',')}|${entry.side || ''}|${entry.object.materialSideVersion || 0}`
+      ? `${state.renderMode}|${width}x${height}|${lensKey}|${camera.view.join(',')}|${entry.object.matrix.join(',')}|${entry.root.join(',')}|${entry.side || ''}|${entry.object.materialSideVersion || 0}`
       : '';
     const cacheStore = cacheable
       ? (entry.object.renderCacheMap || (entry.object.renderCacheMap = new Map()))
       : null;
     const cached = cacheStore ? cacheStore.get(cacheKey) : null;
     if (cached) {
-      images.push({ object: entry.object, off: cached.canvas, depth: entry.depth });
+      images.push({
+        object: entry.object,
+        off: cached.canvas,
+        depth: entry.depth,
+        root: entry.root,
+        priority: entry.priority,
+        side: entry.side,
+      });
       draws += cached.draws;
       continue;
     }
@@ -2959,17 +4763,48 @@ function render(quality) {
         entry.object.materialTopCanvas.height = height;
       }
       off = entry.object.materialTopCanvas;
-      const meshContext = off.getContext('2d');
-      meshContext.clearRect(0, 0, width, height);
-      drawTexturedTopMesh(meshContext, entry.object, entry, camera, entry.object.materialRaster, entry.object.materialHeightExpression);
+      const meshStarted = performance.now();
+      const viewKey = `${width}x${height}|${lensKey}|${camera.view.join(',')}|${entry.root.join(',')}`;
+      const cooldownUntil = entry.object.materialTopMeshCooldownUntil || 0;
+      if (entry.object.materialTopMeshViewKey !== viewKey || meshStarted >= cooldownUntil) {
+        const meshContext = off.getContext('2d');
+        meshContext.clearRect(0, 0, width, height);
+        drawTexturedTopMesh(meshContext, entry.object, entry, camera, entry.object.materialRaster, entry.object.materialHeightExpression);
+        const meshCost = performance.now() - meshStarted;
+        entryRaster += meshCost;
+        entry.object.materialTopMeshViewKey = viewKey;
+        // A shader-surface readback is expensive on software GPUs and can be
+        // tens of ms on hardware too. Keep the last displaced surface and
+        // throttle further time updates when one redraw blows the frame
+        // budget; camera changes still force a redraw above.
+        if (meshCost > 40) {
+          entry.object.materialMeshSlowCount = (entry.object.materialMeshSlowCount || 0) + 1;
+          entry.object.materialTopMeshCooldownUntil = meshStarted
+            + Math.min(1000, Math.max(200, meshCost * 4));
+          // Require two slow redraws; the first may include shader/context
+          // setup even on a fast machine. After that, use the cached flat top
+          // in the live viewport. Export still renders the displaced mesh.
+          if (entry.object.materialMeshSlowCount >= 2) {
+            entry.object.materialTopMeshDisabled = true;
+            entry.object.materialTopMeshCooldownUntil = 0;
+          }
+        } else if (meshCost > 16) {
+          entry.object.materialMeshSlowCount = 0;
+          entry.object.materialTopMeshCooldownUntil = meshStarted
+            + Math.min(1000, Math.max(100, meshCost * 4));
+        } else {
+          entry.object.materialMeshSlowCount = 0;
+          entry.object.materialTopMeshCooldownUntil = 0;
+        }
+      }
       entryDraws = 1;
     } else {
       const hasCubeMaterial = entry.object.kind === 'cube'
-        && state.renderMode === 'rendered' && (entry.object.materialScene || entry.object.materialSideScene);
+        && state.renderMode === 'rendered' && (entry.object.materialScene || entry.object.materialFlatScene || entry.object.materialSideScene);
       const scene = hasCubeMaterial
         ? (entry.side === 'top'
-          ? (entry.object.materialScene || entry.object.materialSideScene || entry.scene)
-          : (entry.object.materialSideScene || entry.object.materialScene || entry.scene))
+          ? (entry.object.materialScene || entry.object.materialFlatScene || entry.object.materialSideScene || entry.scene)
+          : (entry.object.materialSideScene || entry.object.materialScene || entry.object.materialFlatScene || entry.scene))
         : sceneForObject(entry.object);
       const result = renderFrame(scene, {
         camera,
@@ -2983,12 +4818,13 @@ function render(quality) {
       off.height = height;
       off.getContext('2d').putImageData(new ImageData(result.image.data, width, height), 0, 0);
       if (state.renderMode === 'rendered') {
+        // Rendered mode is material-driven. A vector/raster object with a
+        // material graph gets its alpha-bounds tint; an untouched object keeps
+        // the colours authored in the SVG. There is no synthetic light pass:
+        // the old radial gradient was anchored to the viewport, so framing the
+        // same artwork differently changed its "lighting".
         if (entry.object.kind !== 'shape' && entry.object.kind !== 'cube' && entry.object.materialRaster) {
           applyMaterialTint(off, entry.object.materialRaster, width, height);
-        }
-        if (!((entry.object.materialScene || entry.object.materialSideScene)
-          && (entry.object.kind === 'shape' || entry.object.kind === 'cube'))) {
-          applyRenderedLighting(off, width, height);
         }
       }
       entryDraws = result.compiled.commands.filter(
@@ -3005,19 +4841,35 @@ function render(quality) {
       if (cacheStore.size > 24) cacheStore.clear();
       cacheStore.set(cacheKey, { canvas: off, draws: entryDraws });
     }
-    images.push({ object: entry.object, off, depth: entry.depth });
+    images.push({
+      object: entry.object,
+      off,
+      depth: entry.depth,
+      root: entry.root,
+      priority: entry.priority,
+      side: entry.side,
+    });
     compileMs += entryCompile;
     rasterMs += entryRaster;
     draws += entryDraws;
   }
 
-  state.last = { region, camera, images, width, height };
+  const compositeStarted = performance.now();
+  const composite = compositeEntryCanvases(images, width, height, camera);
+  const compositeMs = performance.now() - compositeStarted;
+
+  state.last = { region, camera, composite, width, height, entries: images };
   state.lastCamera = camera;
   state.lastRegion = region;
-  state.renderMs = compileMs + rasterMs;
+  state.compositeMs = compositeMs;
+  state.compileMs = compileMs;
+  state.rasterMs = rasterMs;
+  state.draws = draws;
+  state.renderMs = compileMs + rasterMs + compositeMs;
+  state.lastRenderQuality = quality;
   paint();
   recordRenderedFrame();
-  updateStats(draws, compileMs, rasterMs, gaps.size);
+  updateStats(draws, compileMs, rasterMs, gaps.size, compositeMs);
 }
 
 function paint() {
@@ -3026,7 +4878,7 @@ function paint() {
   ctx2d.setTransform(1, 0, 0, 1, 0, 0);
   drawBackground(w, h);
   if (!state.last) return;
-  const { region, camera, images } = state.last;
+  const { region, camera, composite } = state.last;
   if (state.view.mode === 'orbit') {
     drawWorldGrid(camera, region);
     drawPageOutlines(camera, region);
@@ -3039,12 +4891,16 @@ function paint() {
     ctx2d.rect(region.x, region.y, region.w, region.h);
     ctx2d.clip();
   }
-  for (const image of images) {
-    ctx2d.imageSmoothingEnabled = true;
-    ctx2d.imageSmoothingQuality = 'high';
-    ctx2d.globalAlpha = clamp(Number(image.object.opacity ?? 1), 0, 1);
-    ctx2d.drawImage(image.off, region.x, region.y, region.w, region.h);
-    ctx2d.globalAlpha = 1;
+  if (composite) {
+    // Preview animation renders below the backing resolution and scales up.
+    // High-quality resampling made that final drawImage the single largest
+    // cost in the live profile (it could take longer than the frame itself);
+    // low-quality bilinear keeps the interactive frame cheap. A full-quality
+    // composite is 1:1 and needs no filtering at all.
+    const scaled = composite.width !== region.w || composite.height !== region.h;
+    ctx2d.imageSmoothingEnabled = scaled;
+    ctx2d.imageSmoothingQuality = 'low';
+    ctx2d.drawImage(composite, region.x, region.y, region.w, region.h);
   }
   if (state.view.mode === 'orbit') drawCameraObject(camera, region);
   drawSelection(camera, region);
@@ -3078,7 +4934,7 @@ const EXPORT_FORMATS = {
   jpeg: { mime: 'image/jpeg', extension: 'jpg', label: 'JPEG', lossless: false },
   webp: { mime: 'image/webp', extension: 'webp', label: 'WebP', lossless: false },
 };
-const MAX_EXPORT_SIZE = 8192;
+const MAX_EXPORT_SIZE = MAX_EXPORT_SIDE;
 
 function nextFrame() {
   return new Promise((resolve) => requestAnimationFrame(() => resolve()));
@@ -3099,62 +4955,106 @@ function paintExportBackground(context, width, height, background) {
   context.fillRect(0, 0, width, height);
 }
 
-function renderExportCanvas({ source = 'orbit', width, height, background = 'transparent' } = {}) {
+function renderExportCanvas({
+  source = 'orbit',
+  style = state.renderMode,
+  width,
+  height,
+  background = 'transparent',
+  camera: cameraOverride = null,
+} = {}) {
   if (source !== 'orbit' && source !== 'camera') throw new Error('unknown camera');
+  const renderMode = style === 'editor' ? 'editor' : 'rendered';
   const w = validExportSize(width);
   const h = validExportSize(height);
   if (!w || !h) throw new Error(`size must be 1-${MAX_EXPORT_SIZE} px`);
-  const camera = source === 'camera'
+  const camera = cameraOverride || (source === 'camera'
     ? buildCameraObjectCamera(w, h)
-    : buildOrbitCamera(w, h);
+    : buildOrbitCamera(w, h));
   const out = document.createElement('canvas');
   out.width = w;
   out.height = h;
   const context = out.getContext('2d');
   paintExportBackground(context, w, h, background);
 
+  const images = [];
   let compileMs = 0;
   let rasterMs = 0;
   for (const entry of sceneEntriesForCamera(camera)) {
-    const topMesh = state.renderMode === 'rendered' && entry.object.materialHeightExpression && entry.object.materialRaster
+    // The export compositor must choose the same scene the viewport compositor
+    // chooses (render()), or a graph-driven material exports differently from
+    // what the editor shows. In particular a water material has a
+    // materialHeightExpression and therefore no materialScene: the cube sides
+    // still need materialSideScene, and the top is only the displaced mesh.
+    const topMesh = renderMode === 'rendered' && entry.object.materialHeightExpression && entry.object.materialRaster
       && ((entry.object.kind === 'cube' && entry.side === 'top')
-        || (entry.object.kind === 'shape' && entry.object.materialScene));
-    const scene = topMesh
-      ? (entry.object.materialSideScene || entry.scene)
-      : entry.object.kind === 'cube'
-        ? (state.renderMode === 'rendered' && entry.object.materialScene
-          ? (entry.side === 'top' ? entry.object.materialScene : (entry.object.materialSideScene || entry.object.materialScene))
-          : entry.scene)
-        : sceneForObject(entry.object);
-    const result = renderFrame(scene, {
-      camera,
-      width: w,
-      height: h,
-      background: null,
-      rootPlacement: entry.root,
-    });
+        || (entry.object.kind === 'shape' && entry.object.materialRaster));
     const off = document.createElement('canvas');
     off.width = w;
     off.height = h;
-    off.getContext('2d').putImageData(new ImageData(result.image.data, w, h), 0, 0);
+    let entryCompile = 0;
+    let entryRaster = 0;
     if (topMesh) {
-      drawTexturedTopMesh(off.getContext('2d'), entry.object, entry, camera, entry.object.materialRaster, entry.object.materialHeight);
+      // The mesh is the whole top surface; a base render underneath would add
+      // a second, opaque layer the viewport never draws.
+      drawTexturedTopMesh(
+        off.getContext('2d'),
+        entry.object,
+        entry,
+        camera,
+        entry.object.materialRaster,
+        entry.object.materialHeightExpression,
+      );
+    } else {
+      const hasCubeMaterial = entry.object.kind === 'cube'
+        && renderMode === 'rendered' && (entry.object.materialScene || entry.object.materialSideScene);
+      const scene = hasCubeMaterial
+        ? (entry.side === 'top'
+          ? (entry.object.materialScene || entry.object.materialSideScene || entry.scene)
+          : (entry.object.materialSideScene || entry.object.materialScene || entry.scene))
+        : (renderMode === 'rendered' && entry.object.materialScene
+          ? entry.object.materialScene
+          : entry.object.renderScene);
+      const result = renderFrame(scene, {
+        camera,
+        width: w,
+        height: h,
+        background: null,
+        rootPlacement: entry.root,
+      });
+      off.getContext('2d').putImageData(new ImageData(result.image.data, w, h), 0, 0);
+      entryCompile = result.timings.compile;
+      entryRaster = result.timings.raster;
     }
-    if (state.renderMode === 'rendered') {
+    if (renderMode === 'rendered') {
       if (entry.object.kind !== 'shape' && entry.object.kind !== 'cube' && entry.object.materialRaster) {
         applyMaterialTint(off, entry.object.materialRaster, w, h);
       }
-      if (!(entry.object.materialScene && (entry.object.kind === 'shape' || entry.object.kind === 'cube'))) {
-        applyRenderedLighting(off, w, h);
-      }
     }
-    context.globalAlpha = clamp(Number(entry.object.opacity ?? 1), 0, 1);
-    context.drawImage(off, 0, 0);
-    context.globalAlpha = 1;
-    compileMs += result.timings.compile;
-    rasterMs += result.timings.raster;
+    images.push({
+      object: entry.object,
+      off,
+      depth: entry.depth,
+      root: entry.root,
+      priority: entry.priority,
+      side: entry.side,
+    });
+    compileMs += entryCompile;
+    rasterMs += entryRaster;
   }
-  return { canvas: out, width: w, height: h, timings: { compile: compileMs, raster: rasterMs } };
+  // The export and the viewport must composite the same fragments, including
+  // the per-pixel depth order, or a partially clipped object exports with a
+  // different intersection line than the one on screen.
+  const compositeStarted = performance.now();
+  const composite = compositeEntryCanvases(images, w, h, camera);
+  const compositeMs = performance.now() - compositeStarted;
+  context.drawImage(composite, 0, 0);
+  return {
+    canvas: out,
+    width: w,
+    height: h,
+    timings: { compile: compileMs, raster: rasterMs, composite: compositeMs },
+  };
 }
 
 function canvasToBlob(canvas, mime, quality) {
@@ -3175,8 +5075,16 @@ function blobToDataUrl(blob) {
   });
 }
 
+function sceneFileStem() {
+  return String(state.sceneName || 'scene')
+    .trim()
+    .replace(/[^\w.-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    || 'scene';
+}
+
 function exportFileName(options, format) {
-  return `scene-${options.source}-${options.width}x${options.height}.${EXPORT_FORMATS[format].extension}`;
+  return `${sceneFileStem()}-${options.source}-${options.width}x${options.height}.${EXPORT_FORMATS[format].extension}`;
 }
 
 async function exportScene(options) {
@@ -3184,7 +5092,32 @@ async function exportScene(options) {
   let background = options.background || 'transparent';
   if (format.mime === 'image/jpeg' && background === 'transparent') background = 'white';
   const started = performance.now();
-  const rendered = renderExportCanvas({ ...options, background });
+  const w = validExportSize(options.width);
+  const h = validExportSize(options.height);
+  if (!w || !h) throw new Error(`size must be 1-${MAX_EXPORT_SIZE} px`);
+  const source = options.source === 'camera' ? 'camera' : 'orbit';
+  const camera = source === 'camera' ? buildCameraObjectCamera(w, h) : buildOrbitCamera(w, h);
+  // Export may request a texture larger than the viewport. The graph editor
+  // renders the active material at the requested square size; wait for the
+  // preview callback to publish it before rasterising the scene.
+  const material = options.style === 'editor'
+    ? null
+    : syncMaterialTextureResolution(MAX_EXPORT_TEXTURE_SIDE, { camera, force: true });
+  let materialMs = 0;
+  if (material) {
+    const materialStarted = performance.now();
+    await waitForMaterialResolution(material.object, material.target);
+    materialMs = performance.now() - materialStarted;
+  }
+  const bakePrep = prepareBakedForExport(camera, MAX_EXPORT_TEXTURE_SIDE);
+  let rendered;
+  try {
+    rendered = renderExportCanvas({ ...options, source, background, camera });
+  } finally {
+    bakePrep.restore();
+    // Return the graph preview to the viewport budget after the export.
+    scheduleMaterialResolutionSync();
+  }
   const quality = format.lossless ? undefined : clamp(Number(options.quality) || 0.92, 0.01, 1);
   const blob = await canvasToBlob(rendered.canvas, format.mime, quality);
   const elapsed = performance.now() - started;
@@ -3196,7 +5129,9 @@ async function exportScene(options) {
     mime: format.mime,
     bytes: blob.size,
     background,
-    timings: rendered.timings,
+    timings: { ...rendered.timings, material: materialMs },
+    materialTarget: material?.target || null,
+    bakeTargets: bakePrep.targets,
     elapsedMs: elapsed,
     fileName: exportFileName({ ...options, width: rendered.width, height: rendered.height }, options.format || 'png'),
   };
@@ -3221,14 +5156,29 @@ function exportOptionsFromUI() {
   if (!width || !height) throw new Error(`size must be 1-${MAX_EXPORT_SIZE} px`);
   let background = exportBackground.value;
   if (format === 'jpeg' && background === 'transparent') background = 'white';
+  // Older cached pages and test fixtures may not carry the style select; fall
+  // back to the current viewport mode rather than throwing on a missing node.
+  const style = exportStyle ? exportStyle.value : state.renderMode;
   return {
     source: exportSource.value === 'camera' ? 'camera' : 'orbit',
+    style: style === 'editor' ? 'editor' : 'rendered',
     width,
     height,
     format,
     quality: clamp(Number(exportQuality.value) / 100, 0.01, 1),
     background,
   };
+}
+
+function exportDefaultSize(source = 'orbit') {
+  const ratio = viewPixelRatio();
+  if (source === 'camera') {
+    return [
+      Math.min(MAX_EXPORT_SIZE, Math.max(1, Math.round(state.camera.resolution[0] * ratio))),
+      Math.min(MAX_EXPORT_SIZE, Math.max(1, Math.round(state.camera.resolution[1] * ratio))),
+    ];
+  }
+  return [canvas.width, canvas.height];
 }
 
 function syncExportSettings({ resetSize = false, sourceChanged = false } = {}) {
@@ -3239,17 +5189,12 @@ function syncExportSettings({ resetSize = false, sourceChanged = false } = {}) {
   if (!supportsAlpha && exportBackground.value === 'transparent') exportBackground.value = 'white';
   exportQualityRow.hidden = format === 'png';
   exportQualityOutput.textContent = `${Math.round(Number(exportQuality.value))}%`;
-  if (sourceChanged) {
-    if (exportSource.value === 'camera') {
-      exportWidth.value = String(state.camera.resolution[0]);
-      exportHeight.value = String(state.camera.resolution[1]);
-    } else {
-      exportWidth.value = String(canvas.width);
-      exportHeight.value = String(canvas.height);
-    }
-  } else if (resetSize) {
-    exportWidth.value = String(canvas.width);
-    exportHeight.value = String(canvas.height);
+  if (sourceChanged || resetSize) {
+    const [defaultWidth, defaultHeight] = exportDefaultSize(
+      exportSource.value === 'camera' ? 'camera' : 'orbit',
+    );
+    exportWidth.value = String(defaultWidth);
+    exportHeight.value = String(defaultHeight);
   }
   const width = validExportSize(exportWidth.value);
   const height = validExportSize(exportHeight.value);
@@ -3261,6 +5206,7 @@ function syncExportSettings({ resetSize = false, sourceChanged = false } = {}) {
 function openExportPanel() {
   if (state.modal) confirmModal();
   exportSource.value = state.view.mode === 'camera' ? 'camera' : 'orbit';
+  if (exportStyle) exportStyle.value = state.renderMode;
   syncExportSettings({ sourceChanged: true });
   exportMeta.textContent = 'Editor guides are not included.';
   exportBackdrop.hidden = false;
@@ -3335,6 +5281,7 @@ function requestFullRender() {
     state.raf = null;
   }
   state.pendingQuality = null;
+  scheduleMaterialResolutionSync();
   requestRender(1);
 }
 
@@ -3525,7 +5472,8 @@ function alignViewToAxis(axisIndex, sign) {
       center[1] + ay * sign * distance,
       center[2] + az * sign * distance,
     ];
-    const forward = [-ax * sign, -ay * sign, -az * sign];
+    const toEyeDirection = [ax * sign, ay * sign, az * sign];
+    const forward = [-toEyeDirection[0], -toEyeDirection[1], -toEyeDirection[2]];
     const up = Math.abs(forward[1]) > 0.999
       ? (forward[1] < 0 ? [0, 0, 1] : [0, 0, -1])
       : [0, 1, 0];
@@ -3535,7 +5483,7 @@ function alignViewToAxis(axisIndex, sign) {
     const toQuat = quatFromMatrix(targetMatrix);
     const fromDirection = normalize3(fromVector);
     animateViewSnap((t) => {
-      const direction = slerpDirection(fromDirection, forward, t);
+      const direction = slerpDirection(fromDirection, toEyeDirection, t);
       const position = [
         center[0] + direction[0] * distance,
         center[1] + direction[1] * distance,
@@ -3555,16 +5503,27 @@ function alignViewToAxis(axisIndex, sign) {
 }
 
 function gizmoHitAt(x, y) {
-  let best = null;
+  // Endpoints are painted farthest-to-nearest, so the last painted (and
+  // visible) ball among overlapping circles has the smallest view z. Centre
+  // distance alone picks the opposite end of a nearly end-on axis whenever the
+  // hidden ball's centre is a little closer to the pointer.
+  let covering = null;
+  let nearest = null;
   for (const hit of gizmoHits) {
     const distance = Math.hypot(hit.x - x, hit.y - y);
     if (distance > hit.radius) continue;
-    if (!best || distance < best.distance - 0.1 ||
-        (Math.abs(distance - best.distance) < 0.1 && hit.sign > 0 && best.hit.sign < 0)) {
-      best = { hit, distance };
+    if (!nearest || distance < nearest.distance - 0.1
+      || (Math.abs(distance - nearest.distance) <= 0.1 && hit.z < nearest.hit.z)) {
+      nearest = { hit, distance };
+    }
+    if (distance <= (hit.visualRadius ?? hit.radius) + 0.75) {
+      if (!covering || hit.z < covering.hit.z - 1e-6
+        || (Math.abs(hit.z - covering.hit.z) <= 1e-6 && distance < covering.distance)) {
+        covering = { hit, distance };
+      }
     }
   }
-  return best ? best.hit : null;
+  return covering?.hit || nearest?.hit || null;
 }
 
 function drawAxisOriginMarker() {
@@ -3620,7 +5579,9 @@ function drawAxisGizmo(camera) {
       });
     }
   }
-  endpoints.sort((a, b) => a.z - b.z);
+  // Painter's order for the orientation icon: farthest first, nearest last.
+  // The near ball must be the one whose fill/outline is visible on top.
+  endpoints.sort((a, b) => b.z - a.z);
 
   ctx.beginPath();
   ctx.arc(cx, cy, radius + 7, 0, Math.PI * 2);
@@ -3630,8 +5591,13 @@ function drawAxisGizmo(camera) {
   ctx.lineWidth = 1;
   ctx.stroke();
 
+  gizmoHits = [];
   for (const endpoint of endpoints) {
     const hovered = gizmoHover && gizmoHover.ai === endpoint.ai && gizmoHover.sign === endpoint.sign;
+    // Draw each arm immediately before its own ball, in the same depth order.
+    // Painting every arm first and every ball afterwards let a near ball cover
+    // a far arm while a far ball still covered a near arm, which broke the
+    // simulated 3D layering of the icon.
     const alpha = endpoint.sign > 0 ? 0.78 : 0.24;
     ctx.strokeStyle = endpoint.definition.color;
     ctx.globalAlpha = hovered ? 1 : alpha;
@@ -3641,11 +5607,7 @@ function drawAxisGizmo(camera) {
     ctx.lineTo(endpoint.x, endpoint.y);
     ctx.stroke();
     ctx.globalAlpha = 1;
-  }
 
-  gizmoHits = [];
-  for (const endpoint of endpoints) {
-    const hovered = gizmoHover && gizmoHover.ai === endpoint.ai && gizmoHover.sign === endpoint.sign;
     const positive = endpoint.sign > 0;
     const ball = (positive ? 7.5 : 4.5) + (hovered ? 1.5 : 0);
     ctx.beginPath();
@@ -3687,6 +5649,8 @@ function drawAxisGizmo(camera) {
       sign: endpoint.sign,
       x: endpoint.x,
       y: endpoint.y,
+      z: endpoint.z,
+      visualRadius: ball,
       radius: ball + 6,
     });
   }
@@ -4076,7 +6040,7 @@ function projectWorld(point, world, camera) {
 }
 
 function drawPageOutlines(camera, region) {
-  for (const object of state.objects) {
+  for (const object of visibleObjects()) {
     const corners = objectCorners(object, camera)
       .map((point) => projectWorld(point, M4.identity(), camera))
       .filter(Boolean)
@@ -4146,7 +6110,7 @@ function drawCameraObject(camera, region) {
 }
 
 function drawSelection(camera, region) {
-  const objects = selectedObjects();
+  const objects = selectedObjects().filter(objectVisible);
   const primary = selectedObject();
   for (const object of objects) {
     const corners = objectCorners(object, camera)
@@ -4210,43 +6174,92 @@ function niceStep(raw) {
 
 // --- picking ---------------------------------------------------------------
 
-function pickAt(event) {
-  if (!state.lastCamera || !state.last) return;
-  const rect = canvas.getBoundingClientRect();
-  const region = state.lastRegion;
-  const cssX = event.clientX - rect.left;
-  const cssY = event.clientY - rect.top;
-  if (state.view.mode === 'camera' &&
-      (cssX < region.x || cssX > region.x + region.w || cssY < region.y || cssY > region.y + region.h)) {
-    return;
-  }
-  const camera = state.lastCamera;
-  const px = ((cssX - region.x) * camera.width) / region.w;
-  const py = ((cssY - region.y) * camera.height) / region.h;
-
-  if (state.view.mode === 'orbit') {
-    const cameraPoint = projectWorld(positionOf(state.camera.matrix), M4.identity(), camera);
-    if (cameraPoint) {
-      const screen = toScreen(cameraPoint, region, camera);
-      if (Math.hypot(screen[0] - cssX, screen[1] - cssY) < 16) {
-        selectCamera({ additive: event.shiftKey || event.metaKey || event.ctrlKey });
-        return;
-      }
-    }
-  }
-
+function pickByBounds(camera, renderX, renderY) {
   let best = null;
-  for (const object of state.objects) {
+  for (const object of visibleObjects()) {
     const root = objectRoot(object, camera);
     const unproject = planeUnprojector(camera, root);
-    const point = unproject ? unproject(px, py) : null;
+    const point = unproject ? unproject(renderX, renderY) : null;
     if (!point) continue;
     const [uw, uh] = object.size;
     if (point[0] < 0 || point[0] > uw || point[1] < 0 || point[1] > uh) continue;
     const depth = planeDepth(root, camera);
     if (!best || depth < best.depth) best = { object, depth };
   }
+  return best;
+}
+
+function pickAt(event) {
+  if (!state.lastCamera || !state.last) return;
+  const rect = canvas.getBoundingClientRect();
+  const region = state.lastRegion;
+  const scale = canvasCssScale();
+  const cssX = (event.clientX - rect.left) * scale.x;
+  const cssY = (event.clientY - rect.top) * scale.y;
   const additive = event.shiftKey || event.metaKey || event.ctrlKey;
+  if (state.view.mode === 'camera' &&
+      (cssX < region.x || cssX > region.x + region.w || cssY < region.y || cssY > region.y + region.h)) {
+    if (!additive) clearSelection();
+    return;
+  }
+  const camera = state.lastCamera;
+
+  if (state.view.mode === 'orbit') {
+    const cameraPoint = projectWorld(positionOf(state.camera.matrix), M4.identity(), camera);
+    if (cameraPoint) {
+      const screen = toScreen(cameraPoint, region, camera);
+      const hitRadius = 16 * Math.max(scale.x, scale.y);
+      if (Math.hypot(screen[0] - cssX, screen[1] - cssY) < hitRadius) {
+        selectCamera({ additive });
+        return;
+      }
+    }
+  }
+
+  const renderX = ((cssX - region.x) * state.last.width) / region.w;
+  const renderY = ((cssY - region.y) * state.last.height) / region.h;
+
+  // Click-through off means the legacy rectangular hit: the front-most object
+  // whose plane bounds contain the point wins even where it is transparent.
+  if (!state.pickThroughTransparent) {
+    const bounds = pickByBounds(camera, renderX, renderY);
+    if (bounds) {
+      selectObject(bounds.object.id, { additive });
+      return;
+    }
+  }
+
+  // Pick in the pixels the compositor actually drew. A rendered entry has
+  // alpha only where its geometry is visible, so clicking the hole in a ring
+  // or the transparent corner of a rotated plate passes through to the object
+  // behind it. Ordering matches the compositor: higher renderPriority wins,
+  // then the nearer plane.
+  const sx = clamp(Math.floor(renderX), 0, Math.max(0, state.last.width - 1));
+  const sy = clamp(Math.floor(renderY), 0, Math.max(0, state.last.height - 1));
+  const ray = camera.rayFromScreen(renderX, renderY);
+  let best = null;
+  const candidates = [];
+  for (const entry of state.last.entries || []) {
+    if (!objectVisible(entry.object)) continue;
+    let alpha = 0;
+    try {
+      alpha = entry.off.getContext('2d').getImageData(sx, sy, 1, 1).data[3];
+    } catch {
+      alpha = 0;
+    }
+    if (alpha <= 8) continue;
+    const t = planeRayT(entryViewPlane(entry.root, camera), ray.origin, ray.direction);
+    if (t == null || t < 0) continue;
+    const priority = Number(entry.priority) || 0;
+    candidates.push({ id: entry.object.id, side: entry.side || null, alpha, t, priority });
+    if (!best
+      || priority > best.priority
+      || (priority === best.priority && t < best.t)) {
+      best = { object: entry.object, priority, t };
+    }
+  }
+  state.lastPick = candidates;
+
   if (best) selectObject(best.object.id, { additive });
   else if (!additive) clearSelection();
 }
@@ -4334,8 +6347,9 @@ function startModal(action) {
 function updateModal(event) {
   const modal = state.modal;
   if (!modal || !state.lastCamera || !state.lastRegion) return;
-  const dx = event.clientX - modal.startPointer.x;
-  const dy = event.clientY - modal.startPointer.y;
+  const cssScale = canvasCssScale();
+  const dx = (event.clientX - modal.startPointer.x) * cssScale.x;
+  const dy = (event.clientY - modal.startPointer.y) * cssScale.y;
   const camera = state.lastCamera;
   const region = state.lastRegion;
   const object = modal.kind === 'object'
@@ -4365,7 +6379,7 @@ function updateModal(event) {
     if (modal.kind === 'camera') {
       let factor = Math.max(0.1, 1 + (dx - dy) * 0.007);
       if (snapping) factor = Math.max(SNAP_STEP.scale, snapToStep(factor, SNAP_STEP.scale));
-      state.camera.fov = clamp(modal.startFov / factor, 5, 170);
+      state.camera.fov = clamp(modal.startFov / factor, FOV_MIN, FOV_MAX);
     } else {
       let factor = Math.max(0.02, 1 + (dx - dy) * 0.007);
       if (snapping) factor = Math.max(SNAP_STEP.scale, snapToStep(factor, SNAP_STEP.scale));
@@ -4463,33 +6477,71 @@ function frameCamera() {
   cancelViewSnap();
   const { center, radius } = sceneBounds();
   const camera = state.camera;
-  let direction;
-  if (state.view.mode === 'camera') {
-    const position = positionOf(camera.matrix);
-    direction = normalize3([
-      position[0] - center[0],
-      position[1] - center[1],
-      position[2] - center[2],
-    ]);
-  } else {
+  // The orbit camera is the reliable navigation reference. In particular, a
+  // camera object that has never been aimed can point away from the scene; use
+  // the orbit view's eye-to-target direction so Frame camera lands on the same
+  // side of the artwork instead of behind it.
+  const orbit = buildOrbitCamera(canvas.width, canvas.height);
+  const orbitEye = orbit.eye;
+  let direction = normalize3([
+    orbitEye[0] - center[0],
+    orbitEye[1] - center[1],
+    orbitEye[2] - center[2],
+  ]);
+  if (Math.hypot(direction[0], direction[1], direction[2]) < 1e-6) {
     const yaw = rad(state.view.yaw);
     const pitch = rad(state.view.pitch);
     direction = [Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), -Math.cos(yaw) * Math.cos(pitch)];
   }
-  if (Math.hypot(direction[0], direction[1], direction[2]) < 1e-6) direction = [0, 0, -1];
   const [resW, resH] = camera.resolution;
   const horizontal = rad(camera.fov) / 2;
   const vertical = Math.atan(Math.tan(horizontal) * (resH / Math.max(resW, 1)));
   const fit = Math.min(horizontal, vertical);
-  const distance = (radius / Math.tan(fit)) * 1.1;
+  // World Y is singular when the view is straight down or up; use the same Z-up
+  // choice as the orbit camera so Frame camera does not mirror the top view.
+  const up = Math.abs(direction[1]) > 0.999
+    ? [0, 0, direction[1] > 0 ? 1 : -1]
+    : [0, 1, 0];
+  // A fisheye's fov is a hidden perspective baseline, not its field; the old
+  // radius formula put the camera at the 60 degree baseline and left the scene
+  // as a small dot inside a 180 degree disc. Frame it by distance instead.
+  if (camera.lens === 'fisheye' && state.objects.length) {
+    const startEye = [
+      center[0] + direction[0] * Math.max(radius * 12, 1),
+      center[1] + direction[1] * Math.max(radius * 12, 1),
+      center[2] + direction[2] * Math.max(radius * 12, 1),
+    ];
+    const provisional = M4.invert(M4.lookAt(startEye, center, up));
+    const framed = provisional
+      ? solveFisheyeDolly(state.objects, provisional, [resW, resH], 0.08)
+      : null;
+    if (framed) {
+      camera.matrix = framed;
+      camera.orthoHeight = radius * 2.2;
+      updateInspector();
+      markProjectDirty();
+      requestRender(1);
+      return;
+    }
+  }
+  let distance = (radius / Math.tan(fit)) * 1.55;
+  if (state.view.lens === 'perspective' && camera.lens === 'perspective') {
+    // Match the orbit view's framing through the camera's own FOV, rather than
+    // fitting with the orbit FOV and leaving a wide camera far behind.
+    const orbitDistance = state.view.distance / Math.max(state.view.zoom, 1e-6);
+    distance = orbitDistance * Math.tan(rad(state.view.fov) / 2) / Math.tan(horizontal);
+  }
   const eye = [
     center[0] + direction[0] * distance,
     center[1] + direction[1] * distance,
     center[2] + direction[2] * distance,
   ];
-  camera.matrix = M4.invert(M4.lookAt(eye, center, [0, 1, 0]));
-  camera.orthoHeight = radius * 2.2;
+  camera.matrix = M4.invert(M4.lookAt(eye, center, up));
+  camera.orthoHeight = state.view.lens === 'orthographic'
+    ? state.view.orthoHeight
+    : radius * 2.2;
   updateInspector();
+  markProjectDirty();
   requestRender(1);
 }
 
@@ -4512,7 +6564,7 @@ function viewPoint(view, point) {
 
 function centerAimCamera(objects) {
   const [resW, resH] = state.camera.resolution;
-  for (let pass = 0; pass < 4; pass++) {
+  for (let pass = 0; pass < 8; pass++) {
     const camera = buildCameraObjectCamera(resW, resH);
     const view = M4.invert(state.camera.matrix);
     if (!view) break;
@@ -4579,19 +6631,310 @@ function cameraFitAdjusted(label, count) {
     : `camera ${label} · no visible objects`;
 }
 
-function fitCameraToSelection({ aim = false, distance = null } = {}) {
+// Field-of-view fit for a projective camera. The horizontal FOV is the one the
+// slider and the camera store; the vertical constraint converts through the
+// camera's own aspect. Objects whose AABB crosses the near plane, or that need
+// more than the 170 degree maximum, are not counted as fitted.
+function perspectiveFit(objects, view, aspect, marginFactor) {
+  let accepted = 0;
+  let maxX = 0;
+  let maxY = 0;
+  const near = 0.05;
+  for (const object of objects) {
+    const points = boundsCorners(objectWorldBounds(object)).map((point) => viewPoint(view, point));
+    let objectX = 0;
+    let objectY = 0;
+    let visible = true;
+    for (const point of points) {
+      if (point[2] <= near) { visible = false; break; }
+      objectX = Math.max(objectX, Math.abs(point[0]) / point[2]);
+      objectY = Math.max(objectY, Math.abs(point[1]) / point[2]);
+    }
+    if (!visible) continue;
+    const required = deg(2 * Math.atan(Math.max(
+      objectX / marginFactor,
+      (objectY * aspect) / marginFactor,
+    )));
+    if (required > FOV_MAX) continue;
+    accepted += 1;
+    maxX = Math.max(maxX, objectX);
+    maxY = Math.max(maxY, objectY);
+  }
+  if (!accepted) return null;
+  const fov = clamp(deg(2 * Math.atan(Math.max(
+    maxX / marginFactor,
+    (maxY * aspect) / marginFactor,
+  ))), FOV_MIN, FOV_MAX);
+  return { accepted, fov };
+}
+
+function orthographicFit(objects, view, aspect, marginFactor) {
+  let accepted = 0;
+  let maxX = 0;
+  let maxY = 0;
+  const near = 0.05;
+  for (const object of objects) {
+    const points = boundsCorners(objectWorldBounds(object)).map((point) => viewPoint(view, point));
+    if (points.some((point) => point[2] <= near)) continue;
+    let objectX = 0;
+    let objectY = 0;
+    for (const point of points) {
+      objectX = Math.max(objectX, Math.abs(point[0]));
+      objectY = Math.max(objectY, Math.abs(point[1]));
+    }
+    if (!objectX && !objectY) continue;
+    accepted += 1;
+    maxX = Math.max(maxX, objectX);
+    maxY = Math.max(maxY, objectY);
+  }
+  if (!accepted) return null;
+  const orthoHeight = Math.max(0.01, (2 * Math.max(maxY, maxX / aspect)) / marginFactor);
+  return { accepted, orthoHeight };
+}
+
+// A fisheye's strength slider widens the field, but wider is the opposite of
+// what Fit usually needs: a selection well inside a 60 degree baseline must be
+// magnified, and no amount of extra warp can do that. Fit therefore solves the
+// lens's perspective baseline (the invisible `fov` scale) first and preserves
+// the authored strength when the selection already fits. Warp grows only when
+// even the widest baseline cannot reach the selection.
+//
+// The old solver only searched warp, so it reset strength to 0 and still left
+// the selection at 40 % of the frame. The UI still has one field control; the
+// baseline is a fit parameter, not a second slider.
+function fisheyeFit(objects, view, resW, resH, warp, numericMargin) {
+  const makeFisheye = (fov, strength) => createCamera({
+    type: 'fisheye',
+    view,
+    width: resW,
+    height: resH,
+    fov,
+    warp: strength,
+  });
+  const padX = resW * numericMargin;
+  const padY = resH * numericMargin;
+  const fits = (camera, pointSets) => {
+    for (const points of pointSets) {
+      for (const point of points) {
+        const projected = camera.projectView(point[0], point[1], point[2]);
+        if (!Number.isFinite(projected[0]) || !Number.isFinite(projected[1])) return false;
+        if (projected[0] < padX || projected[0] > resW - padX ||
+            projected[1] < padY || projected[1] > resH - padY) return false;
+      }
+    }
+    return true;
+  };
+
+  // Acceptance is decided by the largest possible field, so an object behind
+  // the rim is not counted as fitted merely because a narrower framing missed
+  // it.
+  const maxCamera = makeFisheye(FOV_MAX, 1);
+  const acceptedSets = [];
+  for (const object of objects) {
+    const points = boundsCorners(objectWorldBounds(object)).map((point) => viewPoint(view, point));
+    const projected = points.map((point) => maxCamera.projectView(point[0], point[1], point[2]));
+    if (projected.every((point) => Number.isFinite(point[0]) && Number.isFinite(point[1]) &&
+      point[0] >= padX && point[0] <= resW - padX &&
+      point[1] >= padY && point[1] <= resH - padY)) {
+      acceptedSets.push(points);
+    }
+  }
+  if (!acceptedSets.length) return null;
+
+  if (!fits(makeFisheye(FOV_MAX, warp), acceptedSets)) {
+    let lo = warp;
+    let hi = 1;
+    if (!fits(makeFisheye(FOV_MAX, 1), acceptedSets)) return null;
+    for (let i = 0; i < 28; i++) {
+      const mid = (lo + hi) / 2;
+      if (fits(makeFisheye(FOV_MAX, mid), acceptedSets)) hi = mid;
+      else lo = mid;
+    }
+    return { accepted: acceptedSets.length, fov: FOV_MAX, warp: hi };
+  }
+
+  // Larger fov means a wider field and therefore smaller content. Find the
+  // smallest fov that still contains every accepted corner: that is the
+  // tightest crop at the authored strength.
+  let lo = FOV_MIN;
+  let hi = FOV_MAX;
+  for (let i = 0; i < 28; i++) {
+    const mid = (lo + hi) / 2;
+    if (fits(makeFisheye(mid, warp), acceptedSets)) hi = mid;
+    else lo = mid;
+  }
+  return { accepted: acceptedSets.length, fov: hi, warp };
+}
+
+// A fisheye's strength is not a zoom: at a fixed strength the projection
+// compresses the middle of the frame, so changing the perspective baseline
+// cannot make a small, distant selection fill the view. Aim & fit therefore
+// also solves a dolly: it moves the eye along the camera's current forward
+// axis and keeps the orientation, which preserves whatever centring rotation
+// the fit has already applied. The closest position that still contains every
+// selected AABB is the tightest crop.
+function solveFisheyeDolly(objects, baseMatrix, resolution, margin) {
+  const [resW, resH] = resolution;
+  const padX = resW * margin;
+  const padY = resH * margin;
+  const forward = normalize3([baseMatrix[8], baseMatrix[9], baseMatrix[10]]);
+  const baseEye = positionOf(baseMatrix);
+  const center = objectsWorldBounds(objects).center;
+  const forwardDistance = (center[0] - baseEye[0]) * forward[0]
+    + (center[1] - baseEye[1]) * forward[1]
+    + (center[2] - baseEye[2]) * forward[2];
+  const worldSets = objects.map((object) => boundsCorners(objectWorldBounds(object)));
+  const cameraAt = (offset) => {
+    const matrix = M4.multiply(
+      M4.translate(forward[0] * offset, forward[1] * offset, forward[2] * offset),
+      baseMatrix,
+    );
+    const view = M4.invert(matrix);
+    if (!view) return null;
+    return {
+      matrix,
+      view,
+      camera: createCamera({
+        type: 'fisheye',
+        view,
+        width: resW,
+        height: resH,
+        fov: state.camera.fov,
+        warp: state.camera.warp,
+      }),
+    };
+  };
+  const fits = (offset) => {
+    const built = cameraAt(offset);
+    if (!built) return false;
+    for (const points of worldSets) {
+      for (const point of points) {
+        const v = M4.transform(built.view, point[0], point[1], point[2]);
+        const projected = built.camera.projectView(v[0], v[1], v[2]);
+        if (!Number.isFinite(projected[0]) || !Number.isFinite(projected[1])) return false;
+        if (projected[0] < padX || projected[0] > resW - padX ||
+            projected[1] < padY || projected[1] > resH - padY) return false;
+      }
+    }
+    return true;
+  };
+
+  if (!fits(0)) {
+    // Back off until everything is inside, then binary search the closest
+    // position that still fits.
+    let far = 0;
+    let step = Math.max(10, Math.abs(forwardDistance) * 0.1);
+    for (let i = 0; i < 40 && !fits(far); i++) {
+      far -= step;
+      step *= 2;
+    }
+    if (!fits(far)) return null;
+    let lo = far;
+    let hi = 0;
+    for (let i = 0; i < 48; i++) {
+      const mid = (lo + hi) / 2;
+      if (fits(mid)) lo = mid;
+      else hi = mid;
+    }
+    return cameraAt(lo)?.matrix || null;
+  }
+
+  // Everything fits at the current position, so move forward until it does
+  // not. Stop before the selection centre so a fisheye cannot move through the
+  // artwork and frame its back side.
+  let near = 0;
+  let step = Math.max(1, Math.abs(forwardDistance) * 0.05);
+  const cap = forwardDistance > 0 ? forwardDistance * 0.98 : 0;
+  while (near < cap && fits(near)) {
+    near = Math.min(cap, near + step);
+    step *= 1.6;
+  }
+  if (fits(near)) return cameraAt(near)?.matrix || null;
+  let lo = 0;
+  let hi = near;
+  for (let i = 0; i < 48; i++) {
+    const mid = (lo + hi) / 2;
+    if (fits(mid)) lo = mid;
+    else hi = mid;
+  }
+  return cameraAt(lo)?.matrix || null;
+}
+
+function cameraSelectionAspect(objects) {
+  const [resW, resH] = state.camera.resolution;
+  const camera = buildCameraObjectCamera(resW, resH);
+  const view = M4.invert(state.camera.matrix);
+  if (!view) return null;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const object of objects) {
+    for (const point of boundsCorners(objectWorldBounds(object))) {
+      const v = viewPoint(view, point);
+      if (state.camera.lens !== 'fisheye' && v[2] <= 0.05) continue;
+      const projected = camera.projectView(v[0], v[1], v[2]);
+      if (!Number.isFinite(projected[0]) || !Number.isFinite(projected[1])) continue;
+      minX = Math.min(minX, projected[0]);
+      minY = Math.min(minY, projected[1]);
+      maxX = Math.max(maxX, projected[0]);
+      maxY = Math.max(maxY, projected[1]);
+    }
+  }
+  const width = maxX - minX;
+  const height = maxY - minY;
+  return width > 1e-6 && height > 1e-6 ? width / height : null;
+}
+
+function cropCameraResolutionToSelection(objects) {
+  if (state.camera.cropAspect === false || state.camera.lens === 'fisheye') return false;
+  const aspect = cameraSelectionAspect(objects);
+  if (!aspect) return false;
+  const [width, height] = state.camera.resolution;
+  let nextWidth = width;
+  let nextHeight = height;
+  if (aspect > width / Math.max(height, 1)) {
+    nextHeight = clamp(Math.round(width / aspect), 16, 4096);
+  } else {
+    nextWidth = clamp(Math.round(height * aspect), 16, 4096);
+  }
+  if (nextWidth === width && nextHeight === height) return false;
+  state.camera.resolution = [nextWidth, nextHeight];
+  return true;
+}
+
+// Fit reads the camera's own resolution aspect. It never uses the viewport:
+// changing a later export size must not silently alter the stored FOV, and a
+// 16:9 camera viewed in a 4:3 editor must still frame as a 16:9 camera.
+//
+// The aim pass alternates centring and fitting. Centring rotates the camera to
+// put the projected selection bounds at the frame centre; that rotation changes
+// which FOV is required. The old order fitted first and centred last, so the
+// final frame could crop the very corners the fit had measured. Now the final
+// operation is always a fit, with a verification pass that widens the field if
+// the centred orientation needs more room.
+function fitCameraToSelection({ aim = false, distance = null, margin = null, cameraCard = null } = {}) {
   const objects = selectedObjects();
   if (!objects.length) {
     badgeEl.textContent = 'select objects to fit the camera to';
     return false;
   }
-  if (!cameraSelected()) {
+  if (!cameraSelected() && !cameraCard) {
     badgeEl.textContent = 'select the camera to fit its view';
     return false;
   }
-  const numericMargin = clamp(Number(fitMargin.value) || 0, 0, 45) / 100;
+  const marginInput = cameraCard
+    ? cameraCard.querySelector('[data-pinned-id="fit-margin"]')
+    : fitMargin;
+  const distanceInput = cameraCard
+    ? cameraCard.querySelector('[data-pinned-id="fit-distance"]')
+    : fitDistance;
+  if (margin != null && marginInput) {
+    marginInput.value = String(clamp(Number(margin) || 0, 0, 45));
+  }
+  const numericMargin = clamp(Number(marginInput?.value) || 0, 0, 45) / 100;
   const marginFactor = Math.max(0.05, 1 - 2 * numericMargin);
-  const explicitDistance = distance == null ? readFitDistance() : Number(distance);
+  const explicitDistance = distance == null ? readFitDistance(distanceInput) : Number(distance);
   const fitDistanceValue = Number.isFinite(explicitDistance) && explicitDistance > 0
     ? explicitDistance : null;
 
@@ -4601,6 +6944,7 @@ function fitCameraToSelection({ aim = false, distance = null } = {}) {
     fov: state.camera.fov,
     orthoHeight: state.camera.orthoHeight,
     warp: state.camera.warp,
+    resolution: [...state.camera.resolution],
   };
   const beforeMatrix = state.camera.matrix.slice();
   const forward = normalize3([beforeMatrix[8], beforeMatrix[9], beforeMatrix[10]]);
@@ -4626,7 +6970,6 @@ function fitCameraToSelection({ aim = false, distance = null } = {}) {
       const look = M4.invert(M4.lookAt(nextEye, center, up));
       if (!look) throw new Error('camera orientation is singular');
       state.camera.matrix = look;
-      cameraFitAdjusted('aimed', objects.length);
     } else if (fitDistanceValue != null) {
       const nextEye = [
         center[0] - forward[0] * fitDistanceValue,
@@ -4640,121 +6983,118 @@ function fitCameraToSelection({ aim = false, distance = null } = {}) {
       state.camera.matrix = matrix;
     }
 
-    if (aim && state.camera.lens !== 'orthographic') centerAimCamera(objects);
-    const view = M4.invert(state.camera.matrix);
-    if (!view) throw new Error('camera orientation is singular');
-    const [resW, resH] = state.camera.resolution;
-    const aspect = resW / Math.max(resH, 1);
     const lens = state.camera.lens;
-    const near = 0.05;
+    if (lens !== 'fisheye') cropCameraResolutionToSelection(objects);
+    let [resW, resH] = state.camera.resolution;
+    let aspect = resW / Math.max(resH, 1);
     let accepted = 0;
-
-    if (lens === 'perspective') {
-      const candidates = [];
-      for (const object of objects) {
-        const points = boundsCorners(objectWorldBounds(object)).map((point) => viewPoint(view, point));
-        let maxX = 0;
-        let maxY = 0;
-        let visible = true;
-        for (const point of points) {
-          if (point[2] <= near) { visible = false; break; }
-          maxX = Math.max(maxX, Math.abs(point[0]) / point[2]);
-          maxY = Math.max(maxY, Math.abs(point[1]) / point[2]);
-        }
-        if (!visible) continue;
-        const required = deg(2 * Math.atan(Math.max(maxX / marginFactor, (maxY * aspect) / marginFactor)));
-        if (required > 170) continue;
-        candidates.push({ maxX, maxY });
+    const passes = aim ? 8 : 1;
+    // A fixed-strength fisheye is framed by distance: its strength widens the
+    // field and its hidden perspective baseline is not a zoom. Each pass
+    // dollies along the current forward axis, then recentres, so the next
+    // dolly starts from a centred view. The field fit is skipped in this mode:
+    // shrinking the baseline moved the projected bounds again and started a
+    // centre/scale feedback loop.
+    const solveFisheye = aim && lens === 'fisheye' && fitDistanceValue == null;
+    for (let pass = 0; pass < passes; pass++) {
+      if (lens !== 'fisheye' && cropCameraResolutionToSelection(objects)) {
+        [resW, resH] = state.camera.resolution;
+        aspect = resW / Math.max(resH, 1);
       }
-      accepted = candidates.length;
-      if (accepted) {
-        const maxX = Math.max(...candidates.map((entry) => entry.maxX));
-        const maxY = Math.max(...candidates.map((entry) => entry.maxY));
-        state.camera.fov = clamp(
-          deg(2 * Math.atan(Math.max(maxX / marginFactor, (maxY * aspect) / marginFactor))),
-          5, 170,
+      let dollySolved = false;
+      if (solveFisheye) {
+        const solved = solveFisheyeDolly(
+          objects, state.camera.matrix, state.camera.resolution, numericMargin,
         );
-      }
-    } else if (lens === 'orthographic') {
-      let maxX = 0;
-      let maxY = 0;
-      for (const object of objects) {
-        const points = boundsCorners(objectWorldBounds(object)).map((point) => viewPoint(view, point));
-        if (points.some((point) => point[2] <= near)) continue;
-        let objectX = 0;
-        let objectY = 0;
-        for (const point of points) {
-          objectX = Math.max(objectX, Math.abs(point[0]));
-          objectY = Math.max(objectY, Math.abs(point[1]));
-        }
-        if (!objectX && !objectY) continue;
-        accepted += 1;
-        maxX = Math.max(maxX, objectX);
-        maxY = Math.max(maxY, objectY);
-      }
-      if (accepted) {
-        state.camera.orthoHeight = Math.max(0.01, (2 * Math.max(maxY, maxX / aspect)) / marginFactor);
-      }
-    } else {
-      const makeFisheye = (warp) => createCamera({
-        type: 'fisheye',
-        view,
-        width: resW,
-        height: resH,
-        fov: state.camera.fov,
-        warp,
-      });
-      const projectedFor = (camera, points) => points.map((point) => camera.projectView(point[0], point[1], point[2]));
-      const fits = (camera, pointSets) => {
-        const padX = resW * numericMargin;
-        const padY = resH * numericMargin;
-        for (const points of pointSets) {
-          const projected = projectedFor(camera, points);
-          for (const point of projected) {
-            if (!Number.isFinite(point[0]) || !Number.isFinite(point[1])) return false;
-            if (point[0] < padX || point[0] > resW - padX ||
-                point[1] < padY || point[1] > resH - padY) return false;
-          }
-        }
-        return true;
-      };
-      const maxCamera = makeFisheye(1);
-      const acceptedSets = [];
-      for (const object of objects) {
-        const points = boundsCorners(objectWorldBounds(object)).map((point) => viewPoint(view, point));
-        const projected = projectedFor(maxCamera, points);
-        const padX = resW * numericMargin;
-        const padY = resH * numericMargin;
-        if (projected.every((point) => Number.isFinite(point[0]) && Number.isFinite(point[1]) &&
-          point[0] >= padX && point[0] <= resW - padX &&
-          point[1] >= padY && point[1] <= resH - padY)) {
-          acceptedSets.push(points);
+        if (solved) {
+          state.camera.matrix = solved;
+          dollySolved = true;
         }
       }
-      accepted = acceptedSets.length;
-      if (accepted) {
-        const zero = makeFisheye(0);
-        if (!fits(zero, acceptedSets)) {
-          let lo = 0;
-          let hi = 1;
-          for (let i = 0; i < 28; i++) {
-            const mid = (lo + hi) / 2;
-            if (fits(makeFisheye(mid), acceptedSets)) hi = mid;
-            else lo = mid;
-          }
-          state.camera.warp = hi;
-        } else {
-          state.camera.warp = 0;
+      // Orthographic projection does not depend on depth, and looking at the
+      // selection centre already puts that centre at the screen centre. The
+      // other lenses need the projected bounds centred, which is a rotation.
+      if (aim && lens !== 'orthographic') centerAimCamera(objects);
+      const view = M4.invert(state.camera.matrix);
+      if (!view) throw new Error('camera orientation is singular');
+      let result = null;
+      if (lens === 'perspective') {
+        result = perspectiveFit(objects, view, aspect, marginFactor);
+        if (result) state.camera.fov = result.fov;
+      } else if (lens === 'orthographic') {
+        result = orthographicFit(objects, view, aspect, marginFactor);
+        if (result) state.camera.orthoHeight = result.orthoHeight;
+      } else if (dollySolved) {
+        // The dolly already contains every object at the authored strength and
+        // baseline. Running the field solver here would shrink the baseline,
+        // move the projected bounds again, and start a centre/scale feedback
+        // loop; keep the lens shape and let the next pass re-solve distance.
+        result = { accepted: objects.length };
+      } else {
+        result = fisheyeFit(objects, view, resW, resH, state.camera.warp, numericMargin);
+        if (result) {
+          state.camera.fov = result.fov;
+          state.camera.warp = result.warp;
         }
+      }
+      if (!result) {
+        accepted = 0;
+        break;
+      }
+      accepted = result.accepted;
+      if (!aim) break;
+    }
+
+    // Verification after the last pass: tighten a fisheye's dolly and centre
+    // it, or fit the final orientation for the field-driven lenses. Both paths
+    // leave the selected AABBs inside the margin.
+    if (accepted && lens !== 'fisheye' && cropCameraResolutionToSelection(objects)) {
+      [resW, resH] = state.camera.resolution;
+      aspect = resW / Math.max(resH, 1);
+    }
+    if (accepted) {
+      if (solveFisheye) {
+        const solved = solveFisheyeDolly(
+          objects, state.camera.matrix, state.camera.resolution, numericMargin,
+        );
+        if (!solved) accepted = 0;
+        else state.camera.matrix = solved;
+        if (accepted) centerAimCamera(objects);
+      } else if (aim && lens !== 'orthographic') {
+        centerAimCamera(objects);
+      }
+      const view = M4.invert(state.camera.matrix);
+      if (!view) throw new Error('camera orientation is singular');
+      if (accepted && solveFisheye) {
+        // Distance already did the framing; the field stays as authored.
+      } else if (lens === 'perspective') {
+        const final = perspectiveFit(objects, view, aspect, marginFactor);
+        if (final) {
+          state.camera.fov = final.fov;
+          accepted = final.accepted;
+        } else accepted = 0;
+      } else if (lens === 'orthographic') {
+        const final = orthographicFit(objects, view, aspect, marginFactor);
+        if (final) {
+          state.camera.orthoHeight = final.orthoHeight;
+          accepted = final.accepted;
+        } else accepted = 0;
+      } else {
+        const final = fisheyeFit(objects, view, resW, resH, state.camera.warp, numericMargin);
+        if (final) {
+          state.camera.fov = final.fov;
+          state.camera.warp = final.warp;
+          accepted = final.accepted;
+        } else accepted = 0;
       }
     }
 
-    if (accepted && aim && state.camera.lens !== 'orthographic') centerAimCamera(objects);
     if (!accepted) {
       state.camera.matrix = saved.matrix;
       state.camera.fov = saved.fov;
       state.camera.orthoHeight = saved.orthoHeight;
       state.camera.warp = saved.warp;
+      state.camera.resolution = saved.resolution;
       state.cameraFitInfo = `0 of ${objects.length} fitted`;
       cameraFitAdjusted('fit', 0);
       updateInspector();
@@ -4763,8 +7103,7 @@ function fitCameraToSelection({ aim = false, distance = null } = {}) {
     state.cameraFitInfo = accepted < objects.length
       ? `${accepted} of ${objects.length} fitted`
       : `${accepted} fitted`;
-    if (!aim) cameraFitAdjusted('fit', accepted);
-    else cameraFitAdjusted('aimed', accepted);
+    cameraFitAdjusted(aim ? 'aimed' : 'fit', accepted);
     updateInspector();
     pushHistory(before);
     requestRender(1);
@@ -4774,63 +7113,1065 @@ function fitCameraToSelection({ aim = false, distance = null } = {}) {
     state.camera.fov = saved.fov;
     state.camera.orthoHeight = saved.orthoHeight;
     state.camera.warp = saved.warp;
+    state.camera.resolution = saved.resolution;
     badgeEl.textContent = error.message;
     return false;
   }
 }
 
-function readFitDistance() {
-  const raw = String(fitDistance.value || '').trim();
+function readFitDistance(input = fitDistance) {
+  const raw = String(input?.value || '').trim();
   if (!raw) return null;
   const value = Number(raw);
   return Number.isFinite(value) && value > 0 ? value : null;
 }
 
+function countImageNodes(node) {
+  if (!node) return 0;
+  let count = node.kind === 'image' ? 1 : 0;
+  for (const child of node.children || []) count += countImageNodes(child);
+  return count;
+}
+
 function updateCameraFitControls() {
   const camera = cameraSelected();
   cameraFitControls.hidden = !camera;
-  if (!camera) return;
-  const count = selectedObjects().length;
-  fitKeepButton.disabled = count === 0;
-  fitAimButton.disabled = count === 0;
-  fitHint.textContent = count
-    ? (state.cameraFitInfo || `${count} selected`)
-    : 'Select objects, then Shift/Ctrl-click Camera';
+  if (camera) updateFitPanel(inspector, true);
+  for (const card of pinnedCameraCards()) syncPinnedCameraCard(card);
 }
 
 // --- stats / UI ------------------------------------------------------------
 
-function updateSceneMeta() {
-  const count = state.objects.length;
-  sceneMeta.textContent = `${count} object${count === 1 ? '' : 's'} · camera`;
+// --- project scene document -------------------------------------------------
+
+const SCENE_FORMAT = 'setpiece.scene';
+const SCENE_VERSION = 1;
+
+function sequenceFromId(id) {
+  const match = /(\d+)$/.exec(String(id || ''));
+  return match ? Number(match[1]) : 0;
 }
 
-function updateStats(draws, compileMs, rasterMs, gaps) {
+function cameraToDocument(camera) {
+  return {
+    matrix: [...camera.matrix],
+    lens: camera.lens,
+    fov: camera.fov,
+    warp: camera.warp,
+    resolution: [...camera.resolution],
+    orthoHeight: camera.orthoHeight,
+    cropAspect: camera.cropAspect !== false,
+    aimFit: camera.aimFit === true,
+  };
+}
+
+function cameraFromDocument(camera) {
+  const matrix = Array.isArray(camera?.matrix) && camera.matrix.length === 16
+    ? camera.matrix.slice()
+    : state.camera.matrix.slice();
+  return {
+    matrix,
+    lens: camera?.lens || 'perspective',
+    fov: Number(camera?.fov) || 48,
+    warp: camera?.warp == null ? 0.5 : clamp(Number(camera.warp), 0, 1),
+    resolution: Array.isArray(camera?.resolution) && camera.resolution.length >= 2
+      ? camera.resolution.slice(0, 2).map((value) => Math.max(16, Math.round(Number(value) || 16)))
+      : [1280, 960],
+    orthoHeight: Number(camera?.orthoHeight) || 360,
+    cropAspect: camera?.cropAspect !== false,
+    aimFit: camera?.aimFit === true,
+  };
+}
+
+function faceCameraFromDocument(value) {
+  return {
+    x: Boolean(value?.x),
+    y: Boolean(value?.y),
+    z: Boolean(value?.z),
+    mode: value?.mode === 'camera' ? 'camera' : 'active',
+  };
+}
+
+function sanitizeAssetFileName(name, fallback = 'asset') {
+  const raw = assetBaseName(name, fallback);
+  const dot = raw.lastIndexOf('.');
+  const stem = (dot > 0 ? raw.slice(0, dot) : raw)
+    .replace(/[^\w.-]+/g, '-')
+    .replace(/^-+|-+$/g, '') || fallback;
+  const extension = dot > 0 ? raw.slice(dot).replace(/[^\w.]+/g, '') : '';
+  return `${stem}${extension}`;
+}
+
+function objectToDocument(object) {
+  const kind = object.kind || 'svg';
+  const entry = {
+    id: object.id,
+    name: object.name,
+    kind,
+    matrix: [...object.matrix],
+    opacity: object.opacity ?? 1,
+    renderPriority: object.renderPriority || 0,
+    faceCamera: { ...(object.faceCamera || faceCameraFromDocument(null)) },
+    visible: object.visible !== false,
+    group: object.groupId || null,
+    order: Number.isFinite(object.order) ? object.order : 0,
+  };
+  if (object.asset) entry.asset = object.asset.id;
+  if (kind === 'raster' && Array.isArray(object.size)) entry.size = object.size.slice(0, 2);
+  if (kind === 'cube') {
+    entry.faces = Object.fromEntries(
+      Object.entries(object.faces || {}).map(([side, face]) => [side, { fill: face.fill || '#4e8caa' }]),
+    );
+    entry.size = Array.isArray(object.size) ? object.size.slice(0, 3) : [100, 100, 100];
+  }
+  if (kind === 'shape') {
+    entry.plane = {
+      size: Array.isArray(object.size) ? object.size.slice(0, 2) : [100, 100],
+      fill: object.planeFill || '#7894b8',
+    };
+  }
+  if (object.graph) entry.material = object.graph;
+  return entry;
+}
+
+async function assetBytes(asset) {
+  if (asset.text != null) return new TextEncoder().encode(asset.text);
+  if (asset.blob) return new Uint8Array(await asset.blob.arrayBuffer());
+  if (asset.bytes) return asset.bytes;
+  if (asset.src && state.project && !/^[a-z][a-z0-9+.-]*:/i.test(asset.src)) {
+    return state.project.readBytes(asset.src);
+  }
+  if (asset.path) {
+    const response = await fetch(`/corpus/${asset.path}`);
+    if (!response.ok) throw new Error(`could not read asset ${asset.name || asset.path}`);
+    return new Uint8Array(await response.arrayBuffer());
+  }
+  throw new Error(`asset ${asset.name || asset.id} has no data`);
+}
+
+async function collectSceneAssets({ all = false } = {}) {
+  const manifest = {};
+  const files = [];
+  const usedSrc = new Set();
+  const written = new Set();
+  for (const object of state.objects) {
+    const asset = object.asset;
+    if (!asset) continue;
+    if (!asset.src) {
+      const base = sanitizeAssetFileName(asset.name || asset.id);
+      let candidate = `assets/${base}`;
+      let suffix = 2;
+      while (usedSrc.has(candidate)) {
+        const dot = base.lastIndexOf('.');
+        const stem = dot > 0 ? base.slice(0, dot) : base;
+        const extension = dot > 0 ? base.slice(dot) : '';
+        candidate = `assets/${stem}-${suffix++}${extension}`;
+      }
+      asset.src = candidate;
+    }
+    if (!/^[a-z][a-z0-9+.-]*:/i.test(asset.src)) asset.src = normalizeProjectPath(asset.src);
+    usedSrc.add(asset.src);
+    manifest[asset.id] = {
+      src: asset.src,
+      type: asset.mime || null,
+      name: asset.name || null,
+    };
+    // Absolute URLs are deliberately external; a portable bundle should not
+    // silently copy a CDN asset into the map.
+    if (/^[a-z][a-z0-9+.-]*:/i.test(asset.src)) continue;
+    if (!all && asset.persisted) continue;
+    if (written.has(asset.src)) continue;
+    written.add(asset.src);
+    files.push({ src: asset.src, bytes: await assetBytes(asset) });
+  }
+  return { manifest, files };
+}
+
+async function serializeSceneDocument({ allAssets = false } = {}) {
+  if (state.graphEditor && state.graphTargetId) saveGraphForTarget(state.graphTargetId);
+  const { manifest, files } = await collectSceneAssets({ all: allAssets });
+  const doc = {
+    format: SCENE_FORMAT,
+    version: SCENE_VERSION,
+    name: state.sceneName,
+    assets: manifest,
+    groups: state.groups.map((group) => ({ ...group })),
+    camera: cameraToDocument(state.camera),
+    objects: state.objects.map(objectToDocument),
+    editor: {
+      view: { ...state.view, target: [...state.view.target] },
+      sceneRadius: state.sceneRadius,
+      renderMode: state.renderMode,
+      grid: {
+        floor: state.gridFloor,
+        backdrop: state.gridBackdrop,
+        side: state.gridSide,
+      },
+    },
+  };
+  return { doc, files };
+}
+
+async function readAssetBytes(meta, sources = {}) {
+  if (!meta?.src) throw new Error('manifest asset has no src');
+  const src = String(meta.src);
+  let normalized = src;
+  try {
+    normalized = normalizeProjectPath(src);
+  } catch {
+    // External URLs and invalid paths are handled below.
+  }
+  if (sources.files?.has(normalized)) return sources.files.get(normalized);
+  if (sources.files?.has(src)) return sources.files.get(src);
+  if (/^data:/i.test(src)) {
+    const response = await fetch(src);
+    if (!response.ok) throw new Error(`could not decode data asset`);
+    return new Uint8Array(await response.arrayBuffer());
+  }
+  if (sources.project && !/^[a-z][a-z0-9+.-]*:/i.test(src)) {
+    return sources.project.readBytes(normalizeProjectPath(src));
+  }
+  if (/^[a-z][a-z0-9+.-]*:/i.test(src) || sources.baseUrl) {
+    const url = new URL(src, sources.baseUrl || undefined);
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`asset ${src}: ${response.status}`);
+    return new Uint8Array(await response.arrayBuffer());
+  }
+  throw new Error(`asset not found: ${src}`);
+}
+
+async function objectFromDocument(entry, manifest, sources, assetCache) {
+  const id = entry.id || `object${++state.objectSeq}`;
+  const kind = entry.kind || 'svg';
+  const matrix = Array.isArray(entry.matrix) && entry.matrix.length === 16
+    ? entry.matrix.slice()
+    : M4.identity();
+  const base = {
+    id,
+    name: entry.name || kind,
+    matrix,
+    opacity: entry.opacity == null ? 1 : clamp(Number(entry.opacity), 0, 1),
+    renderPriority: Math.trunc(Number(entry.renderPriority) || 0),
+    faceCamera: faceCameraFromDocument(entry.faceCamera),
+    visible: entry.visible !== false,
+    groupId: typeof entry.group === 'string' && entry.group ? entry.group : null,
+    order: Number.isFinite(Number(entry.order)) ? Number(entry.order) : null,
+    kind,
+    kindLabel: 'SVG',
+    baked: false,
+    texture: null,
+  };
+  if (entry.material) base.graph = entry.material;
+
+  let asset = null;
+  if (entry.asset) {
+    const meta = manifest[entry.asset];
+    if (!meta?.src) throw new Error(`missing manifest entry for ${entry.asset}`);
+    let cached = assetCache.get(entry.asset);
+    if (!cached) {
+      cached = { meta, bytes: await readAssetBytes(meta, sources) };
+      assetCache.set(entry.asset, cached);
+    }
+    const name = cached.meta.name || assetBaseName(cached.meta.src);
+    if (kind === 'raster') {
+      asset = {
+        id: entry.asset,
+        name,
+        mime: cached.meta.type || 'application/octet-stream',
+        text: null,
+        blob: null,
+        bytes: cached.bytes,
+        src: cached.meta.src,
+        persisted: true,
+      };
+    } else {
+      asset = {
+        id: entry.asset,
+        name,
+        mime: cached.meta.type || 'image/svg+xml',
+        text: new TextDecoder().decode(cached.bytes),
+        blob: null,
+        bytes: null,
+        src: cached.meta.src,
+        persisted: true,
+      };
+    }
+    base.asset = asset;
+    base.path = cached.meta.src;
+  }
+
+  if (kind === 'svg') {
+    if (!asset?.text) throw new Error(`SVG object ${id} has no asset`);
+    const doc = parseSvg(asset.text);
+    const decodeImage = await createImageDecoder(doc, { baseUrl: sources.baseUrl || null });
+    const scene = buildScene(doc, { viewMatrix: [1, 0, 0, 1, 0, 0], space: 'user', decodeImage });
+    let baked = null;
+    if (hasUnsupported3dEffects(scene)) {
+      try {
+        baked = bakeObjectScene(doc, { decodeImage });
+      } catch (error) {
+        console.error('bake failed on project load; keeping the vector path', error);
+      }
+    }
+    base.doc = doc;
+    base.sourceDoc = doc;
+    base.imageDecoder = decodeImage;
+    base.scene = scene;
+    base.renderScene = baked ? baked.scene : scene;
+    base.baked = Boolean(baked);
+    base.bakeTarget = baked ? 1280 : null;
+    base.texture = baked ? baked.raster : null;
+    base.size = Array.isArray(entry.size) ? entry.size.slice(0, 2) : userSpaceOf(doc);
+    base.kindLabel = 'SVG';
+  } else if (kind === 'raster') {
+    if (!asset?.bytes) throw new Error(`raster object ${id} has no asset`);
+    const file = new File([asset.bytes], asset.name, { type: asset.mime || 'application/octet-stream' });
+    const raster = await decodeRasterFile(file);
+    let size = Array.isArray(entry.size) ? entry.size.slice(0, 2) : null;
+    if (!size) {
+      const longest = Math.max(raster.width, raster.height) || 1;
+      const scale = longest > IMAGE_DISPLAY_MAX ? IMAGE_DISPLAY_MAX / longest : 1;
+      size = [Math.max(1, raster.width * scale), Math.max(1, raster.height * scale)];
+    }
+    // One synthetic image per object, so a fixed internal href is enough and
+    // avoids placing a document-controlled id inside markup.
+    const href = 'project-raster';
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size[0]}" height="${size[1]}" viewBox="0 0 ${size[0]} ${size[1]}"><image href="${href}" x="0" y="0" width="${size[0]}" height="${size[1]}" preserveAspectRatio="none"/></svg>`;
+    const doc = parseSvg(svg);
+    const scene = buildScene(doc, {
+      viewMatrix: [1, 0, 0, 1, 0, 0],
+      space: 'user',
+      decodeImage: (key) => (key === href ? raster : null),
+    });
+    base.doc = doc;
+    base.scene = scene;
+    base.renderScene = scene;
+    base.size = size;
+    base.kindLabel = 'IMG';
+    base.fileName = asset.name;
+    base.mime = asset.mime;
+  } else if (kind === 'shape') {
+    const size = Array.isArray(entry.plane?.size)
+      ? entry.plane.size.slice(0, 2)
+      : (Array.isArray(entry.size) ? entry.size.slice(0, 2) : [100, 100]);
+    const fill = entry.plane?.fill || '#7894b8';
+    const source = `<svg xmlns="http://www.w3.org/2000/svg" width="${size[0]}" height="${size[1]}" viewBox="0 0 ${size[0]} ${size[1]}"><rect width="${size[0]}" height="${size[1]}" fill="${fill}"/></svg>`;
+    const doc = parseSvg(source);
+    base.doc = doc;
+    base.scene = buildScene(doc, { viewMatrix: [1, 0, 0, 1, 0, 0], space: 'user' });
+    base.renderScene = base.scene;
+    base.size = size;
+    base.planeFill = fill;
+    base.path = 'primitive/plane';
+    base.kindLabel = 'PLANE';
+  } else if (kind === 'cube') {
+    const rotations = {
+      front: M4.identity(),
+      back: M4.rotateY(180),
+      left: M4.rotateY(-90),
+      right: M4.rotateY(90),
+      top: M4.rotateX(-90),
+      bottom: M4.rotateX(90),
+    };
+    const fills = entry.faces || {};
+    const faces = Object.fromEntries(
+      Object.entries(rotations).map(([side, rotation]) => [
+        side,
+        createCubeFace(fills[side]?.fill || '#4e8caa', rotation),
+      ]),
+    );
+    base.doc = faces.front.doc;
+    base.scene = faces.front.scene;
+    base.renderScene = faces.front.scene;
+    base.faces = faces;
+    base.size = Array.isArray(entry.size) ? entry.size.slice(0, 3) : [100, 100, 100];
+    base.path = 'primitive/cube';
+    base.kindLabel = 'CUBE';
+  } else {
+    throw new Error(`unknown object kind: ${kind}`);
+  }
+  return base;
+}
+
+async function waitForObjectMaterial(object, timeout = 1000) {
+  const deadline = performance.now() + timeout;
+  while (performance.now() < deadline) {
+    if (object.materialRaster || object.materialScene || object.materialHeightExpression) return true;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return false;
+}
+
+async function refreshLoadedMaterials() {
+  if (state.renderMode !== 'rendered') return;
+  const targets = state.objects.filter((object) => (
+    object.graph && (object.graph.nodes || []).some((node) => node.kind && node.kind !== 'output')
+  ));
+  if (!targets.length) return;
+  await mountGraphEditor();
+  if (!state.graphEditor) return;
+  for (const target of targets) {
+    selectObject(target.id);
+    await syncGraphTarget();
+    // The preview callback is scheduled on rAF; wait for a graph that is
+    // actually wired to a material output, rather than measuring a scene whose
+    // first rendered frame has not received its texture yet.
+    if ((target.graph.connections || []).length) await waitForObjectMaterial(target);
+    await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+  }
+}
+
+async function applySceneDocument(doc, sources = {}) {
+  if (!doc || doc.format !== SCENE_FORMAT) throw new Error('not a Setpiece scene');
+  if (Number(doc.version || 1) > SCENE_VERSION) {
+    throw new Error(`scene version ${doc.version} is newer than this editor supports`);
+  }
+  if (state.graphEditor && state.graphTargetId) saveGraphForTarget(state.graphTargetId);
+
+  // Build every object before touching the live scene. A missing asset or a
+  // malformed SVG then leaves the currently open project exactly as it was,
+  // instead of committing a half-loaded scene and losing the user's work.
+  const manifest = doc.assets || {};
+  const assetCache = new Map();
+  const builtObjects = [];
+  for (const entry of doc.objects || []) {
+    builtObjects.push(await objectFromDocument(entry, manifest, sources, assetCache));
+  }
+
+  if (state.graphEditor) {
+    state.graphTargetId = null;
+    await state.graphEditor.load({ touched: false, nodes: [], connections: [] });
+  }
+  state.sceneName = String(doc.name || 'Untitled').trim() || 'Untitled';
+  state.groups = (Array.isArray(doc.groups) ? doc.groups : [])
+    .filter((group) => group && typeof group.id === 'string')
+    .map((group) => ({
+      id: group.id,
+      name: String(group.name || group.id),
+      visible: group.visible !== false,
+      collapsed: Boolean(group.collapsed),
+      parentId: typeof group.parentId === 'string' ? group.parentId : null,
+      order: Number.isFinite(Number(group.order)) ? Number(group.order) : null,
+    }));
+  const knownGroups = new Set(state.groups.map((group) => group.id));
+  for (const group of state.groups) {
+    if (!group.parentId || group.parentId === group.id || !knownGroups.has(group.parentId)) {
+      group.parentId = null;
+      continue;
+    }
+    const seen = new Set([group.id]);
+    let parent = group.parentId;
+    while (parent) {
+      if (seen.has(parent)) {
+        group.parentId = null;
+        break;
+      }
+      seen.add(parent);
+      parent = state.groups.find((entry) => entry.id === parent)?.parentId || null;
+    }
+  }
+  state.objects = builtObjects;
+  state.objectSeq = 0;
+  state.groupSeq = 0;
+  state.assetSeq = 0;
+  for (const object of builtObjects) {
+    state.objectSeq = Math.max(state.objectSeq, sequenceFromId(object.id));
+    if (object.asset) state.assetSeq = Math.max(state.assetSeq, sequenceFromId(object.asset.id));
+    if (object.groupId) state.groupSeq = Math.max(state.groupSeq, sequenceFromId(object.groupId));
+  }
+  for (const group of state.groups) {
+    state.groupSeq = Math.max(state.groupSeq, sequenceFromId(group.id));
+  }
+  pruneEmptyGroups();
+  ensureNodeOrders();
+  state.selected = null;
+  state.selectedIds = [];
+  state.cameraInSelection = false;
+  state.history.undo = [];
+  state.history.redo = [];
+  state.cameraFitInfo = null;
+  // The previous scene may have been animating a water material. Stop that
+  // loop and drop the preview caches now that the new objects are committed.
+  state.waterRenderActive = false;
+  state.lastGraphPreview = null;
+  state.materialPreviewRaster = null;
+  state.materialPreviewScheduled = false;
+  state.materialPreviewTargetId = null;
+  state.materialGraphActive = false;
+
+  state.camera = cameraFromDocument(doc.camera);
+  const editor = doc.editor || {};
+  if (editor.grid) {
+    state.gridFloor = editor.grid.floor ?? state.gridFloor;
+    state.gridBackdrop = editor.grid.backdrop ?? state.gridBackdrop;
+    state.gridSide = editor.grid.side ?? state.gridSide;
+  }
+  if (editor.view) {
+    state.view = {
+      ...state.view,
+      ...editor.view,
+      target: Array.isArray(editor.view.target) ? editor.view.target.slice() : [...state.view.target],
+    };
+    state.sceneRadius = Math.max(1, Number(editor.sceneRadius) || state.sceneRadius);
+  } else {
+    fitScene();
+  }
+  syncToolbar();
+  updateObjectList();
+  updateInspector();
+  updateSceneMeta();
+  syncHistoryButtons();
+  setRenderMode(editor.renderMode === 'rendered' ? 'rendered' : 'editor');
+  await refreshLoadedMaterials();
+  state.projectDirty = false;
+  updateSceneMeta();
+  requestRender(1);
+  return true;
+}
+
+async function loadSceneFromUrl(url, { assetBase = null } = {}) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`scene ${url}: ${response.status}`);
+  const doc = await response.json();
+  const baseUrl = assetBase ? new URL(assetBase, url) : new URL('.', url);
+  await applySceneDocument(doc, { baseUrl });
+  state.project = null;
+  state.projectRecord = null;
+  state.projectDirty = false;
+  forgetProject().catch((error) => console.warn('could not clear the last project', error));
+  updateSceneMeta();
+}
+
+// --- project commands -------------------------------------------------------
+
+function defaultCameraState() {
+  return {
+    matrix: M4.invert(M4.lookAt([-205.1, 125.8, -460.9], [0, 0, 0], [0, 1, 0])),
+    fov: 48,
+    warp: 0.5,
+    lens: 'perspective',
+    resolution: [1280, 960],
+    orthoHeight: 360,
+  };
+}
+
+function defaultViewState() {
+  return {
+    mode: 'orbit',
+    target: [0, 0, 0],
+    yaw: -24,
+    pitch: 14,
+    distance: 520,
+    zoom: 1,
+    lens: 'perspective',
+    fov: 42,
+    warp: 0.5,
+    orthoHeight: 360,
+  };
+}
+
+function projectRecordFor(project) {
+  if (project.kind === 'fs') return { kind: 'fs', name: project.name, handle: project.root };
+  return { kind: project.kind === 'idb' ? 'idb' : 'opfs', name: project.name };
+}
+
+async function openBrowserProject(name) {
+  try {
+    return await openOpfsProject(name);
+  } catch (error) {
+    console.warn('OPFS unavailable; using IndexedDB project storage', error);
+    return openIdbProject(name);
+  }
+}
+
+function setProjectStatus(text, { error = false } = {}) {
+  if (!projectStatusEl) return;
+  projectStatusEl.textContent = text || '';
+  projectStatusEl.hidden = !text;
+  projectStatusEl.classList.toggle('error', Boolean(error));
+}
+
+function initialProjectMode() {
+  if (!supportsFsa()) return 'bundle';
+  try {
+    const stored = localStorage.getItem(PROJECT_MODE_KEY);
+    if (stored === 'bundle' || stored === 'folder') return stored;
+  } catch {
+    // Private/blocked storage falls back to the browser default.
+  }
+  return 'folder';
+}
+
+function refreshProjectModeUI() {
+  const supported = supportsFsa();
+  if (!supported && state.projectMode !== 'bundle') state.projectMode = 'bundle';
+  if (projectModeEl) projectModeEl.dataset.mode = state.projectMode;
+  for (const button of projectModeEl?.querySelectorAll('[data-project-mode]') || []) {
+    const mode = button.dataset.projectMode;
+    button.setAttribute('aria-checked', String(mode === state.projectMode));
+    if (mode === 'folder') {
+      button.classList.toggle('locked', !supported);
+      button.setAttribute('aria-disabled', String(!supported));
+      button.title = supported
+        ? 'Save and open a live project folder'
+        : projectModeLockMessage();
+    } else if (mode === 'bundle') {
+      button.title = 'Export or import a .setpiece.zip bundle';
+    }
+  }
+  if (projectModeLock) {
+    projectModeLock.hidden = supported;
+    projectModeLock.title = supported ? '' : projectModeLockMessage();
+  }
+  if (projectModeTip) projectModeTip.textContent = projectModeLockMessage();
+}
+
+function projectModeLockMessage() {
+  return window.isSecureContext
+    ? 'Folder saving needs the File System Access API. Use Chrome or Edge.'
+    : 'Folder access needs HTTPS or localhost and Chrome or Edge.';
+}
+
+function setProjectMode(mode, { persist = true } = {}) {
+  if (mode === 'folder' && !supportsFsa()) {
+    projectModeLock?.focus();
+    return false;
+  }
+  const next = mode === 'folder' ? 'folder' : 'bundle';
+  if (next === 'bundle' && state.projectMode === 'folder' && state.project && state.projectDirty) {
+    // Do not drop the last folder edits when live saving is turned off.
+    saveProject().catch((error) => console.warn('could not flush the folder project', error));
+  }
+  state.projectMode = next;
+  clearTimeout(state.autosaveTimer);
+  state.autosaveTimer = null;
+  state.autosavePending = false;
+  if (persist) {
+    try {
+      localStorage.setItem(PROJECT_MODE_KEY, next);
+    } catch {
+      // The mode still applies for this session.
+    }
+  }
+  refreshProjectModeUI();
+  updateProjectMenu();
+  projectStorageHint();
+  if (next === 'folder' && state.project && state.projectDirty) scheduleAutosave();
+  return true;
+}
+
+function projectStorageHint() {
+  if (projectStatusEl && !projectStatusEl.hidden && projectStatusEl.classList.contains('error')) return;
+  if (state.projectMode === 'bundle') {
+    // Static mode is self-explanatory from the menu. The reason it cannot be
+    // switched to Folder belongs on the locked option's hover/focus tooltip,
+    // not as a permanent line above the scene list.
+    setProjectStatus('');
+    return;
+  }
+
+  if (!window.isSecureContext) {
+    setProjectStatus('Folder access needs HTTPS or localhost. Projects can use browser storage here.');
+  } else if (window.top !== window) {
+    setProjectStatus('Folder access is blocked in this embedded view. Use Project > Open in a new tab.');
+  } else if (!supportsFsa()) {
+    setProjectStatus('Folder access needs Chrome or Edge. This browser saves projects in browser storage; Export bundle writes a ZIP to disk.');
+  } else if (state.project && state.project.kind !== 'fs') {
+    setProjectStatus('This project is in browser storage. Use Project > Save As to choose a folder.');
+  } else {
+    setProjectStatus('');
+  }
+}
+
+function markProjectDirty() {
+  if (state.history.restoring) return;
+  state.projectDirty = true;
+  state.editRevision += 1;
+  updateSceneMeta();
+  if (state.projectMode === 'folder' && state.project) {
+    if (state.projectBusy) state.autosavePending = true;
+    else scheduleAutosave();
+  }
+}
+
+function scheduleAutosave() {
+  clearTimeout(state.autosaveTimer);
+  state.autosaveTimer = setTimeout(() => {
+    state.autosaveTimer = null;
+    if (state.project && state.projectDirty && !state.projectBusy) {
+      saveProject({ autosave: true }).catch((error) => console.error('autosave failed', error));
+    }
+  }, 1500);
+}
+
+async function ensureProject({ saveAs = false, backend = null, name = null } = {}) {
+  if (state.project && !saveAs && !backend) return state.project;
+  const fallbackName = name || (saveAs
+    ? `${state.project?.name || 'setpiece-project'}-copy`
+    : state.project?.name || 'setpiece-project');
+  if (backend === 'opfs') return openOpfsProject(fallbackName);
+  if (backend === 'idb') return openIdbProject(fallbackName);
+  if (backend === 'fs' || supportsFsa()) {
+    try {
+      const picked = await pickDirectoryProject();
+      if (picked) return picked;
+      // The picker exists and was cancelled. Do not silently create a browser
+      // project instead; Save should do nothing until the user picks a folder.
+      return null;
+    } catch (error) {
+      if (backend === 'fs') throw error;
+      console.warn('directory picker failed; using browser storage', error);
+      setProjectStatus('folder access blocked here; using browser storage', { error: true });
+    }
+  }
+  return openBrowserProject(fallbackName);
+}
+
+async function saveProject({ saveAs = false, backend = null, name = null, autosave = false } = {}) {
+  if (state.projectBusy) return false;
+  state.projectBusy = true;
+  const revision = state.editRevision;
+  clearTimeout(state.autosaveTimer);
+  state.autosaveTimer = null;
+  let saved = false;
+  try {
+    const project = await ensureProject({ saveAs, backend, name });
+    if (!project) {
+      setProjectStatus('save cancelled; choose a folder to save the project');
+      return false;
+    }
+    const writeAllAssets = saveAs || Boolean(backend) || !state.project;
+    if (writeAllAssets) {
+      for (const object of state.objects) {
+        if (object.asset) object.asset.persisted = false;
+      }
+    }
+    const { doc, files } = await serializeSceneDocument({ allAssets: writeAllAssets });
+    const written = new Set();
+    for (const file of files) {
+      if (written.has(file.src)) continue;
+      written.add(file.src);
+      await project.writeBytes(file.src, file.bytes);
+    }
+    await writeSceneFile(project, doc);
+    for (const object of state.objects) {
+      if (object.asset && !/^[a-z][a-z0-9+.-]*:/i.test(object.asset.src || '')) {
+        object.asset.persisted = true;
+      }
+    }
+    state.project = project;
+    state.projectRecord = projectRecordFor(project);
+    try {
+      await rememberProject(project);
+    } catch (error) {
+      console.warn('project handle could not be remembered', error);
+    }
+    state.projectDirty = state.editRevision !== revision;
+    setProjectStatus(`${autosave ? 'autosaved' : 'saved'} ${project.name} (${project.kind === 'fs' ? 'folder' : 'browser'})`);
+    updateSceneMeta();
+    saved = true;
+    return true;
+  } catch (error) {
+    console.error(error);
+    setProjectStatus(`save failed: ${error.message}`, { error: true });
+    throw error;
+  } finally {
+    state.projectBusy = false;
+    if (saved && state.autosavePending && state.projectDirty && state.project) {
+      state.autosavePending = false;
+      scheduleAutosave();
+    } else if (!saved) {
+      state.autosavePending = false;
+    }
+  }
+}
+
+async function loadProjectIntoEditor(project, { record = null } = {}) {
+  clearTimeout(state.autosaveTimer);
+  state.autosaveTimer = null;
+  const scene = await readSceneFile(project);
+  if (!scene) throw new Error(`${project.name} has no ${SCENE_FILE}`);
+  await applySceneDocument(scene.doc, { project });
+  state.project = project;
+  state.projectRecord = record || projectRecordFor(project);
+  state.editRevision = 0;
+  state.autosavePending = false;
+  try {
+    await rememberProject(project);
+  } catch (error) {
+    console.warn('project handle could not be remembered', error);
+  }
+  state.projectDirty = false;
+  setProjectStatus(`opened ${project.name} (${project.kind === 'fs' ? 'folder' : 'browser'})`);
+  updateSceneMeta();
+  return true;
+}
+
+function confirmDiscardChanges() {
+  if (!state.projectDirty) return true;
+  if (typeof window.confirm !== 'function') return true;
+  return window.confirm('Discard unsaved changes?');
+}
+
+async function openProject({ backend = null, name = null, force = false } = {}) {
+  if (!force && !confirmDiscardChanges()) return false;
+  try {
+    const projectName = name || state.project?.name || 'setpiece-project';
+    if (backend === 'opfs') return await loadProjectIntoEditor(await openOpfsProject(projectName));
+    if (backend === 'idb') return await loadProjectIntoEditor(await openIdbProject(projectName));
+    if (supportsFsa()) {
+      try {
+        const project = await pickDirectoryProject();
+        if (!project) {
+          setProjectStatus('open cancelled; no folder selected');
+          return false;
+        }
+        return await loadProjectIntoEditor(project);
+      } catch (error) {
+        if (backend === 'fs') throw error;
+        console.warn('folder picker unavailable; opening browser storage', error);
+        setProjectStatus('folder access blocked here; opening browser storage', { error: true });
+      }
+    }
+    return await loadProjectIntoEditor(await openBrowserProject(projectName));
+  } catch (error) {
+    console.error(error);
+    setProjectStatus(`open failed: ${error.message}`, { error: true });
+    throw error;
+  }
+}
+
+async function reconnectProject() {
+  if (!state.projectRecord) return false;
+  try {
+    const project = await requestProjectPermission(state.projectRecord);
+    if (!project) {
+      setProjectStatus('project permission refused', { error: true });
+      return false;
+    }
+    return await loadProjectIntoEditor(project, { record: state.projectRecord });
+  } catch (error) {
+    console.error(error);
+    setProjectStatus(`reconnect failed: ${error.message}`, { error: true });
+    return false;
+  }
+}
+
+async function restoreLastProject() {
+  if (state.projectMode !== 'folder') return false;
+  const recalled = await recallProject().catch(() => null);
+  if (!recalled) return false;
+  if (recalled.project) {
+    try {
+      if (!(await recalled.project.exists(SCENE_FILE))) return false;
+      await loadProjectIntoEditor(recalled.project, { record: recalled.record });
+      return true;
+    } catch (error) {
+      console.error('could not restore project', error);
+      setProjectStatus(`restore failed: ${error.message}`, { error: true });
+      return false;
+    }
+  }
+  if (recalled.record?.kind === 'fs') {
+    state.projectRecord = recalled.record;
+    setProjectStatus(`reconnect ${recalled.record.name} to restore the folder project`);
+    updateSceneMeta();
+  }
+  return false;
+}
+
+function newProject() {
+  if (!confirmDiscardChanges()) return;
+  clearTimeout(state.autosaveTimer);
+  state.autosaveTimer = null;
+  state.objects = [];
+  state.groups = [];
+  state.objectSeq = 0;
+  state.groupSeq = 0;
+  state.assetSeq = 0;
+  state.sceneName = 'Untitled';
+  state.cameraInSelection = false;
+  state.selected = null;
+  state.selectedIds = [];
+  state.project = null;
+  state.projectRecord = null;
+  state.projectDirty = false;
+  state.editRevision = 0;
+  state.autosavePending = false;
+  forgetProject().catch((error) => console.warn('could not clear the last project', error));
+  state.camera = defaultCameraState();
+  state.view = defaultViewState();
+  state.sceneRadius = 120;
+  state.history.undo = [];
+  state.history.redo = [];
+  state.waterRenderActive = false;
+  state.lastGraphPreview = null;
+  state.materialPreviewRaster = null;
+  state.materialPreviewScheduled = false;
+  state.materialPreviewTargetId = null;
+  state.materialGraphActive = false;
+  // updateInspector() below runs syncGraphTarget(), which saves the old graph,
+  // clears the target and loads the empty graph exactly once.
+  syncToolbar();
+  updateObjectList();
+  updateInspector();
+  updateSceneMeta();
+  syncHistoryButtons();
+  requestRender(1);
+  setProjectStatus('new project');
+}
+
+async function exportProjectBundle() {
+  try {
+    const { doc, files } = await serializeSceneDocument({ allAssets: true });
+    const blob = createProjectBundle(doc, files);
+    downloadBlob(blob, bundleFileName(state.sceneName || state.project?.name || 'scene'));
+    setProjectStatus(`exported ${files.length} asset${files.length === 1 ? '' : 's'}`);
+    return blob;
+  } catch (error) {
+    console.error(error);
+    setProjectStatus(`export failed: ${error.message}`, { error: true });
+    throw error;
+  }
+}
+
+async function importProjectFile(file, { force = false } = {}) {
+  if (!force && !confirmDiscardChanges()) return false;
+  clearTimeout(state.autosaveTimer);
+  state.autosaveTimer = null;
+  try {
+    const { doc, files } = await readProjectBundle(file);
+    await applySceneDocument(doc, { files });
+    state.project = null;
+    state.projectRecord = null;
+    state.projectDirty = true;
+    state.editRevision += 1;
+    state.autosavePending = false;
+    forgetProject().catch((error) => console.warn('could not clear the last project', error));
+    setProjectStatus(`imported ${file.name}`);
+    updateSceneMeta();
+    return true;
+  } catch (error) {
+    console.error(error);
+    setProjectStatus(`import failed: ${error.message}`, { error: true });
+    throw error;
+  }
+}
+
+function updateSceneMeta() {
+  const count = state.objects.length;
+  if (document.activeElement !== sceneNameInput) sceneNameInput.value = state.sceneName;
+  const project = state.project?.name
+    || (state.projectRecord?.name ? ` · ${state.projectRecord.name} · reconnect` : '');
+  const storage = state.project && state.project.kind !== 'fs' ? ' · browser' : '';
+  sceneMeta.textContent = `${count} object${count === 1 ? '' : 's'} · camera${project}${storage}${state.projectDirty ? ' *' : ''}`;
+  updateProjectMenu();
+}
+
+function updateStats(draws, compileMs, rasterMs, gaps, compositeMs = 0) {
+  const size = state.view.mode === 'camera'
+    ? `${state.camera.resolution[0]}×${state.camera.resolution[1]}`
+    : (state.last ? `${state.last.width}×${state.last.height}` : '–');
   statsEl.innerHTML = `
     <dt>Objects</dt><dd>${state.objects.length}</dd>
     <dt>Draws</dt><dd>${draws}</dd>
     <dt>Compile</dt><dd>${compileMs.toFixed(0)} ms</dd>
     <dt>Raster</dt><dd>${rasterMs.toFixed(0)} ms</dd>
+    <dt>Composite</dt><dd>${compositeMs.toFixed(0)} ms</dd>
+    <dt>Frame</dt><dd>${state.renderMs.toFixed(0)} ms</dd>
+    <dt>View</dt><dd>${size}</dd>
     ${gaps ? `<dt>Gaps</dt><dd>${gaps}</dd>` : ''}`;
-  const size = state.view.mode === 'camera'
-    ? `${state.camera.resolution[0]}×${state.camera.resolution[1]}`
-    : (state.last ? `${state.last.width}×${state.last.height}` : '–');
-  badgeEl.innerHTML = `${state.view.mode === 'camera' ? 'Camera' : 'Orbit'} &middot; ${size} &middot; ` +
-    `<b>${state.renderMs.toFixed(0)} ms</b>`;
 }
 
 // --- interaction -----------------------------------------------------------
 
 function resize() {
   const rect = canvas.getBoundingClientRect();
-  canvas.width = Math.max(1, Math.round(rect.width));
-  canvas.height = Math.max(1, Math.round(rect.height));
+  const ratio = viewPixelRatio();
+  canvas.width = Math.max(1, Math.round(rect.width * ratio));
+  canvas.height = Math.max(1, Math.round(rect.height * ratio));
   state.pointer = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
-  requestRender(1);
+  scheduleMaterialResolutionSync();
+  requestFullRender();
+}
+
+let canvasResizeTimer = 0;
+if (typeof ResizeObserver !== 'undefined') {
+  // Wait for the sidebar width transition to settle. Resizing the backing store
+  // on every animation frame clears the canvas faster than the full render can
+  // repaint it, which reads as a black flash behind the sliding panel.
+  new ResizeObserver(() => {
+    clearTimeout(canvasResizeTimer);
+    canvasResizeTimer = setTimeout(resize, 160);
+  }).observe(canvas);
+}
+
+function canvasCssScale() {
+  const rect = canvas.getBoundingClientRect();
+  return {
+    x: canvas.width / Math.max(1, rect.width),
+    y: canvas.height / Math.max(1, rect.height),
+  };
 }
 
 function setCameraInteracting(active) {
   document.dispatchEvent(new CustomEvent('setpiece-camera-interacting', { detail: { active } }));
+}
+
+function refreshCameraAfterDrag() {
+  if (cameraSelected()) updateInspector();
+  else for (const card of pinnedCameraCards()) syncPinnedCameraCard(card);
+  markProjectDirty();
+  requestRender(0.15);
+}
+
+function orbitSceneCamera(dx, dy) {
+  const matrix = state.camera.matrix;
+  const eye = positionOf(matrix);
+  let pivot = state.view.target.slice();
+  let offset = [eye[0] - pivot[0], eye[1] - pivot[1], eye[2] - pivot[2]];
+  let radius = Math.hypot(...offset);
+  if (!(radius > 1e-6)) {
+    const center = sceneBounds().center;
+    pivot = center.slice();
+    offset = [eye[0] - pivot[0], eye[1] - pivot[1], eye[2] - pivot[2]];
+    radius = Math.hypot(...offset) || Math.max(state.sceneRadius, 1);
+  }
+  let yaw = Math.atan2(offset[0], -offset[2]);
+  let pitch = Math.asin(clamp(offset[1] / radius, -1, 1));
+  yaw -= rad(dx * 0.24);
+  pitch = clamp(pitch + rad(dy * 0.22), rad(-89), rad(89));
+  const nextEye = [
+    pivot[0] + radius * Math.sin(yaw) * Math.cos(pitch),
+    pivot[1] + radius * Math.sin(pitch),
+    pivot[2] - radius * Math.cos(yaw) * Math.cos(pitch),
+  ];
+  const up = Math.abs(Math.sin(pitch)) > 0.999
+    ? [matrix[4], matrix[5], matrix[6]]
+    : [0, 1, 0];
+  const look = M4.invert(M4.lookAt(nextEye, pivot, up));
+  if (!look) return;
+  state.camera.matrix = look;
+  refreshCameraAfterDrag();
+}
+
+function panSceneCamera(dx, dy) {
+  const camera = state.lastCamera;
+  if (!camera) return;
+  const basis = cameraBasis(camera);
+  const wpp = camera.worldPerPixel;
+  const scale = canvasCssScale();
+  const move = [0, 0, 0];
+  for (let i = 0; i < 3; i++) {
+    move[i] = -basis.right[i] * dx * scale.x * wpp + basis.up[i] * dy * scale.y * wpp;
+  }
+  state.camera.matrix = M4.multiply(M4.translate(move[0], move[1], move[2]), state.camera.matrix);
+  state.view.target = [
+    state.view.target[0] + move[0],
+    state.view.target[1] + move[1],
+    state.view.target[2] + move[2],
+  ];
+  refreshCameraAfterDrag();
 }
 
 canvas.addEventListener('pointerdown', (event) => {
@@ -4843,9 +8184,10 @@ canvas.addEventListener('pointerdown', (event) => {
   if (event.button !== 0 && event.button !== 1) return;
   canvas.setPointerCapture(event.pointerId);
   state.dragging = { x: event.clientX, y: event.clientY };
-  state.panning = state.view.mode !== 'camera' && (event.shiftKey || event.button === 1);
-  state.orbit = state.view.mode !== 'camera' && !state.panning;
+  state.panning = event.shiftKey || event.button === 1;
+  state.orbit = !state.panning;
   state.moved = 0;
+  state.cameraDragHistory = state.view.mode === 'camera' ? captureHistorySnapshot() : null;
   canvas.classList.add('dragging');
   setCameraInteracting(true);
 });
@@ -4866,7 +8208,11 @@ canvas.addEventListener('pointermove', (event) => {
   if (!dx && !dy) return;
   state.dragging = { x: event.clientX, y: event.clientY };
   state.moved += Math.abs(dx) + Math.abs(dy);
-  if (state.view.mode === 'camera') return;
+  if (state.view.mode === 'camera') {
+    if (state.panning) panSceneCamera(dx, dy);
+    else orbitSceneCamera(dx, dy);
+    return;
+  }
   if (state.orbit) {
     state.view.yaw -= dx * 0.24;
     state.view.pitch = clamp(state.view.pitch + dy * 0.22, -89, 89);
@@ -4875,27 +8221,31 @@ canvas.addEventListener('pointermove', (event) => {
     if (camera) {
       const basis = cameraBasis(camera);
       const wpp = camera.worldPerPixel;
+      const scale = canvasCssScale();
       const target = state.view.target.slice();
       for (let i = 0; i < 3; i++) {
-        target[i] += -basis.right[i] * dx * wpp + basis.up[i] * dy * wpp;
+        target[i] += -basis.right[i] * dx * scale.x * wpp + basis.up[i] * dy * scale.y * wpp;
       }
       state.view.target = target;
     }
   }
-  requestRender(0.35);
+  requestRender(0.15);
 });
 
 function endDrag(event) {
   if (!state.dragging) return;
   const wasClick = state.moved < 5;
+  const cameraDragHistory = state.cameraDragHistory;
+  state.cameraDragHistory = null;
   state.dragging = null;
   state.orbit = false;
   state.panning = false;
   setCameraInteracting(false);
   canvas.classList.remove('dragging');
+  if (!wasClick && cameraDragHistory) pushHistory(cameraDragHistory);
   if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
   if (wasClick) pickAt(event);
-  else requestRender(1);
+  else requestFullRender();
 }
 canvas.addEventListener('pointerup', endDrag);
 canvas.addEventListener('pointercancel', endDrag);
@@ -4907,12 +8257,96 @@ canvas.addEventListener('contextmenu', (event) => {
   }
 });
 
+let wheelHistoryBefore = null;
+
 canvas.addEventListener('wheel', (event) => {
   event.preventDefault();
   cancelViewSnap();
+  if (event.shiftKey) {
+    // Shift-wheel translates the view forward/back along its own axis instead
+    // of changing zoom. In Camera view the scene camera (and its orbit target)
+    // moves; in Orbit view only the target moves, so the artwork slides past
+    // the fixed eye rather than scaling.
+    if (state.view.mode === 'camera') {
+      const matrix = state.camera.matrix;
+      const forward = normalize3([matrix[8], matrix[9], matrix[10]]);
+      const eye = positionOf(matrix);
+      const target = state.view.target;
+      let depth = (target[0] - eye[0]) * forward[0]
+        + (target[1] - eye[1]) * forward[1]
+        + (target[2] - eye[2]) * forward[2];
+      if (!(depth > 1e-3)) depth = Math.max(state.sceneRadius * 2, 1);
+      const span = Math.max(depth, state.sceneRadius * 1.5, 1);
+      const offset = clamp(event.deltaY * span * 0.0009, -span * 2, span * 2);
+      if (Math.abs(offset) > 1e-6) {
+        if (!wheelHistoryBefore) wheelHistoryBefore = captureHistorySnapshot();
+        state.camera.matrix = M4.multiply(
+          M4.translate(forward[0] * offset, forward[1] * offset, forward[2] * offset),
+          matrix,
+        );
+        state.view.target = [
+          target[0] + forward[0] * offset,
+          target[1] + forward[1] * offset,
+          target[2] + forward[2] * offset,
+        ];
+        markProjectDirty();
+      }
+      if (cameraSelected()) updateInspector();
+      else for (const card of pinnedCameraCards()) syncPinnedCameraCard(card);
+    } else {
+      const yaw = rad(state.view.yaw);
+      const pitch = rad(state.view.pitch);
+      const forward = [
+        Math.sin(yaw) * Math.cos(pitch),
+        Math.sin(pitch),
+        -Math.cos(yaw) * Math.cos(pitch),
+      ];
+      const span = Math.max(state.view.distance / Math.max(state.view.zoom, 1e-6), 1);
+      const offset = clamp(event.deltaY * span * 0.0009, -span * 2, span * 2);
+      state.view.target = [
+        state.view.target[0] + forward[0] * offset,
+        state.view.target[1] + forward[1] * offset,
+        state.view.target[2] + forward[2] * offset,
+      ];
+    }
+    setCameraInteracting(true);
+    requestRender(0.35);
+    clearTimeout(state.wheelTimer);
+    state.wheelTimer = setTimeout(() => {
+      setCameraInteracting(false);
+      if (wheelHistoryBefore) {
+        pushHistory(wheelHistoryBefore);
+        wheelHistoryBefore = null;
+      }
+      requestFullRender();
+    }, 140);
+    return;
+  }
   if (state.view.mode === 'camera') {
+    // Camera-view wheel is a dolly, not a lens change. Dividing the FOV used to
+    // resize the camera's frustum in the orbit view and invalidate the water
+    // material texture while most cached artwork stayed put; the frame looked
+    // like it did nothing. Move the eye along its own forward axis by the
+    // distance that produces the same apparent scale change, keeping the lens
+    // and the frustum's shape authored.
     const factor = Math.exp(-event.deltaY * 0.0012);
-    state.camera.fov = clamp(state.camera.fov / factor, 5, 170);
+    const matrix = state.camera.matrix;
+    const forward = normalize3([matrix[8], matrix[9], matrix[10]]);
+    const eye = positionOf(matrix);
+    const target = state.view.target;
+    let depth = (target[0] - eye[0]) * forward[0]
+      + (target[1] - eye[1]) * forward[1]
+      + (target[2] - eye[2]) * forward[2];
+    if (!(depth > 1e-3)) depth = Math.max(state.sceneRadius * 2, 1);
+    const offset = clamp(depth * (1 - 1 / factor), -depth * 4, depth * 0.9);
+    if (Math.abs(offset) > 1e-6) {
+      if (!wheelHistoryBefore) wheelHistoryBefore = captureHistorySnapshot();
+      state.camera.matrix = M4.multiply(
+        M4.translate(forward[0] * offset, forward[1] * offset, forward[2] * offset),
+        matrix,
+      );
+      markProjectDirty();
+    }
     updateInspector();
   } else {
     const factor = Math.exp(-event.deltaY * 0.0015);
@@ -4923,7 +8357,11 @@ canvas.addEventListener('wheel', (event) => {
   clearTimeout(state.wheelTimer);
   state.wheelTimer = setTimeout(() => {
     setCameraInteracting(false);
-    requestRender(1);
+    if (wheelHistoryBefore) {
+      pushHistory(wheelHistoryBefore);
+      wheelHistoryBefore = null;
+    }
+    requestFullRender();
   }, 140);
 }, { passive: false });
 
@@ -4939,6 +8377,30 @@ window.addEventListener('keydown', (event) => {
       if (state.modal) return;
       if (key === 'y' || event.shiftKey) redoHistory();
       else undoHistory();
+      return;
+    }
+    if (key === 'g') {
+      event.preventDefault();
+      if (state.modal) return;
+      if (event.shiftKey) ungroupSelectedObjects();
+      else groupSelectedObjects();
+      return;
+    }
+    if (key === 's') {
+      event.preventDefault();
+      if (state.modal) return;
+      if (state.projectMode === 'bundle') {
+        exportProjectBundle().catch((error) => console.error(error));
+      } else {
+        saveProject({ saveAs: event.shiftKey }).catch((error) => console.error(error));
+      }
+      return;
+    }
+    if (key === 'o') {
+      event.preventDefault();
+      if (state.modal) return;
+      if (state.projectMode === 'bundle') projectImportInput?.click();
+      else openProject().catch((error) => console.error(error));
       return;
     }
   }
@@ -5010,10 +8472,12 @@ document.getElementById('view-mode').addEventListener('click', (event) => {
 function setLens(type) {
   cancelViewSnap();
   const fov = LENS_FOV[type] || 42;
-  if (state.view.mode === 'camera') {
+  const targetCamera = lensTargetIsCamera();
+  if (targetCamera) {
     state.camera.lens = type;
     state.camera.fov = fov;
     if (state.camera.warp == null) state.camera.warp = 0.5;
+    markProjectDirty();
   } else {
     state.view.lens = type;
     state.view.fov = fov;
@@ -5022,11 +8486,11 @@ function setLens(type) {
   syncToolbar();
   syncLensControls();
   updateInspector();
-  // Switching lens changes the field of view, so re-frame once. Otherwise a
-  // 150 degree fisheye lands with the artwork as a postage stamp until the
-  // user presses Home / Frame camera.
-  if (state.view.mode === 'camera') frameCamera();
-  else fitScene();
+  // Changing the lens type changes the projection field, not the camera's
+  // placement. Re-framing here silently moved the scene camera when the user
+  // switched Ortho/Perspective/Fisheye from the top toolbar. Leave the camera
+  // matrix and orbit target/distance untouched; Home / Frame camera remain the
+  // explicit ways to reframe.
   requestRender(1);
 }
 
@@ -5045,13 +8509,13 @@ redoButton.addEventListener('click', redoHistory);
 syncHistoryButtons();
 
 document.getElementById('zoom-in').addEventListener('click', () => {
-  if (state.view.mode === 'camera') state.camera.fov = clamp(state.camera.fov / 1.2, 5, 170);
+  if (state.view.mode === 'camera') state.camera.fov = clamp(state.camera.fov / 1.2, FOV_MIN, FOV_MAX);
   else state.view.zoom = clamp(state.view.zoom * 1.2, 0.01, 12);
   updateInspector();
   requestRender(1);
 });
 document.getElementById('zoom-out').addEventListener('click', () => {
-  if (state.view.mode === 'camera') state.camera.fov = clamp(state.camera.fov * 1.2, 5, 170);
+  if (state.view.mode === 'camera') state.camera.fov = clamp(state.camera.fov * 1.2, FOV_MIN, FOV_MAX);
   else state.view.zoom = clamp(state.view.zoom / 1.2, 0.01, 12);
   updateInspector();
   requestRender(1);
@@ -5079,13 +8543,25 @@ addButton.addEventListener('click', async () => {
   }
 });
 
+sidebarToggle.addEventListener('click', () => setSidebarCollapsed(!state.sidebarCollapsed));
 window.addEventListener('resize', resize);
 
 // --- automation surface ----------------------------------------------------
 
 window.__scene3d = {
+  newProject() {
+    newProject();
+  },
   addDocument(path, options) {
-    return addDocument(path, options);
+    // Return a small serializable summary, not the full object: the object
+    // carries the scene/context graph and is circular, which makes remote
+    // callers (and DevTools evaluation) try to clone the entire render tree.
+    return addDocument(path, options).then((object) => ({
+      id: object.id,
+      name: object.name,
+      kind: object.kind,
+      size: object.size,
+    }));
   },
   addPlane() {
     return addPlanePrimitive();
@@ -5101,18 +8577,69 @@ window.__scene3d = {
     else selectObject(id, { additive: Boolean(additive) });
   },
   fitCameraToSelection({ aim = false, distance = null, margin = null } = {}) {
-    if (margin != null) fitMargin.value = String(margin);
-    return fitCameraToSelection({ aim, distance });
+    return fitCameraToSelection({ aim, distance, margin });
   },
   selectMany(ids) {
     const list = Array.isArray(ids) ? ids : String(ids || '').split(',');
-    const valid = list.map((id) => String(id).trim())
-      .filter((id) => state.objects.some((object) => object.id === id));
+    const names = list.map((id) => String(id).trim()).filter(Boolean);
+    const valid = names.filter((id) => state.objects.some((object) => object.id === id));
+    const withCamera = names.includes('camera');
     state.selectedIds = valid;
-    state.selected = valid.length ? { kind: 'object', id: valid[valid.length - 1] } : null;
+    state.cameraInSelection = withCamera;
+    state.selected = withCamera
+      ? { kind: 'camera' }
+      : valid.length ? { kind: 'object', id: valid[valid.length - 1] } : null;
+    state.selectionAnchor = withCamera
+      ? { kind: 'camera' }
+      : valid.length ? { kind: 'object', id: valid[valid.length - 1] } : null;
     updateObjectList();
     updateInspector();
     requestRender(1);
+  },
+  renameScene(name) {
+    state.sceneName = String(name || '').trim() || 'Untitled';
+    updateSceneMeta();
+    markProjectDirty();
+  },
+  renameObject(id, name) {
+    renameObject(id, name);
+  },
+  moveSelectionToGroup(groupId) {
+    applyListDrop({ kind: 'objects', ids: [...state.selectedIds] }, groupId || null);
+  },
+  moveGroup(groupId, parentId) {
+    applyListDrop({ kind: 'group', id: groupId }, parentId || null);
+  },
+  groupSelected() {
+    groupSelectedObjects();
+  },
+  ungroupSelected() {
+    ungroupSelectedObjects();
+  },
+  setAlignAsGroup(value) {
+    state.alignAsGroup = Boolean(value);
+    updateAlignPanel();
+  },
+  setAlignPreserveGroups(value) {
+    state.alignPreserveGroups = Boolean(value);
+    updateAlignPanel();
+  },
+  setVisible(id, visible) {
+    setObjectVisible(id, Boolean(visible));
+  },
+  setGroupVisible(id, visible) {
+    setGroupVisible(id, Boolean(visible));
+  },
+  renameGroup(id, name) {
+    renameGroup(id, name);
+  },
+  groups() {
+    return state.groups.map((group) => ({ ...group }));
+  },
+  setPickThroughTransparent(value) {
+    state.pickThroughTransparent = Boolean(value);
+    if (pickTransparentToggle) pickTransparentToggle.checked = state.pickThroughTransparent;
+    try { localStorage.setItem('setpiece-pick-transparent', state.pickThroughTransparent ? 'on' : 'off'); } catch {}
   },
   align(axis, mode, relative) {
     if (relative) alignRelative.value = relative;
@@ -5174,6 +8701,12 @@ window.__scene3d = {
   gizmoTargets() {
     return gizmoHits.map((hit) => ({ ...hit, key: AXIS_DEFS[hit.ai].key }));
   },
+  setSidebarCollapsed(value) {
+    setSidebarCollapsed(value);
+  },
+  toggleSidebar() {
+    setSidebarCollapsed(!state.sidebarCollapsed);
+  },
   setGridPlanes({ floor, backdrop, side } = {}) {
     if (floor != null) state.gridFloor = Boolean(floor);
     if (backdrop != null) state.gridBackdrop = Boolean(backdrop);
@@ -5189,6 +8722,7 @@ window.__scene3d = {
     const index = state.objects.findIndex((entry) => entry.id === id);
     if (index < 0) return;
     state.objects.splice(index, 1);
+    pruneEmptyGroups();
     state.selectedIds = state.selectedIds.filter((selectedId) => selectedId !== id);
     state.selected = state.selectedIds.length
       ? { kind: 'object', id: state.selectedIds[state.selectedIds.length - 1] }
@@ -5196,6 +8730,7 @@ window.__scene3d = {
     updateObjectList();
     updateSceneMeta();
     updateInspector();
+    markProjectDirty();
     requestRender(1);
   },
   setFaceCamera(id, axes) {
@@ -5224,9 +8759,20 @@ window.__scene3d = {
       scale || current.scale,
     );
     if (state.selected?.kind === 'object' && state.selected.id === id) updateInspector();
+    markProjectDirty();
     requestRender(1);
   },
-  setCamera({ position, rotation, fov, resolution, lens, warp } = {}) {
+  setRenderPriority(id, value) {
+    const object = state.objects.find((entry) => entry.id === id);
+    if (!object) return;
+    if (object.renderPriority === Math.trunc(Number(value) || 0)) return;
+    const historyBefore = captureHistorySnapshot();
+    object.renderPriority = Math.trunc(Number(value) || 0);
+    if (state.selected?.kind === 'object' && state.selected.id === id) updateInspector();
+    pushHistory(historyBefore);
+    requestRender(1);
+  },
+  setCamera({ position, rotation, fov, resolution, lens, warp, cropAspect, aimFit } = {}) {
     cancelViewSnap();
     const current = decompose(state.camera.matrix);
     state.camera.matrix = composeMatrix(
@@ -5234,16 +8780,29 @@ window.__scene3d = {
       rotation || current.rotation,
       [1, 1, 1],
     );
-    if (fov != null) state.camera.fov = clamp(Number(fov), 20, 180);
+    if (fov != null) state.camera.fov = clamp(Number(fov), FOV_MIN, FOV_MAX);
     if (warp != null) state.camera.warp = clamp(Number(warp), 0, 1);
     if (resolution) state.camera.resolution = resolution;
+    if (cropAspect != null) state.camera.cropAspect = Boolean(cropAspect);
+    if (aimFit != null) state.camera.aimFit = Boolean(aimFit);
     if (lens) {
       state.camera.lens = lens;
       if (lens === 'fisheye') state.camera.fov = 60;
     }
     syncToolbar();
     updateInspector();
+    markProjectDirty();
     requestRender(1);
+  },
+  setCameraCropAspect(value) {
+    state.camera.cropAspect = Boolean(value);
+    syncCameraFitToggles();
+    markProjectDirty();
+  },
+  setCameraAimFit(value) {
+    state.camera.aimFit = Boolean(value);
+    syncCameraFitToggles();
+    markProjectDirty();
   },
   async exportImage(options = {}) {
     const source = options.source === 'camera' ? 'camera' : 'orbit';
@@ -5253,6 +8812,7 @@ window.__scene3d = {
     if (!width || !height) throw new Error(`size must be 1-${MAX_EXPORT_SIZE} px`);
     const result = await exportScene({
       source,
+      style: options.style === 'editor' ? 'editor' : 'rendered',
       width,
       height,
       format,
@@ -5265,24 +8825,94 @@ window.__scene3d = {
       dataUrl: await blobToDataUrl(result.blob),
     };
   },
+  saveProject(options) {
+    return saveProject(options);
+  },
+  openProject(options) {
+    return openProject(options);
+  },
+  exportProjectBundle() {
+    return exportProjectBundle();
+  },
+  exportProjectDataUrl: async () => blobToDataUrl(await exportProjectBundle()),
+  importProject(file, options) {
+    return importProjectFile(file, options);
+  },
+  importProjectBytes(bytes, name = 'scene.setpiece.zip', options) {
+    return importProjectFile(new File([new Uint8Array(bytes)], name), options);
+  },
+  serializeScene(options) {
+    return serializeSceneDocument(options);
+  },
+  sceneJSON: async (options) => (await serializeSceneDocument(options)).doc,
+  applySceneJSON(doc, files = []) {
+    return applySceneDocument(doc, {
+      files: new Map(files.map((file) => [file.src, new Uint8Array(file.bytes)])),
+    });
+  },
+  loadSceneFromUrl(url, options) {
+    return loadSceneFromUrl(url, options);
+  },
+  recallProjectState: async () => {
+    const recalled = await recallProject();
+    return recalled
+      ? { kind: recalled.record.kind, name: recalled.record.name, permission: recalled.permission }
+      : null;
+  },
+  projectState() {
+    return {
+      name: state.project?.name || null,
+      kind: state.project?.kind || null,
+      dirty: state.projectDirty,
+      assets: state.objects.filter((object) => object.asset).length,
+      reconnect: Boolean(state.projectRecord && !state.project),
+    };
+  },
   measure() {
     return {
       mode: state.view.mode,
+      sceneName: state.sceneName,
+      groups: state.groups.map((group) => ({ ...group })),
+      pickThroughTransparent: state.pickThroughTransparent,
+      sidebarCollapsed: state.sidebarCollapsed,
+      cameraInSelection: state.cameraInSelection,
+      alignAsGroup: state.alignAsGroup,
+      alignPreserveGroups: state.alignPreserveGroups,
+      pickDebug: state.lastPick || [],
       selected: state.selected,
       selectedIds: [...state.selectedIds],
+      graphTargetId: state.graphTargetId,
+      graphLoading: state.graphLoading,
       objects: state.objects.map((object) => ({
         id: object.id,
         name: object.name,
+        kind: object.kind || null,
         matrix: object.matrix,
         transform: decompose(object.matrix),
         renderPriority: object.renderPriority || 0,
         opacity: object.opacity ?? 1,
+        visible: object.visible !== false,
+        groupId: object.groupId || null,
+        order: object.order ?? null,
         faceCamera: { ...(object.faceCamera || {}) },
         displayMatrix: objectDisplayMatrix(object, state.lastCamera),
         size: object.size,
         bounds: objectWorldBounds(object),
         baked: object.baked,
         material: Boolean(object.materialScene || object.materialRaster),
+        materialFlat: Boolean(object.materialFlatScene),
+        topMeshDisabled: Boolean(object.materialTopMeshDisabled),
+        materialResolution: object.materialRaster?.width || object.materialRaster?.canvas?.width || null,
+        bakeTarget: object.bakeTarget || null,
+        materialSideSample: object.materialSideSample || null,
+        materialWaterOpacity: object.materialWaterOpacity ?? null,
+        materialSideScene: Boolean(object.materialSideScene),
+        materialSideVersion: object.materialSideVersion || 0,
+        asset: object.asset ? { id: object.asset.id, src: object.asset.src, name: object.asset.name } : null,
+        graph: object.graph
+          ? { nodes: object.graph.nodes?.length || 0, connections: object.graph.connections?.length || 0 }
+          : null,
+        images: countImageNodes(object.scene),
         texture: object.texture ? [object.texture.width, object.texture.height] : null,
       })),
       camera: {
@@ -5293,16 +8923,43 @@ window.__scene3d = {
         orthoHeight: state.camera.orthoHeight,
         resolution: state.camera.resolution,
         lens: state.camera.lens,
+        cropAspect: state.camera.cropAspect !== false,
+        aimFit: state.camera.aimFit === true,
       },
       cameraFitInfo: state.cameraFitInfo,
+      renderCount: state.renderCount || 0,
+      waterSteps: state.waterSteps || 0,
+      waterLastStepAt: state.waterLastStepAt || 0,
       axisDebug: state.axisDebug || [],
       axisGuide: state.axisGuide || null,
       gridDebug: state.gridDebug || null,
       view: { ...state.view, target: [...state.view.target] },
       region: state.lastRegion,
-      render: state.last ? { width: state.last.width, height: state.last.height } : null,
+      canvas: [canvas.width, canvas.height],
+      render: state.last
+        ? {
+          width: state.last.width,
+          height: state.last.height,
+          compositeMs: state.compositeMs || 0,
+          compileMs: state.compileMs || 0,
+          rasterMs: state.rasterMs || 0,
+          frameMs: state.renderMs || 0,
+          draws: state.draws || 0,
+          quality: state.lastRenderQuality || 1,
+          waterActive: Boolean(state.waterRenderActive),
+          fastComposite: Boolean(state.compositeFast),
+          entries: [...new Set((state.last.entries || []).map((entry) => entry.object.id))],
+        }
+        : null,
       modal: state.modal ? { action: state.modal.action, axis: state.modal.axis } : null,
     };
+  },
+  // World point -> camera pixel, in the last render's resolution. Used by the
+  // clipping checks to locate an intersection line without duplicating the
+  // camera construction. Returns the raw camera pixel, not page coordinates.
+  project(x, y, z) {
+    if (!state.lastCamera) return null;
+    return projectWorld([Number(x), Number(y), Number(z)], M4.identity(), state.lastCamera);
   },
 };
 
@@ -5333,6 +8990,50 @@ axisGizmoCanvas.addEventListener('pointerdown', (event) => {
 });
 
 buildAlignControls();
+groupSelectedButton?.addEventListener('click', groupSelectedObjects);
+ungroupSelectedButton?.addEventListener('click', ungroupSelectedObjects);
+alignAsGroupButton?.addEventListener('click', () => {
+  state.alignAsGroup = !state.alignAsGroup;
+  updateAlignPanel();
+});
+alignPreserveGroupsButton?.addEventListener('click', () => {
+  state.alignPreserveGroups = !state.alignPreserveGroups;
+  updateAlignPanel();
+});
+sceneNameInput?.addEventListener('input', () => {
+  state.sceneName = sceneNameInput.value;
+  markProjectDirty();
+});
+sceneNameInput?.addEventListener('change', () => {
+  const next = sceneNameInput.value.trim() || 'Untitled';
+  state.sceneName = next;
+  sceneNameInput.value = next;
+  updateSceneMeta();
+  markProjectDirty();
+});
+sceneNameInput?.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    sceneNameInput.blur();
+  } else if (event.key === 'Escape') {
+    event.preventDefault();
+    sceneNameInput.value = state.sceneName;
+    sceneNameInput.blur();
+  }
+});
+lensSettingsButton?.addEventListener('click', (event) => {
+  event.stopPropagation();
+  lensPopover.hidden = !lensPopover.hidden;
+  lensSettingsButton.setAttribute('aria-expanded', String(!lensPopover.hidden));
+  document.body.classList.toggle('lens-popover-open', !lensPopover.hidden);
+});
+document.addEventListener('pointerdown', (event) => {
+  if (!lensPopover || lensPopover.hidden) return;
+  if (lensPopover.contains(event.target) || lensSettingsButton?.contains(event.target)) return;
+  lensPopover.hidden = true;
+  lensSettingsButton?.setAttribute('aria-expanded', 'false');
+  document.body.classList.remove('lens-popover-open');
+});
 workbenchGraph.addEventListener('click', () => {
   setWorkbenchPanel(state.workbenchPanel === 'graph' ? null : 'graph');
 });
@@ -5344,8 +9045,17 @@ renderModeGroup.addEventListener('click', (event) => {
   const button = event.target.closest("button[data-render]");
   if (button) setRenderMode(button.dataset.render);
 });
-fitKeepButton.addEventListener('click', () => fitCameraToSelection({ aim: false }));
-fitAimButton.addEventListener('click', () => fitCameraToSelection({ aim: true }));
+fitKeepButton.addEventListener('click', () => fitCameraToSelection({ aim: state.camera.aimFit === true }));
+fitCropToggle?.addEventListener('click', () => {
+  state.camera.cropAspect = state.camera.cropAspect === false;
+  syncCameraFitToggles();
+  markProjectDirty();
+});
+fitAimToggle?.addEventListener('click', () => {
+  state.camera.aimFit = state.camera.aimFit !== true;
+  syncCameraFitToggles();
+  markProjectDirty();
+});
 exportOpenButton.addEventListener('click', openExportPanel);
 document.getElementById('export-close').addEventListener('click', closeExportPanel);
 document.getElementById('export-cancel').addEventListener('click', closeExportPanel);
@@ -5376,6 +9086,8 @@ async function startWaterDemo() {
   await state.graphEditor.applyTemplate("cartoon-water");
   setRenderMode("rendered");
   updateInspector();
+  state.projectDirty = false;
+  updateSceneMeta();
   requestRender(1);
   window.__waterDemoReady = true;
 }
@@ -5383,6 +9095,14 @@ async function startWaterDemo() {
 let fpsMeterPreference = true;
 try { fpsMeterPreference = localStorage.getItem('setpiece-fps-meter') !== 'off'; } catch {}
 setFpsMeterVisible(fpsMeterPreference);
+let pickTransparentPreference = true;
+try { pickTransparentPreference = localStorage.getItem('setpiece-pick-transparent') !== 'off'; } catch {}
+state.pickThroughTransparent = pickTransparentPreference;
+if (pickTransparentToggle) pickTransparentToggle.checked = pickTransparentPreference;
+pickTransparentToggle?.addEventListener('change', () => {
+  state.pickThroughTransparent = pickTransparentToggle.checked;
+  try { localStorage.setItem('setpiece-pick-transparent', pickTransparentToggle.checked ? 'on' : 'off'); } catch {}
+});
 setInterval(updateFpsMeter, 500);
 settingsOpenButton?.addEventListener('click', (event) => {
   event.stopPropagation();
@@ -5397,15 +9117,101 @@ document.addEventListener('pointerdown', (event) => {
   settingsOpenButton?.setAttribute('aria-expanded', 'false');
 });
 
+function updateProjectMenu() {
+  refreshProjectModeUI();
+  const mode = state.projectMode;
+  for (const button of projectMenu?.querySelectorAll('[data-mode-only]') || []) {
+    button.hidden = button.dataset.modeOnly !== mode;
+  }
+  if (projectReconnectButton) {
+    projectReconnectButton.hidden = mode !== 'folder' || !(state.projectRecord && !state.project);
+  }
+  if (projectNewTabButton) {
+    projectNewTabButton.hidden = mode !== 'folder'
+      || !(window.isSecureContext && window.top !== window);
+  }
+}
+
+async function runProjectCommand(command) {
+  if (command === 'new') newProject();
+  else if (command === 'open') await openProject();
+  else if (command === 'save') await saveProject();
+  else if (command === 'save-as') await saveProject({ saveAs: true });
+  else if (command === 'reconnect') await reconnectProject();
+  else if (command === 'new-tab') window.open(window.location.href, '_blank', 'noopener');
+  else if (command === 'export') await exportProjectBundle();
+  else if (command === 'import') projectImportInput?.click();
+}
+
+projectModeEl?.addEventListener('click', (event) => {
+  const button = event.target.closest('[data-project-mode]');
+  if (!button) return;
+  const mode = button.dataset.projectMode;
+  if (mode === 'folder' && !supportsFsa()) {
+    projectModeLock?.focus();
+    return;
+  }
+  setProjectMode(mode);
+});
+projectMenuButton?.addEventListener('click', (event) => {
+  event.stopPropagation();
+  projectMenu.hidden = !projectMenu.hidden;
+  projectMenuButton.setAttribute('aria-expanded', String(!projectMenu.hidden));
+  if (!projectMenu.hidden) updateProjectMenu();
+});
+projectMenu?.addEventListener('click', (event) => {
+  const button = event.target.closest('button[data-project]');
+  if (!button) return;
+  projectMenu.hidden = true;
+  projectMenuButton.setAttribute('aria-expanded', 'false');
+  runProjectCommand(button.dataset.project).catch((error) => console.error(error));
+});
+document.addEventListener('pointerdown', (event) => {
+  if (!projectMenu || projectMenu.hidden) return;
+  if (projectMenu.contains(event.target) || projectMenuButton?.contains(event.target)) return;
+  projectMenu.hidden = true;
+  projectMenuButton?.setAttribute('aria-expanded', 'false');
+});
+projectImportInput?.addEventListener('change', async () => {
+  const file = projectImportInput.files?.[0];
+  projectImportInput.value = '';
+  if (!file) return;
+  try {
+    await importProjectFile(file);
+  } catch (error) {
+    console.error(error);
+  }
+});
+
+window.addEventListener('beforeunload', (event) => {
+  if (!state.projectDirty) return;
+  event.preventDefault();
+  event.returnValue = '';
+});
+
+updateProjectMenu();
+
 resize();
 addDocument(DOCUMENTS[0].path, { history: false })
-  .then(() => {
+  .then(async () => {
     window.__viewerReady = true;
     window.__sceneReady = true;
-    startWaterDemo().catch((error) => {
-      console.error(error);
-      window.__waterDemoError = error.message;
-    });
+    let restored = false;
+    try {
+      restored = await restoreLastProject();
+    } catch (error) {
+      console.error('project restore failed', error);
+    }
+    if (!restored) {
+      try {
+        await startWaterDemo();
+      } catch (error) {
+        console.error(error);
+        window.__waterDemoError = error.message;
+      }
+    }
+    projectStorageHint();
+    window.__waterDemoReady = true;
   })
   .catch((error) => {
     window.__viewerError = error.message;

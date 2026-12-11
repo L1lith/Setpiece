@@ -8,10 +8,16 @@
     ".": "./engine/src/index.js"
   },
   "scripts": {
+    "serve": "node tools/serve.mjs",
+    "check:camera": "node tools/camera-check.mjs",
     "render": "node tools/render.mjs",
     "parity": "node tools/parity.mjs",
     "test": "node tools/test.mjs",
-    "build:graph": "esbuild app/graph/editor.jsx --bundle --format=esm --outfile=app/graph-editor.bundle.js --loader:.jsx=jsx --jsx=automatic --minify"
+    "build:graph": "esbuild app/graph/editor.jsx --bundle --format=esm --outfile=app/graph-editor.bundle.js --loader:.jsx=jsx --jsx=automatic --minify",
+    "check:clip": "node tools/clip-check.mjs",
+    "check:project": "node tools/project-check.mjs",
+    "check:svg-image": "node tools/svg-image-check.mjs",
+    "check:resolution": "node tools/resolution-check.mjs"
   },
   "engines": {
     "node": ">=22"

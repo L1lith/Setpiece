@@ -12,6 +12,8 @@ import { pickPart, partScreenBounds } from '../engine/src/pick.js';
 import * as M4 from '../engine/src/mat4.js';
 import * as M from '../engine/src/matrix.js';
 import { partKey } from '../engine/src/parts.js';
+import { createImageDecoder } from './svg-images.js';
+import { viewPixelRatio } from '../engine/src/resolution.js';
 
 const DOCUMENTS = [
   { path: 'user/1796378247323-Deepsandlogo.svg', label: 'Deepsand logo' },
@@ -405,11 +407,9 @@ function buildPlaces() {
 
 function resize() {
   const rect = canvas.getBoundingClientRect();
-  // The CPU rasterizer is the reference, not a realtime backend. One device
-  // pixel per CSS pixel keeps the editor usable; the grid and chrome stay sharp
-  // because they are drawn by the browser, not the scene raster.
-  canvas.width = Math.max(1, Math.round(rect.width));
-  canvas.height = Math.max(1, Math.round(rect.height));
+  const ratio = viewPixelRatio();
+  canvas.width = Math.max(1, Math.round(rect.width * ratio));
+  canvas.height = Math.max(1, Math.round(rect.height * ratio));
   refitCamera();
   requestRender(1);
 }
@@ -776,9 +776,14 @@ canvas.addEventListener('pointermove', (event) => {
     if (camera) {
       const basis = cameraBasis(camera);
       const wpp = camera.worldPerPixel;
+      const rect = canvas.getBoundingClientRect();
+      const scaleX = canvas.width / Math.max(1, rect.width);
+      const scaleY = canvas.height / Math.max(1, rect.height);
+      const px = dx * scaleX;
+      const py = dy * scaleY;
       const pan = state.camera.pan.slice();
       for (let i = 0; i < 3; i++) {
-        pan[i] += -basis.right[i] * dx * wpp + basis.up[i] * dy * wpp;
+        pan[i] += -basis.right[i] * px * wpp + basis.up[i] * py * wpp;
       }
       state.camera.pan = pan;
     }
@@ -911,7 +916,10 @@ async function loadDocument(path) {
     if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
     const source = await response.text();
     const doc = parseSvg(source);
-    const scene = buildScene(doc, { viewMatrix: M.identity(), space: 'user' });
+    const decodeImage = await createImageDecoder(doc, {
+      baseUrl: new URL(`/corpus/${path}`, window.location.href),
+    });
+    const scene = buildScene(doc, { viewMatrix: M.identity(), space: 'user', decodeImage });
     state.source = source;
     state.doc = doc;
     state.scene = scene;

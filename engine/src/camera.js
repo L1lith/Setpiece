@@ -47,13 +47,25 @@ export function createCamera(spec) {
   if (type === 'orthographic') {
     const scale = spec.scale || 1;
     const projectView = (x, y) => [cx + x * scale, cy - y * scale, 1, 0];
-    const rayFromScreen = (px, py) => ({
-      origin: [(px - cx) / scale, (cy - py) / scale, 0],
-      direction: [0, 0, 1],
+    // The compositor samples a ray per pixel per frame. Returning fresh arrays
+    // there would allocate millions of objects, so the ray pair has an
+    // in-place form; `rayFromScreen` stays as the allocating convenience.
+    const rayFromScreenInto = (px, py, out) => {
+      out.origin[0] = (px - cx) / scale;
+      out.origin[1] = (cy - py) / scale;
+      out.origin[2] = 0;
+      out.direction[0] = 0;
+      out.direction[1] = 0;
+      out.direction[2] = 1;
+      return out;
+    };
+    const rayFromScreen = (px, py) => rayFromScreenInto(px, py, {
+      origin: [0, 0, 0],
+      direction: [0, 0, 0],
     });
     return {
       type, view, width, height, near, scale, fov,
-      projectView, rayFromScreen,
+      projectView, rayFromScreen, rayFromScreenInto,
       isAffine: true,
       // Plane -> pixel for a z = 0 plane is affine, so paint can be sampled with
       // the 2x3 path instead of a homography.
@@ -68,13 +80,22 @@ export function createCamera(spec) {
       if (z <= near) return [NaN, NaN, z, z];
       return [cx + (x / z) * focal, cy - (y / z) * focal, z, z];
     };
-    const rayFromScreen = (px, py) => ({
+    const rayFromScreenInto = (px, py, out) => {
+      out.origin[0] = 0;
+      out.origin[1] = 0;
+      out.origin[2] = 0;
+      out.direction[0] = (px - cx) / focal;
+      out.direction[1] = -(py - cy) / focal;
+      out.direction[2] = 1;
+      return out;
+    };
+    const rayFromScreen = (px, py) => rayFromScreenInto(px, py, {
       origin: [0, 0, 0],
-      direction: [((px - cx) / focal), (-(py - cy) / focal), 1],
+      direction: [0, 0, 0],
     });
     return {
       type, view, width, height, near, focal, fov,
-      projectView, rayFromScreen,
+      projectView, rayFromScreen, rayFromScreenInto,
       isAffine: false,
       homography: true,
     };
@@ -130,21 +151,28 @@ export function createCamera(spec) {
       const rad = mapRadius(theta) * radius;
       return [cx + rad * Math.cos(phi), cy - rad * Math.sin(phi), z, z];
     };
-    const rayFromScreen = (px, py) => {
+    const rayFromScreenInto = (px, py, out) => {
       const dx = px - cx;
       const dy = cy - py;
       const rad = Math.hypot(dx, dy);
       const theta = inverseTheta(rad / radius);
       const phi = Math.atan2(dy, dx);
       const st = Math.sin(theta);
-      return {
-        origin: [0, 0, 0],
-        direction: [st * Math.cos(phi), st * Math.sin(phi), Math.cos(theta)],
-      };
+      out.origin[0] = 0;
+      out.origin[1] = 0;
+      out.origin[2] = 0;
+      out.direction[0] = st * Math.cos(phi);
+      out.direction[1] = st * Math.sin(phi);
+      out.direction[2] = Math.cos(theta);
+      return out;
     };
+    const rayFromScreen = (px, py) => rayFromScreenInto(px, py, {
+      origin: [0, 0, 0],
+      direction: [0, 0, 0],
+    });
     return {
       type, view, width, height, near, radius, fov, warp, nearClip,
-      projectView, rayFromScreen,
+      projectView, rayFromScreen, rayFromScreenInto,
       isAffine: false,
       homography: false,
     };

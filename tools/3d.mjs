@@ -129,6 +129,16 @@ function selfTest() {
     const pt = ray.origin.map((o2, i) => o2 + ray.direction[i] * 3);
     const s = cam.projectView(pt[0], pt[1], pt[2]);
     check(`${name}: screen ray round-trip`, Math.hypot(s[0] - px, s[1] - py) < 1e-6);
+    // The per-pixel scene compositor uses the in-place form; it must be the
+    // same ray the allocating convenience returns.
+    const into = { origin: [0, 0, 0], direction: [0, 0, 0] };
+    cam.rayFromScreenInto(px, py, into);
+    let rayGap = 0;
+    for (let i = 0; i < 3; i++) {
+      rayGap = Math.max(rayGap, Math.abs(into.origin[i] - ray.origin[i]));
+      rayGap = Math.max(rayGap, Math.abs(into.direction[i] - ray.direction[i]));
+    }
+    check(`${name}: in-place ray matches`, rayGap < 1e-12, rayGap.toExponential(2));
   }
 
   // Fisheye strength spans perspective (0) to the full sphere (1). Check the

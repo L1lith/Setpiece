@@ -8,6 +8,8 @@
 import { parseSvg, buildScene } from '../engine/src/document.js';
 import { compileScene } from '../engine/src/compile.js';
 import { rasterize } from '../engine/src/raster/cpu.js';
+import { createImageDecoder } from './svg-images.js';
+import { maxRasterScale, viewPixelRatio } from '../engine/src/resolution.js';
 
 // Paths are relative to /corpus.
 const DOCUMENTS = [
@@ -35,18 +37,20 @@ const state = {
   name: null,
   scene: null,
   compiled: null,
+  decodeImage: null,
   bitmap: null,
   scale: 1,
   offsetX: 0,
   offsetY: 0,
   docWidth: 0,
   docHeight: 0,
+  maxRasterScale: 4,
   renderMs: 0,
   rasterScale: 1,
   pending: null,
 };
 
-const dpr = () => Math.min(2, window.devicePixelRatio || 1);
+const dpr = () => viewPixelRatio();
 
 function resize() {
   const rect = canvas.getBoundingClientRect();
@@ -105,7 +109,7 @@ function rasterizeAt(scale) {
   const height = Math.max(1, Math.round(state.docHeight * scale));
   const viewMatrix = [scale, 0, 0, scale, 0, 0];
   const t0 = performance.now();
-  const scene = buildScene(parseSvgCached(state.source), { viewMatrix });
+  const scene = buildScene(parseSvgCached(state.source), { viewMatrix, decodeImage: state.decodeImage });
   const compiled = compileScene(scene, {});
   const out = rasterize(compiled.commands, width, height, {
     background: null,
@@ -158,13 +162,20 @@ async function load(name) {
   state.source = text;
   parseCache = null;
   const doc = parseSvg(text);
+  // Ordinary SVGs can carry their artwork as an embedded data URI. Decode the
+  // images once per document; zoom re-rasterisation reuses this hook.
+  state.decodeImage = await createImageDecoder(doc, {
+    baseUrl: new URL(`/corpus/${name}`, window.location.href),
+  });
   state.docWidth = doc.width;
   state.docHeight = doc.height;
+  state.maxRasterScale = maxRasterScale(doc.width, doc.height);
   parseCache = { source: text, doc };
   fit();
   // Rasterize at the size actually shown, not at 1:1 then scaled down: the
-  // document is only re-rendered when the zoom leaves this band.
-  rasterizeAt(clamp(state.scale * dpr(), 0.1, 4));
+  // document is only re-rendered when the zoom leaves this band. The ceiling
+  // follows the document area rather than a fixed 4x/6x.
+  rasterizeAt(clamp(state.scale * dpr(), 0.1, state.maxRasterScale));
   draw();
 }
 
@@ -212,7 +223,11 @@ canvas.addEventListener('wheel', (e) => {
 function scheduleReraster() {
   clearTimeout(state.pending);
   state.pending = setTimeout(() => {
-    const target = clamp(Math.round(state.scale * dpr() * 4) / 4, 0.1, 6);
+    const target = clamp(
+      Math.round(state.scale * dpr() * 4) / 4,
+      0.1,
+      state.maxRasterScale || maxRasterScale(state.docWidth, state.docHeight),
+    );
     if (!state.bitmap || Math.abs(target - state.rasterScale) / state.rasterScale > 0.15) {
       rasterizeAt(target);
       draw();
@@ -225,6 +240,9 @@ document.getElementById('zoom-out').addEventListener('click', () => { state.scal
 document.getElementById('fit').addEventListener('click', () => { fit(); });
 document.getElementById('actual').addEventListener('click', () => { state.scale = 1; center(); scheduleReraster(); });
 window.addEventListener('resize', resize);
+
+// Small programmatic hook used by screenshots and acceptance tests.
+window.__viewer = { load, state };
 
 // Keep one placeholder so the canvas has a defined size before the first load.
 resize();
