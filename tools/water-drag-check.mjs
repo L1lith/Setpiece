@@ -4,8 +4,8 @@
 // The water cube must keep a live top surface while the camera moves, and the
 // water animation must keep stepping. A fast machine keeps the displaced
 // topMesh; a slow drag may switch to the two-triangle textured-quad fallback.
-// The old preview path forced 0.15 quality and a flat solid top, which looked
-// broken even with plenty of frame budget.
+// After the drag the displaced mesh must return; the screen-space overlay keeps
+// its height map without a WebGL-to-2D readback.
 
 import puppeteer from 'puppeteer';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -114,11 +114,12 @@ if (during.cube?.topMeshDisabled) failures.push('camera drag permanently disable
 if (!(during.waterSteps > before.waterSteps)) failures.push('water animation did not step during drag');
 if ((during.cube?.meshMaxSide || 0) < 256) failures.push('live mesh resolution fell below 256');
 if (!(during.render?.quality >= 0.2)) failures.push(`camera drag quality collapsed to ${during.render?.quality}`);
-if (!(after.render?.topMesh > 0 || after.render?.waterQuad > 0)) {
-  failures.push('water top surface disappeared after release');
+if (!(after.render?.topMesh > 0)) {
+  failures.push('displaced water top did not return after release');
 }
-// A slow host keeps the textured-quad fallback so the next water tick cannot
-// reintroduce the multi-hundred-ms mesh spike; a fast host returns to the mesh.
+if (!(after.render?.waterOverlays > 0)) {
+  failures.push('water overlay was not using the screen-space surface after release');
+}
 if (after.cube?.topMeshDisabled) failures.push('water top mesh stayed disabled after release');
 
 for (const error of errors) {

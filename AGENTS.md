@@ -775,7 +775,8 @@ Each of these was a real bug. Do not reintroduce them.
     which made a live water cube look flat even on a machine holding 60 FPS.
     Drags now start at quality 1, measure render + paint, step down only when the
     budget cannot hold, and always request a full render on release. Water
-    material ticks run at 10 Hz and use the drag quality while dragging. A slow
+    material ticks run at ~6.7 Hz (4 Hz during camera interaction) and use the
+    drag quality while dragging. A slow
     startup must not leave `waterQuality` at its old preview value: it now
     recovers when frames are cheap.
 
@@ -880,8 +881,9 @@ Each of these was a real bug. Do not reintroduce them.
 
 112. **Do not `drawImage` a WebGPU canvas into the 2D canvas to preserve
      layering.** That copy read the WebGPU surface back on every frame and cost
-     ~300 ms/frame under SwiftShader. Use three stacked canvases: `#view` for
-     background and grid, `#gpu-view` for the scene, `#overlay-view` for
+     ~300 ms/frame under SwiftShader. Use stacked canvases: `#view` for
+     background and grid, `#water-view` for the transparent displaced-water
+     surface, `#gpu-view` for the WebGPU scene, and `#overlay-view` for
      selection, camera icon, origin marker and gizmo. Pointer events stay on the
      underlay; the other two are `pointer-events: none`.
 
@@ -952,10 +954,16 @@ Each of these was a real bug. Do not reintroduce them.
      triangles, not a flat solid top.** The material raster is copied to a 2D
      canvas at a throttled rate; the drag preview draws the cube top with two
      affine texture triangles, keeping the foam/colour live without a per-frame
-     WebGL-to-2D readback. On a fast host the displaced mesh returns on release;
-     on a host where the mesh missed the budget, the quad stays active so the
-     next water tick cannot reintroduce the spike. It is deliberately a geometry
-     approximation, not a lower-resolution solid.
+     WebGL-to-2D readback. The quad is only a drag preview; the displaced mesh
+     returns on release. It is deliberately a geometry approximation, not a
+     lower-resolution solid.
+122. **The displaced water surface lives in its own transparent WebGL overlay.**
+     A top-face entry stays in the 2D compositor only as a transparent ordering
+     placeholder; the live mesh is drawn into `#water-view` and composited by the
+     browser, so no per-frame WebGL-to-2D readback is needed. The overlay is
+     cached between camera/material-version changes, sized to the preview and
+     CSS-scaled to the viewport region, with selection on `#overlay-view` above
+     it. Export still renders the mesh into its own offscreen canvas.
 
 ## Retained textured-plane runtime
 
@@ -1455,7 +1463,7 @@ the squiggly moving foam borders rather than smooth circular cells. Foam and
 vein nodes have independent phase, warp, motion-speed and drift controls, so
 their outlines move and warp independently. `Foam scale` controls cell
 frequency. Graph texture resolution is derived from the object's projected
-pixel size with a 1024 px viewport floor and a 256 px compatibility floor; the
+pixel size with a 768 px viewport floor and a 256 px compatibility floor; the
 old `Foam resolution` property is hidden and acts only as that lower floor, not
 a target. The inspector exposes `Wave
 scale`, `Wave speed`, `Wave height`, `Foam speed`, `Foam scale` and `Water
@@ -1480,13 +1488,15 @@ allows it. The surface stays live during camera drags and material ticks; slow
 full-quality redraws lower the mesh resolution rather than switching to a flat
 top, and the resolution rises again when frames are cheap. Shader compile and
 water startup get short graces so the first expensive frame does not pin quality
-down. Water material updates run at 10 Hz, and camera drags start at full
+down. Water material updates run at ~6.7 Hz (4 Hz while the camera is
+interacting), and camera drags start at full
 quality and adapt only when the measured render + paint budget cannot hold.
 Static frames reuse cached entry rasters and composite through Canvas2D.
 
 The measured live path after those changes is 60 FPS / ~1 ms render while idle
 on the software backend; a camera drag starts at full quality and backs off only
-when the measured render + paint budget exceeds the target. The graph preview updates at 10 Hz while the surface shader animates
+when the measured render + paint budget exceeds the target. The graph preview
+updates at ~6.7 Hz while the surface shader animates
 continuously. An FPS meter sits above the axis gizmo; Settings toggles
 it and stores the preference. Pinned inspector cards stay interactive and do
 not duplicate when their subject is selected again. Dark veins
@@ -1502,7 +1512,8 @@ live graph. Cube faces use the full textured material only on the top face;
 side faces use a solid blue version sampled from the texture, so the foam
 pattern is not repeated on every side. Supported graphs are compiled to a
 WebGL2 fragment shader by `app/graph/compile-glsl.js`; unsupported nodes fall
-back to the CPU evaluator. Animation is capped at ~10 Hz so the still-CPU 3D
+back to the CPU evaluator. Animation is capped at ~6.7 Hz (4 Hz during camera
+interaction) so the still-CPU 3D
 compositor is not saturated by the water texture updates. The standalone Water
 surface node remains available with its own WebGL2 shader. The other presets
 are Toon Gradient, Procedural Cloud Field, Checker Foam and Lava Flow.
@@ -1885,7 +1896,7 @@ feature. `engine/src/resolution.js` holds the shared budgets:
   when the previous frame exceeded ~34 ms; it climbs back below ~18 ms. A stopped
   animation returns to 1.
 - Material graph textures are sized from the active object's projected plane:
-  `max(current, compatibility floor, projected * 1.05)`, with a 1024 px viewport
+  `max(current, compatibility floor, projected * 1.05)`, with a 768 px viewport
   floor, a 2048 px view cap and a 4096 px material export cap (the graph
   renderer cap). Never downscale a texture during export. The water renderer and graph renderer resize with it. The old
   `Foam resolution` property is hidden from the inspector and used only as a
@@ -1911,7 +1922,7 @@ feature. `engine/src/resolution.js` holds the shared budgets:
 
 Limitation: export regenerates only the active graph target's material texture;
 other material-bearing objects keep their viewport texture, which is at least
-1024 px. A headless graph renderer would remove that caveat.
+768 px. A headless graph renderer would remove that caveat.
 
 ## Testing protocol
 
@@ -2104,8 +2115,8 @@ interpretable.
   asserts a live top surface is still active (displaced mesh on a fast host,
   textured-quad fallback on a slow one), the water animation advanced, the mesh
   was not permanently disabled, quality did not collapse to the old 0.15
-  preview, and a fast host returns to the displaced mesh after release (a slow
-  host keeps the textured quad). It records
+  preview, and the displaced mesh returns through the screen-space overlay after
+  release with its height map intact. It records
   `out/water-drag/drag.png` and `report.json`.
 
 - `corpus/gpu/` — five solid-fill probes: overlapping rects, circles/arcs, an
