@@ -985,6 +985,12 @@ Each of these was a real bug. Do not reintroduce them.
      scene is still. Do not add a permanent idle render loop to make the meter
      look busy.
 
+125. **The mouse-mode strip has fixed geometry.** It lives at `left: 12px`
+     inside `main`, 12 px from the sidebar; every 32 x 32 px button shares one
+     left edge with a 6 px vertical gap. Normal Select is the default and keeps
+     the existing mouse behavior. Additional modes currently only change the
+     pressed state; do not attach partial canvas behavior to a placeholder.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
@@ -1377,6 +1383,19 @@ commands.
 All FOV controls share the 5..170 degree domain used by Fit; a 20..180 range
 used to clamp the handle above a fitted camera's own FOV. Camera-view wheel is a
 dolly, not a second FOV control.
+
+### Mouse mode strip
+
+A fixed vertical icon row sits just right of the sidebar: `#mouse-modes` is
+positioned `left: 12px` inside `main`, so the gap from the sidebar is a constant
+12 px and the strip moves with the viewport when the sidebar collapses. Every
+button is 32 x 32 px, all share the same left edge, and use a fixed 6 px vertical
+gap inside a 4 px padded panel. The top button is the normal Select mouse mode
+and is active by default; the three buttons below it are placeholder modes that
+only change the active/pressed state until their behavior is implemented.
+`window.__scene3d.setMouseMode(mode)` and `measure().mouseMode` expose the
+choice. `tools/pick-check.mjs` asserts the geometry, gaps, sidebar distance,
+default and placeholder selection.
 
 The scene list is a small hierarchy. Every object row has an eye toggle for its
 own visibility. A named group row is laid out as eye, label, then a 24 px
@@ -2084,6 +2103,8 @@ interpretable.
   nearest-plane and renderPriority order, group two objects and hide/show the
   group and one child, reload the serialized group/visibility state, rename the
   scene in the input and assert `scene.json` and `Harbour-Study-camera-320x240.png`.
+  It also checks the mouse-mode strip's 32 x 32 icons, 6 px gaps, 12 px sidebar
+  distance, default Select mode and placeholder selection.
 
 - Project checks: `node tools/project-check.mjs` serializes the live scene,
   saves/reopens it through OPFS, exports/imports a bundle, loads the same

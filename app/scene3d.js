@@ -116,6 +116,7 @@ const gpuCanvas = document.getElementById('gpu-view');
 const overlayCanvas = document.getElementById('overlay-view');
 const sidebar = document.getElementById('sidebar');
 const sidebarToggle = document.getElementById('sidebar-toggle');
+const mouseModeButtons = [...document.querySelectorAll('[data-mouse-mode]')];
 const underlayCtx = canvas.getContext('2d', { alpha: false, desynchronized: true });
 const overlayCtx = overlayCanvas.getContext('2d', { alpha: true });
 let ctx2d = underlayCtx;
@@ -265,6 +266,7 @@ const state = {
   selectionAnchor: null, // { kind:'camera'|'object'|'group', id?/groupId? } for shift-range
   listRows: [],
   sidebarCollapsed: false,
+  mouseMode: 'select',
   inspectorDismissed: false,
   workbenchPanel: null,
   graphEditorMounted: false,
@@ -3458,6 +3460,16 @@ function syncInspectorPin() {
 function setInspectorOpen(open) {
   inspector.hidden = !open;
   viewportEl.classList.toggle('inspector-open', open);
+}
+
+function setMouseMode(mode) {
+  const next = mouseModeButtons.some((button) => button.dataset.mouseMode === mode)
+    ? mode
+    : 'select';
+  state.mouseMode = next;
+  for (const button of mouseModeButtons) {
+    button.setAttribute('aria-pressed', String(button.dataset.mouseMode === next));
+  }
 }
 
 function setSidebarCollapsed(collapsed) {
@@ -9837,6 +9849,9 @@ addButton.addEventListener('click', async () => {
 });
 
 sidebarToggle.addEventListener('click', () => setSidebarCollapsed(!state.sidebarCollapsed));
+for (const button of mouseModeButtons) {
+  button.addEventListener('click', () => setMouseMode(button.dataset.mouseMode));
+}
 window.addEventListener('resize', resize);
 
 // --- automation surface ----------------------------------------------------
@@ -9864,6 +9879,9 @@ window.__scene3d = {
   },
   setContinuousRendering(enabled) {
     setContinuousRendering(enabled);
+  },
+  setMouseMode(mode) {
+    setMouseMode(mode);
   },
   setRendererMode(mode) {
     setRendererPreference(mode);
@@ -10236,6 +10254,7 @@ window.__scene3d = {
         webgl: getWebGL2Info(),
       },
       sidebarCollapsed: state.sidebarCollapsed,
+      mouseMode: state.mouseMode,
       cameraInSelection: state.cameraInSelection,
       alignAsGroup: state.alignAsGroup,
       alignPreserveGroups: state.alignPreserveGroups,
