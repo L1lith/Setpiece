@@ -1002,9 +1002,12 @@ Each of these was a real bug. Do not reintroduce them.
      that outer contour is the exact silhouette and embedded reference images
      are ignored. Other overlapping or clipped/masked/filtered artwork is
      rendered filter-free at up to 2048 px, traced at solid alpha (>128), and
-     simplified to at most 1600 contour points. Dropping filters keeps blurred
-     shadow halos out of the silhouette; tracing solid alpha keeps them out of
-     the side colours. Front and back reuse the source document. Side colour is
+     simplified to at most 1600 contour points. Moore-neighbour boundaries close
+     every outer component and enclosed hole before side quads are built; an
+     earlier open-loop tracer closed broken contours with chords across the
+     artwork, and those chords became huge fan-shaped side walls. Dropping
+     filters keeps blurred shadow halos out of the silhouette; tracing solid
+     alpha keeps them out of the side colours. Front and back reuse the source document. Side colour is
      sampled just inside each contour edge. The inspector's Side colors control
      has two modes: Exact paints each quad with that flat sample; Smooth
      interpolates the two adjacent samples across the quad. A plane uses its
@@ -2167,8 +2170,10 @@ interpretable.
   scene.json save/reload round-trip. It also loads the Inkscape-authored
   DeepSand logo and asserts that its outer vector contour is used (132 points,
   full 178.468 bounds) rather than a cropped alpha mask, and that its side
-  colour is sampled from the artwork rather than left neutral grey, with
-  discrete runs rather than a gradient. A drag through the fixed face is checked
+  colours support both Exact and Smooth modes, with `sideColorMode` serialized.
+  It then loads the organic Skulltula artwork and requires one closed silhouette
+  with no cross-shape chord edges, so a broken tracer cannot turn into fan walls.
+  A drag through the fixed face is checked
   to produce negative depth. The star's side bands are dragged to prove they
   stay pickable and scale the solid; a plane side drag asserts the opposite
   bound stays fixed; an edge-on rotation asserts the side-only entry still

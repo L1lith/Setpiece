@@ -5,42 +5,64 @@
 // pass removes the staircase so one extrusion does not create hundreds of
 // useless side quads.
 
-function pointKey(x, y) {
-  return `${x},${y}`;
+const DIRECTIONS = [
+  [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1],
+];
+
+function directionIndex(dx, dy) {
+  const index = DIRECTIONS.findIndex(([x, y]) => x === dx && y === dy);
+  return index < 0 ? 0 : index;
 }
 
-function addEdge(edges, x0, y0, x1, y1) {
-  const key = pointKey(x0, y0);
-  let list = edges.get(key);
-  if (!list) {
-    list = [];
-    edges.set(key, list);
+function traceBoundary(width, height, inside, start) {
+  const points = [];
+  let current = start;
+  let backtrack = { x: start.x - 1, y: start.y };
+  let guard = width * height * 4;
+  while (guard-- > 0) {
+    points.push({ x: current.x + 0.5, y: current.y + 0.5 });
+    const backIndex = directionIndex(backtrack.x - current.x, backtrack.y - current.y);
+    let found = null;
+    let foundIndex = -1;
+    for (let step = 1; step <= 8; step++) {
+      const index = (backIndex + step) % 8;
+      const [dx, dy] = DIRECTIONS[index];
+      const nx = current.x + dx;
+      const ny = current.y + dy;
+      if (nx < 0 || ny < 0 || nx >= width || ny >= height || !inside(nx, ny)) continue;
+      found = { x: nx, y: ny };
+      foundIndex = index;
+      break;
+    }
+    if (!found) break;
+    backtrack = {
+      x: current.x + DIRECTIONS[(foundIndex + 7) % 8][0],
+      y: current.y + DIRECTIONS[(foundIndex + 7) % 8][1],
+    };
+    current = found;
+    if (current.x === start.x && current.y === start.y && points.length > 3) break;
   }
-  list.push({ x: x1, y: y1 });
+  return points;
 }
 
-function takeEdge(edges, x, y, previous) {
-  const list = edges.get(pointKey(x, y));
-  if (!list?.length) return null;
-  let index = 0;
-  if (list.length > 1 && previous) {
-    // At a diagonal touch choose the straightest continuation instead of
-    // cutting across the join.
-    let best = -Infinity;
-    for (let i = 0; i < list.length; i++) {
-      const dx = list[i].x - x;
-      const dy = list[i].y - y;
-      const score = dx * previous[0] + dy * previous[1];
-      if (score > best) {
-        best = score;
-        index = i;
-      }
+function componentPixels(width, height, matches, start) {
+  const pixels = [];
+  const queue = [start];
+  const seen = new Set([`${start.x},${start.y}`]);
+  for (let head = 0; head < queue.length; head++) {
+    const point = queue[head];
+    pixels.push(point);
+    for (const [dx, dy] of DIRECTIONS) {
+      const x = point.x + dx;
+      const y = point.y + dy;
+      if (x < 0 || y < 0 || x >= width || y >= height) continue;
+      const key = `${x},${y}`;
+      if (seen.has(key) || !matches(x, y)) continue;
+      seen.add(key);
+      queue.push({ x, y });
     }
   }
-  const next = list[index];
-  list.splice(index, 1);
-  if (!list.length) edges.delete(pointKey(x, y));
-  return next;
+  return { pixels, seen };
 }
 
 export function traceAlphaContours(image, { threshold = 8, minArea = 4 } = {}) {
@@ -49,50 +71,65 @@ export function traceAlphaContours(image, { threshold = 8, minArea = 4 } = {}) {
     x >= 0 && x < width && y >= 0 && y < height
     && data[(y * width + x) * 4 + 3] > threshold
   );
-  const edges = new Map();
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      if (!filled(x, y)) continue;
-      if (!filled(x, y - 1)) addEdge(edges, x, y, x + 1, y);
-      if (!filled(x + 1, y)) addEdge(edges, x + 1, y, x + 1, y + 1);
-      if (!filled(x, y + 1)) addEdge(edges, x + 1, y + 1, x, y + 1);
-      if (!filled(x - 1, y)) addEdge(edges, x, y + 1, x, y);
-    }
-  }
-
   const contours = [];
-  while (edges.size) {
-    const [startKey, list] = edges.entries().next().value;
-    const [sx, sy] = startKey.split(',').map(Number);
-    const first = list[0];
-    takeEdge(edges, sx, sy);
-    const points = [{ x: sx, y: sy }];
-    let current = first;
-    let previous = [first.x - sx, first.y - sy];
-    points.push({ x: current.x, y: current.y });
-    let guard = width * height * 4;
-    while (guard-- > 0) {
-      if (current.x === sx && current.y === sy) break;
-      const next = takeEdge(edges, current.x, current.y, previous);
-      if (!next) break;
-      previous = [next.x - current.x, next.y - current.y];
-      current = next;
-      points.push({ x: current.x, y: current.y });
-    }
-    if (points.length < 4) continue;
-    if (points[points.length - 1].x === points[0].x
-      && points[points.length - 1].y === points[0].y) {
-      points.pop();
-    }
-    if (points.length < 3) continue;
+  const addContour = (points) => {
+    if (points.length < 3) return;
     let area = 0;
     for (let i = 0; i < points.length; i++) {
       const a = points[i];
       const b = points[(i + 1) % points.length];
       area += a.x * b.y - b.x * a.y;
     }
-    if (Math.abs(area) / 2 < minArea) continue;
+    if (Math.abs(area) / 2 < minArea) return;
     contours.push({ points, area: area / 2 });
+  };
+
+  // Outer boundary of every 8-connected foreground component.
+  const visited = new Uint8Array(width * height);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const index = y * width + x;
+      if (visited[index] || !filled(x, y)) continue;
+      const component = componentPixels(width, height, filled, { x, y });
+      for (const point of component.pixels) visited[point.y * width + point.x] = 1;
+      let start = component.pixels[0];
+      for (const point of component.pixels) {
+        if (point.y < start.y || (point.y === start.y && point.x < start.x)) start = point;
+      }
+      addContour(traceBoundary(width, height, filled, start));
+    }
+  }
+
+  // Holes are background components that never reach the image border. Their
+  // boundaries also need side walls, or the extrusion is visibly open through
+  // every eye socket and enclosed cut-out.
+  const backgroundSeen = new Uint8Array(width * height);
+  const empty = (x, y) => !filled(x, y);
+  const borderStarts = [];
+  for (let x = 0; x < width; x++) {
+    borderStarts.push({ x, y: 0 }, { x, y: height - 1 });
+  }
+  for (let y = 0; y < height; y++) {
+    borderStarts.push({ x: 0, y }, { x: width - 1, y });
+  }
+  for (const start of borderStarts) {
+    const index = start.y * width + start.x;
+    if (backgroundSeen[index] || filled(start.x, start.y)) continue;
+    const component = componentPixels(width, height, empty, start);
+    for (const point of component.pixels) backgroundSeen[point.y * width + point.x] = 1;
+  }
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const index = y * width + x;
+      if (backgroundSeen[index] || filled(x, y)) continue;
+      const component = componentPixels(width, height, empty, { x, y });
+      for (const point of component.pixels) backgroundSeen[point.y * width + point.x] = 1;
+      let start = component.pixels[0];
+      for (const point of component.pixels) {
+        if (point.y < start.y || (point.y === start.y && point.x < start.x)) start = point;
+      }
+      addContour(traceBoundary(width, height, empty, start));
+    }
   }
   return contours;
 }

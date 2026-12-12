@@ -160,6 +160,34 @@ check('extrusion side colours switch between exact and smooth modes',
   && colorModes.rowVisible && colorModes.smoothPressed && colorModes.exactPressed,
   JSON.stringify(colorModes));
 
+// A connected organic silhouette with long curved legs must stay one closed
+// contour. A broken tracer closes it with a chord across the artwork, which
+// becomes a huge fan-shaped side wall.
+const complex = await page.evaluate(async () => {
+  const s = window.__scene3d;
+  for (const object of s.measure().objects) s.remove(object.id);
+  const added = await s.addDocument('user/1796371618831-Skultulaartwork.svg');
+  s.setTransform(added.id, { position: [0, 0, 0] });
+  s.extrudeObject(added.id, 70);
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  const object = s.measure().objects[0];
+  const snapshot = await s.sceneSnapshot();
+  const contour = snapshot.doc.objects.find((entry) => entry.kind === 'extrusion')?.extrusionContours?.[0] || [];
+  let maxEdge = 0;
+  for (let i = 1; i < contour.length; i++) {
+    maxEdge = Math.max(maxEdge, Math.hypot(
+      contour[i][0] - contour[i - 1][0], contour[i][1] - contour[i - 1][1],
+    ));
+  }
+  return { extrusion: object.extrusion, maxEdge };
+});
+await page.screenshot({ path: join(OUT, 'skulltula.png') });
+check('organic artwork keeps one closed silhouette without cross-shape chords',
+  complex.extrusion?.contours === 1 && complex.extrusion?.points > 200
+  && complex.extrusion?.sideFaces === complex.extrusion?.points
+  && complex.maxEdge < 80,
+  JSON.stringify({ extrusion: complex.extrusion, maxEdge: complex.maxEdge }));
+
 // Drag the star itself in Extrude mode: this is the user-facing conversion
 // path, not just the model helper.
 await page.evaluate(() => {
