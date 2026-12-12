@@ -3158,7 +3158,7 @@ function vectorContours(object) {
       }
       if (command.op !== 'fill' || !(command.opacity > 0)) continue;
       fillCount += 1;
-      const flattened = flattenSubpaths(command.segments, command.subpaths, 0.18);
+      const flattened = flattenSubpaths(command.segments, command.subpaths, 0.05);
       for (const polygon of flattened) {
         if (polygon.points.length >= 3) polygons.push(polygon.points);
       }
@@ -3239,19 +3239,19 @@ function vectorContours(object) {
       if (imageBounds) return null;
     }
   }
-  let tolerance = 0.2;
+  let tolerance = 0.05;
   let contours = polygons.map((points) => simplifyContour(
     points.map(([x, y]) => ({ x: x - uw / 2, y: uh / 2 - y })),
     tolerance,
   )).filter((points) => points.length >= 3);
-  while (contours.reduce((sum, points) => sum + points.length, 0) > 160 && tolerance < 8) {
+  while (contours.reduce((sum, points) => sum + points.length, 0) > 320 && tolerance < 8) {
     tolerance *= 1.6;
     contours = polygons.map((points) => simplifyContour(
       points.map(([x, y]) => ({ x: x - uw / 2, y: uh / 2 - y })),
       tolerance,
     )).filter((points) => points.length >= 3);
   }
-  let budget = 160;
+  let budget = 320;
   const kept = [];
   for (const contour of contours) {
     if (contour.length > budget) break;
@@ -3310,36 +3310,68 @@ function extrusionContours(object) {
   }
 }
 
-function sampleSideColor(image, x, y, radius = 2) {
+function sampleSideColor(image, x, y, radius = 3) {
   const { width, height, data } = image;
-  let best = null;
-  let bestAlpha = -1;
-  let bestDistance = Infinity;
+  const counts = new Map();
+  const distances = new Map();
   for (let dy = -radius; dy <= radius; dy++) {
     for (let dx = -radius; dx <= radius; dx++) {
       const px = Math.round(x + dx);
       const py = Math.round(y + dy);
       if (px < 0 || px >= width || py < 0 || py >= height) continue;
       const index = (py * width + px) * 4;
-      const alpha = data[index + 3];
+      if (data[index + 3] < 128) continue;
+      const key = `${data[index].toString(16).padStart(2, '0')}`
+        + `${data[index + 1].toString(16).padStart(2, '0')}`
+        + `${data[index + 2].toString(16).padStart(2, '0')}`;
+      counts.set(key, (counts.get(key) || 0) + 1);
       const distance = dx * dx + dy * dy;
-      // Keep the exact edge pixel. Averaging a neighbourhood mixed the fill
-      // with the antialiased boundary and the transparent side, so the side
-      // never matched the colour the user saw at the edge.
-      if (alpha > bestAlpha || (alpha === bestAlpha && distance < bestDistance)) {
-        bestAlpha = alpha;
-        bestDistance = distance;
-        if (alpha >= 32) {
-          best = [
-            data[index].toString(16).padStart(2, '0'),
-            data[index + 1].toString(16).padStart(2, '0'),
-            data[index + 2].toString(16).padStart(2, '0'),
-          ];
-        }
-      }
+      if (!distances.has(key) || distance < distances.get(key)) distances.set(key, distance);
     }
   }
-  return best ? `#${best.join('')}` : null;
+  // The front face often has a one-pixel dark outline or antialias fringe. The
+  // most common opaque colour in the neighbourhood is the fill the user sees,
+  // not that fringe; a nearest-pixel sample made logo corners turn black.
+  let best = null;
+  let bestCount = -1;
+  let bestDistance = Infinity;
+  for (const [key, count] of counts) {
+    const distance = distances.get(key);
+    if (count > bestCount || (count === bestCount && distance < bestDistance)) {
+      best = key;
+      bestCount = count;
+      bestDistance = distance;
+    }
+  }
+  return best ? `#${best}` : null;
+}
+
+function smoothVertexColors(colors, radius) {
+  let source = colors.map((color) => {
+    const value = String(color || EXTRUSION_SIDE_FILL).replace('#', '');
+    return [
+      Number.parseInt(value.slice(0, 2), 16),
+      Number.parseInt(value.slice(2, 4), 16),
+      Number.parseInt(value.slice(4, 6), 16),
+    ];
+  });
+  for (let pass = 0; pass < 2; pass++) {
+    const next = source.map((_, index) => {
+      const sum = [0, 0, 0];
+      let count = 0;
+      for (let offset = -radius; offset <= radius; offset++) {
+        const sample = source[(index + offset + source.length) % source.length];
+        sum[0] += sample[0];
+        sum[1] += sample[1];
+        sum[2] += sample[2];
+        count += 1;
+      }
+      return sum.map((value) => Math.round(value / count));
+    });
+    source = next;
+  }
+  return source.map(([r, g, b]) => `#${[r, g, b]
+    .map((value) => value.toString(16).padStart(2, '0')).join('')}`);
 }
 
 function extrusionSideColors(object, contours) {
@@ -3365,32 +3397,37 @@ function extrusionSideColors(object, contours) {
   }
   let index = 0;
   for (const contour of contours) {
-    for (let i = 0; i < contour.length; i++) {
+    const n = contour.length;
+    const normals = [];
+    for (let i = 0; i < n; i++) {
       const a = contour[i];
-      const b = contour[(i + 1) % contour.length];
+      const b = contour[(i + 1) % n];
       const dx = b[0] - a[0];
       const dy = b[1] - a[1];
-      const length = Math.hypot(dx, dy);
-      if (length > 1e-6) {
-        const nx = -dy / length;
-        const ny = dx / length;
-        const sampleAt = (x, y) => {
-          const px = (x + uw / 2) * scale;
-          const py = (uh / 2 - y) * scale;
-          return sampleSideColor(image, px + nx * 1.5, py - ny * 1.5)
-            || sampleSideColor(image, px - nx * 1.5, py + ny * 1.5)
-            || sampleSideColor(image, px, py, 3);
-        };
-        const mx = (a[0] + b[0]) / 2;
-        const my = (a[1] + b[1]) / 2;
-        const middle = sampleAt(mx, my) || fallback;
-        const stops = [];
-        for (let sample = 0; sample < 5; sample++) {
-          const t = sample / 4;
-          stops.push(sampleAt(a[0] + dx * t, a[1] + dy * t) || middle);
-        }
-        colors[index] = stops;
-      }
+      const length = Math.hypot(dx, dy) || 1;
+      normals.push([-dy / length, dx / length]);
+    }
+    const sampleAt = (x, y, nx, ny) => {
+      const px = (x + uw / 2) * scale;
+      const py = (uh / 2 - y) * scale;
+      return sampleSideColor(image, px + nx * 3, py - ny * 3)
+        || sampleSideColor(image, px - nx * 3, py + ny * 3)
+        || sampleSideColor(image, px, py, 3);
+    };
+    const vertexColors = [];
+    for (let i = 0; i < n; i++) {
+      const previous = normals[(i - 1 + n) % n];
+      const next = normals[i];
+      let nx = previous[0] + next[0];
+      let ny = previous[1] + next[1];
+      const length = Math.hypot(nx, ny) || 1;
+      nx /= length;
+      ny /= length;
+      vertexColors[i] = sampleAt(contour[i][0], contour[i][1], nx, ny) || fallback;
+    }
+    const smoothed = smoothVertexColors(vertexColors, Math.min(4, Math.floor(n / 4)));
+    for (let i = 0; i < n; i++) {
+      colors[index] = [smoothed[i], smoothed[(i + 1) % n]];
       index += 1;
     }
   }
@@ -5743,6 +5780,29 @@ function sceneEntriesForCamera(camera) {
             root: cubeFaceRoot(object, face, camera),
           };
           if (object.kind === 'extrusion' && side.startsWith('side')) {
+            // Keep only camera-facing side quads. Drawing the far-side quads
+            // behind the end face leaked them through transparent rounded
+            // corners and made the band look like dark corner pieces. Edge-on
+            // quads have dot ~0 and stay visible.
+            if (camera.nearClip !== false) {
+              const faceCenter = [world[12], world[13], world[14]];
+              const objectOrigin = [base[12], base[13], base[14]];
+              let outward = [
+                faceCenter[0] - objectOrigin[0],
+                faceCenter[1] - objectOrigin[1],
+                faceCenter[2] - objectOrigin[2],
+              ];
+              if (outward[0] * normal[0] + outward[1] * normal[1] + outward[2] * normal[2] < 0) {
+                outward = [-outward[0], -outward[1], -outward[2]];
+              }
+              const outwardView = [
+                camera.view[0] * outward[0] + camera.view[4] * outward[1] + camera.view[8] * outward[2],
+                camera.view[1] * outward[0] + camera.view[5] * outward[1] + camera.view[9] * outward[2],
+                camera.view[2] * outward[0] + camera.view[6] * outward[1] + camera.view[10] * outward[2],
+              ];
+              if (outwardView[0] * centerView[0] + outwardView[1] * centerView[1]
+                + outwardView[2] * centerView[2] > 1e-4) continue;
+            }
             sides.push({ side, root: entry.root, fill: face.fill || EXTRUSION_SIDE_FILL });
           } else {
             entries.push(entry);
@@ -5750,7 +5810,7 @@ function sceneEntriesForCamera(camera) {
         }
         // Side quads are flat edge-coloured fills. Drawing them into the visible end
         // face's canvas avoids one full-canvas render per contour edge: the
-        // logo's 68 edges would otherwise be 68 extra Canvas2D rasters per frame.
+        // logo's 132 edges would otherwise be 132 extra Canvas2D rasters per frame.
         if (sides.length) {
           // Side bands are always their own entry and always painted before
           // the end faces. Hanging them off whichever end survived culling made
@@ -6022,14 +6082,48 @@ function projectionQuad(face, camera) {
 
 function drawExtrusionSides(context, faces, camera) {
   context.save();
-  // Adjacent quads share an edge, but Canvas antialiases each fill separately;
-  // with destination-over those soft shared edges left hairline holes through
-  // the side band. Stroking each quad with its own colour covers the seam.
-  context.lineJoin = 'round';
-  context.lineWidth = 1.5;
+  // Adjacent quads share an edge, but Canvas antialiases each fill separately.
+  // First fill the whole closed band as one path with a representative average
+  // colour; this backs every seam. Then paint the per-edge gradients over it.
+  const quads = [];
+  let r = 0, g = 0, b = 0, count = 0;
   for (const face of faces || []) {
     const points = projectionQuad(face, camera);
     if (points.some((point) => !point)) continue;
+    quads.push({ face, points });
+    const hex = String(face.fill || EXTRUSION_SIDE_FILL).replace('#', '');
+    if (hex.length === 6) {
+      r += Number.parseInt(hex.slice(0, 2), 16);
+      g += Number.parseInt(hex.slice(2, 4), 16);
+      b += Number.parseInt(hex.slice(4, 6), 16);
+      count += 1;
+    }
+  }
+  if (!quads.length) {
+    context.restore();
+    return;
+  }
+  const base = count
+    ? `rgb(${Math.round(r / count)},${Math.round(g / count)},${Math.round(b / count)})`
+    : EXTRUSION_SIDE_FILL;
+  context.beginPath();
+  for (const quad of quads) {
+    const points = quad.points;
+    context.moveTo(points[0][0], points[0][1]);
+    for (let i = 1; i < points.length; i++) context.lineTo(points[i][0], points[i][1]);
+    context.closePath();
+  }
+  context.fillStyle = base;
+  context.strokeStyle = base;
+  context.fill();
+  // A uniform under-stroke overlaps the end-face antialias so a background
+  // sliver cannot open along the shared edge. Only the base is stroked: stroking
+  // every coloured quad made its neighbours' gradients overlap as stripes.
+  context.lineJoin = 'round';
+  context.lineWidth = 2;
+  context.stroke();
+
+  for (const { face, points } of quads) {
     context.beginPath();
     context.moveTo(points[0][0], points[0][1]);
     for (let i = 1; i < points.length; i++) context.lineTo(points[i][0], points[i][1]);
@@ -6047,9 +6141,7 @@ function drawExtrusionSides(context, faces, camera) {
       paint = gradient;
     }
     context.fillStyle = paint;
-    context.strokeStyle = paint;
     context.fill();
-    context.stroke();
   }
   context.restore();
 }

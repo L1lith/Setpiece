@@ -1003,12 +1003,14 @@ Each of these was a real bug. Do not reintroduce them.
      are ignored. Other overlapping fills and clipped/masked/filtered artwork
      fall back to a 192 px alpha union, built in user space, so internal
      overlaps do not become visible side walls. Front and back reuse the source
-     document. Each side face samples five exact colours along its contour edge
-     just inside the boundary (a plane uses its plane fill) and paints them as a
-     linear gradient, so the extrusion carries the artwork's edge colours rather
-     than a neutral grey. They are projected into the visible end
+     document. Side colours come from the exact pixel just inside each contour
+     vertex (a plane uses its plane fill), are smoothed along the contour, and
+     animate as a linear gradient across each quad. This carries the artwork's
+     edge colours rather than a neutral grey. A uniform base fill backstops the
+     whole side band before the gradient quads, so antialiased seams cannot show
+     the background through. They are projected into the visible end
      face's canvas with `destination-over`, not rendered as one full-canvas entry
-     each: the logo's 68 edges previously meant 68 extra Canvas2D rasters per
+     each: the logo's 132 edges previously meant 132 extra Canvas2D rasters per
      frame. The side band is always its own entry, painted before the end faces,
      so changing which end survives culling cannot make the band disappear.
      Each quad is also stroked in its own colour because separate antialiased
@@ -1439,8 +1441,8 @@ converts it into a `kind: 'extrusion'` object on the first real movement: a
 single fill, disjoint fills, or a fill that contains every other fill uses its
 exact flattened path contour as the side profile; the source document is kept
 on both end faces, and side faces sample the colour just inside their contour
-edge (a plane uses its plane colour) and returns a gradient strip along that
-edge. This is what lets the Inkscape-authored logo use its outer rounded-square
+edge (a plane uses its plane colour), smooths the vertex colours along the
+contour, and returns a gradient strip along that edge. This is what lets the Inkscape-authored logo use its outer rounded-square
 vector rather than a raster trace. Other
 overlapping fills and clipped/masked/filtered artwork use a user-space alpha
 union so internal overlaps do not become visible side walls. Side quads are
@@ -2160,7 +2162,7 @@ interpretable.
   contour, ten edge-coloured side faces plus two end faces, the source document on both
   ends, depth bounds, one-step undo, cube front/top face resizing, and a
   scene.json save/reload round-trip. It also loads the Inkscape-authored
-  DeepSand logo and asserts that its outer vector contour is used (68 points,
+  DeepSand logo and asserts that its outer vector contour is used (132 points,
   full 178.468 bounds) rather than a cropped alpha mask, and that its side
   colour is sampled from the artwork rather than left neutral grey. A negative
 depth conversion and a drag through the fixed face are both checked. The star's
