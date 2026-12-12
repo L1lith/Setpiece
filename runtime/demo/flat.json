@@ -1,0 +1,53 @@
+{
+  "format": "setpiece.scene",
+  "version": 1,
+  "name": "Flat Fill Runtime",
+  "assets": {
+    "asset1": {
+      "src": "../../corpus/gpu/flat-multi.svg",
+      "type": "image/svg+xml"
+    }
+  },
+  "groups": [],
+  "camera": {
+    "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -700, 1],
+    "lens": "perspective",
+    "fov": 48,
+    "resolution": [1280, 720],
+    "orthoHeight": 360,
+    "cropAspect": true,
+    "aimFit": false
+  },
+  "objects": [
+    {
+      "id": "object1",
+      "name": "Flat Front",
+      "kind": "svg",
+      "asset": "asset1",
+      "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -120, 0, 0, 1],
+      "opacity": 1,
+      "renderPriority": 0,
+      "visible": true
+    },
+    {
+      "id": "object2",
+      "name": "Flat Rear",
+      "kind": "svg",
+      "asset": "asset1",
+      "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 120, 0, -90, 1],
+      "opacity": 1,
+      "renderPriority": 0,
+      "visible": true
+    },
+    {
+      "id": "object3",
+      "name": "Flat Above",
+      "kind": "svg",
+      "asset": "asset1",
+      "matrix": [0.7, 0, 0, 0, 0, 0.7, 0, 0, 0, 0, 1, 0, 0, 150, -60, 1],
+      "opacity": 0.9,
+      "renderPriority": 1,
+      "visible": true
+    }
+  ]
+}

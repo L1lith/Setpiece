@@ -1,136 +1,34 @@
-// Retained textured-plane runtime.
+// Retained scene runtime.
 //
-// Editor rendering recompiles SVG paths and rasterizes them on the CPU. This
-// runtime bakes each document once at load, uploads it as a GPU texture, and
-// then draws static quads. Camera motion changes uniforms only: no SVG parse,
-// CPU path raster or WebGL readback in the frame loop.
+// One boot path, two backends. Assets are baked once (CPU reference for WebGL2
+// and for WebGPU assets the vector path cannot draw yet, GPU compute for
+// WebGPU's solid-fill path), then the frame loop only updates uniforms and
+// draws retained quads. `?renderer=webgpu` opts in; `webgl2` stays the default
+// until the parity/performance harness says otherwise.
 
 import { parseSvg, buildScene } from '../engine/src/document.js';
-import { renderFrame } from '../engine/src/frame.js';
+import { compileScene } from '../engine/src/compile.js';
 import { userSpaceOf, artworkPlacement } from '../engine/src/camera.js';
 import { viewPixelRatio, MAX_SOURCE_PIXELS, MAX_SOURCE_SIDE } from '../engine/src/resolution.js';
 import { createImageDecoder } from '../app/svg-images.js';
 import * as M4 from '../engine/src/mat4.js';
+import { createWebGL2Backend } from './backend-webgl2.js';
+import { createWebGPUBackend } from '../backends/webgpu/backend.js';
 
 const canvas = document.getElementById('stage');
 const hud = document.getElementById('hud');
-const gl = canvas.getContext('webgl2', {
-  alpha: false,
-  antialias: false,
-  premultipliedAlpha: false,
-  preserveDrawingBuffer: false,
-  powerPreference: 'high-performance',
-});
-if (!gl) throw new Error('WebGL2 is required by the runtime');
 
-const VERTEX_SOURCE = `#version 300 es
-  layout(location = 0) in vec2 a_position;
-  layout(location = 1) in vec2 a_uv;
-  uniform mat4 u_view;
-  uniform mat4 u_model;
-  uniform vec2 u_viewport;
-  uniform float u_focal;
-  uniform float u_ortho_scale;
-  uniform int u_ortho;
-  uniform float u_near;
-  uniform float u_far;
-  out vec2 v_uv;
+function requestedBackend() {
+  const params = new URLSearchParams(location.search);
+  return params.get('renderer') || 'webgl2';
+}
 
-  void main() {
-    vec4 view = u_view * u_model * vec4(a_position, 0.0, 1.0);
-    if (view.z < u_near) {
-      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-      return;
-    }
-    float depth = (view.z - u_near) / max(u_far - u_near, 1e-6) * 2.0 - 1.0;
-    if (u_ortho == 1) {
-      gl_Position = vec4(
-        view.x * 2.0 * u_ortho_scale / u_viewport.x,
-        view.y * 2.0 * u_ortho_scale / u_viewport.y,
-        depth, 1.0);
-    } else {
-      // Keep the perspective divide in w so WebGL interpolates UVs
-      // projectively. Dividing here and setting w=1 made varyings affine per
-      // triangle, which bent straight texture lines at oblique angles.
-      gl_Position = vec4(
-        view.x * 2.0 * u_focal / u_viewport.x,
-        view.y * 2.0 * u_focal / u_viewport.y,
-        depth * view.z,
-        view.z);
-    }
-    v_uv = a_uv;
-  }`;
-
-const FRAGMENT_SOURCE = `#version 300 es
-  precision highp float;
-  uniform sampler2D u_texture;
-  uniform float u_opacity;
-  in vec2 v_uv;
-  out vec4 outColor;
-  void main() {
-    vec4 color = texture(u_texture, v_uv);
-    outColor = vec4(color.rgb, color.a * u_opacity);
-  }`;
-
-function compile(type, source) {
-  const shader = gl.createShader(type);
-  gl.shaderSource(shader, source);
-  gl.compileShader(shader);
-  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-    throw new Error(gl.getShaderInfoLog(shader) || 'shader compilation failed');
+async function createBackend(requested) {
+  if (requested === 'webgpu') {
+    return { backend: await createWebGPUBackend(canvas), fallback: null };
   }
-  return shader;
-}
-
-const program = gl.createProgram();
-gl.attachShader(program, compile(gl.VERTEX_SHADER, VERTEX_SOURCE));
-gl.attachShader(program, compile(gl.FRAGMENT_SHADER, FRAGMENT_SOURCE));
-gl.linkProgram(program);
-if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-  throw new Error(gl.getProgramInfoLog(program) || 'shader link failed');
-}
-const uniforms = {
-  view: gl.getUniformLocation(program, 'u_view'),
-  model: gl.getUniformLocation(program, 'u_model'),
-  viewport: gl.getUniformLocation(program, 'u_viewport'),
-  focal: gl.getUniformLocation(program, 'u_focal'),
-  orthoScale: gl.getUniformLocation(program, 'u_ortho_scale'),
-  ortho: gl.getUniformLocation(program, 'u_ortho'),
-  near: gl.getUniformLocation(program, 'u_near'),
-  far: gl.getUniformLocation(program, 'u_far'),
-  texture: gl.getUniformLocation(program, 'u_texture'),
-  opacity: gl.getUniformLocation(program, 'u_opacity'),
-};
-
-const quad = gl.createBuffer();
-gl.bindBuffer(gl.ARRAY_BUFFER, quad);
-gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
-  0, 0, 0, 1,
-  1, 0, 1, 1,
-  1, 1, 1, 0,
-  0, 0, 0, 1,
-  1, 1, 1, 0,
-  0, 1, 0, 0,
-]), gl.STATIC_DRAW);
-const vao = gl.createVertexArray();
-gl.bindVertexArray(vao);
-gl.bindBuffer(gl.ARRAY_BUFFER, quad);
-gl.enableVertexAttribArray(0);
-gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
-gl.enableVertexAttribArray(1);
-gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
-gl.bindVertexArray(null);
-
-gl.useProgram(program);
-gl.uniform1i(uniforms.texture, 0);
-gl.enable(gl.BLEND);
-gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-gl.disable(gl.DEPTH_TEST);
-gl.depthMask(false);
-gl.clearColor(0.05, 0.055, 0.06, 1);
-
-function nextFrame() {
-  return new Promise((resolve) => requestAnimationFrame(resolve));
+  const fallback = requested === 'webgl2' ? null : `unknown renderer ${requested}`;
+  return { backend: createWebGL2Backend(canvas), fallback };
 }
 
 async function readAsset(asset, baseUrl) {
@@ -144,8 +42,7 @@ async function readAsset(asset, baseUrl) {
   };
 }
 
-function bakeSvgAsset(bytes, url, target) {
-  const started = performance.now();
+async function prepareSvgSource(bytes, url, target, needCommands) {
   const text = new TextDecoder().decode(bytes);
   const doc = parseSvg(text);
   const [uw, uh] = userSpaceOf(doc);
@@ -155,35 +52,22 @@ function bakeSvgAsset(bytes, url, target) {
     Math.sqrt(MAX_SOURCE_PIXELS / Math.max(1, doc.width * doc.height)),
     MAX_SOURCE_SIDE / longest,
   );
-  const texW = Math.max(1, Math.round(doc.width * scale));
-  const texH = Math.max(1, Math.round(doc.height * scale));
-  const decoderPromise = createImageDecoder(doc, { baseUrl: url });
-  return decoderPromise.then((decodeImage) => {
-    const flat = buildScene(doc, {
-      viewMatrix: [scale, 0, 0, scale, 0, 0],
-      decodeImage,
-    });
-    const result = renderFrame(flat, { width: texW, height: texH, background: null });
-    return {
-      width: uw,
-      height: uh,
-      texWidth: texW,
-      texHeight: texH,
-      data: result.image.data,
-      bakeMs: performance.now() - started,
-    };
+  const texWidth = Math.max(1, Math.round(doc.width * scale));
+  const texHeight = Math.max(1, Math.round(doc.height * scale));
+  const decodeImage = await createImageDecoder(doc, { baseUrl: url });
+  const flat = buildScene(doc, {
+    viewMatrix: [scale, 0, 0, scale, 0, 0],
+    decodeImage,
   });
-}
-
-function solidRaster(color) {
-  const data = new Uint8ClampedArray(4 * 4);
-  for (let index = 0; index < data.length; index += 4) {
-    data[index] = color[0];
-    data[index + 1] = color[1];
-    data[index + 2] = color[2];
-    data[index + 3] = 255;
-  }
-  return { width: 2, height: 2, texWidth: 2, texHeight: 2, data, bakeMs: 0 };
+  const commands = needCommands ? compileScene(flat).commands : null;
+  return {
+    width: uw,
+    height: uh,
+    texWidth,
+    texHeight,
+    flat,
+    commands,
+  };
 }
 
 function parseCssColor(value, fallback = [120, 148, 184]) {
@@ -191,26 +75,6 @@ function parseCssColor(value, fallback = [120, 148, 184]) {
   if (!match) return fallback;
   const valueInt = parseInt(match[1], 16);
   return [valueInt >> 16 & 255, valueInt >> 8 & 255, valueInt & 255];
-}
-
-function uploadTexture(raster, bitmap = null) {
-  const texture = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D, texture);
-  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-  if (bitmap) {
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
-  } else {
-    gl.texImage2D(
-      gl.TEXTURE_2D, 0, gl.RGBA,
-      raster.texWidth, raster.texHeight, 0,
-      gl.RGBA, gl.UNSIGNED_BYTE, raster.data,
-    );
-  }
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  return texture;
 }
 
 function groupChains(groups) {
@@ -237,12 +101,11 @@ function documentUrl() {
   return new URL(params.get('scene') || './demo/scene.json', location.href);
 }
 
-async function createSceneResources(doc, baseUrl) {
+async function createSceneResources(doc, baseUrl, backend) {
   const assets = new Map();
   const objectChains = groupChains(doc.groups);
   const textures = new Map();
   const objects = [];
-  let bakeMs = 0;
   let skipped = 0;
 
   const getTexture = async (assetId) => {
@@ -254,18 +117,19 @@ async function createSceneResources(doc, baseUrl) {
     const isSvg = /svg/i.test(meta.type || asset.type) || /\.svg(?:$|[?#])/i.test(asset.url);
     let resource;
     if (isSvg) {
-      const raster = await bakeSvgAsset(asset.bytes, asset.url, 1024);
-      bakeMs += raster.bakeMs;
-      resource = { ...raster, texture: uploadTexture(raster) };
+      const source = await prepareSvgSource(
+        asset.bytes, asset.url, 1024, backend.kind === 'webgpu',
+      );
+      resource = await backend.prepareSvg(source);
     } else {
-      const bitmap = await createImageBitmap(new Blob([asset.bytes], { type: meta.type || asset.type || '' }));
-      resource = {
+      const bitmap = await createImageBitmap(
+        new Blob([asset.bytes], { type: meta.type || asset.type || '' }),
+      );
+      resource = await backend.prepareRaster({
+        bitmap,
         width: bitmap.width,
         height: bitmap.height,
-        texture: uploadTexture(null, bitmap),
-        bitmap,
-        bakeMs: 0,
-      };
+      });
     }
     textures.set(assetId, resource);
     return resource;
@@ -280,8 +144,11 @@ async function createSceneResources(doc, baseUrl) {
     let resource;
     if (entry.kind === 'shape') {
       const [w, h] = entry.plane?.size || entry.size || [100, 100];
-      const raster = solidRaster(parseCssColor(entry.plane?.fill));
-      resource = { width: w, height: h, texture: uploadTexture(raster), bakeMs: 0 };
+      resource = await backend.prepareSolid({
+        color: parseCssColor(entry.plane?.fill),
+        width: w,
+        height: h,
+      });
     } else if (entry.asset) {
       resource = await getTexture(entry.asset);
       if (entry.kind === 'raster' && Array.isArray(entry.size)) {
@@ -295,23 +162,26 @@ async function createSceneResources(doc, baseUrl) {
       ? entry.matrix.slice()
       : M4.identity();
     const placement = artworkPlacement({ viewBox: [0, 0, resource.width, resource.height] });
-    objects.push({
+    const model = M4.multiply(
+      M4.multiply(matrix, placement),
+      M4.scale(resource.width, resource.height, 1),
+    );
+    const object = {
       id: entry.id,
       name: entry.name || entry.id,
       matrix,
-      model: M4.multiply(M4.multiply(matrix, placement), M4.scale(resource.width, resource.height, 1)),
+      model,
       priority: Number(entry.renderPriority) || 0,
       opacity: Math.max(0, Math.min(1, Number(entry.opacity ?? 1))),
-      texture: resource.texture,
-      center: M4.transformPoint(
-        M4.multiply(M4.multiply(matrix, placement), M4.scale(resource.width, resource.height, 1)),
-        0.5, 0.5, 0,
-      ),
+      resource,
+      center: M4.transformPoint(model, 0.5, 0.5, 0),
       size: [resource.width, resource.height],
       kind: entry.kind || 'svg',
-    });
+    };
+    object.handle = backend.createObject(object);
+    objects.push(object);
   }
-  return { objects, assets, textures, bakeMs, skipped };
+  return { objects, assets, textures, skipped };
 }
 
 function normaliseAngle(value) {
@@ -389,15 +259,21 @@ let frameMs = 0;
 let drawCalls = 0;
 let running = false;
 let startedAt = performance.now();
+let backend = null;
+let requested = requestedBackend();
+const requestedAtBoot = requested;
+let backendFallback = null;
 
-function resize() {
+function resizeIfNeeded() {
   const dpr = viewPixelRatio();
-  const rect = canvas.getBoundingClientRect();
-  width = Math.max(1, Math.round(rect.width * dpr));
-  height = Math.max(1, Math.round(rect.height * dpr));
-  canvas.width = width;
-  canvas.height = height;
-  gl.viewport(0, 0, width, height);
+  const targetWidth = Math.max(1, Math.round(canvas.clientWidth * dpr));
+  const targetHeight = Math.max(1, Math.round(canvas.clientHeight * dpr));
+  if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
+    width = targetWidth;
+    height = targetHeight;
+    canvas.width = width;
+    canvas.height = height;
+  }
 }
 
 function cameraEye() {
@@ -433,49 +309,23 @@ function orderedObjects(view) {
 function render() {
   const started = performance.now();
   resizeIfNeeded();
-  gl.clear(gl.COLOR_BUFFER_BIT);
-  gl.useProgram(program);
-  gl.bindVertexArray(vao);
   const view = viewMatrix();
-  const focal = width / (2 * Math.tan((camera.fov * Math.PI) / 360));
-  const orthoScale = height / Math.max(camera.orthoHeight, 1e-6);
-  gl.uniformMatrix4fv(uniforms.view, false, new Float32Array(view));
-  gl.uniform2f(uniforms.viewport, width, height);
-  gl.uniform1f(uniforms.focal, focal);
-  gl.uniform1f(uniforms.orthoScale, orthoScale);
-  gl.uniform1i(uniforms.ortho, camera.lens === 'orthographic' ? 1 : 0);
-  gl.uniform1f(uniforms.near, 0.05);
-  gl.uniform1f(uniforms.far, 100000);
-  drawCalls = 0;
-  for (const object of orderedObjects(view)) {
-    gl.uniformMatrix4fv(uniforms.model, false, new Float32Array(object.model));
-    gl.uniform1f(uniforms.opacity, object.opacity);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, object.texture);
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
-    drawCalls += 1;
-  }
-  gl.bindVertexArray(null);
+  const rendered = backend.render({
+    objects: orderedObjects(view),
+    view,
+    camera,
+    width,
+    height,
+  });
+  drawCalls = rendered.drawCalls;
   frameMs = performance.now() - started;
-}
-
-function resizeIfNeeded() {
-  const dpr = viewPixelRatio();
-  const targetWidth = Math.max(1, Math.round(canvas.clientWidth * dpr));
-  const targetHeight = Math.max(1, Math.round(canvas.clientHeight * dpr));
-  if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
-    width = targetWidth;
-    height = targetHeight;
-    canvas.width = width;
-    canvas.height = height;
-    gl.viewport(0, 0, width, height);
-  }
 }
 
 function updateHud(now) {
   fpsFrames = fpsFrames.filter((time) => now - time < 1000);
   const fps = fpsFrames.length;
-  hud.textContent = `${fps} FPS · ${drawCalls} draws · ${frameMs.toFixed(2)} ms`;
+  const label = backend.kind === 'webgpu' ? 'WebGPU' : 'WebGL2';
+  hud.textContent = `${fps} FPS · ${drawCalls} draws · ${frameMs.toFixed(2)} ms · ${label}`;
 }
 
 function frameLoop(now) {
@@ -565,15 +415,28 @@ canvas.addEventListener('wheel', (event) => {
 
 function measure() {
   const eye = cameraEye();
+  const stats = backend.measure();
   return {
     ready: Boolean(resources),
+    backend: backend.kind,
+    requestedBackend: requestedAtBoot,
+    backendFallback,
+    adapterInfo: backend.adapterInfo || null,
     fps: fpsFrames.filter((time) => performance.now() - time < 1000).length,
     frameMs,
     drawCalls,
     objects: resources?.objects.length || 0,
     textures: resources?.textures.size || 0,
     skipped: resources?.skipped || 0,
-    bakeMs: resources?.bakeMs || 0,
+    bakeMs: stats.bakeMs,
+    gpuBakeMs: stats.gpuBakeMs,
+    cpuBakeMs: stats.cpuBakeMs,
+    gpuVectorTextures: stats.gpuVectorTextures,
+    bakedTextures: stats.bakedTextures,
+    vectorFills: stats.vectorFills,
+    vectorSegments: stats.vectorSegments,
+    fallbackReasons: stats.fallbackReasons,
+    lost: stats.lost,
     startedAt,
     camera: camera ? {
       eye,
@@ -588,13 +451,27 @@ function measure() {
 }
 
 async function boot() {
+  try {
+    const created = await createBackend(requested);
+    backend = created.backend;
+    backendFallback = created.fallback;
+  } catch (error) {
+    if (requested !== 'webgl2') {
+      backendFallback = String(error?.message || error);
+      requested = 'webgl2';
+      backend = createWebGL2Backend(canvas);
+    } else {
+      throw error;
+    }
+  }
+
   const url = documentUrl();
   const response = await fetch(url);
   if (!response.ok) throw new Error(`scene ${url} failed: HTTP ${response.status}`);
   scene = await response.json();
-  resources = await createSceneResources(scene, url.href);
+  resources = await createSceneResources(scene, url.href, backend);
   camera = createCameraState(scene, resources.objects);
-  resize();
+  resizeIfNeeded();
   running = true;
   lastFrameAt = performance.now();
   requestAnimationFrame(frameLoop);
@@ -602,6 +479,7 @@ async function boot() {
     scene,
     measure,
     render,
+    flush: () => backend.flush(),
     setCamera(next = {}) {
       if (next.target) camera.target = next.target.slice();
       for (const key of ['yaw', 'pitch', 'distance', 'fov', 'orthoHeight']) {

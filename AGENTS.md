@@ -35,7 +35,14 @@ engine/src/            shared core, plain ESM, zero dependencies
   compile.js           render tree -> flat display list
   raster/cpu.js        reference rasterizer (AET scanline, analytic coverage)
   png.js / png-decode.js
-backends/webgpu/       NOT WRITTEN YET (target: port PathRasterizer.wgsl)
+backends/webgpu/       retained-geometry WebGPU backend
+  rasterizer.wgsl      banded analytic-winding coverage (ProGPU reference)
+  composite.wgsl       coverage -> premultiplied float object buffer
+  finalize.wgsl        float buffer -> straight rgba8unorm texture
+  quad.wgsl            retained textured-quad scene pass
+  geometry.js          display list -> banded PathRecord/Segment buffers
+  bake.js              device, pipelines, bake dispatch, texture readback
+  backend.js           prepare/render/flush/measure + CPU fallback
 app/                   2D viewer (index.html + viewer.js), part editor
                        (3d.html + viewer3d.js), scene editor
                        (scene.html + scene3d.js), project storage
@@ -43,14 +50,20 @@ app/                   2D viewer (index.html + viewer.js), part editor
                        (svg-images.js), vendored zip codec
                        (vendor/fflate.js), and Rete graph source
                        (graph/editor.jsx + built graph-editor.bundle.js)
-runtime/               retained textured-plane game runtime (WebGL2) + demo scene
-corpus/                test documents, see below
+runtime/               retained textured-plane game runtime: shared boot,
+                       camera and input in runtime.js; playable WebGL2
+                       default in backend-webgl2.js; WebGPU opt-in through
+                       backends/webgpu/backend.js; demo scenes and
+                       gpu-probe.html
+corpus/                test documents, see below; corpus/gpu/ holds solid-fill
+                       raster parity probes
 tools/                 render, batch, parity, compare, isolate, sheet, shot, serve,
                        parts (list/verify/check), 3d (camera views +
                        self-test), camera-check, clip-check, pick-check, project-check,
                        svg-image-check and resolution-check (bounded browser
-                       checks), image (Node embedded-PNG decode hook), inkscape
-                       (reference build selection)
+                       checks), gpu-harness/gpu-raster-check/gpu-parity (WebGPU
+                       secure-context browser checks), image (Node embedded-PNG
+                       decode hook), inkscape (reference build selection)
 vendor/ProGPU-main     read-only reference checkout
 vendor/ink14           Inkscape 1.4.2 AppImage + library shim
 out/                   generated images and reports
@@ -78,6 +91,12 @@ fills as nothing at all — that was the state until the DeepSand logo arrived.
 Composition order inside a layer is **filter → clip → mask → alpha → blend**
 (the SVG rendering model). Getting this order wrong is silent.
 
+The WebGPU backend consumes the same display list. `backends/webgpu/geometry.js`
+decides whether a document is vector-capable; solid fills become banded
+`PathRecord`/`Segment` storage buffers, and the compute rasterizer produces
+coverage. Anything else is baked by the same `renderFrame` CPU path and reported
+in `fallbackReasons`, so the display list remains the single contract.
+
 ## Commands
 
 ```sh
@@ -96,7 +115,9 @@ node tools/pick-check.mjs                      # rendered-pixel picking, groups,
 node tools/project-check.mjs                   # scene save/load/bundle/HTTP round-trip
 node tools/svg-image-check.mjs                 # ordinary SVG with embedded raster, both viewers
 node tools/resolution-check.mjs                # view DPR, material/bake/export pixel budgets
-node tools/runtime-check.mjs                   # retained GPU runtime: bake once, 60 FPS camera
+node tools/runtime-check.mjs                   # retained WebGL2 runtime: bake once, 60 FPS camera
+node tools/gpu-raster-check.mjs                # GPU coverage vs CPU reference on flat probes
+node tools/gpu-parity.mjs                      # WebGL2/WebGPU scene parity, bake and frame timing
 npm run build:graph                           # rebuild the committed Rete bundle
 node tools/3d.mjs corpus/user/X.svg --montage  # camera views -> out/3d/
 node tools/shot.mjs out/viewer.png            # Chromium screenshot
@@ -789,15 +810,70 @@ Each of these was a real bug. Do not reintroduce them.
      measures 29.18 px of deviation with the old form and under 2.5 px with the
      perspective-correct form.
 
+104. **WebGPU needs a secure context, and headless SwiftShader needs the Vulkan
+     path for canvas presentation.** `navigator.gpu` is undefined on
+     `http://viewer.local`. Compute and texture readback work with only
+     `--enable-unsafe-webgpu`, but the first canvas present destroys the device
+     unless Chromium is also launched with `--enable-features=Vulkan
+     --use-vulkan=swiftshader --use-angle=vulkan`. That Vulkan path does not
+     expose WebGL2 in this build, so the parity harness runs each backend in its
+     own browser process.
+
+105. **A runtime-sized array cannot live in a uniform buffer.** `var<uniform>
+     pathUniforms: array<PathUniforms>` fails WGSL validation with "must have a
+     fixed footprint". Use a read-only storage buffer for a count-sized array,
+     matching ProGPU's `PathUniforms` storage buffer, or give the uniform array
+     a fixed length.
+
+106. **WGSL reserved words reject shader compilation, and the failure is not a
+     thrown JS exception.** `layout` and `target` are reserved; rename fields
+     (`geometry`, `destinationBuffer`). `createShaderModule` and pipeline
+     creation only surface the error through a validation error scope, so the
+     probe harness pushes and pops one and reports the message.
+
+107. **A reused coverage buffer needs every band to write its rows.** A fill's
+     control bounds can sit above the flattened curve's real apex (cubic control
+     points), and skipping empty bands leaves the previous fill's coverage in
+     the reused buffer. The composite pass reads the whole fill rectangle, so
+     the next fill paints that stale coverage as horizontal stripes. Keep empty
+     bands with zero segments and dispatch them, or clear the buffer per fill.
+
+108. **`renderFrame` returns `image.width`/`image.height`, not
+     `texWidth`/`texHeight`.** The WebGL2 upload read `raster.texWidth` and
+     passed `undefined` to `texImage2D`, producing a black texture while the
+     frame loop still reported three draws. Accept either shape
+     (`raster.texWidth ?? raster.width`) when handing a CPU bake to the
+     uploader.
+
+109. **The WebGPU vector path is a per-asset bake, not a per-frame path.** Solid
+     fills are flattened once with the same 0.12 tolerance as `cpu.js`, uploaded
+     as banded `PathRecord`/`Segment` storage buffers, and rasterized by a
+     compute pass. Anything else (gradients, patterns, images, blend/effect
+     layers, camera paints) falls back for the whole asset through the CPU
+     reference and is reported in `fallbackReasons`; do not drop a construct
+     silently. WebGL2 stays the default: on this SwiftShader host the 1024 px
+     flat scene bakes in ~757 ms against ~47 ms for the CPU path and runs at
+     ~33 FPS against ~58 FPS. The harness records those numbers; the default
+     changes only when a real GPU beats them.
+
+110. **Four X samples per segment are part of the coverage design.** ProGPU's
+     `WindingRow` vector lanes were 2-3x faster than four scalar sample loops on
+     the same probes. Keep the vec4 lane form, keep the per-band segment lists,
+     and keep band height 16 (flat-multi 640x480: 199 ms, circle 512: 292 ms).
+     `sampleGrid` is 4 by default; 8 is available for a quality pass.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
 editor. It loads a `scene.json`, resolves manifest-relative assets, and bakes
-each SVG document once through the CPU reference rasterizer at load time. The
-bake becomes a WebGL2 texture shared by every object that references the same
-asset. The frame loop contains no SVG parsing, CPU path rasterization,
-`getImageData` or GPU readback: it updates camera uniforms and issues one
-textured-quad draw per visible object.
+each SVG document once at load. `?renderer=webgl2` (the default) bakes through
+the CPU reference and uploads a texture; `?renderer=webgpu` opts into the
+retained-geometry path below and falls back per asset to the same CPU bake when
+the display list uses a construct that path does not implement yet. Both
+backends share `runtime/runtime.js` for scene loading, camera fit, orbit/pan/
+zoom/WASD input, priority sorting and the HUD. The frame loop contains no SVG
+parsing, CPU path rasterization, `getImageData` or GPU readback: it updates
+camera uniforms and issues one draw per visible object.
 
 `runtime/runtime.js` supports:
 
@@ -811,20 +887,78 @@ textured-quad draw per visible object.
 - one-time asset bake timing and per-frame draw/stat reporting
 - perspective-correct interpolation: the vertex shader keeps the projection
   divide in `w`, so texture lines stay straight on tilted planes
+- backend selection and fallback reporting: `backend`, `requestedBackend`,
+  `backendFallback`, plus per-asset `gpuVectorTextures`/`bakedTextures` and
+  `fallbackReasons`
 
-The current demo is `runtime/demo/scene.json`; it loads the DeepSand logo from
-the corpus under three transforms. `tools/runtime-check.mjs` loads it, verifies
-one shared texture and three draw calls, and measures idle plus moving-camera
-FPS. A 3-object demo measures 60 FPS with a ~0.1–0.3 ms GPU frame on the
-software backend; load-time bake is ~350 ms. A second probe scene
-(`runtime/demo/probe.json`) renders one straight white line on a tilted plane;
-`runtime-check` fits the line's pixel centroid and fails above 2.5 px deviation.
+The logo demo is `runtime/demo/scene.json`; it loads the DeepSand logo from the
+corpus under three transforms and exercises the CPU fallback because the
+artwork contains a luminosity layer, a radial gradient, a pattern and an
+embedded image. `runtime/demo/flat.json` uses `corpus/gpu/flat-multi.svg`, whose
+seven fills are all solid, and exercises the GPU vector path. The straight-line
+texture probe is `runtime/demo/probe.json`.
 
-Limits for this first milestone: cubes/material graphs, fisheye, clips, masks,
-filters and face-camera behaviour are not yet in the runtime. Those remain
-editor features until the WebGPU vector path and explicit material pipeline
-land. The CPU bake is a load-time convenience; a real asset pipeline should
-pre-generate atlas textures or GPU meshes offline.
+`tools/runtime-check.mjs` loads the logo scene through the default backend,
+verifies one shared texture and three draw calls, and measures idle plus
+moving-camera FPS. A 3-object demo measures 60 FPS with a ~0.1–0.3 ms GPU frame
+on the software backend; load-time CPU bake is ~250-350 ms. The probe scene
+renders one straight white line on a tilted plane; runtime-check fits the line's
+pixel centroid and fails above 2.5 px deviation.
+
+### WebGPU retained-geometry path
+
+`backends/webgpu/` is an opt-in renderer selected with `?renderer=webgpu`. It
+never becomes the default on the strength of a design argument; the harness has
+to show parity and performance first, and on this SwiftShader host it does not.
+
+- `geometry.js` walks the display list. A document is vector-capable only when
+  every draw is a `fill` with a solid paint and there is no `layer` or `image`.
+  Solid fills are flattened once with the CPU reference's 0.12 tolerance,
+  clipped to their device-space bounds, and split into 16 px horizontal bands.
+  Each band owns only the segments that can cross it, so the shader's inner loop
+  is bounded by local geometry.
+- `rasterizer.wgsl` is the ProGPU `PathRasterizer.wgsl` approach: half-open
+  analytic winding, four X samples per segment in vec4 lanes, 4x4 supersampling,
+  and four coverage bytes packed into one u32. Curves are already flattened on
+  the host, so the two rasterizers start from identical vertices.
+- `composite.wgsl` blends each fill's coverage into a premultiplied float RGBA
+  buffer in display-list order, matching `blendPixel()` in `cpu.js`; `finalize.wgsl`
+  unpremultiplies, rounds and writes the straight-alpha `rgba8unorm` texture that
+  the runtime samples.
+- `quad.wgsl` draws the retained textured quads. Per-object model/opacity
+  uniforms are created at load; the frame loop writes one frame uniform and
+  issues one draw per object in `orderedObjects()` order. The perspective divide
+  stays in `w` (non-negotiable 103).
+
+Unsupported constructs fall back for the whole asset, not per fill: a gradient,
+pattern, image, clip/mask/filter or blend layer cannot be mixed with the solid
+path without changing paint order. The fallback is the CPU reference bake, so
+the WebGPU screenshot of the logo is pixel-identical to WebGL2; `fallbackReasons`
+names every construct that caused it.
+
+Measured with `tools/gpu-raster-check.mjs` against the CPU reference on this
+software backend: flat rect exact (SSIM 1.0000, MAE 0.0000), circle 0.9987 /
+0.0319, even-odd donut 0.9971 / 0.0834, transformed multi-shape 0.9981 / 0.0497,
+rotated stroke outline 0.9998 / 0.0710, with every error confined to edge
+coverage. `tools/gpu-parity.mjs` at 1280x800 and a fixed camera measures flat
+scene SSIM 0.99967 / MAE 0.0173 / 0.009 % of pixels over 48, and logo fallback
+SSIM 0.99955 / MAE 0.0155 / 0.011 %.
+
+Performance is the reason the default does not move. On SwiftShader, the
+1024 px flat scene's GPU bake is ~757 ms against ~47 ms for the CPU bake, and the
+WebGPU frame loop runs at ~33 FPS against WebGL2's ~58 FPS. The logo fallback
+bakes in ~289 ms vs ~302 ms and runs at ~45 FPS vs ~60 FPS. The GPU path is
+expected to win on real hardware because the compute work is embarrassingly
+parallel and the frame loop is identical, but this harness cannot prove that.
+The GPU bake also has no atlas yet; each asset owns one texture.
+
+Limits for this milestone: gradients, patterns, embedded rasters, clips, masks,
+filters and non-normal/alpha layers are CPU fallbacks; curves are host-flattened
+rather than analytically wound on the GPU; there is no per-pixel depth, no
+material/shader graph, and no cube support. Cubes/material graphs, fisheye,
+clips, masks, filters and face-camera behaviour remain editor features. The CPU
+bake is a load-time convenience; a real asset pipeline should pre-generate atlas
+textures or GPU meshes offline.
 
 
 ## Coordinate spaces
@@ -1766,6 +1900,30 @@ interpretable.
   The export path may be slow on the CPU backend by design; the check uses
   2560/1920 outputs to stay bounded.
 
+- WebGPU raster checks: `node tools/gpu-raster-check.mjs` runs seven solid-fill
+  probes (rect at 1x and 8x8 sampling, circle, even-odd donut, transformed
+  multi-shape, skewed curve, closed-subpath stroke) through the GPU bake and the
+  CPU reference at the same resolution. Node preflight asserts every probe
+  produced fills, bands and segments; the browser then compares SSIM, MAE,
+  % > 48 and alpha error. Current worst: donut SSIM 0.9971, MAE 0.0834, and all
+  error is edge coverage. GPU bake time is reported beside CPU time.
+
+- WebGPU runtime parity: `node tools/gpu-parity.mjs` runs the flat scene (GPU
+  vector path) and the logo scene (CPU fallback) through WebGL2 and WebGPU at a
+  fixed camera and 1280x800, compares screenshots (flat SSIM 0.99967 / MAE
+  0.0173; logo 0.99955 / 0.0155), asserts one shared texture and three draws,
+  and asserts a camera drag does not re-bake or change the draw count. It also
+  records bake, frame and FPS for both, and requests `?renderer=webgpu` on the
+  insecure `viewer.local` origin to prove the backend falls back to `webgl2`
+  with a reported reason. The two backends run in separate browser processes
+  because the SwiftShader Vulkan canvas path does not expose WebGL2.
+
+- `corpus/gpu/` — five solid-fill probes: overlapping rects, circles/arcs, an
+  even-odd donut with a triangle, a transformed multi-shape with fill-opacity
+  and a stroke, and a skewed curve. `runtime/demo/flat.json` uses
+  `flat-multi.svg` for the end-to-end vector scene; `runtime/demo/scene.json`
+  remains the CPU-fallback case.
+
 - `corpus/3d/` — a plane with a user-space gradient ramp, a straight edge and a
   circle: the closed-form facts the 3D checks are built on; `grid-plane.svg`
   is a straight-line grid used to make fisheye curvature and the 0% -> 100%
@@ -1782,6 +1940,13 @@ SSIM alone hides structured error.
 
 ## Environment
 
+- WebGPU needs a secure context: `navigator.gpu` is absent on
+  `viewer.local`. `tools/gpu-*` serve the workspace from
+  `http://localhost` and launch Chromium with `--enable-unsafe-webgpu`;
+  canvas presentation through SwiftShader additionally needs
+  `--enable-features=Vulkan --use-vulkan=swiftshader --use-angle=vulkan`.
+  That path does not expose WebGL2, so `gpu-parity.mjs` uses one browser per
+  backend. The adapter reports `architecture: swiftshader`.
 - The reference build is chosen by `tools/inkscape.mjs`: the newest of
   `vendor/ink14/inkscape` and `inkscape` on PATH, and **never anything below
   1.4**. `/usr/bin/inkscape` here is 1.2.2; when it won by default the probe
@@ -1835,10 +2000,14 @@ scenes shipped inside games. That shapes what comes next, in this order:
 5. **Camera as data.** `createCamera` takes a spec already; promote it to a scene
    object the editor can animate, and keep every lens in the project/ray pair
    contract so a new lens is not a new pipeline.
-6. **Atlas + WebGPU.** Coverage cached by (path, scale, orientation) and a
-   compute rasteriser ported from `PathRasterizer.wgsl`, both only worth doing
-   once the GPU backend exists to spend the win: the CPU reference is already
-   1.9 s on the artwork and ~45 ms on a 357 px camera view, dominated by raster.
+6. **WebGPU vectors and atlas.** The line-only compute path is in
+   (`backends/webgpu/`): solid fills are flattened once, banded, rasterized by
+   the ProGPU winding approach, and composited into one retained texture per
+   asset. Remaining: analytic cubic winding, gradients/patterns/images/clips in
+   the GPU path, a coverage/atlas cache keyed by (path, scale, orientation), a
+   device-side paint composite, and a real-hardware measurement before the
+   runtime default moves. The CPU reference is still the oracle: 1.9 s on the
+   artwork and ~45 ms on a 357 px camera view, dominated by raster.
 
 ## Known gaps, in priority order
 
@@ -1870,39 +2039,53 @@ scenes shipped inside games. That shapes what comes next, in this order:
    Browsers bound decoded embedded rasters at 8192 px on the long side and a
    24 MP budget.
 7. Mesh gradients (`inkscape:meshgradient`).
-8. WebGPU backend.
-9. `circle43` paints far fewer pixels than its geometry implies; needs checking
+8. WebGPU vector coverage handles solid fills only. Radial/linear gradients,
+   patterns, embedded rasters, clips, masks, filters and non-normal/alpha
+   layers fall back to the CPU bake for the whole asset. Curves are host-
+   flattened at 0.12 rather than analytically wound on the GPU. There is no
+   coverage cache or atlas yet, so every asset owns one texture and repeated
+   placements share the bake but not a packed surface.
+9. The WebGPU frame loop is slower than WebGL2 on this SwiftShader host
+   (~33 FPS vs ~58 FPS on the 1280x800 flat scene) and its 1024 px vector bake
+   is ~757 ms against ~47 ms on the CPU. That is why `?renderer=webgpu` is
+   opt-in and the default remains WebGL2. Real-hardware timing is still needed
+   before either number is generalised.
+10. The WebGPU raster path (`copyExternalImageToTexture` for dropped bitmaps)
+    is implemented but not yet covered by a parity probe; the current parity
+    scene uses the SVG logo fallback. Add a dropped-PNG scene to
+    `gpu-parity.mjs` before relying on it.
+11. `circle43` paints far fewer pixels than its geometry implies; needs checking
    with a lowered attribution threshold first.
-10. Export is capped at 8192 px per side and renders in one pass; a tiled
+12. Export is capped at 8192 px per side and renders in one pass; a tiled
     implementation is only needed if scenes grow beyond that memory budget.
-10. Scene objects now composite per pixel by their entry plane's ray distance,
+13. Scene objects now composite per pixel by their entry plane's ray distance,
     so intersecting objects clip correctly and priority still wins. A single
     entry is still one depth: a document whose own parts sit at different
     depths, or the displaced water mesh, uses one plane depth for all of its
     pixels. The part editor still uses its per-plane sort, because it compiles
     one scene tree rather than independent object rasters.
-11. Direct world-axis scaling of a rotated object can introduce shear. The
+14. Direct world-axis scaling of a rotated object can introduce shear. The
     matrix is correct, but the numeric inspector decomposes TRS and therefore
     shows the closest rotation/scale.
-12. The scene editor has no object duplication. Saving, loading and undo are in.
-13. Fisheye strength spans rectilinear and full sphere. The lens has a fixed
+15. The scene editor has no object duplication. Saving, loading and undo are in.
+16. Fisheye strength spans rectilinear and full sphere. The lens has a fixed
     60 degree perspective baseline, `warp` 0 is that rectilinear view, and
     `warp` 1 is a 360 degree equidistant fisheye. Intermediate settings
     interpolate the rim angle and the radial curve. Do not expose a FOV control
     for this lens: it would fight the strength slider for the same endpoint.
-14. Objects with clip/mask/filter effects still bake through the 2D pipeline,
+17. Objects with clip/mask/filter effects still bake through the 2D pipeline,
     but the bake is now re-run from the object's projected size (view cap 2048,
     export cap 8192) instead of staying at 1280. Native 3D effect execution is
     still missing, as is a z-buffer for intersecting planes.
-15. A 360 lens now uses the same per-pixel ray/plane depth as every other lens,
+18. A 360 lens now uses the same per-pixel ray/plane depth as every other lens,
     so planes that wrap through the rim order by their actual ray distance.
     A rear plane directly behind the camera still compresses its details into
     the outer annulus, as the projection requires.
-16. A plane whose extent contains the exact backward direction crosses the 360
+19. A plane whose extent contains the exact backward direction crosses the 360
     pole, where every azimuth maps to the rim. Such a fill can self-intersect
     or render empty; off-axis objects behind the camera render correctly. Pole
     seam handling is still missing.
-17. Firefox and Safari cannot write to a user-chosen folder; they are locked to
+20. Firefox and Safari cannot write to a user-chosen folder; they are locked to
     Static bundle mode. Folder auto-save is Chromium-only. A native Tauri shell
     is the route to filesystem access in those browsers.
 

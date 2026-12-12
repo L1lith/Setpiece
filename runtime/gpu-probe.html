@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>WebGPU raster probe</title>
+<style>
+  html, body { margin: 0; background: #0d0e10; color: #cfd3da; font: 12px/1.4 ui-monospace, monospace; }
+  canvas { display: none; }
+</style>
+</head>
+<body>
+<script type="module">
+import { parseSvg, buildScene } from '../engine/src/document.js';
+import { compileScene } from '../engine/src/compile.js';
+import { renderFrame } from '../engine/src/frame.js';
+import {
+  createWebGPUDevice,
+  loadShaders,
+  createBakePipelines,
+  bakeVectorGeometry,
+  readTextureRGBA,
+} from '../backends/webgpu/bake.js';
+import { buildObjectGeometry } from '../backends/webgpu/geometry.js';
+
+const setup = (async () => {
+  const { device, adapter } = await createWebGPUDevice();
+  const shaders = await loadShaders();
+  device.pushErrorScope('validation');
+  const pipelines = createBakePipelines(device, shaders);
+  const pipelineError = await device.popErrorScope();
+  return {
+    device, adapter, pipelines,
+    pipelineError: pipelineError ? pipelineError.message : null,
+  };
+})();
+
+function pngOf(data, width, height) {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext('2d');
+  const image = context.createImageData(width, height);
+  image.data.set(data instanceof Uint8ClampedArray ? data : new Uint8ClampedArray(data));
+  context.putImageData(image, 0, 0);
+  return canvas.toDataURL('image/png');
+}
+
+window.__gpuProbe = {
+  async run({ url, width, samples = 4, bandHeight = 16 }) {
+    const { device, adapter, pipelines, pipelineError } = await setup;
+    device.pushErrorScope('validation');
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`probe ${url} failed: HTTP ${response.status}`);
+    const text = await response.text();
+    const doc = parseSvg(text);
+    const targetWidth = Math.max(1, Math.round(width));
+    const scale = targetWidth / Math.max(1, doc.width);
+    const targetHeight = Math.max(1, Math.round(doc.height * scale));
+    const flat = buildScene(doc, {
+      viewMatrix: [scale, 0, 0, scale, 0, 0],
+      decodeImage: () => null,
+    });
+    const compiled = compileScene(flat);
+    const geometry = buildObjectGeometry(compiled.commands, targetWidth, targetHeight, { samples, bandHeight });
+    if (!geometry.supported) {
+      return { supported: false, reasons: geometry.reasons, width: targetWidth, height: targetHeight };
+    }
+
+    const cpuStarted = performance.now();
+    const cpu = renderFrame(flat, {
+      width: targetWidth,
+      height: targetHeight,
+      background: null,
+    });
+    const cpuMs = performance.now() - cpuStarted;
+
+    const gpuStarted = performance.now();
+    const baked = await bakeVectorGeometry(device, pipelines, geometry, targetWidth, targetHeight);
+    const gpu = await readTextureRGBA(device, baked.texture, targetWidth, targetHeight);
+    const gpuMs = performance.now() - gpuStarted;
+    baked.texture.destroy();
+
+    let fills = 0;
+    let bands = 0;
+    let segments = 0;
+    for (const fill of geometry.fills) {
+      fills += 1;
+      bands += fill.bandCount;
+      segments += fill.segmentCount;
+    }
+
+    const validationError = await device.popErrorScope();
+    return {
+      supported: true,
+      pipelineError,
+      validationError: validationError ? validationError.message : null,
+      width: targetWidth,
+      height: targetHeight,
+      samples,
+      fills,
+      bands,
+      segments,
+      cpuMs,
+      gpuMs,
+      adapter: adapter.info ? {
+        vendor: adapter.info.vendor || '',
+        architecture: adapter.info.architecture || '',
+        device: adapter.info.device || '',
+        description: adapter.info.description || '',
+      } : null,
+      cpuPng: pngOf(cpu.image.data, targetWidth, targetHeight),
+      gpuPng: pngOf(gpu, targetWidth, targetHeight),
+    };
+  },
+};
+window.__gpuProbeReady = true;
+</script>
+</body>
+</html>
