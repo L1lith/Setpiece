@@ -120,6 +120,7 @@ node tools/gpu-raster-check.mjs                # GPU coverage vs CPU reference o
 node tools/gpu-parity.mjs                      # WebGL2/WebGPU scene parity, bake and frame timing
 node tools/renderer-check.mjs                  # scene editor renderer/style modes, auto FPS, GPU picking
 node tools/water-drag-check.mjs                # live water surface and animation during camera drags
+node tools/editor-perf-check.mjs               # startup deferral, continuous drag rendering, DPR backing
 npm run build:graph                           # rebuild the committed Rete bundle
 node tools/3d.mjs corpus/user/X.svg --montage  # camera views -> out/3d/
 node tools/shot.mjs out/viewer.png            # Chromium screenshot
@@ -918,6 +919,23 @@ Each of these was a real bug. Do not reintroduce them.
      0.2 from `renderMs + paintMs`. The water mesh surface also scales with that
      quality, and the release frame is always full resolution.
 
+118. **Startup must not wait for Auto measurement.** Apply a cached or default
+     backend/style immediately, defer Auto to an idle callback, and persist the
+     measured winner. Do not initialize a WebGPU device for a cube/material
+     scene (`unsupportedSceneObjects` rejects it first); do not benchmark CPU
+     for a material scene when WebGL2 is available; and derive the live FPS from
+     the existing frame ledger instead of rendering 400 ms of forced full-quality
+     frames. The graph editor and water template are mounted only after the
+     default artwork has had a chance to paint.
+
+119. **Drag performance follows the real frame interval and backing size.**
+     Every render request is clamped to `dragQuality` while dragging. The drag
+     loop measures the animation-frame interval (not just `renderMs`) and steps
+     quality down when the display is not holding ~60 fps. After real movement,
+     the backing store drops to DPR 1 and is restored before the release frame;
+     the live water mesh is capped at 384 px during the drag. This removes the
+     remaining 30 fps DPR-2/compositor case without making the idle render soft.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
@@ -1063,6 +1081,19 @@ scores all three and shows a live ~6-12 FPS for this headless flat scene. The
 flat-multi object's GPU bake is ~1.0-1.4 s; it is cached across style/backend
 changes. A camera drag now runs a preview rAF loop, adapts its quality to the
 render+paint budget, and renders continuously while the pointer is held still.
+Startup no longer blocks on Auto: a cached/default WebGL2 + Rendered frame is
+applied immediately, the graph editor and water template mount on an idle
+callback, and Auto measurement runs later and stores its winner. In the
+`editor-perf-check` headless WebGL run, first scene readiness is ~0.7 s and the
+water demo is ~1.7 s (down from ~2.2/3.1 s); Auto completes in the background
+after the page is usable.
+
+During a drag, every `requestRender` is clamped to `dragQuality`, the loop uses
+the real rAF interval as well as render+paint, the canvas backing store drops
+from DPR 2 to DPR 1 after real movement and is restored on release, and the
+water surface readback is capped at 384 px. `editor-perf-check` measures
+1816 -> 908 -> 1816 backing pixels at a 908 px CSS viewport and confirms the
+drag loop keeps rendering while the pointer is held still.
 
 ## Coordinate spaces
 
@@ -2032,6 +2063,14 @@ interpretable.
   live FPS, and that a camera drag keeps rendering while the pointer is held
   still (full quality when fast, adaptive down toward 0.2 only on a slow host). The three stacked canvases are also what the
   existing camera/pick checks read in headless mode.
+
+- Editor startup/drag performance: `node tools/editor-perf-check.mjs` loads the
+  scene editor at DPR 2 with Auto preferences, asserts the page is usable and
+  the Auto benchmark is still deferred at first paint, then waits for the
+  background Auto result. It replaces the demo with a flat artwork and drags:
+  the backing store must halve to DPR 1, keep rendering while the pointer is
+  held still, and restore DPR 2 with a full-quality release frame. It records
+  `out/editor-perf/report.json` and `drag.png`.
 
 - Live-water drag check: `node tools/water-drag-check.mjs` loads the default
   water cube, waits for the displaced top surface, drags the orbit camera, and

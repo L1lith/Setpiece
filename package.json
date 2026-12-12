@@ -22,7 +22,8 @@
     "check:gpu-raster": "node tools/gpu-raster-check.mjs",
     "check:gpu-parity": "node tools/gpu-parity.mjs",
     "check:renderer": "node tools/renderer-check.mjs",
-    "check:water-drag": "node tools/water-drag-check.mjs"
+    "check:water-drag": "node tools/water-drag-check.mjs",
+    "check:editor-perf": "node tools/editor-perf-check.mjs"
   },
   "engines": {
     "node": ">=22"

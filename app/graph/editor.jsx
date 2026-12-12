@@ -895,16 +895,16 @@ export async function mountGraph(container, options = {}) {
       waterLoop = requestAnimationFrame(waterTick);
       return;
     }
-    if (cameraInteracting) {
-      waterLoop = requestAnimationFrame(waterTick);
-      return;
-    }
     if (!hasAnimation()) {
       waterLoop = 0;
       return;
     }
     waterLoop = requestAnimationFrame(waterTick);
-    if (now - lastWaterTick < 100) return;
+    // Camera interaction used to stop graph evaluation entirely, so the water
+    // foam froze while the displaced surface moved. Keep it live at a lower
+    // cadence instead of pausing it.
+    const interval = cameraInteracting ? 200 : 100;
+    if (now - lastWaterTick < interval) return;
     lastWaterTick = now;
     renderNow();
   };
