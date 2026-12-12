@@ -20,6 +20,7 @@ engine/src/            shared core, plain ESM, zero dependencies
   units.js             Length parsing, em/ex/%/mm resolution
   matrix.js            affine [a,b,c,d,e,f]
   path.js              path grammar; arcs -> cubics (Cairo-compatible)
+  silhouette.js        alpha-mask contour tracing for composite extrusion
   shapes.js            rect/circle/ellipse/polyline/line geometry
   colors.js            named/hex/rgb/hsl/icc-color, paint references
   paint.js             gradients, patterns; tile-local frames for tiles
@@ -114,6 +115,7 @@ node tools/3d.mjs --self-test                  # 3D invariants (see below)
 node tools/camera-check.mjs                    # bounded FOV/fit/alignment assertion suite
 node tools/clip-check.mjs                      # crossing planes must flip per pixel
 node tools/pick-check.mjs                      # rendered-pixel picking, groups, scene names
+node tools/extrude-check.mjs                   # vector/face extrusion, history, project round-trip
 node tools/project-check.mjs                   # scene save/load/bundle/HTTP round-trip
 node tools/svg-image-check.mjs                 # ordinary SVG with embedded raster, both viewers
 node tools/resolution-check.mjs                # view DPR, material/bake/export pixel budgets
@@ -989,9 +991,20 @@ Each of these was a real bug. Do not reintroduce them.
      lives at `left: 12px` inside `main`, 12 px from the sidebar; every 32 x 32 px
      button shares one left edge with a 6 px vertical gap. Normal Select is the
      default and keeps the existing mouse behavior; the second mode is Extrude.
-     A separate indicator box glides between buttons over 180 ms. Additional modes
-     currently only change the pressed state; do not attach partial canvas
-     behavior to Extrude or a placeholder until its behavior is defined.
+     The Extrude icon's 16 px viewBox centre is exactly `(8, 8)`. A separate
+     indicator box glides between buttons over 180 ms. Modes after Extrude are
+     placeholders and only change the pressed state.
+
+126. **Extrusion is a set of textured end faces plus blank side quads.** A
+     single vector fill or disjoint fills use their exact flattened path
+     contours. Overlapping fills and clipped/masked/filtered artwork fall back to
+     a 192 px alpha union so internal overlaps do not become visible side walls.
+     Front and back reuse the source document; side faces use
+     `EXTRUSION_SIDE_FILL` and are double-sided in the face cull. A cube face
+     drag resizes one box dimension; an extrusion front/back changes depth; an
+     extrusion side scales the solid along that side's outward normal. These
+     objects carry `faces`, so the retained GPU backends reject them and the
+     per-plane compositor draws them. One drag is one undo step.
 
 ## Retained textured-plane runtime
 
@@ -1394,13 +1407,28 @@ positioned `left: 12px` inside `main`, so the gap from the sidebar is a constant
 button is 32 x 32 px, all share the same left edge, and use a fixed 6 px vertical
 gap inside a 4 px padded panel. The top button is the normal Select mouse mode
 and is active by default; the second is Extrude and the two below it are
-placeholder modes. They only change the active/pressed state until their
-behavior is implemented. The selection highlight is a separate absolutely
+placeholder modes. The placeholders only change the active/pressed state until
+their behavior is implemented. The selection highlight is a separate absolutely
 positioned box that glides between buttons over 180 ms instead of swapping
-backgrounds instantly.
-`window.__scene3d.setMouseMode(mode)` and `measure().mouseMode` expose the
-choice. `tools/pick-check.mjs` asserts the geometry, gaps, sidebar distance,
-default and placeholder selection.
+backgrounds instantly. The Extrude icon's 16 px viewBox centre is exactly
+`(8, 8)`.
+
+Extrude mode grabs a visible scene face. Dragging a cube face changes that one
+box dimension while the opposite face stays fixed. Dragging a vector shape
+converts it into a `kind: 'extrusion'` object on the first real movement: a
+single fill (or disjoint fills) uses its exact flattened path contour as the
+side profile, the source document is kept on both end faces, and the new side
+faces are blank neutral gray. Overlapping fills and clipped/masked/filtered
+artwork use an alpha union so internal overlaps do not become visible side
+walls. Front/back faces change depth; a silhouette side face scales the solid
+along that side's outward normal. A click without movement only selects.
+`Escape`/right-click cancels and `Enter` commits; the whole drag is one history
+entry. `measure().objects[]` reports `extrusion` with contour, point, face,
+side and end-document counts, and `window.__scene3d.extrudeObject(id, depth)`,
+`extrudeProbe(x, y)`, `sceneSnapshot()` and `loadSceneSnapshot(snapshot)` expose
+it for checks. `tools/pick-check.mjs` asserts the strip geometry, gaps, sidebar
+distance, default, icon centering, placeholder selection and the sliding
+highlight; `tools/extrude-check.mjs` covers the behavior.
 
 The scene list is a small hierarchy. Every object row has an eye toggle for its
 own visibility. A named group row is laid out as eye, label, then a 24 px
@@ -2096,6 +2124,11 @@ interpretable.
   rather than flip, and Z must stay upright behind the object. Moving the
   tracking camera's position must also change `displayMatrix`, including in
   Camera mode while the viewport is in orbit mode.
+- Extrusion checks: `node tools/extrude-check.mjs` loads the star, extrudes it
+  with the API and by dragging the shape itself, and asserts a ten-point exact
+  contour, ten blank side faces plus two end faces, the source document on both
+  ends, depth bounds, one-step undo, cube front/top face resizing, and a
+  scene.json save/reload round-trip.
 - Embedded-raster SVG checks: `node tools/svg-image-check.mjs` uploads
   `corpus/user/1796935015205-bluemountain.svg` into the scene editor and loads
   it in the 2D viewer. The file is a `baseProfile="tiny"` wrapper whose visible
@@ -2198,7 +2231,9 @@ interpretable.
   remains the CPU-fallback case.
 
 - `corpus/3d/` — a plane with a user-space gradient ramp, a straight edge and a
-  circle: the closed-form facts the 3D checks are built on; `grid-plane.svg`
+  circle: the closed-form facts the 3D checks are built on;
+  `extrude-star.svg` is a single ten-point path used by `tools/extrude-check.mjs`
+  to prove exact vector contour reuse; `grid-plane.svg`
   is a straight-line grid used to make fisheye curvature and the 0% -> 100%
   transition visible; `clip-red.svg` and `clip-blue.svg` are two opaque
   crossing planes used by `tools/clip-check.mjs` to prove per-pixel clipping
@@ -2380,6 +2415,14 @@ scenes shipped inside games. That shapes what comes next, in this order:
     raster in Rendered style; the material graph preview panel may still use its
     own WebGL2 canvas. It is a compatibility fallback, not a promise that every
     material effect is CPU-evaluated at full animation rate.
+24. Extrusion is face-based, not a mesh. Side faces are one quad per simplified
+    contour edge with a blank neutral fill, have one plane depth per quad, and do
+    not receive material graphs. A silhouette side drag scales the whole solid
+    along that side's normal instead of adding a genuine new cross-section.
+    Overlapping/composite artwork falls back to a 192 px alpha union for the
+    contour because a vector polygon union is not implemented. Retained GPU
+    backends reject every `faces` object, so extrusions use the legacy per-plane
+    compositor until a mesh path exists.
 
 ## Conventions
 

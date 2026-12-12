@@ -1,0 +1,209 @@
+// Extrusion model and interaction checks.
+//
+// A single vector fill must keep its exact path contour; a composite uses an
+// alpha union so overlapping fills do not become internal side walls. The
+// extrusion keeps the source document on both end faces and gives the side
+// faces a blank neutral fill.
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import puppeteer from 'puppeteer';
+import { startWorkspaceServer } from './gpu-harness.mjs';
+
+const OUT = 'out/extrude-check';
+mkdirSync(OUT, { recursive: true });
+const failures = [];
+const results = [];
+function check(name, ok, detail = '') {
+  results.push({ name, ok: Boolean(ok), detail });
+  console.log(`  ${ok ? 'ok' : 'FAIL'}   ${name}${detail ? ` — ${detail}` : ''}`);
+  if (!ok) failures.push({ name, detail });
+}
+
+const server = await startWorkspaceServer();
+const browser = await puppeteer.launch({
+  headless: true,
+  args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu-sandbox',
+    '--enable-unsafe-swiftshader', '--no-proxy-server', '--force-color-profile=srgb'],
+});
+const page = await browser.newPage();
+await page.setViewport({ width: 1280, height: 800 });
+const pageErrors = [];
+page.on('pageerror', (error) => pageErrors.push(String(error.message || error)));
+await page.goto(`${server.url}/app/scene.html`, { waitUntil: 'load', timeout: 30000 });
+await page.waitForFunction('window.__sceneReady === true', { timeout: 30000 });
+
+await check('page starts without errors', pageErrors.length === 0, pageErrors.join('; '));
+
+// A single path uses its exact vector contour (a ten-point star), not a raster
+// trace: 10 side quads plus the two end faces.
+const star = await page.evaluate(async () => {
+  const s = window.__scene3d;
+  for (const object of s.measure().objects) s.remove(object.id);
+  const added = await s.addDocument('3d/extrude-star.svg');
+  s.setTransform(added.id, { position: [0, 0, 0] });
+  s.extrudeObject(added.id, 70);
+  s.setCamera({ position: [-280, 190, -520], rotation: [0, 0, 0], lens: 'perspective', fov: 48, resolution: [1280, 960] });
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  return s.measure().objects[0];
+});
+await page.screenshot({ path: join(OUT, 'star.png') });
+check('a single vector path extrudes from its exact ten-point contour',
+  star.kind === 'extrusion' && star.extrusion?.contours === 1 && star.extrusion?.points === 10,
+  JSON.stringify(star.extrusion));
+check('front and back faces keep the vector document',
+  star.extrusion?.frontDocument === true && star.extrusion?.backDocument === true,
+  JSON.stringify(star.extrusion));
+check('one blank side face is built per contour edge',
+  star.extrusion?.sideFaces === 10 && star.extrusion?.faces === 12
+  && star.extrusion?.sideFill === '#7f8792',
+  JSON.stringify(star.extrusion));
+check('the extruded bounds include the depth', Math.abs(star.bounds.size[2] - 70) < 0.1,
+  JSON.stringify(star.bounds));
+
+// The same object round-trips through scene.json without re-tracing it.
+const roundTrip = await page.evaluate(async () => {
+  const s = window.__scene3d;
+  const snapshot = await s.sceneSnapshot();
+  await s.loadSceneSnapshot(snapshot);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  return s.measure().objects[0];
+});
+check('extrusion survives scene serialization and reload',
+  roundTrip.kind === 'extrusion' && roundTrip.extrusion?.points === 10
+  && Math.abs(roundTrip.extrusion?.depth - 70) < 0.1,
+  JSON.stringify(roundTrip.extrusion));
+
+// Drag the star itself in Extrude mode: this is the user-facing conversion
+// path, not just the model helper.
+await page.evaluate(() => {
+  const s = window.__scene3d;
+  for (const object of s.measure().objects) s.remove(object.id);
+  return s.addDocument('3d/extrude-star.svg').then((added) => {
+    s.setTransform(added.id, { position: [0, 0, 0] });
+    s.setCamera({ position: [-280, 190, -520], rotation: [0, 0, 0], lens: 'perspective', fov: 48, resolution: [1280, 960] });
+    s.setMouseMode('extrude');
+  });
+});
+await new Promise((resolve) => setTimeout(resolve, 250));
+const starBox = await page.evaluate(() => {
+  const rect = document.getElementById('view').getBoundingClientRect();
+  return { x: rect.left, y: rect.top, w: rect.width, h: rect.height };
+});
+await page.mouse.move(starBox.x + starBox.w / 2, starBox.y + starBox.h / 2);
+await page.mouse.down();
+await page.mouse.move(starBox.x + starBox.w / 2, starBox.y + starBox.h / 2 - 80, { steps: 12 });
+await page.mouse.up();
+await new Promise((resolve) => setTimeout(resolve, 400));
+const starDrag = await page.evaluate(() => window.__scene3d.measure().objects[0]);
+check('dragging the star itself converts its exact contour to an extrusion',
+  starDrag.kind === 'extrusion' && starDrag.extrusion?.points === 10
+  && starDrag.extrusion?.depth > 1,
+  JSON.stringify(starDrag.extrusion));
+
+// Drag a flat plane to extrude it into a solid. The first movement converts
+// the vector object; the release records one undo step.
+await page.evaluate(() => {
+  const s = window.__scene3d;
+  for (const object of s.measure().objects) s.remove(object.id);
+  s.addPlane();
+  const id = s.measure().objects[0].id;
+  s.setTransform(id, { position: [0, 0, 0] });
+  s.setCamera({ position: [-260, 190, -500], rotation: [0, 0, 0], lens: 'perspective', fov: 48, resolution: [1280, 960] });
+  s.setMouseMode('extrude');
+});
+await new Promise((resolve) => setTimeout(resolve, 200));
+const box = await page.evaluate(() => {
+  const rect = document.getElementById('view').getBoundingClientRect();
+  return { x: rect.left, y: rect.top, w: rect.width, h: rect.height };
+});
+const centerX = box.x + box.w / 2;
+const centerY = box.y + box.h / 2;
+await page.mouse.move(centerX, centerY);
+await page.mouse.down();
+await page.mouse.move(centerX, centerY - 90, { steps: 12 });
+await page.mouse.up();
+await new Promise((resolve) => setTimeout(resolve, 400));
+const dragged = await page.evaluate(() => ({
+  object: window.__scene3d.measure().objects[0],
+  history: window.__scene3d.historyState(),
+}));
+await page.screenshot({ path: join(OUT, 'plane-drag.png') });
+check('dragging a vector shape converts it into an extrusion',
+  dragged.object.kind === 'extrusion' && dragged.object.extrusion?.depth > 1,
+  JSON.stringify(dragged.object.extrusion));
+check('the drag records one undo entry', dragged.history.undo >= 2,
+  JSON.stringify(dragged.history));
+const undone = await page.evaluate(() => {
+  window.__scene3d.undo();
+  return { object: window.__scene3d.measure().objects[0], history: window.__scene3d.historyState() };
+});
+check('undo restores the flat shape', undone.object.kind === 'shape',
+  JSON.stringify({ kind: undone.object.kind, history: undone.history }));
+await page.evaluate(() => window.__scene3d.redo());
+
+// A cube face grows or shrinks along its normal; the opposite face stays put.
+await page.evaluate(() => {
+  const s = window.__scene3d;
+  for (const object of s.measure().objects) s.remove(object.id);
+  s.addCube();
+  const id = s.measure().objects[0].id;
+  s.setTransform(id, { position: [0, 0, 0] });
+  s.setCamera({ position: [-260, 190, -500], rotation: [0, 0, 0], lens: 'perspective', fov: 48, resolution: [1280, 960] });
+  s.setMouseMode('extrude');
+});
+await new Promise((resolve) => setTimeout(resolve, 250));
+await page.mouse.move(centerX, centerY);
+await page.mouse.down();
+await page.mouse.move(centerX, centerY - 80, { steps: 12 });
+await page.mouse.up();
+await new Promise((resolve) => setTimeout(resolve, 400));
+const cube = await page.evaluate(() => ({
+  object: window.__scene3d.measure().objects[0],
+  history: window.__scene3d.historyState(),
+}));
+await page.screenshot({ path: join(OUT, 'cube-face.png') });
+check('dragging a cube face changes exactly one box dimension',
+  cube.object.kind === 'cube'
+  && cube.object.size.some((value, index) => Math.abs(value - [100, 100, 100][index]) > 0.1)
+  && cube.object.size.filter((value) => Math.abs(value - 100) > 0.1).length === 1,
+  JSON.stringify({ size: cube.object.size, history: cube.history }));
+
+// Find a visible cube side or top face and drag it. This proves a face other
+// than front/back also reaches the box-resize path.
+const sideTarget = await page.evaluate(() => {
+  const s = window.__scene3d;
+  const canvas = document.getElementById('view');
+  const rect = canvas.getBoundingClientRect();
+  for (let y = rect.top + 100; y < rect.bottom - 80; y += 14) {
+    for (let x = rect.left + 100; x < rect.right - 80; x += 14) {
+      const target = s.extrudeProbe(x, y);
+      if (target && target.side && !['front', 'back'].includes(target.side)) {
+        return { x, y, side: target.side };
+      }
+    }
+  }
+  return null;
+});
+if (sideTarget) {
+  const before = await page.evaluate(() => window.__scene3d.measure().objects[0].size);
+  await page.mouse.move(sideTarget.x, sideTarget.y);
+  await page.mouse.down();
+  await page.mouse.move(sideTarget.x, sideTarget.y - 45, { steps: 8 });
+  await page.mouse.up();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const after = await page.evaluate(() => window.__scene3d.measure().objects[0].size);
+  const changed = after.filter((value, index) => Math.abs(value - before[index]) > 0.1).length;
+  check(`dragging cube ${sideTarget.side} face resizes the box`,
+    changed === 1, JSON.stringify({ side: sideTarget.side, before, after }));
+} else {
+  check('a non-front cube face is pickable', false, 'no side target found');
+}
+
+await check('no page errors', pageErrors.length === 0, pageErrors.join('; '));
+
+const report = { checks: results.length, failures, pageErrors, results, outputs: OUT };
+writeFileSync(join(OUT, 'report.json'), JSON.stringify(report, null, 2));
+console.log(JSON.stringify({ checks: results.length, failures, pageErrors, outputs: OUT }, null, 2));
+await browser.close();
+await server.close();
+if (failures.length || pageErrors.length) process.exitCode = 1;

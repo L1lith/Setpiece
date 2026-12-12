@@ -677,6 +677,8 @@
   .mouse-modes button:hover { background: #23262b; color: var(--text); }
   .mouse-modes button[aria-pressed="true"] { background: transparent; color: var(--text); }
   .mouse-modes svg { width: 16px; height: 16px; display: block; }
+  #view.extrude-mode { cursor: crosshair; }
+  #view.extruding { cursor: ns-resize; }
 
   .lens-popover {
     position: absolute;
@@ -1575,10 +1577,12 @@
     </button>
     <button type="button" data-mouse-mode="extrude" aria-pressed="false" title="Extrude" aria-label="Extrude">
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M2.7 8.7 7 6.3l4.3 2.4L7 11.1 2.7 8.7Z"/>
-        <path d="M2.7 8.7v3.4L7 14.5l4.3-2.4V8.7"/>
-        <path d="M7 6.3V1.7" stroke-width="1.6"/>
-        <path d="M4.8 3.9 7 1.7l2.2 2.2" stroke-width="1.6"/>
+        <g transform="translate(1 -0.1)">
+          <path d="M2.7 8.7 7 6.3l4.3 2.4L7 11.1 2.7 8.7Z"/>
+          <path d="M2.7 8.7v3.4L7 14.5l4.3-2.4V8.7"/>
+          <path d="M7 6.3V1.7" stroke-width="1.6"/>
+          <path d="M4.8 3.9 7 1.7l2.2 2.2" stroke-width="1.6"/>
+        </g>
       </svg>
     </button>
     <button type="button" data-mouse-mode="placeholder-3" aria-pressed="false" title="Placeholder 3" aria-label="Placeholder 3">

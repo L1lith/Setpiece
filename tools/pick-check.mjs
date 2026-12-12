@@ -926,6 +926,11 @@ async function main() {
         sidebarGap: Math.round((panelRect.left - asideRect.right) * 10) / 10,
         pressed: buttons.map((button) => button.getAttribute('aria-pressed')),
         titles: buttons.map((button) => button.title),
+        iconCenters: buttons.map((button) => {
+          const box = button.querySelector('svg').getBBox();
+          return [Math.round((box.x + box.width / 2) * 100) / 100,
+            Math.round((box.y + box.height / 2) * 100) / 100];
+        }),
         mode: window.__scene3d.measure().mouseMode,
       };
     });
@@ -944,6 +949,10 @@ async function main() {
       && layout.mode === 'select', JSON.stringify(layout));
     check('the second mouse mode is Extrude', layout.titles[1] === 'Extrude',
       JSON.stringify(layout.titles));
+    check('the Extrude icon is centered in its 16 px viewBox',
+      Math.abs(layout.iconCenters[1][0] - 8) <= 0.1
+      && Math.abs(layout.iconCenters[1][1] - 8) <= 0.1,
+      JSON.stringify(layout.iconCenters[1]));
     await page.click('[data-mouse-mode="extrude"]');
     const selected = await page.evaluate(() => ({
       mode: window.__scene3d.measure().mouseMode,
