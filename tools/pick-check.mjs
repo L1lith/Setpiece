@@ -910,6 +910,50 @@ async function main() {
       JSON.stringify(restored));
   });
 
+  await step('mouse mode strip', async () => {
+    const layout = await page.evaluate(() => {
+      const panel = document.getElementById('mouse-modes');
+      const aside = document.getElementById('sidebar');
+      const buttons = [...panel.querySelectorAll('button')];
+      const rects = buttons.map((button) => button.getBoundingClientRect());
+      const panelRect = panel.getBoundingClientRect();
+      const asideRect = aside.getBoundingClientRect();
+      return {
+        count: buttons.length,
+        sizes: rects.map((rect) => [Math.round(rect.width * 10) / 10, Math.round(rect.height * 10) / 10]),
+        lefts: rects.map((rect) => Math.round(rect.left * 10) / 10),
+        gaps: rects.slice(1).map((rect, index) => Math.round((rect.top - rects[index].bottom) * 10) / 10),
+        sidebarGap: Math.round((panelRect.left - asideRect.right) * 10) / 10,
+        pressed: buttons.map((button) => button.getAttribute('aria-pressed')),
+        mode: window.__scene3d.measure().mouseMode,
+      };
+    });
+    check('mouse mode strip has a normal mouse and placeholders', layout.count >= 4,
+      JSON.stringify(layout));
+    check('mouse mode icons share one size and left edge',
+      new Set(layout.sizes.map((size) => size.join('x'))).size === 1
+      && new Set(layout.lefts).size === 1,
+      JSON.stringify(layout));
+    check('mouse mode icons use a fixed vertical gap',
+      layout.gaps.every((gap) => Math.abs(gap - layout.gaps[0]) <= 0.2), JSON.stringify(layout.gaps));
+    check('mouse mode strip sits 12 px from the sidebar',
+      Math.abs(layout.sidebarGap - 12) <= 0.5, String(layout.sidebarGap));
+    check('normal mouse is the initial mode',
+      layout.pressed[0] === 'true' && layout.pressed.slice(1).every((value) => value === 'false')
+      && layout.mode === 'select', JSON.stringify(layout));
+    await page.click('[data-mouse-mode="placeholder-2"]');
+    const selected = await page.evaluate(() => ({
+      mode: window.__scene3d.measure().mouseMode,
+      pressed: [...document.querySelectorAll('[data-mouse-mode]')]
+        .map((button) => button.getAttribute('aria-pressed')),
+    }));
+    check('placeholder modes can be selected without changing normal behavior',
+      selected.mode === 'placeholder-2' && selected.pressed[1] === 'true',
+      JSON.stringify(selected));
+    await page.click('[data-mouse-mode="select"]');
+    await page.screenshot({ path: join(OUT, 'mouse-modes.png'), timeout: stepMs });
+  });
+
   // Scene rename persists in JSON and in the exported filename.
   await step('scene name and export filename', async () => {
     await page.evaluate(() => {
