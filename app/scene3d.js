@@ -319,7 +319,7 @@ const state = {
   lastRegion: null,
   raf: null,
   dragLoop: null,
-  dragQuality: 0.15,
+  dragQuality: 1,
   dragFrameEma: 0,
   pendingQuality: null,
   renderMs: 0,
@@ -2426,7 +2426,7 @@ function getTexturedMeshRenderer() {
   return texturedMeshRenderer;
 }
 
-function drawTexturedTopMesh(context, object, entry, camera, raster, heightExpression) {
+function drawTexturedTopMesh(context, object, entry, camera, raster, heightExpression, quality = 1) {
   if (!heightExpression) return;
   const texture = object.materialTopTexture || (() => {
     const canvas = document.createElement("canvas");
@@ -2501,7 +2501,14 @@ function drawTexturedTopMesh(context, object, entry, camera, raster, heightExpre
     // surface on software GPUs and can stall hardware too. Rasterise the mesh
     // at a bounded internal size and scale that surface over the projected
     // rectangle; wave geometry is smooth, so 384 px is visually sufficient.
-    const MESH_MAX_SIDE = 256;
+    const requestedMeshSide = object.materialMeshMaxSide || 512;
+    // A preview at 0.2 quality must not request a 512/1024 px mesh surface;
+    // that made the water both expensive and inconsistent with the rest of the
+    // preview. At quality 1 (fast machines) the full surface is used.
+    const previewCap = quality < 0.99
+      ? Math.max(256, Math.round(requestedMeshSide * quality))
+      : requestedMeshSide;
+    const MESH_MAX_SIDE = Math.min(requestedMeshSide, previewCap);
     const meshScale = Math.min(1, MESH_MAX_SIDE / Math.max(width, height));
     const meshWidth = Math.max(1, Math.round(width * meshScale));
     const meshHeight = Math.max(1, Math.round(height * meshScale));
@@ -2617,9 +2624,20 @@ function queueMaterialPreview(raster, { initial = false, active = false } = {}) 
     const object = state.objects.find((entry) => entry.id === state.materialPreviewTargetId);
     if (!image || !object) return;
     const relief = image;
+    const hadMaterial = Boolean(object.materialRaster);
+    const nextHeightExpression = image.heightExpression || null;
+    const heightChanged = object.materialHeightExpression !== nextHeightExpression;
     object.materialRaster = image;
     object.materialHeight = null;
-    object.materialHeightExpression = image.heightExpression || null;
+    object.materialHeightExpression = nextHeightExpression;
+    if (!hadMaterial || heightChanged) {
+      // A new graph or a newly displaced surface needs its full mesh again;
+      // animated raster ticks keep the adaptive resolution chosen below.
+      object.materialMeshMaxSide = 512;
+      object.materialMeshGraceUntil = performance.now() + 1200;
+      object.materialMeshSlowCount = 0;
+      object.materialMeshFastCount = 0;
+    }
     const nextWaveHeight = Number(image.waveHeight);
     object.materialWaveHeight = Number.isFinite(nextWaveHeight) ? nextWaveHeight : 20;
     const nextWaterOpacity = image.waterOpacity == null ? null : image.waterOpacity;
@@ -2683,7 +2701,9 @@ function queueMaterialPreview(raster, { initial = false, active = false } = {}) 
     state.waterRenderActive = Boolean(image.heightExpression);
     if (state.waterRenderActive) startWaterFrameLoop();
     scheduleMaterialResolutionSync();
-    requestRender(1);
+    // Material ticks are 10 Hz. During a drag they must not enqueue a
+    // full-resolution frame that breaks the 60 fps preview cadence.
+    requestRender(state.dragging ? state.dragQuality : 1);
   });
 }
 
@@ -4746,6 +4766,7 @@ let waterFrameLoop = 0;
 let waterQuality = 1;
 let waterFrameEma = 0;
 let waterQualityCheckedAt = 0;
+let waterQualityGraceUntil = 0;
 function startWaterFrameLoop() {
   if (state.cpuRenderer) {
     state.waterRenderActive = false;
@@ -4761,6 +4782,12 @@ function startWaterFrameLoop() {
     return;
   }
   waterQuality = 1;
+  // Shader compilation and the first material upload are always slow; do not
+  // interpret them as a steady-state cost and pin the live water to a preview
+  // resolution before the user has even seen it.
+  waterQualityGraceUntil = performance.now() + 1500;
+  waterFrameEma = 0;
+  waterQualityCheckedAt = 0;
   const step = () => {
     state.waterSteps = (state.waterSteps || 0) + 1;
     state.waterLastStepAt = performance.now();
@@ -4768,23 +4795,25 @@ function startWaterFrameLoop() {
       waterFrameLoop = 0;
       return;
     }
-    if (state.dragging || state.modal) {
-      waterFrameLoop = requestAnimationFrame(step);
-      return;
-    }
     // Animated water is the one place where full resolution can cost more than
     // a frame budget. The heavy mesh frame and the cached frames between water
     // ticks alternate, so per-frame feedback oscillates forever and changes the
     // mesh canvas size every frame. Use a slow EMA and only step down.
-    waterFrameEma = waterFrameEma ? waterFrameEma * 0.85 + state.renderMs * 0.15 : state.renderMs;
+    waterFrameEma = waterFrameEma
+      ? waterFrameEma * 0.85 + (state.renderMs + (state.paintMs || 0)) * 0.15
+      : state.renderMs + (state.paintMs || 0);
     const now = performance.now();
-    if (now - waterQualityCheckedAt > 500) {
+    if (now >= waterQualityGraceUntil && now - waterQualityCheckedAt > 250) {
       waterQualityCheckedAt = now;
-      if (waterFrameEma > 30 && waterQuality > 0.4) {
-        waterQuality = Math.max(0.4, waterQuality * 0.85);
+      if (waterFrameEma > 17 && waterQuality > 0.4) {
+        waterQuality = Math.max(0.4, waterQuality * 0.9);
+      } else if (waterFrameEma < 10 && waterQuality < 1) {
+        // A slow startup must not pin the live water at preview resolution for
+        // the rest of the session. Climb back once frames are cheap again.
+        waterQuality = Math.min(1, waterQuality * 1.15);
       }
     }
-    requestRender(waterQuality);
+    requestRender(state.dragging ? Math.min(waterQuality, state.dragQuality) : waterQuality);
     waterFrameLoop = requestAnimationFrame(step);
   };
   waterFrameLoop = requestAnimationFrame(step);
@@ -5097,17 +5126,17 @@ function renderLegacy(quality) {
   let compileMs = 0;
   let rasterMs = 0;
   let draws = 0;
+  let topMeshCount = 0;
   const gaps = new Set();
   for (const entry of sorted) {
-    const topMesh = state.renderMode === 'rendered' && !state.cpuRenderer && !state.dragging && !state.modal
+    const topMesh = state.renderMode === 'rendered' && !state.cpuRenderer
       && !entry.object.materialTopMeshDisabled
       && entry.object.materialHeightExpression && entry.object.materialRaster
       && ((entry.object.kind === 'cube' && entry.side === 'top')
         || (entry.object.kind === 'shape' && entry.object.materialRaster));
     const sideCacheable = entry.object.kind === 'cube' && entry.side !== 'top' && entry.object.materialSideScene;
     const flatTopCacheable = entry.object.kind === 'cube' && entry.side === 'top'
-      && (entry.object.materialTopMeshDisabled || state.dragging || state.modal)
-      && entry.object.materialSideScene;
+      && entry.object.materialTopMeshDisabled && entry.object.materialSideScene;
     const plainCacheable = !entry.object.materialScene && !entry.object.materialRaster
       && !entry.object.materialHeight && !entry.object.materialHeightExpression && entry.object.kind !== 'cube';
     const cacheable = !topMesh && (sideCacheable || flatTopCacheable || plainCacheable);
@@ -5143,6 +5172,7 @@ function renderLegacy(quality) {
     let entryCompile = 0;
     let entryRaster = 0;
     if (topMesh) {
+      topMeshCount += 1;
       if (!entry.object.materialTopCanvas
         || entry.object.materialTopCanvas.width !== width
         || entry.object.materialTopCanvas.height !== height) {
@@ -5157,25 +5187,32 @@ function renderLegacy(quality) {
       if (entry.object.materialTopMeshViewKey !== viewKey || meshStarted >= cooldownUntil) {
         const meshContext = off.getContext('2d');
         meshContext.clearRect(0, 0, width, height);
-        drawTexturedTopMesh(meshContext, entry.object, entry, camera, entry.object.materialRaster, entry.object.materialHeightExpression);
+        drawTexturedTopMesh(meshContext, entry.object, entry, camera, entry.object.materialRaster, entry.object.materialHeightExpression, quality);
         const meshCost = performance.now() - meshStarted;
         entryRaster += meshCost;
         entry.object.materialTopMeshViewKey = viewKey;
-        // A shader-surface readback is expensive on software GPUs and can be
-        // tens of ms on hardware too. Keep the last displaced surface and
-        // throttle further time updates when one redraw blows the frame
-        // budget; camera changes still force a redraw above.
-        if (meshCost > 40) {
+        // A shader-surface readback is expensive on software GPUs. Keep the
+        // surface live and shrink its internal resolution instead of replacing
+        // it with a flat top: a flat cube was the visible regression at high
+        // frame rates. The resolution climbs back once frames are cheap.
+        if (quality < 0.99) {
+          // Preview frames scale the mesh with the preview; use full-quality
+          // frames to decide the resolution the viewport should settle at.
+          entry.object.materialMeshSlowCount = 0;
+          entry.object.materialMeshFastCount = 0;
+        } else if (meshStarted < (entry.object.materialMeshGraceUntil || 0)) {
+          // Shader compile and the first texture upload are one-off costs; do
+          // not let them permanently shrink the live surface.
+          entry.object.materialMeshSlowCount = 0;
+          entry.object.materialMeshFastCount = 0;
+        } else if (meshCost > 32) {
           entry.object.materialMeshSlowCount = (entry.object.materialMeshSlowCount || 0) + 1;
+          entry.object.materialMeshMaxSide = Math.max(
+            256,
+            Math.round((entry.object.materialMeshMaxSide || 512) * 0.8),
+          );
           entry.object.materialTopMeshCooldownUntil = meshStarted
             + Math.min(1000, Math.max(200, meshCost * 4));
-          // Require two slow redraws; the first may include shader/context
-          // setup even on a fast machine. After that, use the cached flat top
-          // in the live viewport. Export still renders the displaced mesh.
-          if (entry.object.materialMeshSlowCount >= 2) {
-            entry.object.materialTopMeshDisabled = true;
-            entry.object.materialTopMeshCooldownUntil = 0;
-          }
         } else if (meshCost > 16) {
           entry.object.materialMeshSlowCount = 0;
           entry.object.materialTopMeshCooldownUntil = meshStarted
@@ -5183,6 +5220,14 @@ function renderLegacy(quality) {
         } else {
           entry.object.materialMeshSlowCount = 0;
           entry.object.materialTopMeshCooldownUntil = 0;
+          entry.object.materialMeshFastCount = (entry.object.materialMeshFastCount || 0) + 1;
+          if (entry.object.materialMeshFastCount > 15
+            && (entry.object.materialMeshMaxSide || 512) < 1024) {
+            entry.object.materialMeshMaxSide = Math.min(
+              1024,
+              Math.round((entry.object.materialMeshMaxSide || 512) * 1.12),
+            );
+          }
         }
       }
       entryDraws = 1;
@@ -5246,7 +5291,7 @@ function renderLegacy(quality) {
   const composite = compositeEntryCanvases(images, width, height, camera);
   const compositeMs = performance.now() - compositeStarted;
 
-  state.last = { region, camera, composite, width, height, entries: images, gpu: false };
+  state.last = { region, camera, composite, width, height, entries: images, gpu: false, topMesh: topMeshCount };
   state.gpuFrame = null;
   state.lastCamera = camera;
   state.lastRegion = region;
@@ -5482,6 +5527,7 @@ function renderExportCanvas({
         camera,
         entry.object.materialRaster,
         entry.object.materialHeightExpression,
+        1,
       );
     } else {
       const hasCubeMaterial = entry.object.kind === 'cube'
@@ -8635,7 +8681,7 @@ function refreshCameraAfterDrag() {
   if (cameraSelected()) updateInspector();
   else for (const card of pinnedCameraCards()) syncPinnedCameraCard(card);
   markProjectDirty();
-  requestRender(0.15);
+  requestRender(state.dragQuality);
 }
 
 function orbitSceneCamera(dx, dy) {
@@ -8689,7 +8735,7 @@ function panSceneCamera(dx, dy) {
 
 function startCameraDragLoop() {
   if (state.dragLoop) return;
-  state.dragQuality = 0.15;
+  state.dragQuality = 1;
   state.dragFrameEma = 0;
   const step = () => {
     state.dragLoop = null;
@@ -8706,10 +8752,16 @@ function startCameraDragLoop() {
     state.dragFrameEma = state.dragFrameEma
       ? state.dragFrameEma * 0.8 + cost * 0.2
       : cost;
-    if (state.dragFrameEma > 16 && state.dragQuality > 0.07) {
-      state.dragQuality = Math.max(0.07, state.dragQuality * 0.85);
-    } else if (state.dragFrameEma < 9 && state.dragQuality < 0.15) {
-      state.dragQuality = Math.min(0.15, state.dragQuality * 1.1);
+    // Start at full quality. On a fast machine the water surface and the
+    // artwork stay sharp while the camera moves; only back off when the measured
+    // render+paint budget cannot hold 60 fps. The old unconditional 0.15
+    // preview made a live water cube look flat even at 60 fps.
+    if (state.dragFrameEma > 18 && state.dragQuality > 0.2) {
+      state.dragQuality = Math.max(0.2, state.dragQuality * 0.88);
+    } else if (state.dragFrameEma > 13.5 && state.dragQuality > 0.45) {
+      state.dragQuality = Math.max(0.45, state.dragQuality * 0.94);
+    } else if (state.dragFrameEma < 10 && state.dragQuality < 1) {
+      state.dragQuality = Math.min(1, state.dragQuality * 1.12);
     }
   };
   state.dragLoop = requestAnimationFrame(step);
@@ -8776,7 +8828,7 @@ canvas.addEventListener('pointermove', (event) => {
       state.view.target = target;
     }
   }
-  requestRender(0.15);
+  requestRender(state.dragQuality);
 });
 
 function endDrag(event) {
@@ -9501,6 +9553,7 @@ window.__scene3d = {
         material: Boolean(object.materialScene || object.materialRaster),
         materialFlat: Boolean(object.materialFlatScene),
         topMeshDisabled: Boolean(object.materialTopMeshDisabled),
+        meshMaxSide: object.materialMeshMaxSide || null,
         materialResolution: object.materialRaster?.width || object.materialRaster?.canvas?.width || null,
         bakeTarget: object.bakeTarget || null,
         materialSideSample: object.materialSideSample || null,
@@ -9545,6 +9598,7 @@ window.__scene3d = {
           frameMs: state.renderMs || 0,
           paintMs: state.paintMs || 0,
           dragQuality: state.dragQuality,
+          topMesh: state.last.topMesh || 0,
           draws: state.draws || 0,
           quality: state.lastRenderQuality || 1,
           waterActive: Boolean(state.waterRenderActive),
