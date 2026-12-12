@@ -3058,10 +3058,21 @@ function applyMaterialTint(surface, raster, w, h) {
   context.putImageData(image, 0, 0);
 }
 
+const cubeFaceResources = new Map();
+
+function cubeFaceResource(fill) {
+  let resource = cubeFaceResources.get(fill);
+  if (!resource) {
+    const source = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><rect width="100" height="100" fill="${fill}"/></svg>`;
+    const doc = parseSvg(source);
+    resource = { doc, scene: buildScene(doc, { viewMatrix: [1, 0, 0, 1, 0, 0], space: "user" }) };
+    cubeFaceResources.set(fill, resource);
+  }
+  return resource;
+}
+
 function createCubeFace(fill, rotation, offset = 50, scale = [1, 1, 1]) {
-  const source = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><rect width="100" height="100" fill="${fill}"/></svg>`;
-  const doc = parseSvg(source);
-  const scene = buildScene(doc, { viewMatrix: [1, 0, 0, 1, 0, 0], space: "user" });
+  const { doc, scene } = cubeFaceResource(fill);
   return {
     doc,
     scene,
@@ -3096,6 +3107,19 @@ const CUBE_ROTATIONS = {
 };
 const CUBE_SIDES = Object.keys(CUBE_ROTATIONS);
 const EXTRUSION_SIDE_FILL = '#7f8792';
+let extrusionSideResource = null;
+
+function extrusionSideResources() {
+  if (!extrusionSideResource) {
+    const source = `<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" viewBox="0 0 1 1"><rect width="1" height="1" fill="${EXTRUSION_SIDE_FILL}"/></svg>`;
+    const doc = parseSvg(source);
+    extrusionSideResource = {
+      doc,
+      scene: buildScene(doc, { viewMatrix: [1, 0, 0, 1, 0, 0], space: 'user' }),
+    };
+  }
+  return extrusionSideResource;
+}
 
 function cross3(a, b) {
   return [
@@ -3109,6 +3133,7 @@ function vectorContours(object) {
   const [uw, uh] = object.size || [100, 100];
   let complex = false;
   let fillCount = 0;
+  let imageBounds = null;
   const polygons = [];
   try {
     const commands = compileScene(object.scene).commands;
@@ -3118,7 +3143,17 @@ function vectorContours(object) {
         continue;
       }
       if (command.op === 'image') {
-        complex = true;
+        // Embedded rasters can be reference/background art. Keep their drawn
+        // pixels out of the vector contour set; if no vector fill covers the
+        // visible artwork the alpha fallback below still handles it. Remember
+        // their union bounds so a vector contour cannot silently omit them.
+        if (Array.isArray(command.bounds)) {
+          imageBounds = imageBounds || [Infinity, Infinity, -Infinity, -Infinity];
+          imageBounds[0] = Math.min(imageBounds[0], command.bounds[0]);
+          imageBounds[1] = Math.min(imageBounds[1], command.bounds[1]);
+          imageBounds[2] = Math.max(imageBounds[2], command.bounds[2]);
+          imageBounds[3] = Math.max(imageBounds[3], command.bounds[3]);
+        }
         continue;
       }
       if (command.op !== 'fill' || !(command.opacity > 0)) continue;
@@ -3138,23 +3173,70 @@ function vectorContours(object) {
   // own wall.
   if (complex || !polygons.length) return null;
   if (fillCount > 1) {
-    const bounds = polygons.map((points) => {
-      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-      for (const [x, y] of points) {
-        minX = Math.min(minX, x);
-        minY = Math.min(minY, y);
-        maxX = Math.max(maxX, x);
-        maxY = Math.max(maxY, y);
+    const areas = polygons.map((points) => {
+      let area = 0;
+      for (let i = 0; i < points.length; i++) {
+        const a = points[i];
+        const b = points[(i + 1) % points.length];
+        area += a[0] * b[1] - b[0] * a[1];
       }
-      return [minX, minY, maxX, maxY];
+      return Math.abs(area) / 2;
     });
-    for (let i = 0; i < bounds.length; i++) {
-      for (let j = i + 1; j < bounds.length; j++) {
-        const a = bounds[i];
-        const b = bounds[j];
-        if (a[0] < b[2] - 1e-6 && b[0] < a[2] - 1e-6
-          && a[1] < b[3] - 1e-6 && b[1] < a[3] - 1e-6) return null;
+    // Inkscape artwork often has an opaque background shape with the visible
+    // artwork layered inside it. If one filled contour contains every other
+    // contour, that contour is the exact silhouette and we can keep the vector
+    // path instead of tracing the raster union.
+    const order = polygons.map((_, index) => index).sort((a, b) => areas[b] - areas[a]);
+    for (const index of order) {
+      const candidate = polygons[index];
+      if (imageBounds) {
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (const [x, y] of candidate) {
+          minX = Math.min(minX, x);
+          minY = Math.min(minY, y);
+          maxX = Math.max(maxX, x);
+          maxY = Math.max(maxY, y);
+        }
+        if (minX > imageBounds[0] + 1e-3 || minY > imageBounds[1] + 1e-3
+          || maxX < imageBounds[2] - 1e-3 || maxY < imageBounds[3] - 1e-3) continue;
       }
+      let containsAll = true;
+      for (let j = 0; j < polygons.length && containsAll; j++) {
+        if (j === index) continue;
+        for (const [x, y] of polygons[j]) {
+          if (!pointInPolygon(x, y, candidate)) {
+            containsAll = false;
+            break;
+          }
+        }
+      }
+      if (containsAll) {
+        polygons.length = 0;
+        polygons.push(candidate);
+        fillCount = 1;
+        break;
+      }
+    }
+    if (fillCount > 1) {
+      const bounds = polygons.map((points) => {
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (const [x, y] of points) {
+          minX = Math.min(minX, x);
+          minY = Math.min(minY, y);
+          maxX = Math.max(maxX, x);
+          maxY = Math.max(maxY, y);
+        }
+        return [minX, minY, maxX, maxY];
+      });
+      for (let i = 0; i < bounds.length; i++) {
+        for (let j = i + 1; j < bounds.length; j++) {
+          const a = bounds[i];
+          const b = bounds[j];
+          if (a[0] < b[2] - 1e-6 && b[0] < a[2] - 1e-6
+            && a[1] < b[3] - 1e-6 && b[1] < a[3] - 1e-6) return null;
+        }
+      }
+      if (imageBounds) return null;
     }
   }
   let tolerance = 0.2;
@@ -3190,6 +3272,7 @@ function extrusionContours(object) {
   try {
     const scene = buildScene(object.doc, {
       viewMatrix: [scale, 0, 0, scale, 0, 0],
+      space: 'user',
       decodeImage: object.imageDecoder || (() => null),
     });
     const result = renderFrame(scene, { width, height, background: null });
@@ -3247,9 +3330,7 @@ function buildExtrusionFaces(object) {
       matrix: M4.multiply(M4.rotateY(180), M4.translate(0, 0, depth / 2)),
     },
   };
-  const sideSource = `<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" viewBox="0 0 1 1"><rect width="1" height="1" fill="${EXTRUSION_SIDE_FILL}"/></svg>`;
-  const sideDoc = parseSvg(sideSource);
-  const sideScene = buildScene(sideDoc, { viewMatrix: [1, 0, 0, 1, 0, 0], space: 'user' });
+  const { doc: sideDoc, scene: sideScene } = extrusionSideResources();
   let index = 0;
   for (const contour of object.extrusionContours || []) {
     for (let i = 0; i < contour.length; i++) {
@@ -5518,7 +5599,9 @@ function sceneEntriesForCamera(camera) {
     .flatMap((object) => {
       if ((object.kind === 'cube' || object.kind === 'extrusion') && object.faces) {
         const base = objectDisplayMatrix(object, camera);
-        return Object.entries(object.faces).map(([side, face]) => {
+        const entries = [];
+        const sides = [];
+        for (const [side, face] of Object.entries(object.faces)) {
           const world = M4.multiply(base, face.matrix);
           const center = [world[12], world[13], world[14]];
           const normal = [world[8], world[9], world[10]];
@@ -5529,9 +5612,9 @@ function sceneEntriesForCamera(camera) {
             camera.view[2] * normal[0] + camera.view[6] * normal[1] + camera.view[10] * normal[2],
           ];
           if (!face.doubleSided && camera.nearClip !== false
-            && normalView[0] * centerView[0] + normalView[1] * centerView[1] + normalView[2] * centerView[2] >= 0) return null;
+            && normalView[0] * centerView[0] + normalView[1] * centerView[1] + normalView[2] * centerView[2] >= 0) continue;
           const viewZ = viewZOf(camera, center);
-          return {
+          const entry = {
             object,
             side,
             scene: face.scene,
@@ -5539,7 +5622,19 @@ function sceneEntriesForCamera(camera) {
             priority: Number(object.renderPriority) || 0,
             root: cubeFaceRoot(object, face, camera),
           };
-        }).filter(Boolean);
+          if (object.kind === 'extrusion' && side.startsWith('side')) {
+            sides.push({ side, root: entry.root, fill: face.fill || EXTRUSION_SIDE_FILL });
+          } else {
+            entries.push(entry);
+          }
+        }
+        // Side quads are flat neutral fills. Drawing them into the visible end
+        // face's canvas avoids one full-canvas render per contour edge: the
+        // logo's 68 edges would otherwise be 68 extra Canvas2D rasters per frame.
+        if (sides.length) {
+          for (const entry of entries) entry.sideFaces = sides;
+        }
+        return entries;
       }
       const viewZ = viewZOf(camera, objectCenter(object));
       return [{
@@ -5784,6 +5879,37 @@ function frameContext(quality) {
   return { region, width, height, camera };
 }
 
+function projectionQuad(face, camera) {
+  return [[0, 0], [1, 0], [1, 1], [0, 1]]
+    .map(([x, y]) => projectWorld([x, y, 0], face.root, camera));
+}
+
+function drawExtrusionSides(context, faces, camera) {
+  for (const face of faces || []) {
+    const points = projectionQuad(face, camera);
+    if (points.some((point) => !point)) continue;
+    context.beginPath();
+    context.moveTo(points[0][0], points[0][1]);
+    for (let i = 1; i < points.length; i++) context.lineTo(points[i][0], points[i][1]);
+    context.closePath();
+    context.fillStyle = face.fill || EXTRUSION_SIDE_FILL;
+    context.fill();
+  }
+}
+
+function pointInPolygon(x, y, points) {
+  let inside = false;
+  for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+    const a = points[i];
+    const b = points[j];
+    if ((a[1] > y) !== (b[1] > y)
+      && x < ((b[0] - a[0]) * (y - a[1])) / ((b[1] - a[1]) || 1e-9) + a[0]) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
 function renderLegacy(quality) {
   // A fallback frame must not leave the last GPU scene composited on top of
   // the legacy result. A WebGPU frame cannot hold this scene; do not keep a
@@ -5846,6 +5972,7 @@ function renderLegacy(quality) {
         root: entry.root,
         priority: entry.priority,
         side: entry.side,
+        sideFaces: entry.sideFaces,
       });
       draws += cached.draws;
       continue;
@@ -5992,7 +6119,8 @@ function renderLegacy(quality) {
       off = document.createElement('canvas');
       off.width = width;
       off.height = height;
-      off.getContext('2d').putImageData(new ImageData(result.image.data, width, height), 0, 0);
+      const offContext = off.getContext('2d');
+      offContext.putImageData(new ImageData(result.image.data, width, height), 0, 0);
       if (state.renderMode === 'rendered') {
         // Rendered mode is material-driven. A vector/raster object with a
         // material graph gets its alpha-bounds tint; an untouched object keeps
@@ -6002,6 +6130,16 @@ function renderLegacy(quality) {
         if (entry.object.kind !== 'shape' && entry.object.kind !== 'cube' && entry.object.materialRaster) {
           applyMaterialTint(off, entry.object.materialRaster, width, height);
         }
+      }
+      if (entry.sideFaces?.length) {
+        // Draw the side quads behind the textured end face: the end face must
+        // cover the interior, while side bands remain visible outside its
+        // silhouette. Painting the sides after the face put the far-side
+        // quads over the artwork.
+        offContext.save();
+        offContext.globalCompositeOperation = 'destination-over';
+        drawExtrusionSides(offContext, entry.sideFaces, camera);
+        offContext.restore();
       }
       entryDraws = result.compiled.commands.filter(
         (command) => command.op === 'fill' || command.op === 'image',
@@ -6024,6 +6162,7 @@ function renderLegacy(quality) {
       root: entry.root,
       priority: entry.priority,
       side: entry.side,
+      sideFaces: entry.sideFaces,
     });
     compileMs += entryCompile;
     rasterMs += entryRaster;
@@ -6443,7 +6582,8 @@ function renderExportCanvas({
         background: null,
         rootPlacement: entry.root,
       });
-      off.getContext('2d').putImageData(new ImageData(result.image.data, w, h), 0, 0);
+      const exportContext = off.getContext('2d');
+      exportContext.putImageData(new ImageData(result.image.data, w, h), 0, 0);
       entryCompile = result.timings.compile;
       entryRaster = result.timings.raster;
     }
@@ -6452,6 +6592,13 @@ function renderExportCanvas({
         applyMaterialTint(off, entry.object.materialRaster, w, h);
       }
     }
+    if (entry.sideFaces?.length) {
+      const exportContext = off.getContext('2d');
+      exportContext.save();
+      exportContext.globalCompositeOperation = 'destination-over';
+      drawExtrusionSides(exportContext, entry.sideFaces, camera);
+      exportContext.restore();
+    }
     images.push({
       object: entry.object,
       off,
@@ -6459,6 +6606,7 @@ function renderExportCanvas({
       root: entry.root,
       priority: entry.priority,
       side: entry.side,
+      sideFaces: entry.sideFaces,
     });
     compileMs += entryCompile;
     rasterMs += entryRaster;
@@ -7665,6 +7813,46 @@ function extrudeTargetAt(event) {
       alpha = 0;
     }
     if (alpha <= 8) continue;
+    let sideHit = null;
+    if (entry.sideFaces?.length) {
+      // The side quads are behind the end texture. Test the click against the
+      // exact silhouette rather than the document rectangle: a star or rounded
+      // square has visible side bands inside its document bounds.
+      const unproject = planeUnprojector(camera, entry.root);
+      const local = unproject ? unproject(renderX, renderY) : null;
+      let insideFront = false;
+      if (local) {
+        const [uw, uh] = entry.object.size || [100, 100];
+        const x = local[0] - uw / 2;
+        const y = uh / 2 - local[1];
+        for (const contour of entry.object.extrusionContours || []) {
+          if (pointInPolygon(x, y, contour)) insideFront = !insideFront;
+        }
+      }
+      if (!insideFront) {
+        for (const face of entry.sideFaces) {
+          const quad = projectionQuad(face, camera);
+          if (quad.some((point) => !point) || !pointInPolygon(renderX, renderY, quad)) continue;
+          const t = planeRayT(entryViewPlane(face.root, camera), ray.origin, ray.direction);
+          if (t == null) continue;
+          if (!sideHit || t < sideHit.t) sideHit = { ...face, t };
+        }
+      }
+    }
+    if (sideHit) {
+      const priority = Number(entry.priority) || 0;
+      if (!best || priority > best.priority || (priority === best.priority && sideHit.t < best.t)) {
+        best = {
+          object: entry.object,
+          entry,
+          side: sideHit.side,
+          priority,
+          t: sideHit.t,
+          root: sideHit.root,
+        };
+      }
+      continue;
+    }
     const t = planeRayT(entryViewPlane(entry.root, camera), ray.origin, ray.direction);
     if (t == null) continue;
     const priority = Number(entry.priority) || 0;

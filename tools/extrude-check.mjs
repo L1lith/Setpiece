@@ -73,6 +73,63 @@ check('extrusion survives scene serialization and reload',
   && Math.abs(roundTrip.extrusion?.depth - 70) < 0.1,
   JSON.stringify(roundTrip.extrusion));
 
+// The star's side bands are visible outside its silhouette. They must remain
+// pickable after batching, and a side drag scales the solid along that normal.
+const starSide = await page.evaluate(() => {
+  const s = window.__scene3d;
+  s.setMouseMode('extrude');
+  const rect = document.getElementById('view').getBoundingClientRect();
+  for (let y = rect.top + 80; y < rect.bottom - 80; y += 12) {
+    for (let x = rect.left + 80; x < rect.right - 80; x += 12) {
+      const target = s.extrudeProbe(x, y);
+      if (target?.side?.startsWith('side')) return { x, y, side: target.side };
+    }
+  }
+  return null;
+});
+if (starSide) {
+  const before = await page.evaluate(() => window.__scene3d.measure().objects[0].bounds.size);
+  await page.mouse.move(starSide.x, starSide.y);
+  await page.mouse.down();
+  await page.mouse.move(starSide.x, starSide.y - 50, { steps: 8 });
+  await page.mouse.up();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const after = await page.evaluate(() => window.__scene3d.measure().objects[0].bounds.size);
+  check('a silhouette side face remains pickable and scales the solid',
+    starSide.side.startsWith('side') && Math.hypot(
+      after[0] - before[0], after[1] - before[1], after[2] - before[2],
+    ) > 0.1,
+    JSON.stringify({ side: starSide.side, before, after }));
+} else {
+  check('a silhouette side face remains pickable and scales the solid', false, 'no side target found');
+}
+
+// The Inkscape-authored logo has an embedded raster reference image and
+// several overlapping vector fills. Its opaque rounded-square background
+// contains the rest of the artwork, so the exact outer vector contour is used
+// instead of the alpha union (which previously traced a quarter-circle mask).
+const logo = await page.evaluate(async () => {
+  const s = window.__scene3d;
+  for (const object of s.measure().objects) s.remove(object.id);
+  const added = await s.addDocument('user/1796378247323-Deepsandlogo.svg');
+  s.setTransform(added.id, { position: [0, 0, 0] });
+  s.extrudeObject(added.id, 60);
+  s.setCamera({ position: [-280, 190, -520], rotation: [0, 0, 0], lens: 'perspective', fov: 48, resolution: [1280, 960] });
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  return s.measure().objects[0];
+});
+await page.screenshot({ path: join(OUT, 'logo.png') });
+check('the Inkscape logo uses its exact outer vector contour',
+  logo.kind === 'extrusion' && logo.extrusion?.points > 20
+  && logo.extrusion?.sideFaces === logo.extrusion?.points,
+  JSON.stringify(logo.extrusion));
+check('the logo silhouette spans the full document, not a cropped mask',
+  Math.abs(logo.bounds.size[0] - 178.468) < 0.2
+  && Math.abs(logo.bounds.size[1] - 178.468) < 0.2,
+  JSON.stringify(logo.bounds));
+const logoDraws = await page.evaluate(() => window.__scene3d.measure().render.draws);
+check('side quads add no per-edge full-canvas draw', logoDraws < 15, String(logoDraws));
+
 // Drag the star itself in Extrude mode: this is the user-facing conversion
 // path, not just the model helper.
 await page.evaluate(() => {

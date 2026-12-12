@@ -997,14 +997,23 @@ Each of these was a real bug. Do not reintroduce them.
 
 126. **Extrusion is a set of textured end faces plus blank side quads.** A
      single vector fill or disjoint fills use their exact flattened path
-     contours. Overlapping fills and clipped/masked/filtered artwork fall back to
-     a 192 px alpha union so internal overlaps do not become visible side walls.
-     Front and back reuse the source document; side faces use
-     `EXTRUSION_SIDE_FILL` and are double-sided in the face cull. A cube face
-     drag resizes one box dimension; an extrusion front/back changes depth; an
-     extrusion side scales the solid along that side's outward normal. These
-     objects carry `faces`, so the retained GPU backends reject them and the
-     per-plane compositor draws them. One drag is one undo step.
+     contours. If one filled contour contains every other fill, as the
+     Inkscape-authored DeepSand logo's opaque rounded-square background does,
+     that outer contour is the exact silhouette and embedded reference images
+     are ignored. Other overlapping fills and clipped/masked/filtered artwork
+     fall back to a 192 px alpha union, built in user space, so internal
+     overlaps do not become visible side walls. Front and back reuse the source
+     document; side faces use `EXTRUSION_SIDE_FILL`. They are projected into the
+     visible end face's canvas with `destination-over`, not rendered as one
+     full-canvas entry each: the logo's 68 edges previously meant 68 extra
+     Canvas2D rasters per frame. Cube face docs/scenes and the one-pixel side document are
+     cached, because a drag rebuilds every side matrix on each pointer move. Side
+     picking tests the exact silhouette, not the document rectangle, so a star's
+     bands remain grab-able. A cube face drag resizes one box dimension; an
+     extrusion front/back changes depth; an extrusion side scales the solid along
+     that side's outward normal. These objects carry `faces`, so the retained GPU
+     backends reject them and the per-plane compositor draws them. One drag is
+     one undo step.
 
 ## Retained textured-plane runtime
 
@@ -1416,11 +1425,15 @@ backgrounds instantly. The Extrude icon's 16 px viewBox centre is exactly
 Extrude mode grabs a visible scene face. Dragging a cube face changes that one
 box dimension while the opposite face stays fixed. Dragging a vector shape
 converts it into a `kind: 'extrusion'` object on the first real movement: a
-single fill (or disjoint fills) uses its exact flattened path contour as the
-side profile, the source document is kept on both end faces, and the new side
-faces are blank neutral gray. Overlapping fills and clipped/masked/filtered
-artwork use an alpha union so internal overlaps do not become visible side
-walls. Front/back faces change depth; a silhouette side face scales the solid
+single fill, disjoint fills, or a fill that contains every other fill uses its
+exact flattened path contour as the side profile; the source document is kept
+on both end faces, and the new side faces are blank neutral gray. This is what
+lets the Inkscape-authored logo use its outer rounded-square vector rather than
+a raster trace. Other overlapping fills and clipped/masked/filtered artwork use
+a user-space alpha union so internal overlaps do not become visible side walls.
+Side quads are projected into the visible end-face canvas, not allocated as
+separate full-canvas entries, and side picking uses the exact silhouette rather
+than the document rectangle. Front/back faces change depth; a silhouette side face scales the solid
 along that side's outward normal. A click without movement only selects.
 `Escape`/right-click cancels and `Enter` commits; the whole drag is one history
 entry. `measure().objects[]` reports `extrusion` with contour, point, face,
@@ -2128,7 +2141,11 @@ interpretable.
   with the API and by dragging the shape itself, and asserts a ten-point exact
   contour, ten blank side faces plus two end faces, the source document on both
   ends, depth bounds, one-step undo, cube front/top face resizing, and a
-  scene.json save/reload round-trip.
+  scene.json save/reload round-trip. It also loads the Inkscape-authored
+  DeepSand logo and asserts that its outer vector contour is used (68 points,
+  full 178.468 bounds) rather than a cropped alpha mask. The star's side bands
+  are dragged to prove they stay pickable and scale the solid; the logo side
+  quads must stay under 15 draws because they are batched into the end face.
 - Embedded-raster SVG checks: `node tools/svg-image-check.mjs` uploads
   `corpus/user/1796935015205-bluemountain.svg` into the scene editor and loads
   it in the 2D viewer. The file is a `baseProfile="tiny"` wrapper whose visible
@@ -2416,13 +2433,15 @@ scenes shipped inside games. That shapes what comes next, in this order:
     own WebGL2 canvas. It is a compatibility fallback, not a promise that every
     material effect is CPU-evaluated at full animation rate.
 24. Extrusion is face-based, not a mesh. Side faces are one quad per simplified
-    contour edge with a blank neutral fill, have one plane depth per quad, and do
-    not receive material graphs. A silhouette side drag scales the whole solid
-    along that side's normal instead of adding a genuine new cross-section.
-    Overlapping/composite artwork falls back to a 192 px alpha union for the
-    contour because a vector polygon union is not implemented. Retained GPU
-    backends reject every `faces` object, so extrusions use the legacy per-plane
-    compositor until a mesh path exists.
+    contour edge with a blank neutral fill and do not receive material graphs;
+    they are projected into the visible end-face canvas as one batched draw, so
+    they no longer create one full-canvas entry each. A silhouette side drag
+    scales the whole solid along that side's normal instead of adding a genuine
+    new cross-section. Overlapping/composite artwork falls back to a 192 px
+    alpha union for the contour because a vector polygon union is not
+    implemented; a single fill that contains all other fills is selected as an
+    exact outer contour. Retained GPU backends reject every `faces` object, so
+    extrusions use the legacy per-plane compositor until a mesh path exists.
 
 ## Conventions
 
