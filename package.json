@@ -18,7 +18,9 @@
     "check:project": "node tools/project-check.mjs",
     "check:svg-image": "node tools/svg-image-check.mjs",
     "check:resolution": "node tools/resolution-check.mjs",
-    "check:runtime": "node tools/runtime-check.mjs"
+    "check:runtime": "node tools/runtime-check.mjs",
+    "check:gpu-raster": "node tools/gpu-raster-check.mjs",
+    "check:gpu-parity": "node tools/gpu-parity.mjs"
   },
   "engines": {
     "node": ">=22"
