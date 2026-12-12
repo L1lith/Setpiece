@@ -645,8 +645,24 @@
     border-radius: 8px;
     backdrop-filter: blur(10px);
     box-shadow: 0 6px 22px rgba(0,0,0,.28);
+    isolation: isolate;
+  }
+  .mouse-mode-indicator {
+    position: absolute;
+    top: 4px;
+    left: 4px;
+    z-index: 0;
+    width: 32px;
+    height: 32px;
+    border-radius: 5px;
+    background: var(--accent-soft);
+    box-shadow: inset 0 0 0 1px #34466a;
+    pointer-events: none;
+    transition: transform .18s cubic-bezier(.2,.8,.2,1);
   }
   .mouse-modes button {
+    position: relative;
+    z-index: 1;
     width: 32px;
     height: 32px;
     display: grid;
@@ -659,11 +675,7 @@
     cursor: pointer;
   }
   .mouse-modes button:hover { background: #23262b; color: var(--text); }
-  .mouse-modes button[aria-pressed="true"] {
-    background: var(--accent-soft);
-    color: var(--text);
-    box-shadow: inset 0 0 0 1px #34466a;
-  }
+  .mouse-modes button[aria-pressed="true"] { background: transparent; color: var(--text); }
   .mouse-modes svg { width: 16px; height: 16px; display: block; }
 
   .lens-popover {
@@ -1557,11 +1569,17 @@
   <canvas id="overlay-view" aria-hidden="true" hidden></canvas>
   <div class="drop-overlay" id="drop-overlay" hidden>Drop image</div>
   <div class="mouse-modes" id="mouse-modes" role="toolbar" aria-label="Mouse mode" aria-orientation="vertical">
+    <span class="mouse-mode-indicator" id="mouse-mode-indicator" aria-hidden="true"></span>
     <button type="button" data-mouse-mode="select" aria-pressed="true" title="Select" aria-label="Select">
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" aria-hidden="true"><path d="M4 2.2v9.2l2.35-2.2 1.45 3.3 1.75-.75-1.45-3.3H11Z"/></svg>
     </button>
-    <button type="button" data-mouse-mode="placeholder-2" aria-pressed="false" title="Placeholder 2" aria-label="Placeholder 2">
-      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="10" height="10" rx="1.6" stroke-dasharray="2 2"/></svg>
+    <button type="button" data-mouse-mode="extrude" aria-pressed="false" title="Extrude" aria-label="Extrude">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M2.7 8.7 7 6.3l4.3 2.4L7 11.1 2.7 8.7Z"/>
+        <path d="M2.7 8.7v3.4L7 14.5l4.3-2.4V8.7"/>
+        <path d="M7 6.3V1.7" stroke-width="1.6"/>
+        <path d="M4.8 3.9 7 1.7l2.2 2.2" stroke-width="1.6"/>
+      </svg>
     </button>
     <button type="button" data-mouse-mode="placeholder-3" aria-pressed="false" title="Placeholder 3" aria-label="Placeholder 3">
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>

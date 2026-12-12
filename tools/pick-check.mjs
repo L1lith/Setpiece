@@ -925,6 +925,7 @@ async function main() {
         gaps: rects.slice(1).map((rect, index) => Math.round((rect.top - rects[index].bottom) * 10) / 10),
         sidebarGap: Math.round((panelRect.left - asideRect.right) * 10) / 10,
         pressed: buttons.map((button) => button.getAttribute('aria-pressed')),
+        titles: buttons.map((button) => button.title),
         mode: window.__scene3d.measure().mouseMode,
       };
     });
@@ -941,16 +942,34 @@ async function main() {
     check('normal mouse is the initial mode',
       layout.pressed[0] === 'true' && layout.pressed.slice(1).every((value) => value === 'false')
       && layout.mode === 'select', JSON.stringify(layout));
-    await page.click('[data-mouse-mode="placeholder-2"]');
+    check('the second mouse mode is Extrude', layout.titles[1] === 'Extrude',
+      JSON.stringify(layout.titles));
+    await page.click('[data-mouse-mode="extrude"]');
     const selected = await page.evaluate(() => ({
       mode: window.__scene3d.measure().mouseMode,
       pressed: [...document.querySelectorAll('[data-mouse-mode]')]
         .map((button) => button.getAttribute('aria-pressed')),
     }));
-    check('placeholder modes can be selected without changing normal behavior',
-      selected.mode === 'placeholder-2' && selected.pressed[1] === 'true',
+    check('the Extrude mode can be selected without changing normal behavior',
+      selected.mode === 'extrude' && selected.pressed[1] === 'true',
       JSON.stringify(selected));
-    await page.click('[data-mouse-mode="select"]');
+    await page.screenshot({ path: join(OUT, 'mouse-modes-extrude.png'), timeout: stepMs });
+    const transition = await page.evaluate(async () => {
+      const indicator = document.getElementById('mouse-mode-indicator');
+      const read = () => new DOMMatrix(getComputedStyle(indicator).transform).m42;
+      const before = read();
+      document.querySelector('[data-mouse-mode="select"]').click();
+      await new Promise((resolve) => setTimeout(resolve, 70));
+      const middle = read();
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      const after = read();
+      return { before, middle, after };
+    });
+    check('mouse-mode highlight glides between icons',
+      Math.abs(transition.before - 38) < 0.6
+      && transition.middle > 0.5 && transition.middle < 37.5
+      && Math.abs(transition.after) < 0.6,
+      JSON.stringify(transition));
     await page.screenshot({ path: join(OUT, 'mouse-modes.png'), timeout: stepMs });
   });
 
