@@ -41,7 +41,7 @@ await page.evaluateOnNewDocument(() => {
   Object.defineProperty(navigator, 'webdriver', { get: () => false });
 });
 
-await page.goto(`${server.url}/app/scene.html`, { waitUntil: 'load', timeout: 30_000 });
+await page.goto(`${server.url}/app/scene.html?water=1`, { waitUntil: 'load', timeout: 30_000 });
 await page.waitForFunction('window.__waterDemoReady === true || window.__waterDemoError', { timeout: 30_000 });
 const bootError = await page.evaluate(() => window.__waterDemoError || null);
 if (bootError) failures.push(`water demo: ${bootError}`);

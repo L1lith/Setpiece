@@ -40,7 +40,7 @@ await rm(OUT, { recursive: true, force: true });
 await mkdir(WEB, { recursive: true });
 await writeFile(join(OUT, 'frame.html'), `<!doctype html>
 <html><body style="margin:0;background:#101216">
-<iframe id="editor-frame" src="/app/scene.html" style="border:0;width:100vw;height:100vh"></iframe>
+<iframe id="editor-frame" src="/app/scene.html?water=1" style="border:0;width:100vw;height:100vh"></iframe>
 </body></html>
 `);
 
@@ -222,7 +222,7 @@ async function main() {
   });
 
   await step('load scene editor', async () => {
-    await page.goto('http://localhost/app/scene.html', { waitUntil: 'load', timeout: stepMs });
+    await page.goto('http://localhost/app/scene.html?water=1', { waitUntil: 'load', timeout: stepMs });
     const ready = await page
       .waitForFunction('window.__waterDemoReady === true || window.__waterDemoError', { timeout: stepMs })
       .then(() => true)
@@ -477,7 +477,7 @@ async function main() {
       window.__SETPIECE_HEADLESS__ = true;
       try { window.showDirectoryPicker = undefined; } catch {}
     });
-    await page.goto('http://viewer.local/app/scene.html', { waitUntil: 'load', timeout: stepMs });
+    await page.goto('http://viewer.local/app/scene.html?water=1', { waitUntil: 'load', timeout: stepMs });
     await page.waitForFunction('window.__waterDemoReady === true || window.__waterDemoError', { timeout: stepMs });
     await page.click('#project-menu-button');
     await page.hover('#project-mode-folder');
@@ -559,7 +559,7 @@ async function main() {
       // this test can stay on-demand and still exercise autosave.
       window.__SETPIECE_HEADLESS__ = true;
     });
-    await page.goto('http://localhost/app/scene.html', { waitUntil: 'load', timeout: stepMs });
+    await page.goto('http://localhost/app/scene.html?water=1', { waitUntil: 'load', timeout: stepMs });
     await page.waitForFunction('window.__waterDemoReady === true || window.__waterDemoError', { timeout: stepMs });
     const restored = await page.evaluate(() => window.__scene3d.projectState());
     if (!restored.name || restored.dirty) {
@@ -599,7 +599,7 @@ async function main() {
       window.__SETPIECE_HEADLESS__ = true;
       try { window.showDirectoryPicker = undefined; } catch {}
     });
-    await page.goto('http://localhost/app/scene.html', { waitUntil: 'load', timeout: stepMs });
+    await page.goto('http://localhost/app/scene.html?water=1', { waitUntil: 'load', timeout: stepMs });
     await page.waitForFunction('window.__waterDemoReady === true || window.__waterDemoError', { timeout: stepMs });
     await page.click('#project-menu-button');
     await page.hover('#project-mode-folder');
