@@ -119,6 +119,7 @@ node tools/runtime-check.mjs                   # retained WebGL2 runtime: bake o
 node tools/gpu-raster-check.mjs                # GPU coverage vs CPU reference on flat probes
 node tools/gpu-parity.mjs                      # WebGL2/WebGPU scene parity, bake and frame timing
 node tools/renderer-check.mjs                  # scene editor renderer/style modes, auto FPS, GPU picking
+node tools/water-drag-check.mjs                # live water surface and animation during camera drags
 npm run build:graph                           # rebuild the committed Rete bundle
 node tools/3d.mjs corpus/user/X.svg --montage  # camera views -> out/3d/
 node tools/shot.mjs out/viewer.png            # Chromium screenshot
@@ -758,20 +759,24 @@ Each of these was a real bug. Do not reintroduce them.
     the preview payload, and the app derives the side sample from it. No live
     WebGL readback is used for side colour.
 
-97. **Water mesh readback is adaptive and bounded.** The live displaced top is
-    rasterised at no more than 256 px internally and only redrawn while its view
-    key is current. A redraw over 16 ms throttles the next; two over 40 ms
-    disable the live mesh for that object and use a cached flat material textured
-    from a tiny 16×16 graph-shader render (water/froth stays visible). Export
-    ignores the live disable and still renders the displaced mesh. This keeps
-    idle at 60 FPS on the software backend where a 700 ms WebGL readback
-    otherwise made the frame loop run at 1-3 FPS.
+97. **The live water surface is resolution-adaptive, not disabled.** The
+    displaced top starts at 512 px internally (max 1024, min 256) and its
+    internal size follows the current render quality, so a 0.35 preview does not
+    request a 512 px mesh. Slow full-quality redraws lower the mesh resolution;
+    fast frames raise it again. A shader compile or material upload gets a 1.2 s
+    grace, and water quality gets a 1.5 s startup grace, so a cold frame does not
+    pin the session to flat/low quality. Do not replace a live surface with a
+    cached flat top merely because the camera is moving. CPU mode is the only
+    flat-top path; export always renders the displaced mesh.
 
-98. **Preview quality is chosen for the interaction, not the final frame.**
-    Orbit/camera drags render at 0.15 scale and always request a full render on
-    release. Water material updates run at 10 Hz. The graph preview's own
-    texture budget is unchanged, but its update cadence is 10 Hz so graph
-    evaluation does not consume the 60 FPS frame budget.
+98. **Preview quality starts at full and backs off only against the frame
+    budget.** Orbit/camera drags used to render at 0.15 scale unconditionally,
+    which made a live water cube look flat even on a machine holding 60 FPS.
+    Drags now start at quality 1, measure render + paint, step down only when the
+    budget cannot hold, and always request a full render on release. Water
+    material ticks run at 10 Hz and use the drag quality while dragging. A slow
+    startup must not leave `waterQuality` at its old preview value: it now
+    recovers when frames are cheap.
 
 99. **Pinned camera property inputs must write back to the camera.** Cloning the
     inspector removes element IDs, so `applyInspector()` cannot see pinned
@@ -901,14 +906,17 @@ Each of these was a real bug. Do not reintroduce them.
      40 Hz mouse read as 40 FPS even when a preview frame took 5 ms. Start a
      preview rAF loop on pointerdown, keep previewing while the pointer is held
      still, and stop it before the release full render. The meter then reports
-     the render/display rate instead of the mouse polling rate.
+     the render/display rate instead of the mouse polling rate. No pointermove
+     or camera-drag helper may call `requestRender(0.15)`: it fights the
+     adaptive drag quality and made the live water cube flat again.
 
 117. **The preview budget includes paint, not just raster.** `renderMs` covered
      compile + raster + composite, so an expensive background gradient, grid,
      upscale or final canvas composite still showed up as a drag-time dip.
      Cache the viewport background by canvas size, use nearest-neighbour
-     upscaling while dragging, and adapt preview quality (0.15 down toward 0.07)
-     from `renderMs + paintMs`. The release frame is always full resolution.
+     upscaling while dragging, and adapt preview quality from 1.0 down toward
+     0.2 from `renderMs + paintMs`. The water mesh surface also scales with that
+     quality, and the release frame is always full resolution.
 
 ## Retained textured-plane runtime
 
@@ -1412,19 +1420,21 @@ vector; the height input is compiled into a GLSL expression evaluated in the
 WebGL2 mesh vertex shader (a 24x24 grid), so the cube top itself is replaced by
 the displaced surface rather than a flat plane with a separate effect on top.
 Other cube faces use the same solid water color. The mesh is one WebGL2 draw
-call restricted to its screen bounds, rasterised into a bounded internal
-surface (256 px on its long side) and scaled into the projected rectangle.
-WebGL-surface readback is the dominant cost on software GPUs and can stall
-hardware, so mesh redraws are throttled after a slow one; after two redraws over
-40 ms the live top face switches to a cached flat material carrying a 16×16
-graph-shader texture, so the water colour and foam remain visible while export
-still renders the displaced mesh. Water material updates run at 10 Hz, and camera
-dragging/zooming renders previews at 0.15 scale. Static frames reuse cached
-entry rasters and composite through Canvas2D.
+call restricted to its screen bounds, rasterised into an internal surface
+(512 px on its long side by default, 256–1024 adaptive) and scaled into the
+projected rectangle. Mesh resolution scales with the render quality, so a
+camera-drag preview never pays for a full-size surface unless the frame budget
+allows it. The surface stays live during camera drags and material ticks; slow
+full-quality redraws lower the mesh resolution rather than switching to a flat
+top, and the resolution rises again when frames are cheap. Shader compile and
+water startup get short graces so the first expensive frame does not pin quality
+down. Water material updates run at 10 Hz, and camera drags start at full
+quality and adapt only when the measured render + paint budget cannot hold.
+Static frames reuse cached entry rasters and composite through Canvas2D.
 
 The measured live path after those changes is 60 FPS / ~1 ms render while idle
-on the software backend; a camera-drag preview frame is ~5 ms at the 0.15
-quality. The graph preview updates at 10 Hz while the surface shader animates
+on the software backend; a camera drag starts at full quality and backs off only
+when the measured render + paint budget exceeds the target. The graph preview updates at 10 Hz while the surface shader animates
 continuously. An FPS meter sits above the axis gizmo; Settings toggles
 it and stores the preference. Pinned inspector cards stay interactive and do
 not duplicate when their subject is selected again. Dark veins
@@ -2019,9 +2029,16 @@ interpretable.
   WebGPU, WebGL2, CPU and Auto, and asserts the GPU bake, WebGPU/WebGL2 parity
   (SSIM 0.9952, MAE 0.230), CPU/WebGL2 parity (SSIM 0.99997), GPU picking (a hit
   selects the object, an empty pixel clears), Auto's CPU/WebGL2/WebGPU scores and
-  live FPS, and that a camera drag keeps rendering at 0.15 preview quality while
-  the pointer is held still. The three stacked canvases are also what the
+  live FPS, and that a camera drag keeps rendering while the pointer is held
+  still (full quality when fast, adaptive down toward 0.2 only on a slow host). The three stacked canvases are also what the
   existing camera/pick checks read in headless mode.
+
+- Live-water drag check: `node tools/water-drag-check.mjs` loads the default
+  water cube, waits for the displaced top surface, drags the orbit camera, and
+  asserts the top mesh is still active, the water animation advanced, the mesh
+  was not permanently disabled, quality did not collapse to the old 0.15
+  preview, and the surface returns after release. It records
+  `out/water-drag/drag.png` and `report.json`.
 
 - `corpus/gpu/` — five solid-fill probes: overlapping rects, circles/arcs, an
   even-odd donut with a triangle, a transformed multi-shape with fill-opacity

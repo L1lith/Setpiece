@@ -203,7 +203,9 @@ const dragDuring = await page.evaluate(() => ({
 await page.mouse.up();
 await new Promise((resolve) => setTimeout(resolve, 250));
 results.drag = { ...drag, during: dragDuring };
-if (dragDuring.render?.quality >= 0.2) failures.push('camera drag did not use preview quality');
+if (!(dragDuring.render?.quality >= 0.2)) {
+  failures.push(`camera drag quality collapsed to ${dragDuring.render?.quality}`);
+}
 if (dragDuring.count - drag.before < 2) failures.push('camera drag did not render while the pointer was still');
 
 for (const error of errors) {
