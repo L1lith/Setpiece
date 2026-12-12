@@ -1003,12 +1003,12 @@ Each of these was a real bug. Do not reintroduce them.
      are ignored. Other overlapping fills and clipped/masked/filtered artwork
      fall back to a 192 px alpha union, built in user space, so internal
      overlaps do not become visible side walls. Front and back reuse the source
-     document. Side colours come from the exact pixel just inside each contour
-     vertex (a plane uses its plane fill), are smoothed along the contour, and
-     animate as a linear gradient across each quad. This carries the artwork's
-     edge colours rather than a neutral grey. A uniform base fill backstops the
-     whole side band before the gradient quads, so antialiased seams cannot show
-     the background through. They are projected into the visible end
+     document. Each side segment samples one exact fill colour a small distance
+     inside its contour edge (a plane uses its plane fill); adjacent samples
+     within a colour threshold are grouped into flat runs, so the side changes
+     colour discretely where the artwork's edge does. There is no smoothing or
+     cross-edge gradient. A same-colour hairline stroke closes the antialiased
+     seam between neighbouring quads. They are projected into the visible end
      face's canvas with `destination-over`, not rendered as one full-canvas entry
      each: the logo's 132 edges previously meant 132 extra Canvas2D rasters per
      frame. The side band is always its own entry, painted before the end faces,
@@ -1441,8 +1441,8 @@ converts it into a `kind: 'extrusion'` object on the first real movement: a
 single fill, disjoint fills, or a fill that contains every other fill uses its
 exact flattened path contour as the side profile; the source document is kept
 on both end faces, and side faces sample the colour just inside their contour
-edge (a plane uses its plane colour), smooths the vertex colours along the
-contour, and returns a gradient strip along that edge. This is what lets the Inkscape-authored logo use its outer rounded-square
+edge (a plane uses its plane colour), groups adjacent similar samples into
+flat runs, and gives each side quad one discrete fill colour. This is what lets the Inkscape-authored logo use its outer rounded-square
 vector rather than a raster trace. Other
 overlapping fills and clipped/masked/filtered artwork use a user-space alpha
 union so internal overlaps do not become visible side walls. Side quads are
@@ -2159,18 +2159,18 @@ interpretable.
   Camera mode while the viewport is in orbit mode.
 - Extrusion checks: `node tools/extrude-check.mjs` loads the star, extrudes it
   with the API and by dragging the shape itself, and asserts a ten-point exact
-  contour, ten edge-coloured side faces plus two end faces, the source document on both
-  ends, depth bounds, one-step undo, cube front/top face resizing, and a
+  contour, ten edge-coloured side faces plus two end faces, the source document
+  on both ends, depth bounds, one-step undo, cube front/top face resizing, and a
   scene.json save/reload round-trip. It also loads the Inkscape-authored
   DeepSand logo and asserts that its outer vector contour is used (132 points,
   full 178.468 bounds) rather than a cropped alpha mask, and that its side
-  colour is sampled from the artwork rather than left neutral grey. A negative
-depth conversion and a drag through the fixed face are both checked. The star's
-  side bands are dragged to prove they stay pickable and scale the solid; a
-  plane side drag asserts the opposite bound stays fixed; an edge-on rotation
-  asserts the side-only entry still renders; an empty-space drag asserts
-  Extrude falls back to orbit; and the logo side quads must stay under 15 draws
-  because they are batched into the end face.
+  colour is sampled from the artwork rather than left neutral grey, with
+  discrete runs rather than a gradient. A drag through the fixed face is checked
+  to produce negative depth. The star's side bands are dragged to prove they
+  stay pickable and scale the solid; a plane side drag asserts the opposite
+  bound stays fixed; an edge-on rotation asserts the side-only entry still
+  renders; an empty-space drag asserts Extrude falls back to orbit; and the
+  logo side quads must stay under 15 draws because they are one side entry.
 - Embedded-raster SVG checks: `node tools/svg-image-check.mjs` uploads
   `corpus/user/1796935015205-bluemountain.svg` into the scene editor and loads
   it in the 2D viewer. The file is a `baseProfile="tiny"` wrapper whose visible
@@ -2457,17 +2457,18 @@ scenes shipped inside games. That shapes what comes next, in this order:
     raster in Rendered style; the material graph preview panel may still use its
     own WebGL2 canvas. It is a compatibility fallback, not a promise that every
     material effect is CPU-evaluated at full animation rate.
-24. Extrusion is face-based, not a mesh. Side faces are one quad per simplified
-    contour edge, sampled from the adjacent artwork colour, and do not receive
-    material graphs; they are projected into the visible end-face canvas as one
-    batched draw, so they no longer create one full-canvas entry each. A
-    silhouette side drag scales the whole solid about the opposite side's plane
-    instead of adding a genuine new cross-section; the opposite side stays fixed
-    but the face texture stretches. Overlapping/composite artwork falls back to a 192 px
-    alpha union for the contour because a vector polygon union is not
-    implemented; a single fill that contains all other fills is selected as an
-    exact outer contour. Retained GPU backends reject every `faces` object, so
-    extrusions use the legacy per-plane compositor until a mesh path exists.
+24. Extrusion is face-based, not a mesh. Side faces are one flat quad per
+    simplified contour edge, sampled from the adjacent artwork colour and grouped
+    into discrete colour runs; they do not receive material graphs. The band is
+    one separate entry, not one full-canvas entry per edge. A silhouette side
+    drag scales the whole solid about the opposite side's plane instead of
+    adding a genuine new cross-section; the opposite side stays fixed but the
+    face texture stretches. Depth is signed, so the active end can pass through
+    the fixed end. Overlapping/composite artwork falls back to a 192 px alpha
+    union for the contour because a vector polygon union is not implemented; a
+    single fill that contains all other fills is selected as an exact outer
+    contour. Retained GPU backends reject every `faces` object, so extrusions use
+    the legacy per-plane compositor until a mesh path exists.
 
 ## Conventions
 
