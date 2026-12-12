@@ -175,6 +175,8 @@ const renderStyleModeSelect = document.getElementById('render-style-mode');
 const rendererStatusEl = document.getElementById('renderer-status');
 const priorityRow = document.getElementById('priority-row');
 const priorityInput = document.getElementById('render-priority');
+const sideColorRow = document.getElementById('side-color-row');
+const sideColorButtons = [...document.querySelectorAll('.side-color-mode')];
 const modalHud = document.getElementById('modal-hud');
 const selectionHint = document.getElementById('selection-hint');
 const lensTarget = document.getElementById('lens-target');
@@ -410,6 +412,7 @@ function historySnapshotKey(snapshot) {
       return [object.id, object.name, object.kind || 'svg', object.matrix.map(clean),
         Array.isArray(object.size) ? object.size.map(clean) : null,
         Number(object.depth) || 0,
+        object.sideColorMode || 'exact',
         object.renderPriority || 0, object.opacity ?? 1,
         face.x ? 1 : 0, face.y ? 1 : 0, face.z ? 1 : 0, face.mode || 'active',
         object.visible === false ? 0 : 1, object.groupId || '', object.order ?? 0];
@@ -3279,7 +3282,7 @@ function filterFreeRaster(object) {
   const doc = object.doc;
   const longest = Math.max(doc.width, doc.height, 1);
   const scale = Math.min(
-    1024 / longest,
+    2048 / longest,
     Math.sqrt(MAX_SOURCE_PIXELS / Math.max(1, doc.width * doc.height)),
     MAX_EXPORT_SIDE / longest,
   );
@@ -3406,51 +3409,12 @@ function sampleSideColor(image, x, y, radius = 3) {
   return best ? `#${best}` : null;
 }
 
-function quantizeSidePalette(values, threshold = 28) {
-  const parsed = values.map((color) => {
-    const value = String(color || EXTRUSION_SIDE_FILL).replace('#', '');
-    return [
-      Number.parseInt(value.slice(0, 2), 16),
-      Number.parseInt(value.slice(2, 4), 16),
-      Number.parseInt(value.slice(4, 6), 16),
-    ];
-  });
-  const clusters = [];
-  const assignment = parsed.map((color) => {
-    let best = -1;
-    let bestDistance = Infinity;
-    for (let i = 0; i < clusters.length; i++) {
-      const distance = Math.hypot(
-        color[0] - clusters[i].sum[0] / clusters[i].count,
-        color[1] - clusters[i].sum[1] / clusters[i].count,
-        color[2] - clusters[i].sum[2] / clusters[i].count,
-      );
-      if (distance < bestDistance) {
-        bestDistance = distance;
-        best = i;
-      }
-    }
-    if (best < 0 || bestDistance > threshold) {
-      clusters.push({ sum: color.slice(), count: 1 });
-      return clusters.length - 1;
-    }
-    clusters[best].sum[0] += color[0];
-    clusters[best].sum[1] += color[1];
-    clusters[best].sum[2] += color[2];
-    clusters[best].count += 1;
-    return best;
-  });
-  return assignment.map((index) => {
-    const cluster = clusters[index];
-    return `#${cluster.sum.map((value) => Math.round(value / cluster.count)
-      .toString(16).padStart(2, '0')).join('')}`;
-  });
-}
-
 function extrusionSideColors(object, contours) {
   const count = contours.reduce((sum, contour) => sum + contour.length, 0);
-  if (object.planeFill) return Array.from({ length: count }, () => object.planeFill);
-  const fallback = object.planeFill || EXTRUSION_SIDE_FILL;
+  if (object.planeFill) {
+    return Array.from({ length: count }, () => [object.planeFill, object.planeFill]);
+  }
+  const fallback = EXTRUSION_SIDE_FILL;
   const [uw, uh] = object.size || [100, 100];
   const sourceRaster = extrusionRaster(object);
   let image = sourceRaster;
@@ -3480,100 +3444,35 @@ function extrusionSideColors(object, contours) {
   const colors = [];
   for (const contour of contours) {
     const n = contour.length;
-    const shallowColors = [];
-    const deepColors = [];
-    const lengths = [];
-    const sampleEdge = (a, b, offset) => {
+    const edgeColors = [];
+    for (let i = 0; i < n; i++) {
+      const a = contour[i];
+      const b = contour[(i + 1) % n];
       const dx = b[0] - a[0];
       const dy = b[1] - a[1];
       const length = Math.hypot(dx, dy);
-      if (length < 1e-6) return null;
+      if (length < 1e-6) {
+        edgeColors.push(fallback);
+        continue;
+      }
       const nx = -dy / length;
       const ny = dx / length;
       const mx = (a[0] + b[0]) / 2;
       const my = (a[1] + b[1]) / 2;
       const px = (mx + uw / 2) * scaleX;
       const py = (uh / 2 - my) * scaleY;
-      return sampleSideColor(image, px + nx * offset, py - ny * offset)
-        || sampleSideColor(image, px - nx * offset, py + ny * offset)
-        || sampleSideColor(image, px, py, 3);
-    };
+      // Sample just inside the edge, not at the deep fill. This is the colour
+      // the extrusion is actually extending, and the smooth mode interpolates
+      // these adjacent samples rather than inventing a gradient.
+      const color = sampleSideColor(image, px + nx * 8, py - ny * 8)
+        || sampleSideColor(image, px - nx * 8, py + ny * 8)
+        || sampleSideColor(image, px, py, 3)
+        || fallback;
+      edgeColors.push(color);
+    }
     for (let i = 0; i < n; i++) {
-      const a = contour[i];
-      const b = contour[(i + 1) % n];
-      // The shallow colour catches a real corner sliver; the deep colour is the
-      // stable fill of a straight edge. Only curved runs use the shallow sample.
-      const shallow = sampleEdge(a, b, 2.5) || fallback;
-      const deep = sampleEdge(a, b, 12) || shallow;
-      shallowColors.push(shallow);
-      deepColors.push(deep);
-      lengths.push(Math.hypot(b[0] - a[0], b[1] - a[1]));
+      colors.push([edgeColors[i], edgeColors[(i + 1) % n]]);
     }
-    // A rounded corner is a run of short contour edges; a straight side is one
-    // long edge. Grouping by edge length keeps a whole corner sliver together
-    // without treating the straight sides as slivers.
-    const maxLength = Math.max(1, ...lengths);
-    const curved = lengths.map((length) => length < maxLength * 0.25);
-    const runs = [];
-    if (curved.every(Boolean)) {
-      runs.push({ start: 0, end: n - 1 });
-    } else {
-      const start = curved.findIndex((value) => !value);
-      for (let offset = 1; offset <= n; offset++) {
-        const index = (start + offset) % n;
-        if (!curved[index]) continue;
-        let end = index;
-        let length = 1;
-        while (length < n && curved[(end + 1) % n]) {
-          end = (end + 1) % n;
-          length += 1;
-        }
-        runs.push({ start: index, end });
-      }
-    }
-    const isDark = (color) => {
-      const value = String(color).replace('#', '');
-      const r = Number.parseInt(value.slice(0, 2), 16);
-      const g = Number.parseInt(value.slice(2, 4), 16);
-      const b = Number.parseInt(value.slice(4, 6), 16);
-      return Math.max(r, g, b) - Math.min(r, g, b) < 32 && Math.max(r, g, b) < 100;
-    };
-    const finalColors = deepColors.slice();
-    for (const run of runs) {
-      const indices = [];
-      const length = (run.end - run.start + n) % n + 1;
-      for (let offset = -1; offset < length; offset++) {
-        indices.push((run.start + offset + n) % n);
-      }
-      const values = indices.map((index) => shallowColors[index]);
-      const dark = values.filter(isDark);
-      let representative;
-      if (dark.length >= Math.max(1, Math.round(values.length * 0.25))) {
-        const sum = dark.reduce((acc, color) => {
-          const value = color.replace('#', '');
-          return [
-            acc[0] + Number.parseInt(value.slice(0, 2), 16),
-            acc[1] + Number.parseInt(value.slice(2, 4), 16),
-            acc[2] + Number.parseInt(value.slice(4, 6), 16),
-          ];
-        }, [0, 0, 0]);
-        representative = `#${sum.map((value) => Math.round(value / dark.length)
-          .toString(16).padStart(2, '0')).join('')}`;
-      } else {
-        const counts = new Map();
-        for (const color of values) counts.set(color, (counts.get(color) || 0) + 1);
-        representative = values[0];
-        let best = 0;
-        for (const [color, count] of counts) {
-          if (count > best) {
-            representative = color;
-            best = count;
-          }
-        }
-      }
-      for (const index of indices) finalColors[index] = representative;
-    }
-    colors.push(...quantizeSidePalette(finalColors));
   }
   return colors;
 }
@@ -3610,14 +3509,19 @@ function buildExtrusionFaces(object) {
     },
   };
   const { doc: sideDoc, scene: sideScene } = extrusionSideResources();
+  // A side quad meets an end face at exactly the same z. Canvas antialiasing
+  // can leave a one-pixel transparent hairline along that shared edge, which
+  // reads as a hole at grazing angles. Push the side wall a hair past each end
+  // so the opaque end face covers the overlap.
+  const sideOverlap = Math.max(0.35, Math.abs(depth) * 0.012);
   let index = 0;
   for (const contour of object.extrusionContours || []) {
     for (let i = 0; i < contour.length; i++) {
       const p0 = contour[i];
       const p1 = contour[(i + 1) % contour.length];
-      const a = [p0[0], p0[1], depth / 2];
-      const b = [p1[0], p1[1], depth / 2];
-      const d = [p0[0], p0[1], -depth / 2];
+      const a = [p0[0], p0[1], depth / 2 + sideOverlap];
+      const b = [p1[0], p1[1], depth / 2 + sideOverlap];
+      const d = [p0[0], p0[1], -depth / 2 - sideOverlap];
       const ex = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
       const ey = [d[0] - a[0], d[1] - a[1], d[2] - a[2]];
       let normal = cross3(ex, ey);
@@ -3629,9 +3533,12 @@ function buildExtrusionFaces(object) {
         a[2] + ex[2] * 0.5 + ey[2] * 0.5,
       ];
       const rawColor = object.extrusionSideColors?.[index];
-      const color = (Array.isArray(rawColor) ? rawColor[Math.floor(rawColor.length / 2)] : rawColor)
-        || EXTRUSION_SIDE_FILL;
+      const vertexColors = Array.isArray(rawColor)
+        ? rawColor.map((value) => value || EXTRUSION_SIDE_FILL)
+        : [rawColor || EXTRUSION_SIDE_FILL, rawColor || EXTRUSION_SIDE_FILL];
+      const color = vertexColors[0] || EXTRUSION_SIDE_FILL;
       faces[`side${index}`] = {
+        vertexColors,
         doc: sideDoc,
         scene: sideScene,
         fill: color,
@@ -3664,6 +3571,7 @@ function convertObjectToExtrusion(object, depth = 2) {
     ...object,
     kind: 'extrusion',
     kindLabel: 'EXTRUDE',
+    sideColorMode: object.sideColorMode === 'smooth' ? 'smooth' : 'exact',
     depth: (() => {
       const value = Number(depth);
       return Number.isFinite(value) && Math.abs(value) >= 0.02 ? value : 2;
@@ -5512,6 +5420,10 @@ function updateInspector() {
   opacityInput.value = String(opacityPercent);
   priorityRow.hidden = camera;
   priorityInput.value = String(object ? (object.renderPriority || 0) : 0);
+  sideColorRow.hidden = !object || object.kind !== 'extrusion';
+  sideColorButtons.forEach((button) => {
+    button.setAttribute('aria-pressed', String((object?.sideColorMode || 'exact') === button.dataset.sideColor));
+  });
   faceCameraRow.hidden = camera;
   faceCameraModeRow.hidden = camera;
   const face = (object && object.faceCamera) || {};
@@ -5648,6 +5560,21 @@ faceActionButtons.forEach((button) => {
     const enabled = button.dataset.faceAction === 'all';
     setFaceCameraAxes({ x: enabled, y: enabled, z: enabled });
   });
+});
+function setSideColorMode(mode) {
+  const object = selectedObject();
+  if (!object || object.kind !== 'extrusion') return;
+  const next = mode === 'smooth' ? 'smooth' : 'exact';
+  if ((object.sideColorMode || 'exact') === next) return;
+  const historyBefore = captureHistorySnapshot();
+  object.sideColorMode = next;
+  updateInspector();
+  pushHistory(historyBefore);
+  requestRender(1);
+}
+
+sideColorButtons.forEach((button) => {
+  button.addEventListener('click', () => setSideColorMode(button.dataset.sideColor));
 });
 faceModeButtons.forEach((button) => {
   button.addEventListener('click', () => setFaceCameraMode(button.dataset.faceMode));
@@ -6225,7 +6152,7 @@ function projectionQuad(face, camera) {
     .filter((point) => point && Number.isFinite(point[0]) && Number.isFinite(point[1]));
 }
 
-function drawExtrusionSides(context, faces, camera) {
+function drawExtrusionSides(context, faces, camera, colorMode = 'exact') {
   context.save();
   context.globalAlpha = 1;
   context.globalCompositeOperation = 'source-over';
@@ -6239,8 +6166,17 @@ function drawExtrusionSides(context, faces, camera) {
     for (let i = 1; i < points.length; i++) context.lineTo(points[i][0], points[i][1]);
     context.closePath();
     const fill = face.fill || EXTRUSION_SIDE_FILL;
-    context.fillStyle = fill;
-    context.strokeStyle = fill;
+    let paint = fill;
+    if (colorMode === 'smooth' && face.vertexColors?.length && points.length >= 2) {
+      const gradient = context.createLinearGradient(
+        points[0][0], points[0][1], points[1][0], points[1][1],
+      );
+      gradient.addColorStop(0, face.vertexColors[0] || fill);
+      gradient.addColorStop(1, face.vertexColors[1] || face.vertexColors[0] || fill);
+      paint = gradient;
+    }
+    context.fillStyle = paint;
+    context.strokeStyle = typeof paint === 'string' ? paint : fill;
     context.fill();
     context.stroke();
   }
@@ -6308,7 +6244,7 @@ function renderLegacy(quality) {
       ? `ortho|${camera.fov}|${camera.scale}`
       : `${camera.type}|${camera.fov}|${camera.warp ?? ''}`;
     const cacheKey = cacheable
-      ? `${state.renderMode}|${width}x${height}|${lensKey}|${camera.view.join(',')}|${entry.object.matrix.join(',')}|${entry.root.join(',')}|${entry.side || ''}|${entry.object.materialSideVersion || 0}`
+      ? `${state.renderMode}|${width}x${height}|${lensKey}|${camera.view.join(',')}|${entry.object.matrix.join(',')}|${entry.root.join(',')}|${entry.side || ''}|${entry.object.sideColorMode || 'exact'}|${entry.object.materialSideVersion || 0}`
       : '';
     const cacheStore = cacheable
       ? (entry.object.renderCacheMap || (entry.object.renderCacheMap = new Map()))
@@ -6338,7 +6274,7 @@ function renderLegacy(quality) {
       off.height = height;
       const sideContext = off.getContext('2d');
       sideContext.clearRect(0, 0, width, height);
-      drawExtrusionSides(sideContext, entry.sideFaces, camera);
+      drawExtrusionSides(sideContext, entry.sideFaces, camera, entry.object.sideColorMode);
       entryDraws = 1;
     } else if (topMesh) {
       const overlayRenderer = getWaterOverlayRenderer();
@@ -6496,7 +6432,7 @@ function renderLegacy(quality) {
         // quads over the artwork.
         offContext.save();
         offContext.globalCompositeOperation = 'destination-over';
-        drawExtrusionSides(offContext, entry.sideFaces, camera);
+        drawExtrusionSides(offContext, entry.sideFaces, camera, entry.object.sideColorMode);
         offContext.restore();
       }
       entryDraws = result.compiled.commands.filter(
@@ -6914,7 +6850,7 @@ function renderExportCanvas({
     if (entry.side === 'sides') {
       const sideContext = off.getContext('2d');
       sideContext.clearRect(0, 0, w, h);
-      drawExtrusionSides(sideContext, entry.sideFaces, camera);
+      drawExtrusionSides(sideContext, entry.sideFaces, camera, entry.object.sideColorMode);
       entryDraws = 1;
     } else if (topMesh) {
       // The mesh is the whole top surface; a base render underneath would add
@@ -9474,8 +9410,9 @@ function objectToDocument(object) {
       contour.map(([x, y]) => [x, y])
     ));
     entry.extrusionSideColors = (object.extrusionSideColors || []).map((colors) => (
-      Array.isArray(colors) ? colors[Math.floor(colors.length / 2)] : colors
+      Array.isArray(colors) ? colors.slice(0, 2) : [colors, colors]
     ));
+    entry.sideColorMode = object.sideColorMode === 'smooth' ? 'smooth' : 'exact';
   }
   if (kind === 'shape') {
     entry.plane = {
@@ -9676,6 +9613,7 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
     base.texture = baked ? baked.raster : null;
     base.size = Array.isArray(entry.size) ? entry.size.slice(0, 2) : userSpaceOf(doc);
     base.kindLabel = kind === 'extrusion' ? 'EXTRUDE' : 'SVG';
+    base.sideColorMode = entry.sideColorMode === 'smooth' ? 'smooth' : 'exact';
     if (kind === 'extrusion') {
       {
         const value = Number(entry.depth);
@@ -9688,9 +9626,9 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
         : null;
       if (!base.extrusionContours?.length) base.extrusionContours = extrusionContours(base);
       base.extrusionSideColors = Array.isArray(entry.extrusionSideColors)
-        ? entry.extrusionSideColors.map((colors) => String(
-          Array.isArray(colors) ? colors[Math.floor(colors.length / 2)] : colors,
-        ))
+        ? entry.extrusionSideColors.map((colors) => (Array.isArray(colors)
+          ? [String(colors[0] || EXTRUSION_SIDE_FILL), String(colors[1] || colors[0] || EXTRUSION_SIDE_FILL)]
+          : [String(colors), String(colors)]))
         : extrusionSideColors(base, base.extrusionContours);
       base.faces = buildExtrusionFaces(base);
     }
@@ -11037,6 +10975,7 @@ window.__scene3d = {
     ]));
     await applySceneDocument(snapshot.doc, { files });
   },
+  setSideColorMode(mode) { setSideColorMode(mode); },
   setRendererMode(mode) {
     setRendererPreference(mode);
   },
@@ -11431,6 +11370,7 @@ window.__scene3d = {
           frontDocument: object.faces?.front?.doc === object.doc,
           backDocument: object.faces?.back?.doc === object.doc,
           sideFill: object.faces?.side0?.fill || null,
+          sideColorMode: object.sideColorMode || 'exact',
         } : null,
         matrix: object.matrix,
         transform: decompose(object.matrix),

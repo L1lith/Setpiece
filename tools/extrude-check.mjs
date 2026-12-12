@@ -130,6 +130,36 @@ check('the logo silhouette spans the full document, not a cropped mask',
 const logoDraws = await page.evaluate(() => window.__scene3d.measure().render.draws);
 check('side quads add no per-edge full-canvas draw', logoDraws < 15, String(logoDraws));
 
+// Side colours have two authoring modes. Exact keeps the sampled edge colour
+// flat on each side face; Smooth interpolates the same samples across the face.
+const colorModes = await page.evaluate(async () => {
+  const s = window.__scene3d;
+  const exact = s.measure().objects[0].extrusion?.sideColorMode;
+  const row = document.getElementById('side-color-row');
+  const smoothButton = document.querySelector('.side-color-mode[data-side-color="smooth"]');
+  const exactButton = document.querySelector('.side-color-mode[data-side-color="exact"]');
+  const rowVisible = row && !row.hidden;
+  smoothButton?.click();
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const smooth = s.measure().objects[0].extrusion?.sideColorMode;
+  const smoothPressed = smoothButton?.getAttribute('aria-pressed') === 'true';
+  const snapshot = await s.sceneSnapshot();
+  const saved = snapshot.doc.objects[0].sideColorMode;
+  exactButton?.click();
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  return {
+    exact, smooth, saved, rowVisible, smoothPressed,
+    restored: s.measure().objects[0].extrusion?.sideColorMode,
+    exactPressed: exactButton?.getAttribute('aria-pressed') === 'true',
+  };
+});
+await page.screenshot({ path: join(OUT, 'logo-exact.png') });
+check('extrusion side colours switch between exact and smooth modes',
+  colorModes.exact === 'exact' && colorModes.smooth === 'smooth'
+  && colorModes.saved === 'smooth' && colorModes.restored === 'exact'
+  && colorModes.rowVisible && colorModes.smoothPressed && colorModes.exactPressed,
+  JSON.stringify(colorModes));
+
 // Drag the star itself in Extrude mode: this is the user-facing conversion
 // path, not just the model helper.
 await page.evaluate(() => {
@@ -286,13 +316,18 @@ await page.evaluate(() => {
   s.extrudeObject(id, 50);
   s.setCamera({ position: [-260, 190, -500], rotation: [0, 0, 0], lens: 'perspective', fov: 48, resolution: [1280, 960] });
   s.setMouseMode('extrude');
+  // Keep the inspector from covering the right-hand side face while probing.
+  document.getElementById('inspector-close')?.click();
 });
 await new Promise((resolve) => setTimeout(resolve, 400));
 const holdTarget = await page.evaluate(() => {
   const s = window.__scene3d;
   const rect = document.getElementById('view').getBoundingClientRect();
+  // Probe only the left half of the viewport: the inspector column covers the
+  // right edge and a pointerdown there belongs to the panel, not the canvas.
+  const rightLimit = rect.left + (rect.right - rect.left) * 0.65;
   for (let y = rect.top + 80; y < rect.bottom - 80; y += 10) {
-    for (let x = rect.left + 80; x < rect.right - 80; x += 10) {
+    for (let x = rect.left + 80; x < rightLimit; x += 10) {
       const target = s.extrudeProbe(x, y);
       if (target && Math.abs(target.normal[0]) > 0.8) return { x, y, normal: target.normal };
     }
@@ -309,8 +344,9 @@ if (holdTarget) {
   await new Promise((resolve) => setTimeout(resolve, 300));
   const afterHold = await page.evaluate(() => window.__scene3d.measure().objects[0].bounds);
   const opposite = holdTarget.normal[0] > 0 ? 'min' : 'max';
-  check('extruding one side holds the opposite side still',
-    Math.abs(afterHold[opposite][0] - beforeHold[opposite][0]) < 0.5,
+  check('extruding one side holds the opposite side still and moves the active side',
+    Math.abs(afterHold[opposite][0] - beforeHold[opposite][0]) < 0.5
+    && Math.abs(afterHold.size[0] - beforeHold.size[0]) > 1,
     JSON.stringify({ normal: holdTarget.normal, opposite, before: beforeHold, after: afterHold }));
 } else {
   check('extruding one side holds the opposite side still', false, 'no horizontal side target');
