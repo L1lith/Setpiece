@@ -3261,12 +3261,96 @@ function vectorContours(object) {
   return kept.length ? kept : null;
 }
 
+const extrusionRasterCache = new WeakMap();
+
+function hasFilterNodes(node) {
+  if (!node) return false;
+  if (node.filterRef) return true;
+  return (node.children || []).some(hasFilterNodes);
+}
+
+function stripFilters(node) {
+  if (!node) return;
+  node.filterRef = null;
+  for (const child of node.children || []) stripFilters(child);
+}
+
+function filterFreeRaster(object) {
+  const doc = object.doc;
+  const longest = Math.max(doc.width, doc.height, 1);
+  const scale = Math.min(
+    1024 / longest,
+    Math.sqrt(MAX_SOURCE_PIXELS / Math.max(1, doc.width * doc.height)),
+    MAX_EXPORT_SIDE / longest,
+  );
+  const width = Math.max(1, Math.round(doc.width * scale));
+  const height = Math.max(1, Math.round(doc.height * scale));
+  const scene = buildScene(doc, {
+    viewMatrix: [scale, 0, 0, scale, 0, 0],
+    decodeImage: object.imageDecoder || (() => null),
+  });
+  stripFilters(scene);
+  return renderFrame(scene, { width, height, background: null }).image;
+}
+
+function extrusionRaster(object) {
+  if (object.texture?.data && !hasFilterNodes(object.scene)) return object.texture;
+  if (extrusionRasterCache.has(object)) return extrusionRasterCache.get(object);
+  if (!hasUnsupported3dEffects(object.scene)) return null;
+  try {
+    const raster = filterFreeRaster(object);
+    extrusionRasterCache.set(object, raster);
+    return raster;
+  } catch {
+    extrusionRasterCache.set(object, null);
+    return null;
+  }
+}
+
+function contoursFromImage(image, uw, uh, scaleX, scaleY) {
+  const raw = traceAlphaContours(image, { threshold: 128, minArea: 2 });
+  let tolerance = 0.4;
+  let contours = raw.map((contour) => ({
+    ...contour,
+    points: simplifyContour(contour.points, tolerance),
+  })).filter((contour) => contour.points.length >= 3);
+  while (contours.reduce((sum, contour) => sum + contour.points.length, 0) > 1600
+    && tolerance < 12) {
+    tolerance *= 1.5;
+    contours = raw.map((contour) => ({
+      ...contour,
+      points: simplifyContour(contour.points, tolerance),
+    })).filter((contour) => contour.points.length >= 3);
+  }
+  contours.sort((a, b) => Math.abs(b.area) - Math.abs(a.area));
+  let budget = 1600;
+  const kept = [];
+  for (const contour of contours) {
+    if (contour.points.length > budget) break;
+    kept.push(contour);
+    budget -= contour.points.length;
+  }
+  return kept.map((contour) => contour.points.map((point) => [
+    point.x / scaleX - uw / 2,
+    uh / 2 - point.y / scaleY,
+  ]));
+}
+
 function extrusionContours(object) {
   const vector = vectorContours(object);
   if (vector?.length) return vector;
   const [uw, uh] = object.size || [100, 100];
+  const raster = extrusionRaster(object);
+  if (raster) {
+    const contours = contoursFromImage(
+      raster, uw, uh,
+      raster.width / Math.max(uw, 1e-6),
+      raster.height / Math.max(uh, 1e-6),
+    );
+    if (contours.length) return contours;
+  }
   const longest = Math.max(uw, uh, 1);
-  const scale = Math.min(1, 192 / longest);
+  const scale = Math.min(1, 512 / longest);
   const width = Math.max(1, Math.round(uw * scale));
   const height = Math.max(1, Math.round(uh * scale));
   try {
@@ -3276,38 +3360,14 @@ function extrusionContours(object) {
       decodeImage: object.imageDecoder || (() => null),
     });
     const result = renderFrame(scene, { width, height, background: null });
-    const raw = traceAlphaContours(result.image, { threshold: 8, minArea: 2 });
-    let tolerance = 1;
-    let contours = raw.map((contour) => ({
-      ...contour,
-      points: simplifyContour(contour.points, tolerance),
-    })).filter((contour) => contour.points.length >= 3);
-    while (contours.reduce((sum, contour) => sum + contour.points.length, 0) > 160
-      && tolerance < 12) {
-      tolerance *= 1.6;
-      contours = raw.map((contour) => ({
-        ...contour,
-        points: simplifyContour(contour.points, tolerance),
-      })).filter((contour) => contour.points.length >= 3);
-    }
-    contours.sort((a, b) => Math.abs(b.area) - Math.abs(a.area));
-    let budget = 160;
-    const kept = [];
-    for (const contour of contours) {
-      if (contour.points.length > budget) break;
-      kept.push(contour);
-      budget -= contour.points.length;
-    }
-    if (!kept.length) throw new Error('empty silhouette');
-    return kept.map((contour) => contour.points.map((point) => [
-      point.x / scale - uw / 2,
-      uh / 2 - point.y / scale,
-    ]));
+    const contours = contoursFromImage(result.image, uw, uh, scale, scale);
+    if (contours.length) return contours;
   } catch {
-    return [[
-      [-uw / 2, uh / 2], [uw / 2, uh / 2], [uw / 2, -uh / 2], [-uw / 2, -uh / 2],
-    ]];
+    // fall through to the rectangle
   }
+  return [[
+    [-uw / 2, uh / 2], [uw / 2, uh / 2], [uw / 2, -uh / 2], [-uw / 2, -uh / 2],
+  ]];
 }
 
 function sampleSideColor(image, x, y, radius = 3) {
@@ -3346,100 +3406,45 @@ function sampleSideColor(image, x, y, radius = 3) {
   return best ? `#${best}` : null;
 }
 
-function mergeSliverRuns(values) {
-  const parse = (value) => {
-    const hex = String(value || EXTRUSION_SIDE_FILL).replace('#', '');
+function quantizeSidePalette(values, threshold = 28) {
+  const parsed = values.map((color) => {
+    const value = String(color || EXTRUSION_SIDE_FILL).replace('#', '');
     return [
-      Number.parseInt(hex.slice(0, 2), 16),
-      Number.parseInt(hex.slice(2, 4), 16),
-      Number.parseInt(hex.slice(4, 6), 16),
+      Number.parseInt(value.slice(0, 2), 16),
+      Number.parseInt(value.slice(2, 4), 16),
+      Number.parseInt(value.slice(4, 6), 16),
     ];
-  };
-  const isSliver = ([r, g, b]) => Math.max(r, g, b) - Math.min(r, g, b) < 32
-    && Math.max(r, g, b) < 100;
-  const parsed = values.map(parse);
-  const flags = parsed.map(isSliver);
-  if (!flags.some(Boolean)) return values.slice();
-  const sliver = parsed.filter((_, index) => flags[index]);
-  const representative = sliver.reduce((sum, color) => [
-    sum[0] + color[0], sum[1] + color[1], sum[2] + color[2],
-  ], [0, 0, 0]).map((value) => Math.round(value / sliver.length));
-  // Close short blue gaps between dark samples so a curved shadow is one
-  // region, not one stripe per path segment.
-  const maxGap = Math.max(4, Math.round(values.length * 0.15));
-  const filled = flags.slice();
-  for (let i = 0; i < flags.length; i++) {
-    if (!flags[i]) continue;
-    let distance = 1;
-    while (distance <= maxGap && !flags[(i + distance) % flags.length]) distance += 1;
-    if (distance <= maxGap && flags[(i + distance) % flags.length]) {
-      for (let step = 1; step < distance; step++) filled[(i + step) % flags.length] = true;
-    }
-  }
-  return parsed.map((color, index) => {
-    const chosen = filled[index] ? representative : color;
-    return `#${chosen.map((value) => value.toString(16).padStart(2, '0')).join('')}`;
   });
-}
-
-function groupSideColors(values, threshold = 30) {
-  if (values.length < 2) return values.slice();
-  const parse = (value) => {
-    const hex = String(value || EXTRUSION_SIDE_FILL).replace('#', '');
-    return [
-      Number.parseInt(hex.slice(0, 2), 16),
-      Number.parseInt(hex.slice(2, 4), 16),
-      Number.parseInt(hex.slice(4, 6), 16),
-    ];
-  };
-  const colors = values.map(parse);
-  // Rotate the contour to the largest colour jump so a run is not split at the
-  // wrap point, then merge adjacent runs within the threshold. This gives flat
-  // colour regions with discrete starts and stops instead of one stripe per
-  // path segment.
-  let start = 0;
-  let largestJump = -1;
-  for (let i = 0; i < colors.length; i++) {
-    const a = colors[i];
-    const b = colors[(i + 1) % colors.length];
-    const jump = Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
-    if (jump > largestJump) {
-      largestJump = jump;
-      start = (i + 1) % colors.length;
-    }
-  }
-  const ordered = colors.slice(start).concat(colors.slice(0, start));
-  const runs = [];
-  let sum = [0, 0, 0];
-  let count = 0;
-  const flush = () => {
-    if (!count) return;
-    const average = sum.map((value) => Math.round(value / count));
-    runs.push({ average, count });
-    sum = [0, 0, 0];
-    count = 0;
-  };
-  for (const color of ordered) {
-    if (count) {
-      const average = sum.map((value) => value / count);
+  const clusters = [];
+  const assignment = parsed.map((color) => {
+    let best = -1;
+    let bestDistance = Infinity;
+    for (let i = 0; i < clusters.length; i++) {
       const distance = Math.hypot(
-        color[0] - average[0], color[1] - average[1], color[2] - average[2],
+        color[0] - clusters[i].sum[0] / clusters[i].count,
+        color[1] - clusters[i].sum[1] / clusters[i].count,
+        color[2] - clusters[i].sum[2] / clusters[i].count,
       );
-      if (distance > threshold) flush();
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        best = i;
+      }
     }
-    sum[0] += color[0];
-    sum[1] += color[1];
-    sum[2] += color[2];
-    count += 1;
-  }
-  flush();
-  const groups = [];
-  for (const run of runs) {
-    for (let i = 0; i < run.count; i++) groups.push(run.average);
-  }
-  const rotated = groups.slice(groups.length - start).concat(groups.slice(0, groups.length - start));
-  return rotated.map(([r, g, b]) => `#${[r, g, b]
-    .map((value) => value.toString(16).padStart(2, '0')).join('')}`);
+    if (best < 0 || bestDistance > threshold) {
+      clusters.push({ sum: color.slice(), count: 1 });
+      return clusters.length - 1;
+    }
+    clusters[best].sum[0] += color[0];
+    clusters[best].sum[1] += color[1];
+    clusters[best].sum[2] += color[2];
+    clusters[best].count += 1;
+    return best;
+  });
+  return assignment.map((index) => {
+    const cluster = clusters[index];
+    return `#${cluster.sum.map((value) => Math.round(value / cluster.count)
+      .toString(16).padStart(2, '0')).join('')}`;
+  });
 }
 
 function extrusionSideColors(object, contours) {
@@ -3447,20 +3452,30 @@ function extrusionSideColors(object, contours) {
   if (object.planeFill) return Array.from({ length: count }, () => object.planeFill);
   const fallback = object.planeFill || EXTRUSION_SIDE_FILL;
   const [uw, uh] = object.size || [100, 100];
-  const longest = Math.max(uw, uh, 1);
-  const scale = Math.min(1, 512 / longest);
-  const width = Math.max(1, Math.round(uw * scale));
-  const height = Math.max(1, Math.round(uh * scale));
-  let image = null;
-  try {
-    const scene = buildScene(object.doc, {
-      viewMatrix: [scale, 0, 0, scale, 0, 0],
-      space: 'user',
-      decodeImage: object.imageDecoder || (() => null),
-    });
-    image = renderFrame(scene, { width, height, background: null }).image;
-  } catch {
-    return [];
+  const sourceRaster = extrusionRaster(object);
+  let image = sourceRaster;
+  let scaleX = 1;
+  let scaleY = 1;
+  if (image) {
+    scaleX = image.width / Math.max(uw, 1e-6);
+    scaleY = image.height / Math.max(uh, 1e-6);
+  } else {
+    const longest = Math.max(uw, uh, 1);
+    const scale = Math.min(1, 512 / longest);
+    const width = Math.max(1, Math.round(uw * scale));
+    const height = Math.max(1, Math.round(uh * scale));
+    try {
+      const scene = buildScene(object.doc, {
+        viewMatrix: [scale, 0, 0, scale, 0, 0],
+        space: 'user',
+        decodeImage: object.imageDecoder || (() => null),
+      });
+      image = renderFrame(scene, { width, height, background: null }).image;
+      scaleX = scale;
+      scaleY = scale;
+    } catch {
+      return [];
+    }
   }
   const colors = [];
   for (const contour of contours) {
@@ -3477,8 +3492,8 @@ function extrusionSideColors(object, contours) {
       const ny = dx / length;
       const mx = (a[0] + b[0]) / 2;
       const my = (a[1] + b[1]) / 2;
-      const px = (mx + uw / 2) * scale;
-      const py = (uh / 2 - my) * scale;
+      const px = (mx + uw / 2) * scaleX;
+      const py = (uh / 2 - my) * scaleY;
       return sampleSideColor(image, px + nx * offset, py - ny * offset)
         || sampleSideColor(image, px - nx * offset, py + ny * offset)
         || sampleSideColor(image, px, py, 3);
@@ -3558,7 +3573,7 @@ function extrusionSideColors(object, contours) {
       }
       for (const index of indices) finalColors[index] = representative;
     }
-    colors.push(...groupSideColors(finalColors));
+    colors.push(...quantizeSidePalette(finalColors));
   }
   return colors;
 }
@@ -6214,52 +6229,20 @@ function drawExtrusionSides(context, faces, camera) {
   context.save();
   context.globalAlpha = 1;
   context.globalCompositeOperation = 'source-over';
-  // Discrete flat fills, one per contour segment. A same-colour hairline
-  // stroke closes the antialiased seam between adjacent quads without mixing
-  // or smoothing the source edge colours.
-  const quads = [];
-  const counts = new Map();
+  context.lineJoin = 'round';
+  context.lineWidth = 1.5;
   for (const face of faces || []) {
     const points = projectionQuad(face, camera);
     if (points.length < 3) continue;
-    quads.push({ face, points });
-    const fill = face.fill || EXTRUSION_SIDE_FILL;
-    counts.set(fill, (counts.get(fill) || 0) + 1);
-  }
-  if (!quads.length) {
-    context.restore();
-    return;
-  }
-  let base = EXTRUSION_SIDE_FILL;
-  let baseCount = 0;
-  for (const [fill, count] of counts) {
-    if (count > baseCount) {
-      base = fill;
-      baseCount = count;
-    }
-  }
-  // One opaque underlay closes seams between quads and guarantees the band
-  // cannot become translucent. The per-segment flat fills still provide the
-  // discrete colour changes.
-  context.lineJoin = 'round';
-  context.beginPath();
-  for (const { points } of quads) {
-    context.moveTo(points[0][0], points[0][1]);
-    for (let i = 1; i < points.length; i++) context.lineTo(points[i][0], points[i][1]);
-    context.closePath();
-  }
-  context.fillStyle = base;
-  context.strokeStyle = base;
-  context.lineWidth = 1.5;
-  context.fill();
-  context.stroke();
-  for (const { face, points } of quads) {
     context.beginPath();
     context.moveTo(points[0][0], points[0][1]);
     for (let i = 1; i < points.length; i++) context.lineTo(points[i][0], points[i][1]);
     context.closePath();
-    context.fillStyle = face.fill || EXTRUSION_SIDE_FILL;
+    const fill = face.fill || EXTRUSION_SIDE_FILL;
+    context.fillStyle = fill;
+    context.strokeStyle = fill;
     context.fill();
+    context.stroke();
   }
   context.restore();
 }
