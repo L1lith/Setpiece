@@ -134,7 +134,7 @@ async function main() {
     await page.waitForFunction(() => {
       const m = window.__scene3d.measure();
       const cube = m.objects.find((object) => object.kind === 'cube');
-      return Boolean(cube && cube.materialResolution >= 1024 && m.canvas && m.canvas[0] > 2000);
+      return Boolean(cube && cube.materialResolution >= 768 && m.canvas && m.canvas[0] > 2000);
     }, { timeout: stepMs });
     await page.screenshot({ path: join(OUT, 'scene.png'), timeout: stepMs });
     const m = await page.evaluate(() => window.__scene3d.measure());
@@ -142,7 +142,7 @@ async function main() {
     if (!m.canvas || m.canvas[0] < 2000 || m.canvas[1] < 1600) {
       fail(`viewport backing canvas is not DPR 2: ${JSON.stringify(m.canvas)}`);
     }
-    if (!cube || !(cube.materialResolution >= 1024)) {
+    if (!cube || !(cube.materialResolution >= 768)) {
       fail(`graph material did not auto-resize: ${JSON.stringify(cube)}`);
     }
     return {

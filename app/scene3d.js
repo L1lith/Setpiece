@@ -100,6 +100,7 @@ function snapToStep(value, step) {
 
 
 const canvas = document.getElementById('view');
+const waterCanvas = document.getElementById('water-view');
 const gpuCanvas = document.getElementById('gpu-view');
 const overlayCanvas = document.getElementById('overlay-view');
 const sidebar = document.getElementById('sidebar');
@@ -324,7 +325,6 @@ const state = {
   dragLastAt: 0,
   dragDprCap: null,
   waterQuadFallback: false,
-  waterQuadMode: false,
   waterSlowFrames: 0,
   autoRendererDefault: null,
   autoStyleDefault: null,
@@ -1800,7 +1800,7 @@ function scheduleMaterialResolutionSync() {
   if (state.materialResolutionTimer) return;
   state.materialResolutionTimer = setTimeout(() => {
     state.materialResolutionTimer = null;
-    syncMaterialTextureResolution(MAX_VIEW_TEXTURE_SIDE, { min: 1024 });
+    syncMaterialTextureResolution(MAX_VIEW_TEXTURE_SIDE, { min: 768 });
   }, 80);
 }
 
@@ -2383,8 +2383,8 @@ function applyRelief(raster, height, heightWidth, heightRows) {
   return { width, height: rows, data: out };
 }
 
-function createTexturedMeshRenderer() {
-  const canvas = document.createElement("canvas");
+function createTexturedMeshRenderer(targetCanvas = null) {
+  const canvas = targetCanvas || document.createElement("canvas");
   const gl = canvas.getContext("webgl2", { alpha: true, premultipliedAlpha: false, preserveDrawingBuffer: false, antialias: false, depth: false, stencil: false, powerPreference: 'high-performance' });
   if (!gl) return null;
   const compile = (type, source) => {
@@ -2465,7 +2465,7 @@ function createTexturedMeshRenderer() {
   };
 
   return {
-    render(triangles, source, width, height, heightExpression, time, amplitude, offsetX, offsetY, textureVersion, uvScaleX, uvScaleY) {
+    render(triangles, source, width, height, heightExpression, time, amplitude, offsetX, offsetY, textureVersion, uvScaleX, uvScaleY, clear = true) {
       if (programKey !== heightExpression) {
         if (!buildProgram(heightExpression)) return null;
         programKey = heightExpression || "";
@@ -2475,8 +2475,10 @@ function createTexturedMeshRenderer() {
         canvas.height = height;
       }
       gl.viewport(0, 0, width, height);
-      gl.clearColor(0, 0, 0, 0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
+      if (clear) {
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      }
       const data = new Float32Array(triangles.length * 18);
       let offset = 0;
       for (const triangle of triangles) {
@@ -2518,6 +2520,7 @@ function createTexturedMeshRenderer() {
       gl.drawArrays(gl.TRIANGLES, 0, triangles.length * 3);
       return canvas;
     },
+    canvas,
   };
 }
 
@@ -2525,6 +2528,15 @@ let texturedMeshRenderer;
 function getTexturedMeshRenderer() {
   if (texturedMeshRenderer === undefined) texturedMeshRenderer = createTexturedMeshRenderer();
   return texturedMeshRenderer;
+}
+
+let waterOverlayRenderer;
+function getWaterOverlayRenderer() {
+  if (!waterCanvas) return null;
+  if (waterOverlayRenderer === undefined) {
+    waterOverlayRenderer = createTexturedMeshRenderer(waterCanvas);
+  }
+  return waterOverlayRenderer;
 }
 
 function drawTexturedTriangle(context, texture, a, b, c, texWidth, texHeight) {
@@ -2618,7 +2630,7 @@ function drawTexturedTopQuad(context, object, entry, camera, raster) {
   return true;
 }
 
-function drawTexturedTopMesh(context, object, entry, camera, raster, heightExpression, quality = 1) {
+function drawTexturedTopMesh(context, object, entry, camera, raster, heightExpression, quality = 1, options = {}) {
   if (!heightExpression) return;
   const texture = object.materialTopTexture || (() => {
     const canvas = document.createElement("canvas");
@@ -2668,8 +2680,27 @@ function drawTexturedTopMesh(context, object, entry, camera, raster, heightExpre
     }
   }
   triangles.sort((a, b) => b.depth - a.depth);
-  const meshRenderer = getTexturedMeshRenderer();
+  const meshRenderer = options.renderer || getTexturedMeshRenderer();
   if (meshRenderer) {
+    if (options.overlay) {
+      // Draw straight into the transparent overlay canvas. No WebGL-to-2D
+      // drawImage means the displaced surface can stay live at full preview
+      // quality without the readback stall.
+      return meshRenderer.render(
+        triangles,
+        texture,
+        options.width || context.canvas.width,
+        options.height || context.canvas.height,
+        heightExpression,
+        performance.now() / 1000,
+        amplitude,
+        0,
+        0,
+        object.materialTextureVersion || 0,
+        ...decompose(entry.object.matrix).scale.slice(0, 2),
+        options.clear !== false,
+      );
+    }
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
@@ -2802,7 +2833,6 @@ function queueMaterialPreview(raster, { initial = false, active = false } = {}) 
       object.materialMeshGraceUntil = performance.now() + 1200;
       object.materialMeshSlowCount = 0;
       object.materialMeshFastCount = 0;
-      state.waterQuadMode = false;
     }
     const nextWaveHeight = Number(image.waveHeight);
     object.materialWaveHeight = Number.isFinite(nextWaveHeight) ? nextWaveHeight : 20;
@@ -2821,9 +2851,9 @@ function queueMaterialPreview(raster, { initial = false, active = false } = {}) 
     const quadInterval = state.dragging ? 150 : 250;
     const quadDue = !object.materialQuadUpdatedAt
       || now - object.materialQuadUpdatedAt >= quadInterval;
-    if ((state.dragging || state.waterQuadMode) && quadDue && (image.canvas || image.data)) {
+    if (state.dragging && quadDue && (image.canvas || image.data)) {
       updateMaterialQuadTexture(object, image);
-    } else if (!state.waterQuadMode && object.materialQuadTextureVersion !== object.materialTextureVersion) {
+    } else if (!state.dragging && object.materialQuadTextureVersion !== object.materialTextureVersion) {
       object.materialQuadTextureVersion = null;
     }
     if (object.kind === "shape" || object.kind === "cube") {
@@ -5325,10 +5355,11 @@ function renderLegacy(quality) {
   let draws = 0;
   let topMeshCount = 0;
   let waterQuadCount = 0;
+  const waterOverlays = [];
   const gaps = new Set();
   for (const entry of sorted) {
     const waterQuad = state.renderMode === 'rendered' && !state.cpuRenderer
-      && (state.waterQuadFallback || state.waterQuadMode)
+      && state.waterQuadFallback
       && entry.object.kind === 'cube' && entry.side === 'top'
       && entry.object.materialHeightExpression && entry.object.materialRaster
       && Boolean(entry.object.materialQuadTexture || entry.object.materialRaster?.data);
@@ -5376,6 +5407,32 @@ function renderLegacy(quality) {
     let entryCompile = 0;
     let entryRaster = 0;
     if (topMesh) {
+      const overlayRenderer = getWaterOverlayRenderer();
+      if (overlayRenderer) {
+        topMeshCount += 1;
+        if (!entry.object.materialTopCanvas
+          || entry.object.materialTopCanvas.width !== width
+          || entry.object.materialTopCanvas.height !== height) {
+          entry.object.materialTopCanvas = document.createElement('canvas');
+          entry.object.materialTopCanvas.width = width;
+          entry.object.materialTopCanvas.height = height;
+        }
+        // The top entry stays in the compositor for ordering/opacity but is
+        // transparent; the screen-space WebGL overlay supplies the displaced
+        // surface without a WebGL-to-2D readback.
+        off = entry.object.materialTopCanvas;
+        off.getContext('2d').clearRect(0, 0, width, height);
+        waterOverlays.push({
+          object: entry.object,
+          entry,
+          camera,
+          raster: entry.object.materialRaster,
+          heightExpression: entry.object.materialHeightExpression,
+          quality,
+          version: entry.object.materialTextureVersion || 0,
+        });
+        entryDraws = 1;
+      } else {
       topMeshCount += 1;
       if (!entry.object.materialTopCanvas
         || entry.object.materialTopCanvas.width !== width
@@ -5426,16 +5483,7 @@ function renderLegacy(quality) {
           );
           entry.object.materialTopMeshCooldownUntil = meshStarted
             + Math.min(1000, Math.max(200, meshCost * 4));
-          if (entry.object.materialMeshSlowCount >= 2) {
-            state.waterQuadMode = true;
-            if (entry.object.materialTopTexture) {
-              updateMaterialQuadTexture(entry.object, {
-                width: entry.object.materialTopTexture.width,
-                height: entry.object.materialTopTexture.height,
-                canvas: entry.object.materialTopTexture,
-              });
-            }
-          }
+
 
         } else if (meshCost > 16) {
           entry.object.materialMeshSlowCount = 0;
@@ -5449,7 +5497,7 @@ function renderLegacy(quality) {
           // preview would otherwise climb to 1024 px and make the first idle
           // frame after release several times more expensive than the scene the
           // user started with.
-          if (!state.dragging && !state.waterQuadMode
+          if (!state.dragging
             && entry.object.materialMeshFastCount > 15
             && (entry.object.materialMeshMaxSide || 512) < 1024) {
             entry.object.materialMeshMaxSide = Math.min(
@@ -5460,6 +5508,7 @@ function renderLegacy(quality) {
         }
       }
       entryDraws = 1;
+      }
     } else if (waterQuad) {
       waterQuadCount += 1;
       if (!entry.object.materialTopCanvas
@@ -5546,6 +5595,7 @@ function renderLegacy(quality) {
     gpu: false,
     topMesh: topMeshCount,
     waterQuad: waterQuadCount,
+    waterOverlays,
   };
   state.gpuFrame = null;
   state.lastCamera = camera;
@@ -5626,6 +5676,63 @@ function render(quality) {
   renderLegacy(quality);
 }
 
+let waterOverlayKey = '';
+function drawWaterOverlay(records, width, height, region) {
+  if (!waterCanvas) return false;
+  if (!records?.length) {
+    waterCanvas.hidden = true;
+    waterOverlayKey = '';
+    return false;
+  }
+  const renderer = getWaterOverlayRenderer();
+  if (!renderer) {
+    waterCanvas.hidden = true;
+    return false;
+  }
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = rect.width / Math.max(1, canvas.width);
+  const scaleY = rect.height / Math.max(1, canvas.height);
+  waterCanvas.style.left = `${region.x * scaleX}px`;
+  waterCanvas.style.top = `${region.y * scaleY}px`;
+  waterCanvas.style.width = `${region.w * scaleX}px`;
+  waterCanvas.style.height = `${region.h * scaleY}px`;
+  waterCanvas.style.opacity = records.length === 1
+    ? String(clamp(Number(records[0].object.opacity ?? 1), 0, 1))
+    : '1';
+  const key = records.map((record) => [
+    record.object.id,
+    record.version,
+    record.quality,
+    record.camera.view.join(','),
+    record.entry.root.join(','),
+  ].join('|')).join(';') + `|${width}x${height}`;
+  if (waterOverlayKey !== key) {
+    let first = true;
+    for (const record of records) {
+      drawTexturedTopMesh(
+        { canvas: waterCanvas },
+        record.object,
+        record.entry,
+        record.camera,
+        record.raster,
+        record.heightExpression,
+        record.quality,
+        {
+          overlay: true,
+          renderer,
+          width,
+          height,
+          clear: first,
+        },
+      );
+      first = false;
+    }
+    waterOverlayKey = key;
+  }
+  waterCanvas.hidden = false;
+  return true;
+}
+
 function paint() {
   const w = canvas.width;
   const h = canvas.height;
@@ -5658,11 +5765,19 @@ function paint() {
     ctx2d.imageSmoothingQuality = 'low';
     ctx2d.drawImage(composite, region.x, region.y, region.w, region.h);
   }
-  // In GPU mode selection lives above the GPU canvas. In legacy mode the
-  // overlay canvas is hidden and the same drawing stays on the underlay, which
-  // avoids compositing an extra full-screen layer during camera drags.
-  if (gpu) {
+  const waterVisible = drawWaterOverlay(
+    state.last.waterOverlays,
+    state.last.width,
+    state.last.height,
+    region,
+  );
+  // In GPU mode or when a water overlay is present selection lives above the
+  // scene canvases. Otherwise the overlay layer stays hidden.
+  if (gpu || waterVisible) {
+    if (overlayCanvas) overlayCanvas.hidden = false;
     ctx2d = overlayCtx;
+  } else if (overlayCanvas) {
+    overlayCanvas.hidden = true;
   }
   if (state.view.mode === 'camera') {
     ctx2d.save();
@@ -6968,6 +7083,32 @@ function pickByBounds(camera, renderX, renderY) {
   return best;
 }
 
+function waterOverlayHitAt(x, y, camera) {
+  for (const record of state.last?.waterOverlays || []) {
+    if (!objectVisible(record.object)) continue;
+    const size = 100;
+    const corners = [[0, 0], [size, 0], [size, size], [0, size]];
+    const points = [];
+    for (const [cx, cy] of corners) {
+      const world = M4.transformPoint(record.entry.root, cx, cy, 0);
+      const view = M4.transform(camera.view, world[0], world[1], world[2]);
+      const projected = camera.projectView(view[0], view[1], view[2]);
+      if (!projected) { points.length = 0; break; }
+      points.push(projected);
+    }
+    if (points.length !== 4) continue;
+    let inside = false;
+    for (let i = 0, j = 3; i < 4; j = i++) {
+      const [xi, yi] = points[i];
+      const [xj, yj] = points[j];
+      if ((yi > y) !== (yj > y)
+        && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+    }
+    if (inside) return record.object;
+  }
+  return null;
+}
+
 async function pickAt(event) {
   if (!state.lastCamera || !state.last) return;
   const rect = canvas.getBoundingClientRect();
@@ -7033,6 +7174,15 @@ async function pickAt(event) {
       state.gpuReason = String(error?.message || error);
       updateRendererStatus();
     }
+  }
+
+  // The displaced water top is a transparent placeholder in the 2D compositor;
+  // its pixels live in #water-view. Hit its projected quad directly so the cube
+  // is still selectable through the water surface.
+  const overlayHit = waterOverlayHitAt(renderX, renderY, camera);
+  if (overlayHit) {
+    selectObject(overlayHit.id, { additive });
+    return;
   }
 
   // Pick in the pixels the compositor actually drew. A rendered entry has
@@ -8334,7 +8484,6 @@ async function applySceneDocument(doc, sources = {}) {
   if (!doc || doc.format !== SCENE_FORMAT) throw new Error('not a Setpiece scene');
   // A project load starts a fresh scene; do not carry a previous project's
   // performance fallback into it.
-  state.waterQuadMode = false;
   state.waterQuadFallback = false;
   if (Number(doc.version || 1) > SCENE_VERSION) {
     throw new Error(`scene version ${doc.version} is newer than this editor supports`);
@@ -9051,7 +9200,6 @@ function startCameraDragLoop() {
     // only the height displacement is deferred until release.
     if (state.waterSlowFrames >= 2) {
       state.waterQuadFallback = true;
-      state.waterQuadMode = true;
       for (const object of state.objects) {
         if (object.materialHeightExpression && object.materialTopTexture) {
           updateMaterialQuadTexture(object, {
@@ -9929,6 +10077,7 @@ window.__scene3d = {
           dragQuality: state.dragQuality,
           topMesh: state.last.topMesh || 0,
           waterQuad: state.last.waterQuad || 0,
+          waterOverlays: (state.last.waterOverlays || []).length,
           draws: state.draws || 0,
           quality: state.lastRenderQuality || 1,
           waterActive: Boolean(state.waterRenderActive),
