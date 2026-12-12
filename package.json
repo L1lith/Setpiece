@@ -20,7 +20,8 @@
     "check:resolution": "node tools/resolution-check.mjs",
     "check:runtime": "node tools/runtime-check.mjs",
     "check:gpu-raster": "node tools/gpu-raster-check.mjs",
-    "check:gpu-parity": "node tools/gpu-parity.mjs"
+    "check:gpu-parity": "node tools/gpu-parity.mjs",
+    "check:renderer": "node tools/renderer-check.mjs"
   },
   "engines": {
     "node": ">=22"

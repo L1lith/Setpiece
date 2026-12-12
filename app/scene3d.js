@@ -21,6 +21,7 @@ import { createCamera, userSpaceOf, artworkPlacement, planeUnprojector } from '.
 import { planeDepth } from '../engine/src/project.js';
 import * as M4 from '../engine/src/mat4.js';
 import { createImageDecoder } from './svg-images.js';
+import { createSceneGPURenderer } from './scene-gpu.js';
 import {
   MAX_EXPORT_SIDE,
   MAX_SOURCE_PIXELS,
@@ -99,9 +100,13 @@ function snapToStep(value, step) {
 
 
 const canvas = document.getElementById('view');
+const gpuCanvas = document.getElementById('gpu-view');
+const overlayCanvas = document.getElementById('overlay-view');
 const sidebar = document.getElementById('sidebar');
 const sidebarToggle = document.getElementById('sidebar-toggle');
-const ctx2d = canvas.getContext('2d', { alpha: false, desynchronized: true });
+const underlayCtx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+const overlayCtx = overlayCanvas.getContext('2d', { alpha: true });
+let ctx2d = underlayCtx;
 const sceneNameInput = document.getElementById('scene-name');
 const sceneMeta = document.getElementById('scene-meta');
 const sourceSelect = document.getElementById('source');
@@ -147,6 +152,9 @@ const projectModeTip = document.querySelector('.project-mode-tip');
 const projectImportInput = document.getElementById('project-import-input');
 const fpsToggle = document.getElementById('fps-toggle');
 const pickTransparentToggle = document.getElementById('pick-transparent-toggle');
+const rendererModeSelect = document.getElementById('renderer-mode');
+const renderStyleModeSelect = document.getElementById('render-style-mode');
+const rendererStatusEl = document.getElementById('renderer-status');
 const priorityRow = document.getElementById('priority-row');
 const priorityInput = document.getElementById('render-priority');
 const modalHud = document.getElementById('modal-hud');
@@ -249,6 +257,20 @@ const state = {
   graphEditorMounted: false,
   graphEditor: null,
   renderMode: 'editor',
+  rendererMode: 'auto',
+  rendererEffective: 'webgl2',
+  cpuRenderer: false,
+  rendererInfo: null,
+  liveFps: null,
+  liveFpsPending: false,
+  gpuReason: null,
+  gpuSupported: null,
+  gpuPreparing: null,
+  sceneGPU: null,
+  renderStyleMode: 'auto',
+  styleInfo: null,
+  autoBackendBenchmarking: false,
+  autoStyleBenchmarking: false,
   materialPreviewRaster: null,
   lastGraphPreview: null,
   materialPreviewScheduled: false,
@@ -292,9 +314,13 @@ const state = {
   gridBackdrop: false,
   gridSide: false,
   last: null,
+  backgroundCache: null,
   lastCamera: null,
   lastRegion: null,
   raf: null,
+  dragLoop: null,
+  dragQuality: 0.15,
+  dragFrameEma: 0,
   pendingQuality: null,
   renderMs: 0,
   pointer: { x: 0, y: 0 },
@@ -1448,10 +1474,11 @@ async function createRasterObject(file) {
   const href = `drop-raster-${id}`;
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><image href="${href}" x="0" y="0" width="${width}" height="${height}" preserveAspectRatio="none"/></svg>`;
   const doc = parseSvg(svg);
+  const decodeImage = (key) => (key === href ? raster : null);
   const scene = buildScene(doc, {
     viewMatrix: [1, 0, 0, 1, 0, 0],
     space: 'user',
-    decodeImage: (key) => (key === href ? raster : null),
+    decodeImage,
   });
   const [uw, uh] = userSpaceOf(doc);
   const position = imagePlacement(uw);
@@ -1461,6 +1488,8 @@ async function createRasterObject(file) {
     path: `image/${file.name}`,
     asset: blobAsset(file, file.name, file.type || 'image/*', file.name),
     doc,
+    sourceDoc: doc,
+    imageDecoder: decodeImage,
     scene,
     renderScene: scene,
     baked: false,
@@ -1779,15 +1808,362 @@ async function waitForMaterialResolution(object, target, timeout = 3000) {
   return false;
 }
 
-function setRenderMode(mode) {
+const RENDERER_PREF_KEY = 'setpiece-renderer-mode';
+const STYLE_PREF_KEY = 'setpiece-render-style-mode';
+
+function persistPreference(key, value) {
+  try { localStorage.setItem(key, value); } catch {}
+}
+
+function updateRendererStatus() {
+  if (!rendererStatusEl) return;
+  if (state.gpuPreparing || state.autoBackendBenchmarking || state.autoStyleBenchmarking) {
+    rendererStatusEl.textContent = state.rendererMode === 'auto' ? 'Auto · measuring' : 'Measuring';
+    return;
+  }
+  const backend = state.rendererEffective === 'webgpu'
+    ? 'WebGPU'
+    : state.rendererEffective === 'cpu' ? 'CPU' : 'WebGL2';
+  const style = state.renderMode === 'rendered' ? 'Rendered' : 'Editor';
+  const fps = state.liveFps ?? state.rendererInfo?.fps ?? state.styleInfo?.fps;
+  const auto = state.rendererMode === 'auto' ? 'Auto · ' : '';
+  const reason = state.gpuReason ? ` · ${state.gpuReason}` : '';
+  rendererStatusEl.textContent = `${auto}${backend} · ${style}${fps ? ` · ${Math.round(fps)} FPS` : ''}${reason}`;
+}
+
+async function measureLiveFps(duration = 400) {
+  const started = performance.now();
+  let frames = 0;
+  await new Promise((resolve) => {
+    const step = () => {
+      render(1);
+      frames += 1;
+      if (performance.now() - started < duration) requestAnimationFrame(step);
+      else resolve();
+    };
+    requestAnimationFrame(step);
+  });
+  const elapsed = performance.now() - started;
+  return elapsed > 0 ? frames / (elapsed / 1000) : 0;
+}
+
+function scheduleLiveFps(delay = 120) {
+  if (state.liveFpsPending) return;
+  state.liveFpsPending = true;
+  setTimeout(async () => {
+    try {
+      state.liveFps = await measureLiveFps();
+    } finally {
+      state.liveFpsPending = false;
+      updateRendererStatus();
+    }
+  }, delay);
+}
+
+async function ensureSceneGPU() {
+  if (state.sceneGPU) return state.sceneGPU;
+  if (state.gpuSupported === false) return null;
+  if (state.gpuPreparing) return state.gpuPreparing;
+  state.gpuPreparing = (async () => {
+    try {
+      state.sceneGPU = await createSceneGPURenderer(gpuCanvas);
+      state.gpuSupported = true;
+      state.gpuReason = null;
+    } catch (error) {
+      state.gpuSupported = false;
+      state.gpuReason = String(error?.message || error);
+      state.sceneGPU = null;
+    } finally {
+      state.gpuPreparing = null;
+      updateRendererStatus();
+    }
+    return state.sceneGPU;
+  })();
+  return state.gpuPreparing;
+}
+
+function scheduleGpuPrepare() {
+  if (state.rendererEffective !== 'webgpu' || !state.sceneGPU) return;
+  if (state.gpuPrepareScheduled) return;
+  state.gpuPrepareScheduled = true;
+  setTimeout(() => {
+    state.gpuPrepareScheduled = false;
+    prepareGpuScene();
+  }, 0);
+}
+
+async function prepareGpuScene({ request = true } = {}) {
+  if (!state.sceneGPU) return false;
+  const style = state.renderMode;
+  for (const object of state.objects) {
+    try {
+      await state.sceneGPU.prepareObject(object, style);
+    } catch (error) {
+      state.gpuReason = String(error?.message || error);
+    }
+  }
+  if (request) requestRender(1);
+  updateRendererStatus();
+  return true;
+}
+
+function applyRendererEffective(mode) {
+  const next = mode === 'webgpu' ? 'webgpu' : (mode === 'cpu' ? 'cpu' : 'webgl2');
+  state.rendererEffective = next;
+  state.cpuRenderer = next === 'cpu';
+  if (next === 'cpu') {
+    // The water frame loop is a WebGL2 mesh path; stop it and let Rendered
+    // style use the flat CPU material raster instead.
+    state.waterRenderActive = false;
+  } else if (state.renderMode === 'rendered'
+    && state.objects.some((object) => object.materialHeightExpression || object.materialTopTexture)) {
+    state.waterRenderActive = true;
+    startWaterFrameLoop();
+  }
+  if (gpuCanvas) gpuCanvas.hidden = next !== 'webgpu';
+  if (overlayCanvas) overlayCanvas.hidden = next !== 'webgpu';
+  state.last = null;
+  if (next === 'webgpu') {
+    ensureSceneGPU().then((gpu) => {
+      if (!gpu) {
+        if (state.rendererEffective === 'webgpu') {
+          state.rendererEffective = 'webgl2';
+          if (gpuCanvas) gpuCanvas.hidden = true;
+          requestRender(1);
+        }
+        updateRendererStatus();
+        return;
+      }
+      if (state.rendererEffective === 'webgpu') prepareGpuScene();
+      requestRender(1);
+    });
+  }
+  requestRender(1);
+  updateRendererStatus();
+}
+
+function setRendererPreference(mode) {
+  state.rendererMode = mode === 'webgpu' || mode === 'webgl2' || mode === 'cpu' ? mode : 'auto';
+  if (rendererModeSelect) rendererModeSelect.value = state.rendererMode;
+  persistPreference(RENDERER_PREF_KEY, state.rendererMode);
+  if (state.rendererMode === 'auto') {
+    chooseRendererAuto();
+  } else {
+    applyRendererEffective(state.rendererMode);
+    if (state.renderStyleMode === 'auto') chooseStyleAuto();
+    else scheduleLiveFps();
+  }
+}
+
+async function measureFrameTime(draw, runs = 3) {
+  try {
+    await draw();
+  } catch {
+    return Infinity;
+  }
+  const times = [];
+  for (let index = 0; index < runs; index++) {
+    const started = performance.now();
+    try {
+      await draw();
+    } catch {
+      return Infinity;
+    }
+    times.push(performance.now() - started);
+  }
+  times.sort((a, b) => a - b);
+  return Math.max(0.01, times[Math.floor(times.length / 2)]);
+}
+
+async function benchmarkRenderer(mode) {
+  const previous = state.rendererEffective;
+  const previousCpu = state.cpuRenderer;
+  state.rendererEffective = mode;
+  state.cpuRenderer = mode === 'cpu';
+  if (gpuCanvas) gpuCanvas.hidden = mode !== 'webgpu';
+  try {
+    if (mode === 'webgpu') {
+      if (!(await ensureSceneGPU())) return 0;
+      const support = state.sceneGPU.supportsObjects(state.objects, state.renderMode);
+      if (!support.ok) {
+        state.gpuReason = support.reason;
+        return 0;
+      }
+      await prepareGpuScene({ request: false });
+      if (!renderWebGPU(1)) return 0;
+      await state.sceneGPU.flush();
+    } else {
+      renderLegacy(1);
+    }
+    const frameMs = await measureFrameTime(async () => {
+      if (mode === 'webgpu') {
+        if (!renderWebGPU(1)) throw new Error('webgpu-unsupported');
+        await state.sceneGPU.flush();
+      } else {
+        renderLegacy(1);
+      }
+    });
+    return Number.isFinite(frameMs) ? 1000 / frameMs : 0;
+  } catch {
+    return 0;
+  } finally {
+    state.rendererEffective = previous;
+    state.cpuRenderer = previousCpu;
+    if (gpuCanvas) gpuCanvas.hidden = previous !== 'webgpu';
+  }
+}
+
+async function chooseRendererAuto() {
+  if (state.autoBackendBenchmarking) return;
+  state.autoBackendBenchmarking = true;
+  updateRendererStatus();
+  try {
+    // Warm each mode's render caches before comparing; otherwise the first
+    // style/backend measured pays the cold raster cost and loses on order.
+    const cpuEquivalent = !hasMaterialObjects();
+    await benchmarkRenderer('webgl2');
+    await benchmarkRenderer('webgpu');
+    if (!cpuEquivalent) await benchmarkRenderer('cpu');
+    const webglFps = await benchmarkRenderer('webgl2');
+    const webgpuFps = await benchmarkRenderer('webgpu');
+    // Without a material/water mesh CPU and WebGL2 execute the same code, so
+    // their timing difference is noise; keep WebGL2's acceleration on a tie.
+    const cpuFps = cpuEquivalent ? webglFps : await benchmarkRenderer('cpu');
+    let winner = 'webgl2';
+    let bestFps = webglFps;
+    if (webgpuFps > 0 && webgpuFps > bestFps * 1.05) {
+      winner = 'webgpu';
+      bestFps = webgpuFps;
+    }
+    if (cpuFps > 0 && cpuFps > bestFps * 1.05) {
+      winner = 'cpu';
+      bestFps = cpuFps;
+    }
+    state.rendererInfo = { cpu: cpuFps, webgl2: webglFps, webgpu: webgpuFps, fps: bestFps };
+    applyRendererEffective(winner);
+    if (state.renderStyleMode !== 'auto') scheduleLiveFps();
+  } finally {
+    state.autoBackendBenchmarking = false;
+    updateRendererStatus();
+  }
+  if (state.renderStyleMode === 'auto') chooseStyleAuto();
+}
+
+async function benchmarkStyle(mode) {
+  const previous = state.renderMode;
+  applyRenderMode(mode, { request: false });
+  try {
+    if (!await prepareGpuSceneIfNeeded({ request: false })) return 0;
+    if (state.rendererEffective === 'webgpu') {
+      if (!renderWebGPU(1)) return 0;
+      await state.sceneGPU.flush();
+    } else {
+      renderLegacy(1);
+    }
+    const frameMs = await measureFrameTime(async () => {
+      if (state.rendererEffective === 'webgpu') {
+        if (!renderWebGPU(1)) throw new Error('webgpu-unsupported');
+        await state.sceneGPU.flush();
+      } else {
+        renderLegacy(1);
+      }
+    });
+    return Number.isFinite(frameMs) ? 1000 / frameMs : 0;
+  } catch {
+    return 0;
+  } finally {
+    applyRenderMode(previous, { request: false });
+  }
+}
+
+async function prepareGpuSceneIfNeeded({ request = true } = {}) {
+  if (state.rendererEffective !== 'webgpu') return true;
+  if (!state.sceneGPU) return false;
+  await prepareGpuScene({ request });
+  return true;
+}
+
+function hasMaterialObjects() {
+  return state.objects.some((object) => (
+    object.kind === 'cube'
+    || object.materialScene
+    || object.materialFlatScene
+    || object.materialRaster
+    || object.materialSideScene
+    || object.materialHeightExpression
+  ));
+}
+
+async function chooseStyleAuto() {
+  if (state.autoStyleBenchmarking) return;
+  // Editor and Rendered are identical for a scene with no material graph or
+  // cube, so measuring them only adds noise. Choose Editor and keep the live
+  // FPS readout for the status line.
+  if (!hasMaterialObjects()) {
+    state.styleInfo = { editor: null, rendered: null, fps: null, reason: 'no-material' };
+    applyRenderMode('editor');
+    scheduleLiveFps();
+    updateRendererStatus();
+    return;
+  }
+  state.autoStyleBenchmarking = true;
+  updateRendererStatus();
+  try {
+    // Same warm-then-measure rule as the backend comparison.
+    await benchmarkStyle('editor');
+    await benchmarkStyle('rendered');
+    const editorFps = await benchmarkStyle('editor');
+    const renderedFps = await benchmarkStyle('rendered');
+    const useRendered = renderedFps > 0 && renderedFps > editorFps * 1.10;
+    state.styleInfo = { editor: editorFps, rendered: renderedFps, fps: useRendered ? renderedFps : editorFps };
+    applyRenderMode(useRendered ? 'rendered' : 'editor');
+    scheduleLiveFps();
+  } finally {
+    state.autoStyleBenchmarking = false;
+    updateRendererStatus();
+  }
+}
+
+function loadRendererPreferences() {
+  let storedRenderer = null;
+  let storedStyle = null;
+  try {
+    storedRenderer = localStorage.getItem(RENDERER_PREF_KEY);
+    storedStyle = localStorage.getItem(STYLE_PREF_KEY);
+    if (storedRenderer === 'auto' || storedRenderer === 'webgl2' || storedRenderer === 'webgpu' || storedRenderer === 'cpu') {
+      state.rendererMode = storedRenderer;
+    }
+    if (storedStyle === 'auto' || storedStyle === 'editor' || storedStyle === 'rendered') {
+      state.renderStyleMode = storedStyle;
+    }
+  } catch {}
+  // Screenshot and regression harnesses run headless and read pixels from the
+  // 2D canvas. Keep their reference deterministic; the interactive app still
+  // defaults to Auto (and the renderer check sets Auto explicitly).
+  if (HEADLESS_RENDER) {
+    if (!storedRenderer) state.rendererMode = 'webgl2';
+    if (!storedStyle) state.renderStyleMode = 'editor';
+  }
+  if (rendererModeSelect) rendererModeSelect.value = state.rendererMode;
+  if (renderStyleModeSelect) renderStyleModeSelect.value = state.renderStyleMode;
+}
+
+function applyRenderMode(mode, { request = true } = {}) {
   state.renderMode = mode === "rendered" ? "rendered" : "editor";
   for (const button of renderModeGroup.querySelectorAll("button")) {
     button.setAttribute("aria-pressed", String(button.dataset.render === state.renderMode));
   }
   if (state.renderMode === "rendered") ensureSelectedMaterial();
-  markProjectDirty();
   scheduleMaterialResolutionSync();
-  requestRender(1);
+  if (request) requestRender(1);
+  updateRendererStatus();
+}
+
+function setRenderMode(mode) {
+  state.renderStyleMode = mode === "rendered" ? "rendered" : "editor";
+  if (renderStyleModeSelect) renderStyleModeSelect.value = state.renderStyleMode;
+  persistPreference(STYLE_PREF_KEY, state.renderStyleMode);
+  applyRenderMode(state.renderStyleMode);
 }
 
 function ensureSelectedMaterial() {
@@ -4371,6 +4747,11 @@ let waterQuality = 1;
 let waterFrameEma = 0;
 let waterQualityCheckedAt = 0;
 function startWaterFrameLoop() {
+  if (state.cpuRenderer) {
+    state.waterRenderActive = false;
+    requestRender(1);
+    return;
+  }
   if (waterFrameLoop) return;
   // Headless runs draw one frame and stop. Exports and material updates call
   // this again when they need a fresh frame, but a 60 fps repaint must not run
@@ -4692,14 +5073,21 @@ function compositeEntryCanvases(images, width, height, camera) {
   return out;
 }
 
-function render(quality) {
-  state.renderCount = (state.renderCount || 0) + 1;
+function frameContext(quality) {
   const region = viewRegion();
   const width = Math.max(1, Math.round(region.w * quality));
   const height = Math.max(1, Math.round(region.h * quality));
   const camera = state.view.mode === 'camera'
     ? buildCameraObjectCamera(width, height)
     : buildOrbitCamera(width, height);
+  return { region, width, height, camera };
+}
+
+function renderLegacy(quality) {
+  // A fallback frame must not leave the last GPU scene composited on top of
+  // the legacy result.
+  if (gpuCanvas && state.rendererEffective === 'webgpu') gpuCanvas.hidden = true;
+  const { region, width, height, camera } = frameContext(quality);
   // A baked clip/mask/filter plane is a fixed-resolution texture. Raise it
   // only on full-quality frames, so dragging stays responsive.
   if (quality >= 0.99) syncBakedResolutions(MAX_VIEW_TEXTURE_SIDE, { camera });
@@ -4711,7 +5099,7 @@ function render(quality) {
   let draws = 0;
   const gaps = new Set();
   for (const entry of sorted) {
-    const topMesh = state.renderMode === 'rendered' && !state.dragging && !state.modal
+    const topMesh = state.renderMode === 'rendered' && !state.cpuRenderer && !state.dragging && !state.modal
       && !entry.object.materialTopMeshDisabled
       && entry.object.materialHeightExpression && entry.object.materialRaster
       && ((entry.object.kind === 'cube' && entry.side === 'top')
@@ -4858,7 +5246,8 @@ function render(quality) {
   const composite = compositeEntryCanvases(images, width, height, camera);
   const compositeMs = performance.now() - compositeStarted;
 
-  state.last = { region, camera, composite, width, height, entries: images };
+  state.last = { region, camera, composite, width, height, entries: images, gpu: false };
+  state.gpuFrame = null;
   state.lastCamera = camera;
   state.lastRegion = region;
   state.compositeMs = compositeMs;
@@ -4867,16 +5256,85 @@ function render(quality) {
   state.draws = draws;
   state.renderMs = compileMs + rasterMs + compositeMs;
   state.lastRenderQuality = quality;
+  const paintStarted = performance.now();
   paint();
+  state.paintMs = performance.now() - paintStarted;
   recordRenderedFrame();
   updateStats(draws, compileMs, rasterMs, gaps.size, compositeMs);
+}
+
+function renderWebGPU(quality) {
+  if (!state.sceneGPU) return false;
+  // The GPU pass always renders at the overlay canvas' resolution. `quality`
+  // is a CPU-preview control; lowering it here would draw into a smaller
+  // viewport without scaling the result up.
+  const { region, camera } = frameContext(1);
+  const width = region.w;
+  const height = region.h;
+  const sorted = sceneEntriesForCamera(camera);
+  // Whole-object painter order is wrong where two non-parallel planes overlap:
+  // one is nearer on each side of their intersection. Keep the per-pixel
+  // compositor for those frames instead of silently changing the result.
+  if (sorted.length > 1 && compositeProblemRects(sorted, width, height, camera).length) {
+    state.gpuReason = 'intersect';
+    return false;
+  }
+  const result = state.sceneGPU.render({
+    entries: sorted,
+    camera,
+    width,
+    height,
+    viewport: region,
+    style: state.renderMode,
+  });
+  if (!result.ok) {
+    state.gpuReason = result.reason || 'unsupported';
+    if (result.reason === 'pending') scheduleGpuPrepare();
+    return false;
+  }
+  state.gpuReason = null;
+  const images = sorted.map((entry) => ({
+    object: entry.object,
+    off: null,
+    depth: entry.depth,
+    root: entry.root,
+    priority: entry.priority,
+    side: entry.side,
+  }));
+  state.last = { region, camera, composite: null, width, height, entries: images, gpu: true };
+  state.lastCamera = camera;
+  state.lastRegion = region;
+  state.compositeMs = 0;
+  state.compileMs = 0;
+  state.rasterMs = 0;
+  state.draws = result.drawCalls;
+  state.renderMs = result.frameMs;
+  state.lastRenderQuality = quality;
+  state.gpuFrame = result;
+  if (gpuCanvas) gpuCanvas.hidden = false;
+  const paintStarted = performance.now();
+  paint();
+  state.paintMs = performance.now() - paintStarted;
+  recordRenderedFrame();
+  updateStats(result.drawCalls, 0, 0, 0, 0);
+  return true;
+}
+
+function render(quality) {
+  state.renderCount = (state.renderCount || 0) + 1;
+  if (state.rendererEffective === 'webgpu' && renderWebGPU(quality)) return;
+  renderLegacy(quality);
 }
 
 function paint() {
   const w = canvas.width;
   const h = canvas.height;
+  const gpu = state.last?.gpu === true && state.rendererEffective === 'webgpu';
+  ctx2d = underlayCtx;
   ctx2d.setTransform(1, 0, 0, 1, 0, 0);
   drawBackground(w, h);
+  overlayCtx.setTransform(1, 0, 0, 1, 0, 0);
+  overlayCtx.clearRect(0, 0, w, h);
   if (!state.last) return;
   const { region, camera, composite } = state.last;
   if (state.view.mode === 'orbit') {
@@ -4886,21 +5344,31 @@ function paint() {
     drawAxisGuideMarkers();
   } else {
     drawCameraMask(region);
-    ctx2d.save();
-    ctx2d.beginPath();
-    ctx2d.rect(region.x, region.y, region.w, region.h);
-    ctx2d.clip();
   }
-  if (composite) {
+  if (!gpu && composite) {
     // Preview animation renders below the backing resolution and scales up.
     // High-quality resampling made that final drawImage the single largest
     // cost in the live profile (it could take longer than the frame itself);
     // low-quality bilinear keeps the interactive frame cheap. A full-quality
     // composite is 1:1 and needs no filtering at all.
     const scaled = composite.width !== region.w || composite.height !== region.h;
-    ctx2d.imageSmoothingEnabled = scaled;
+    // Nearest-neighbour upscaling during a camera drag is measurably cheaper
+    // than bilinear at DPR 2; the release frame is full resolution anyway.
+    ctx2d.imageSmoothingEnabled = scaled && !state.dragging;
     ctx2d.imageSmoothingQuality = 'low';
     ctx2d.drawImage(composite, region.x, region.y, region.w, region.h);
+  }
+  // In GPU mode selection lives above the GPU canvas. In legacy mode the
+  // overlay canvas is hidden and the same drawing stays on the underlay, which
+  // avoids compositing an extra full-screen layer during camera drags.
+  if (gpu) {
+    ctx2d = overlayCtx;
+  }
+  if (state.view.mode === 'camera') {
+    ctx2d.save();
+    ctx2d.beginPath();
+    ctx2d.rect(region.x, region.y, region.w, region.h);
+    ctx2d.clip();
   }
   if (state.view.mode === 'orbit') drawCameraObject(camera, region);
   drawSelection(camera, region);
@@ -4908,6 +5376,7 @@ function paint() {
   drawAxisConstraint(camera, region);
   if (state.view.mode === 'camera') ctx2d.restore();
   drawAxisGizmo(camera);
+  ctx2d = underlayCtx;
 }
 
 function fillViewportBackground(context, w, h) {
@@ -4924,7 +5393,16 @@ function fillViewportBackground(context, w, h) {
 }
 
 function drawBackground(w, h) {
-  fillViewportBackground(ctx2d, w, h);
+  if (!state.backgroundCache
+    || state.backgroundCache.width !== w
+    || state.backgroundCache.height !== h) {
+    const cache = document.createElement('canvas');
+    cache.width = w;
+    cache.height = h;
+    fillViewportBackground(cache.getContext('2d'), w, h);
+    state.backgroundCache = cache;
+  }
+  ctx2d.drawImage(state.backgroundCache, 0, 0);
 }
 
 // --- image export -----------------------------------------------------------
@@ -6189,7 +6667,7 @@ function pickByBounds(camera, renderX, renderY) {
   return best;
 }
 
-function pickAt(event) {
+async function pickAt(event) {
   if (!state.lastCamera || !state.last) return;
   const rect = canvas.getBoundingClientRect();
   const region = state.lastRegion;
@@ -6226,6 +6704,33 @@ function pickAt(event) {
     if (bounds) {
       selectObject(bounds.object.id, { additive });
       return;
+    }
+  }
+
+  // WebGPU mode has no per-object CPU canvases to sample. Render an object-ID
+  // pass at click time and read the one pixel back; the fragment shader applies
+  // the same 8/255 alpha threshold, so click-through still works.
+  if (state.rendererEffective === 'webgpu' && state.last?.gpu && state.sceneGPU) {
+    try {
+      const objectId = await state.sceneGPU.pick({
+        entries: state.last.entries,
+        camera,
+        width: canvas.width,
+        height: canvas.height,
+        viewport: state.lastRegion,
+        style: state.renderMode,
+        x: state.lastRegion.x + renderX,
+        y: state.lastRegion.y + renderY,
+      });
+      state.lastPick = objectId
+        ? [{ id: objectId, side: null, alpha: 255, t: 0, priority: 0 }]
+        : [];
+      if (objectId) selectObject(objectId, { additive });
+      else if (!additive) clearSelection();
+      return;
+    } catch (error) {
+      state.gpuReason = String(error?.message || error);
+      updateRendererStatus();
     }
   }
 
@@ -7621,7 +8126,7 @@ async function applySceneDocument(doc, sources = {}) {
   updateInspector();
   updateSceneMeta();
   syncHistoryButtons();
-  setRenderMode(editor.renderMode === 'rendered' ? 'rendered' : 'editor');
+  applyRenderMode(editor.renderMode === 'rendered' ? 'rendered' : 'editor');
   await refreshLoadedMaterials();
   state.projectDirty = false;
   updateSceneMeta();
@@ -8090,6 +8595,14 @@ function resize() {
   const ratio = viewPixelRatio();
   canvas.width = Math.max(1, Math.round(rect.width * ratio));
   canvas.height = Math.max(1, Math.round(rect.height * ratio));
+  if (gpuCanvas) {
+    gpuCanvas.width = canvas.width;
+    gpuCanvas.height = canvas.height;
+  }
+  if (overlayCanvas) {
+    overlayCanvas.width = canvas.width;
+    overlayCanvas.height = canvas.height;
+  }
   state.pointer = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
   scheduleMaterialResolutionSync();
   requestFullRender();
@@ -8174,6 +8687,39 @@ function panSceneCamera(dx, dy) {
   refreshCameraAfterDrag();
 }
 
+function startCameraDragLoop() {
+  if (state.dragLoop) return;
+  state.dragQuality = 0.15;
+  state.dragFrameEma = 0;
+  const step = () => {
+    state.dragLoop = null;
+    if (!state.dragging) return;
+    // Demand-only rendering made the FPS meter follow the pointer event rate:
+    // a 40 Hz mouse drag read as 40 FPS even when a preview frame took 5 ms.
+    requestRender(state.dragQuality);
+    state.dragLoop = requestAnimationFrame(step);
+    // Keep a full-resolution release frame, but shrink the preview until the
+    // frame budget is met. Raster and paint are both included: the old
+    // renderMs only counted the composite, so an expensive grid/upscale still
+    // showed up as a drag-time FPS dip.
+    const cost = (state.renderMs || 0) + (state.paintMs || 0);
+    state.dragFrameEma = state.dragFrameEma
+      ? state.dragFrameEma * 0.8 + cost * 0.2
+      : cost;
+    if (state.dragFrameEma > 16 && state.dragQuality > 0.07) {
+      state.dragQuality = Math.max(0.07, state.dragQuality * 0.85);
+    } else if (state.dragFrameEma < 9 && state.dragQuality < 0.15) {
+      state.dragQuality = Math.min(0.15, state.dragQuality * 1.1);
+    }
+  };
+  state.dragLoop = requestAnimationFrame(step);
+}
+
+function stopCameraDragLoop() {
+  if (state.dragLoop) cancelAnimationFrame(state.dragLoop);
+  state.dragLoop = null;
+}
+
 canvas.addEventListener('pointerdown', (event) => {
   cancelViewSnap();
   if (state.modal) {
@@ -8190,6 +8736,7 @@ canvas.addEventListener('pointerdown', (event) => {
   state.cameraDragHistory = state.view.mode === 'camera' ? captureHistorySnapshot() : null;
   canvas.classList.add('dragging');
   setCameraInteracting(true);
+  startCameraDragLoop();
 });
 
 window.addEventListener('pointermove', (event) => {
@@ -8234,6 +8781,7 @@ canvas.addEventListener('pointermove', (event) => {
 
 function endDrag(event) {
   if (!state.dragging) return;
+  stopCameraDragLoop();
   const wasClick = state.moved < 5;
   const cameraDragHistory = state.cameraDragHistory;
   state.cameraDragHistory = null;
@@ -8569,6 +9117,45 @@ window.__scene3d = {
   setRenderMode(mode) {
     setRenderMode(mode);
   },
+  setRendererMode(mode) {
+    setRendererPreference(mode);
+  },
+  async setRenderStyleMode(mode) {
+    state.renderStyleMode = mode === 'rendered' || mode === 'editor' ? mode : 'auto';
+    if (renderStyleModeSelect) renderStyleModeSelect.value = state.renderStyleMode;
+    persistPreference(STYLE_PREF_KEY, state.renderStyleMode);
+    if (state.renderStyleMode === 'auto') await chooseStyleAuto();
+    else applyRenderMode(state.renderStyleMode);
+  },
+  async pickTest(x, y) {
+    return pickAt({ clientX: x, clientY: y, shiftKey: false, metaKey: false, ctrlKey: false });
+  },
+  async pickAtPoint(x, y) {
+    if (!state.sceneGPU || !state.last?.gpu) return null;
+    return state.sceneGPU.pick({
+      entries: state.last.entries,
+      camera: state.lastCamera,
+      width: canvas.width,
+      height: canvas.height,
+      viewport: state.lastRegion,
+      style: state.renderMode,
+      x,
+      y,
+    });
+  },
+  rendererState() {
+    return {
+      mode: state.rendererMode,
+      effective: state.rendererEffective,
+      cpu: state.cpuRenderer,
+      reason: state.gpuReason,
+      info: state.rendererInfo,
+      styleMode: state.renderStyleMode,
+      style: state.renderMode,
+      styleInfo: state.styleInfo,
+      gpu: state.sceneGPU ? state.sceneGPU.measure() : null,
+    };
+  },
   graph() {
     return state.graphEditor;
   },
@@ -8874,6 +9461,18 @@ window.__scene3d = {
       sceneName: state.sceneName,
       groups: state.groups.map((group) => ({ ...group })),
       pickThroughTransparent: state.pickThroughTransparent,
+      renderer: {
+        mode: state.rendererMode,
+        effective: state.rendererEffective,
+        cpu: state.cpuRenderer,
+        reason: state.gpuReason,
+        info: state.rendererInfo,
+        styleMode: state.renderStyleMode,
+        style: state.renderMode,
+        styleInfo: state.styleInfo,
+        liveFps: state.liveFps,
+        gpu: state.sceneGPU ? state.sceneGPU.measure() : null,
+      },
       sidebarCollapsed: state.sidebarCollapsed,
       cameraInSelection: state.cameraInSelection,
       alignAsGroup: state.alignAsGroup,
@@ -8944,10 +9543,13 @@ window.__scene3d = {
           compileMs: state.compileMs || 0,
           rasterMs: state.rasterMs || 0,
           frameMs: state.renderMs || 0,
+          paintMs: state.paintMs || 0,
+          dragQuality: state.dragQuality,
           draws: state.draws || 0,
           quality: state.lastRenderQuality || 1,
           waterActive: Boolean(state.waterRenderActive),
           fastComposite: Boolean(state.compositeFast),
+          gpu: Boolean(state.last.gpu),
           entries: [...new Set((state.last.entries || []).map((entry) => entry.object.id))],
         }
         : null,
@@ -9084,13 +9686,30 @@ async function startWaterDemo() {
   selectObject(cube.id);
   await syncGraphTarget();
   await state.graphEditor.applyTemplate("cartoon-water");
-  setRenderMode("rendered");
+  applyRenderMode("rendered");
   updateInspector();
   state.projectDirty = false;
   updateSceneMeta();
   requestRender(1);
   window.__waterDemoReady = true;
 }
+
+loadRendererPreferences();
+updateRendererStatus();
+rendererModeSelect?.addEventListener('change', () => {
+  setRendererPreference(rendererModeSelect.value);
+});
+renderStyleModeSelect?.addEventListener('change', () => {
+  const value = renderStyleModeSelect.value;
+  state.renderStyleMode = value === 'rendered' || value === 'editor' ? value : 'auto';
+  persistPreference(STYLE_PREF_KEY, state.renderStyleMode);
+  if (state.renderStyleMode === 'auto') chooseStyleAuto();
+  else {
+    applyRenderMode(state.renderStyleMode);
+    scheduleLiveFps();
+  }
+  updateRendererStatus();
+});
 
 let fpsMeterPreference = true;
 try { fpsMeterPreference = localStorage.getItem('setpiece-fps-meter') !== 'off'; } catch {}
@@ -9212,6 +9831,16 @@ addDocument(DOCUMENTS[0].path, { history: false })
     }
     projectStorageHint();
     window.__waterDemoReady = true;
+    // Measure only after the demo scene has settled, or the first benchmark
+    // races the water demo's add/fit and records a different camera.
+    setTimeout(() => {
+      if (state.rendererMode === 'auto') chooseRendererAuto();
+      else {
+        applyRendererEffective(state.rendererMode);
+        if (state.renderStyleMode === 'auto') chooseStyleAuto();
+        else applyRenderMode(state.renderStyleMode);
+      }
+    }, 250);
   })
   .catch((error) => {
     window.__viewerError = error.message;
