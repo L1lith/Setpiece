@@ -38,20 +38,26 @@ const VERTEX_SOURCE = `#version 300 es
 
   void main() {
     vec4 view = u_view * u_model * vec4(a_position, 0.0, 1.0);
-    vec2 ndc;
     if (view.z < u_near) {
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       return;
     }
-    if (u_ortho == 1) {
-      ndc = vec2(view.x * 2.0 * u_ortho_scale / u_viewport.x,
-                 view.y * 2.0 * u_ortho_scale / u_viewport.y);
-    } else {
-      ndc = vec2(view.x / view.z * 2.0 * u_focal / u_viewport.x,
-                 view.y / view.z * 2.0 * u_focal / u_viewport.y);
-    }
     float depth = (view.z - u_near) / max(u_far - u_near, 1e-6) * 2.0 - 1.0;
-    gl_Position = vec4(ndc, depth, 1.0);
+    if (u_ortho == 1) {
+      gl_Position = vec4(
+        view.x * 2.0 * u_ortho_scale / u_viewport.x,
+        view.y * 2.0 * u_ortho_scale / u_viewport.y,
+        depth, 1.0);
+    } else {
+      // Keep the perspective divide in w so WebGL interpolates UVs
+      // projectively. Dividing here and setting w=1 made varyings affine per
+      // triangle, which bent straight texture lines at oblique angles.
+      gl_Position = vec4(
+        view.x * 2.0 * u_focal / u_viewport.x,
+        view.y * 2.0 * u_focal / u_viewport.y,
+        depth * view.z,
+        view.z);
+    }
     v_uv = a_uv;
   }`;
 

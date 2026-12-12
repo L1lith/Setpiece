@@ -1,0 +1,30 @@
+{
+  "format": "setpiece.scene",
+  "version": 1,
+  "name": "Perspective Probe",
+  "assets": {
+    "asset1": {
+      "src": "./probe.svg",
+      "type": "image/svg+xml"
+    }
+  },
+  "groups": [],
+  "camera": {
+    "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -400, 1],
+    "lens": "perspective",
+    "fov": 60,
+    "resolution": [1280, 720]
+  },
+  "objects": [
+    {
+      "id": "probe",
+      "name": "Perspective Probe",
+      "kind": "svg",
+      "asset": "asset1",
+      "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+      "opacity": 1,
+      "renderPriority": 0,
+      "visible": true
+    }
+  ]
+}
