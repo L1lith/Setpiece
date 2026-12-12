@@ -1000,20 +1000,22 @@ Each of these was a real bug. Do not reintroduce them.
      contours. If one filled contour contains every other fill, as the
      Inkscape-authored DeepSand logo's opaque rounded-square background does,
      that outer contour is the exact silhouette and embedded reference images
-     are ignored. Other overlapping fills and clipped/masked/filtered artwork
-     fall back to a 192 px alpha union, built in user space, so internal
-     overlaps do not become visible side walls. Front and back reuse the source
-     document. Side colour is discrete, never smoothed or gradient-filled. Long
-     contour edges take the deep fill colour; runs of short contour edges (a
-     rounded corner) take the shallow edge colour and one representative per
-     run, so a corner sliver is one clean flat region instead of one stripe per
-     segment. A plane uses its plane fill. A uniform opaque underlay backs the
-     quads and a same-colour hairline stroke closes antialiased seams. The band is one separate entry, painted
-     before the end faces, so changing which end survives culling cannot make it
+     are ignored. Other overlapping or clipped/masked/filtered artwork is
+     rendered filter-free at up to 1024 px, traced at solid alpha (>128), and
+     simplified to at most 1600 contour points. Dropping filters keeps blurred
+     shadow halos out of the silhouette; tracing solid alpha keeps them out of
+     the side colours. Front and back reuse the source document. Side colour is
+     discrete, never smoothed or gradient-filled. Long contour edges take the
+     deep fill colour; runs of short contour edges (a rounded corner) take the
+     shallow edge colour and one representative per run, so a corner sliver is
+     one clean flat region instead of one stripe per segment. A plane uses its
+     plane fill. Each quad is filled and stroked separately with its own colour;
+     grouping quads into one compound path caused nonzero-winding cancellation
+     and transparent side bands. The band is one separate entry, painted before
+     the end faces, so changing which end survives culling cannot make it
      disappear: the logo's 132 edges would otherwise mean 132 full-canvas
-     rasters per frame. A uniform opaque underlay closes seams before the flat
-     segment fills are painted over it. Side quads are near-clipped as polygons
-     rather than dropped. Edge-on, when both end faces are culled, that same side
+     rasters per frame. Side quads are near-clipped as polygons rather than
+     dropped. Edge-on, when both end faces are culled, that same side
      entry keeps the solid visible. Cube face docs/scenes
      and the one-pixel side document are cached, because a drag rebuilds every
      side matrix on each pointer move. Side picking tests the
@@ -1443,11 +1445,11 @@ on both end faces, and side faces use discrete flat colours: deep fill samples
 on long edges, one shallow sampled colour per curved corner run, and the plane
 colour for plane objects. A corner sliver is therefore one clean shape, not a
 gradient or a set of stripes. This is what lets the Inkscape-authored logo use its outer rounded-square
-vector rather than a raster trace. Other
-overlapping fills and clipped/masked/filtered artwork use a user-space alpha
-union so internal overlaps do not become visible side walls. The side band is
-one separate entry, not one full-canvas entry per edge, with an opaque underlay
-and discrete flat fills. It always paints before the end faces, so it cannot
+vector rather than a raster trace. Other overlapping or clipped/masked/filtered
+artwork uses a filter-free, high-resolution alpha union so shadows do not
+become the silhouette and internal overlaps do not create side walls. The side
+band is one separate entry, not one full-canvas entry per edge, with per-quad
+flat fills and strokes. It always paints before the end faces, so it cannot
 vanish when the visible end changes or the solid goes edge-on. Side picking uses
 the exact silhouette. Both main faces are separately pickable and draggable. Depth is signed: a flat plane can extrude either way, and the
 active end can pass through the fixed end, swapping which end faces outward.
@@ -2465,10 +2467,10 @@ scenes shipped inside games. That shapes what comes next, in this order:
     drag scales the whole solid about the opposite side's plane instead of
     adding a genuine new cross-section; the opposite side stays fixed but the
     face texture stretches. Depth is signed, so the active end can pass through
-    the fixed end. Overlapping/composite artwork falls back to a 192 px alpha
-    union for the contour because a vector polygon union is not implemented; a
-    single fill that contains all other fills is selected as an exact outer
-    contour. Retained GPU backends reject every `faces` object, so extrusions use
+    the fixed end. Overlapping/composite artwork falls back to a filter-free
+    high-resolution alpha union for the contour because a vector polygon union is
+    not implemented; a single fill that contains all other fills is selected as
+    an exact outer contour. Retained GPU backends reject every `faces` object, so extrusions use
     the legacy per-plane compositor until a mesh path exists.
 
 ## Conventions
