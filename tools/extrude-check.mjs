@@ -53,9 +53,9 @@ check('a single vector path extrudes from its exact ten-point contour',
 check('front and back faces keep the vector document',
   star.extrusion?.frontDocument === true && star.extrusion?.backDocument === true,
   JSON.stringify(star.extrusion));
-check('one blank side face is built per contour edge',
+check('one edge-coloured side face is built per contour edge',
   star.extrusion?.sideFaces === 10 && star.extrusion?.faces === 12
-  && star.extrusion?.sideFill === '#7f8792',
+  && Boolean(star.extrusion?.sideFill) && star.extrusion.sideFill !== '#7f8792',
   JSON.stringify(star.extrusion));
 check('the extruded bounds include the depth', Math.abs(star.bounds.size[2] - 70) < 0.1,
   JSON.stringify(star.bounds));
@@ -188,6 +188,9 @@ await page.screenshot({ path: join(OUT, 'plane-drag.png') });
 check('dragging a vector shape converts it into an extrusion',
   dragged.object.kind === 'extrusion' && dragged.object.extrusion?.depth > 1,
   JSON.stringify(dragged.object.extrusion));
+check('a plane extrusion keeps the plane colour on its sides',
+  dragged.object.extrusion?.sideFill === dragged.object.planeFill,
+  JSON.stringify({ side: dragged.object.extrusion?.sideFill, plane: dragged.object.planeFill }));
 check('the drag records one undo entry', dragged.history.undo >= 2,
   JSON.stringify(dragged.history));
 const undone = await page.evaluate(() => {
@@ -255,6 +258,81 @@ if (sideTarget) {
 } else {
   check('a non-front cube face is pickable', false, 'no side target found');
 }
+
+// Edge-on: both end faces are culled, but the side band must remain visible.
+await page.evaluate(() => {
+  const s = window.__scene3d;
+  for (const object of s.measure().objects) s.remove(object.id);
+  s.addPlane();
+  const id = s.measure().objects[0].id;
+  s.setTransform(id, { position: [0, 0, 0], rotation: [0, 90, 0] });
+  s.extrudeObject(id, 50);
+  s.setCamera({ position: [-260, 190, -500], rotation: [0, 0, 0], lens: 'perspective', fov: 48, resolution: [1280, 960] });
+});
+await new Promise((resolve) => setTimeout(resolve, 350));
+const edgeOn = await page.evaluate(() => window.__scene3d.measure());
+await page.screenshot({ path: join(OUT, 'edge-on.png') });
+check('an edge-on extrusion still renders its side band',
+  edgeOn.render.entries.length === 1 && edgeOn.render.draws >= 1,
+  JSON.stringify({ entries: edgeOn.render.entries, draws: edgeOn.render.draws }));
+
+// Side extrusion must hinge on the opposite side, not slide the solid.
+await page.evaluate(() => {
+  const s = window.__scene3d;
+  for (const object of s.measure().objects) s.remove(object.id);
+  s.addPlane();
+  const id = s.measure().objects[0].id;
+  s.setTransform(id, { position: [0, 0, 0] });
+  s.extrudeObject(id, 50);
+  s.setCamera({ position: [-260, 190, -500], rotation: [0, 0, 0], lens: 'perspective', fov: 48, resolution: [1280, 960] });
+  s.setMouseMode('extrude');
+});
+await new Promise((resolve) => setTimeout(resolve, 400));
+const holdTarget = await page.evaluate(() => {
+  const s = window.__scene3d;
+  const rect = document.getElementById('view').getBoundingClientRect();
+  for (let y = rect.top + 80; y < rect.bottom - 80; y += 10) {
+    for (let x = rect.left + 80; x < rect.right - 80; x += 10) {
+      const target = s.extrudeProbe(x, y);
+      if (target && Math.abs(target.normal[0]) > 0.8) return { x, y, normal: target.normal };
+    }
+  }
+  return null;
+});
+if (holdTarget) {
+  const beforeHold = await page.evaluate(() => window.__scene3d.measure().objects[0].bounds);
+  const direction = holdTarget.normal[0] > 0 ? -70 : 70;
+  await page.mouse.move(holdTarget.x, holdTarget.y);
+  await page.mouse.down();
+  await page.mouse.move(holdTarget.x + direction, holdTarget.y, { steps: 10 });
+  await page.mouse.up();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const afterHold = await page.evaluate(() => window.__scene3d.measure().objects[0].bounds);
+  const opposite = holdTarget.normal[0] > 0 ? 'min' : 'max';
+  check('extruding one side holds the opposite side still',
+    Math.abs(afterHold[opposite][0] - beforeHold[opposite][0]) < 0.5,
+    JSON.stringify({ normal: holdTarget.normal, opposite, before: beforeHold, after: afterHold }));
+} else {
+  check('extruding one side holds the opposite side still', false, 'no horizontal side target');
+}
+
+// Empty space in Extrude mode keeps normal orbit navigation.
+const beforeOrbit = await page.evaluate(() => window.__scene3d.measure().view);
+const emptyX = box.x + 40;
+const emptyY = box.y + box.h - 40;
+const emptyProbe = await page.evaluate(([x, y]) => window.__scene3d.extrudeProbe(x, y), [emptyX, emptyY]);
+if (!emptyProbe) {
+  await page.mouse.move(emptyX, emptyY);
+  await page.mouse.down();
+  await page.mouse.move(emptyX + 100, emptyY - 50, { steps: 10 });
+  await page.mouse.up();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+}
+const afterOrbit = await page.evaluate(() => window.__scene3d.measure().view);
+check('Extrude mode orbits when the pointer is over empty space',
+  !emptyProbe && (Math.abs(afterOrbit.yaw - beforeOrbit.yaw) > 1
+    || Math.abs(afterOrbit.pitch - beforeOrbit.pitch) > 1),
+  JSON.stringify({ emptyProbe, before: beforeOrbit, after: afterOrbit }));
 
 await check('no page errors', pageErrors.length === 0, pageErrors.join('; '));
 

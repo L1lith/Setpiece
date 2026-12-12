@@ -995,7 +995,7 @@ Each of these was a real bug. Do not reintroduce them.
      indicator box glides between buttons over 180 ms. Modes after Extrude are
      placeholders and only change the pressed state.
 
-126. **Extrusion is a set of textured end faces plus blank side quads.** A
+126. **Extrusion is a set of textured end faces plus edge-coloured side quads.** A
      single vector fill or disjoint fills use their exact flattened path
      contours. If one filled contour contains every other fill, as the
      Inkscape-authored DeepSand logo's opaque rounded-square background does,
@@ -1003,15 +1003,20 @@ Each of these was a real bug. Do not reintroduce them.
      are ignored. Other overlapping fills and clipped/masked/filtered artwork
      fall back to a 192 px alpha union, built in user space, so internal
      overlaps do not become visible side walls. Front and back reuse the source
-     document; side faces use `EXTRUSION_SIDE_FILL`. They are projected into the
-     visible end face's canvas with `destination-over`, not rendered as one
-     full-canvas entry each: the logo's 68 edges previously meant 68 extra
-     Canvas2D rasters per frame. Cube face docs/scenes and the one-pixel side document are
-     cached, because a drag rebuilds every side matrix on each pointer move. Side
-     picking tests the exact silhouette, not the document rectangle, so a star's
-     bands remain grab-able. A cube face drag resizes one box dimension; an
-     extrusion front/back changes depth; an extrusion side scales the solid along
-     that side's outward normal. These objects carry `faces`, so the retained GPU
+     document. Each side face samples the colour just inside its contour edge
+     (a plane uses its plane fill), so the extrusion carries the artwork's edge
+     colours rather than a neutral grey. They are projected into the visible end
+     face's canvas with `destination-over`, not rendered as one full-canvas entry
+     each: the logo's 68 edges previously meant 68 extra Canvas2D rasters per
+     frame. Each quad is also stroked in its own colour because separate
+     antialiased fills left hairline holes at shared edges. Edge-on, when both
+     end faces are culled, a side-only entry keeps the solid visible. Cube face
+     docs/scenes and the one-pixel side document are cached, because a drag
+     rebuilds every side matrix on each pointer move. Side picking tests the
+     exact silhouette, not the document rectangle, so a star's bands remain
+     grab-able. A cube face drag resizes one box dimension; an extrusion
+     front/back changes depth; an extrusion side scales about the opposite side's
+     plane so that side stays fixed instead of sliding along the normal. These objects carry `faces`, so the retained GPU
      backends reject them and the per-plane compositor draws them. One drag is
      one undo step.
 
@@ -1427,13 +1432,16 @@ box dimension while the opposite face stays fixed. Dragging a vector shape
 converts it into a `kind: 'extrusion'` object on the first real movement: a
 single fill, disjoint fills, or a fill that contains every other fill uses its
 exact flattened path contour as the side profile; the source document is kept
-on both end faces, and the new side faces are blank neutral gray. This is what
-lets the Inkscape-authored logo use its outer rounded-square vector rather than
-a raster trace. Other overlapping fills and clipped/masked/filtered artwork use
-a user-space alpha union so internal overlaps do not become visible side walls.
-Side quads are projected into the visible end-face canvas, not allocated as
-separate full-canvas entries, and side picking uses the exact silhouette rather
-than the document rectangle. Front/back faces change depth; a silhouette side face scales the solid
+on both end faces, and side faces sample the colour just inside their contour
+edge (a plane uses its plane colour). This is what lets the Inkscape-authored
+logo use its outer rounded-square vector rather than a raster trace. Other
+overlapping fills and clipped/masked/filtered artwork use a user-space alpha
+union so internal overlaps do not become visible side walls. Side quads are
+projected into the visible end-face canvas, not allocated as separate
+full-canvas entries, are stroked to close antialiased seams, and use the exact
+silhouette for picking. If both end faces are culled edge-on, a side-only entry
+keeps the band visible. Dragging empty space with Extrude active falls back to
+normal orbit/pan navigation. Front/back faces change depth; a silhouette side face scales the solid
 along that side's outward normal. A click without movement only selects.
 `Escape`/right-click cancels and `Enter` commits; the whole drag is one history
 entry. `measure().objects[]` reports `extrusion` with contour, point, face,
@@ -2139,13 +2147,17 @@ interpretable.
   Camera mode while the viewport is in orbit mode.
 - Extrusion checks: `node tools/extrude-check.mjs` loads the star, extrudes it
   with the API and by dragging the shape itself, and asserts a ten-point exact
-  contour, ten blank side faces plus two end faces, the source document on both
+  contour, ten edge-coloured side faces plus two end faces, the source document on both
   ends, depth bounds, one-step undo, cube front/top face resizing, and a
   scene.json save/reload round-trip. It also loads the Inkscape-authored
   DeepSand logo and asserts that its outer vector contour is used (68 points,
-  full 178.468 bounds) rather than a cropped alpha mask. The star's side bands
-  are dragged to prove they stay pickable and scale the solid; the logo side
-  quads must stay under 15 draws because they are batched into the end face.
+  full 178.468 bounds) rather than a cropped alpha mask, and that its side
+  colour is sampled from the artwork rather than left neutral grey. The star's
+  side bands are dragged to prove they stay pickable and scale the solid; a
+  plane side drag asserts the opposite bound stays fixed; an edge-on rotation
+  asserts the side-only entry still renders; an empty-space drag asserts
+  Extrude falls back to orbit; and the logo side quads must stay under 15 draws
+  because they are batched into the end face.
 - Embedded-raster SVG checks: `node tools/svg-image-check.mjs` uploads
   `corpus/user/1796935015205-bluemountain.svg` into the scene editor and loads
   it in the 2D viewer. The file is a `baseProfile="tiny"` wrapper whose visible
@@ -2433,11 +2445,12 @@ scenes shipped inside games. That shapes what comes next, in this order:
     own WebGL2 canvas. It is a compatibility fallback, not a promise that every
     material effect is CPU-evaluated at full animation rate.
 24. Extrusion is face-based, not a mesh. Side faces are one quad per simplified
-    contour edge with a blank neutral fill and do not receive material graphs;
-    they are projected into the visible end-face canvas as one batched draw, so
-    they no longer create one full-canvas entry each. A silhouette side drag
-    scales the whole solid along that side's normal instead of adding a genuine
-    new cross-section. Overlapping/composite artwork falls back to a 192 px
+    contour edge, sampled from the adjacent artwork colour, and do not receive
+    material graphs; they are projected into the visible end-face canvas as one
+    batched draw, so they no longer create one full-canvas entry each. A
+    silhouette side drag scales the whole solid about the opposite side's plane
+    instead of adding a genuine new cross-section; the opposite side stays fixed
+    but the face texture stretches. Overlapping/composite artwork falls back to a 192 px
     alpha union for the contour because a vector polygon union is not
     implemented; a single fill that contains all other fills is selected as an
     exact outer contour. Retained GPU backends reject every `faces` object, so
