@@ -16,7 +16,10 @@
 // Projects are scene.json plus manifest-referenced asset files; see project.js.
 import { parseSvg, buildScene } from '../engine/src/document.js';
 import { parseColor } from '../engine/src/colors.js';
+import { compileScene } from '../engine/src/compile.js';
+import { flattenSubpaths } from '../engine/src/stroke.js';
 import { renderFrame } from '../engine/src/frame.js';
+import { traceAlphaContours, simplifyContour } from '../engine/src/silhouette.js';
 import { createCamera, userSpaceOf, artworkPlacement, planeUnprojector } from '../engine/src/camera.js';
 import { planeDepth } from '../engine/src/project.js';
 import * as M4 from '../engine/src/mat4.js';
@@ -404,7 +407,10 @@ function historySnapshotKey(snapshot) {
   return JSON.stringify({
     objects: snapshot.objects.map((object) => {
       const face = object.faceCamera || {};
-      return [object.id, object.name, object.matrix.map(clean), object.renderPriority || 0, object.opacity ?? 1,
+      return [object.id, object.name, object.kind || 'svg', object.matrix.map(clean),
+        Array.isArray(object.size) ? object.size.map(clean) : null,
+        Number(object.depth) || 0,
+        object.renderPriority || 0, object.opacity ?? 1,
         face.x ? 1 : 0, face.y ? 1 : 0, face.z ? 1 : 0, face.mode || 'active',
         object.visible === false ? 0 : 1, object.groupId || '', object.order ?? 0];
     }),
@@ -687,11 +693,18 @@ function objectRoot(object, camera = null) {
 }
 
 function objectCorners(object, camera = null) {
-  if (object.kind === 'cube') {
+  if (object.kind === 'cube' || object.kind === 'extrusion') {
     const root = objectDisplayMatrix(object, camera);
+    const w = Number(object.size?.[0]) || 100;
+    const h = Number(object.size?.[1]) || 100;
+    const d = object.kind === 'extrusion'
+      ? (Number(object.depth) || 1)
+      : (Number(object.size?.[2]) || 100);
     return [
-      [-50, -50, -50], [50, -50, -50], [50, 50, -50], [-50, 50, -50],
-      [-50, -50, 50], [50, -50, 50], [50, 50, 50], [-50, 50, 50],
+      [-w / 2, -h / 2, -d / 2], [w / 2, -h / 2, -d / 2],
+      [w / 2, h / 2, -d / 2], [-w / 2, h / 2, -d / 2],
+      [-w / 2, -h / 2, d / 2], [w / 2, -h / 2, d / 2],
+      [w / 2, h / 2, d / 2], [-w / 2, h / 2, d / 2],
     ].map(([x, y, z]) => M4.transformPoint(root, x, y, z));
   }
   const root = objectRoot(object, camera);
@@ -3045,7 +3058,7 @@ function applyMaterialTint(surface, raster, w, h) {
   context.putImageData(image, 0, 0);
 }
 
-function createCubeFace(fill, rotation) {
+function createCubeFace(fill, rotation, offset = 50, scale = [1, 1, 1]) {
   const source = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><rect width="100" height="100" fill="${fill}"/></svg>`;
   const doc = parseSvg(source);
   const scene = buildScene(doc, { viewMatrix: [1, 0, 0, 1, 0, 0], space: "user" });
@@ -3054,7 +3067,22 @@ function createCubeFace(fill, rotation) {
     scene,
     fill,
     size: [100, 100],
-    matrix: M4.multiply(rotation, M4.translate(0, 0, 50)),
+    matrix: M4.multiply(
+      rotation,
+      M4.multiply(M4.translate(0, 0, offset), M4.scale(scale[0], scale[1], 1)),
+    ),
+  };
+}
+
+function createCubeFaces(size, colors = {}) {
+  const [w, h, d] = size;
+  return {
+    front: createCubeFace(colors.front || '#4e8caa', CUBE_ROTATIONS.front, d / 2, [w / 100, h / 100, 1]),
+    back: createCubeFace(colors.back || colors.front || '#4e8caa', CUBE_ROTATIONS.back, d / 2, [w / 100, h / 100, 1]),
+    left: createCubeFace(colors.left || colors.front || '#4e8caa', CUBE_ROTATIONS.left, w / 2, [d / 100, h / 100, 1]),
+    right: createCubeFace(colors.right || colors.front || '#4e8caa', CUBE_ROTATIONS.right, w / 2, [d / 100, h / 100, 1]),
+    top: createCubeFace(colors.top || colors.front || '#4e8caa', CUBE_ROTATIONS.top, h / 2, [w / 100, d / 100, 1]),
+    bottom: createCubeFace(colors.bottom || colors.front || '#4e8caa', CUBE_ROTATIONS.bottom, h / 2, [w / 100, d / 100, 1]),
   };
 }
 
@@ -3067,12 +3095,301 @@ const CUBE_ROTATIONS = {
   bottom: M4.rotateX(90),
 };
 const CUBE_SIDES = Object.keys(CUBE_ROTATIONS);
+const EXTRUSION_SIDE_FILL = '#7f8792';
+
+function cross3(a, b) {
+  return [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
+}
+
+function vectorContours(object) {
+  const [uw, uh] = object.size || [100, 100];
+  let complex = false;
+  let fillCount = 0;
+  const polygons = [];
+  try {
+    const commands = compileScene(object.scene).commands;
+    for (const command of commands) {
+      if (command.op === 'layer') {
+        if (command.clip || command.mask || command.filter) complex = true;
+        continue;
+      }
+      if (command.op === 'image') {
+        complex = true;
+        continue;
+      }
+      if (command.op !== 'fill' || !(command.opacity > 0)) continue;
+      fillCount += 1;
+      const flattened = flattenSubpaths(command.segments, command.subpaths, 0.18);
+      for (const polygon of flattened) {
+        if (polygon.points.length >= 3) polygons.push(polygon.points);
+      }
+    }
+  } catch {
+    return null;
+  }
+  // A single fill is a genuine path silhouette, so use its exact subpaths.
+  // Disjoint fills also keep their exact paths. Overlapping fills (fill + stroke
+  // output, or composite artwork) need a union; tracing the alpha mask gives
+  // that outer silhouette instead of extruding every internal overlap as its
+  // own wall.
+  if (complex || !polygons.length) return null;
+  if (fillCount > 1) {
+    const bounds = polygons.map((points) => {
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const [x, y] of points) {
+        minX = Math.min(minX, x);
+        minY = Math.min(minY, y);
+        maxX = Math.max(maxX, x);
+        maxY = Math.max(maxY, y);
+      }
+      return [minX, minY, maxX, maxY];
+    });
+    for (let i = 0; i < bounds.length; i++) {
+      for (let j = i + 1; j < bounds.length; j++) {
+        const a = bounds[i];
+        const b = bounds[j];
+        if (a[0] < b[2] - 1e-6 && b[0] < a[2] - 1e-6
+          && a[1] < b[3] - 1e-6 && b[1] < a[3] - 1e-6) return null;
+      }
+    }
+  }
+  let tolerance = 0.2;
+  let contours = polygons.map((points) => simplifyContour(
+    points.map(([x, y]) => ({ x: x - uw / 2, y: uh / 2 - y })),
+    tolerance,
+  )).filter((points) => points.length >= 3);
+  while (contours.reduce((sum, points) => sum + points.length, 0) > 160 && tolerance < 8) {
+    tolerance *= 1.6;
+    contours = polygons.map((points) => simplifyContour(
+      points.map(([x, y]) => ({ x: x - uw / 2, y: uh / 2 - y })),
+      tolerance,
+    )).filter((points) => points.length >= 3);
+  }
+  let budget = 160;
+  const kept = [];
+  for (const contour of contours) {
+    if (contour.length > budget) break;
+    kept.push(contour.map((point) => [point.x, point.y]));
+    budget -= contour.length;
+  }
+  return kept.length ? kept : null;
+}
+
+function extrusionContours(object) {
+  const vector = vectorContours(object);
+  if (vector?.length) return vector;
+  const [uw, uh] = object.size || [100, 100];
+  const longest = Math.max(uw, uh, 1);
+  const scale = Math.min(1, 192 / longest);
+  const width = Math.max(1, Math.round(uw * scale));
+  const height = Math.max(1, Math.round(uh * scale));
+  try {
+    const scene = buildScene(object.doc, {
+      viewMatrix: [scale, 0, 0, scale, 0, 0],
+      decodeImage: object.imageDecoder || (() => null),
+    });
+    const result = renderFrame(scene, { width, height, background: null });
+    const raw = traceAlphaContours(result.image, { threshold: 8, minArea: 2 });
+    let tolerance = 1;
+    let contours = raw.map((contour) => ({
+      ...contour,
+      points: simplifyContour(contour.points, tolerance),
+    })).filter((contour) => contour.points.length >= 3);
+    while (contours.reduce((sum, contour) => sum + contour.points.length, 0) > 160
+      && tolerance < 12) {
+      tolerance *= 1.6;
+      contours = raw.map((contour) => ({
+        ...contour,
+        points: simplifyContour(contour.points, tolerance),
+      })).filter((contour) => contour.points.length >= 3);
+    }
+    contours.sort((a, b) => Math.abs(b.area) - Math.abs(a.area));
+    let budget = 160;
+    const kept = [];
+    for (const contour of contours) {
+      if (contour.points.length > budget) break;
+      kept.push(contour);
+      budget -= contour.points.length;
+    }
+    if (!kept.length) throw new Error('empty silhouette');
+    return kept.map((contour) => contour.points.map((point) => [
+      point.x / scale - uw / 2,
+      uh / 2 - point.y / scale,
+    ]));
+  } catch {
+    return [[
+      [-uw / 2, uh / 2], [uw / 2, uh / 2], [uw / 2, -uh / 2], [-uw / 2, -uh / 2],
+    ]];
+  }
+}
+
+function buildExtrusionFaces(object) {
+  const [uw, uh] = object.size || [100, 100];
+  const depth = Math.max(0.02, Math.abs(Number(object.depth) || 1));
+  const frontScene = object.renderScene || object.scene;
+  const faces = {
+    front: {
+      doc: object.doc,
+      scene: frontScene,
+      fill: object.planeFill || EXTRUSION_SIDE_FILL,
+      size: [uw, uh],
+      matrix: M4.translate(0, 0, depth / 2),
+    },
+    back: {
+      doc: object.doc,
+      scene: frontScene,
+      fill: object.planeFill || EXTRUSION_SIDE_FILL,
+      size: [uw, uh],
+      matrix: M4.multiply(M4.rotateY(180), M4.translate(0, 0, depth / 2)),
+    },
+  };
+  const sideSource = `<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" viewBox="0 0 1 1"><rect width="1" height="1" fill="${EXTRUSION_SIDE_FILL}"/></svg>`;
+  const sideDoc = parseSvg(sideSource);
+  const sideScene = buildScene(sideDoc, { viewMatrix: [1, 0, 0, 1, 0, 0], space: 'user' });
+  let index = 0;
+  for (const contour of object.extrusionContours || []) {
+    for (let i = 0; i < contour.length; i++) {
+      const p0 = contour[i];
+      const p1 = contour[(i + 1) % contour.length];
+      const a = [p0[0], p0[1], depth / 2];
+      const b = [p1[0], p1[1], depth / 2];
+      const d = [p0[0], p0[1], -depth / 2];
+      const ex = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+      const ey = [d[0] - a[0], d[1] - a[1], d[2] - a[2]];
+      let normal = cross3(ex, ey);
+      if (Math.hypot(...normal) < 1e-6) normal = [0, 0, 1];
+      normal = normalize3(normal);
+      const t = [
+        a[0] + ex[0] * 0.5 + ey[0] * 0.5,
+        a[1] + ex[1] * 0.5 + ey[1] * 0.5,
+        a[2] + ex[2] * 0.5 + ey[2] * 0.5,
+      ];
+      faces[`side${index++}`] = {
+        doc: sideDoc,
+        scene: sideScene,
+        fill: EXTRUSION_SIDE_FILL,
+        size: [1, 1],
+        doubleSided: true,
+        matrix: [
+          ex[0], ex[1], ex[2], 0,
+          -ey[0], -ey[1], -ey[2], 0,
+          normal[0], normal[1], normal[2], 0,
+          t[0], t[1], t[2], 1,
+        ],
+      };
+    }
+  }
+  return faces;
+}
+
+function replaceObjectRecord(object, patch) {
+  const index = state.objects.findIndex((entry) => entry.id === object.id);
+  const next = { ...object, ...patch, renderCacheMap: null };
+  if (index >= 0) state.objects[index] = next;
+  return next;
+}
+
+function convertObjectToExtrusion(object, depth = 2) {
+  if (!object || object.kind === 'cube' || object.faces) return null;
+  const contours = extrusionContours(object);
+  const next = {
+    ...object,
+    kind: 'extrusion',
+    kindLabel: 'EXTRUDE',
+    depth: Math.max(0.02, Number(depth) || 2),
+    extrusionContours: contours,
+    faces: null,
+    renderCacheMap: null,
+  };
+  next.faces = buildExtrusionFaces(next);
+  return replaceObjectRecord(object, next);
+}
+
+function setExtrusionDepth(object, depth) {
+  if (!object || object.kind !== 'extrusion') return object;
+  const next = { ...object, depth: Math.max(0.02, Math.abs(Number(depth) || 0.02)) };
+  next.faces = buildExtrusionFaces(next);
+  return replaceObjectRecord(object, next);
+}
+
+function cubeFaceColors(object) {
+  return Object.fromEntries(
+    Object.entries(object.faces || {}).map(([side, face]) => [side, face.fill || '#4e8caa']),
+  );
+}
+
+function extrudeCubeFace(object, side, amount, normal, start = object) {
+  const axis = side === 'front' || side === 'back' ? 2
+    : side === 'left' || side === 'right' ? 0 : 1;
+  const startSize = (start.size || [100, 100, 100]).slice();
+  const nextSize = startSize.slice();
+  nextSize[axis] = Math.max(1, startSize[axis] + amount);
+  const actual = nextSize[axis] - startSize[axis];
+  const next = {
+    ...object,
+    size: nextSize,
+    matrix: M4.multiply(
+      M4.translate(normal[0] * actual / 2, normal[1] * actual / 2, normal[2] * actual / 2),
+      start.matrix,
+    ),
+  };
+  next.faces = createCubeFaces(nextSize, cubeFaceColors(object));
+  return replaceObjectRecord(object, next);
+}
+
+function extrudeExtrusionFace(object, side, amount, normal, start = object) {
+  if (side === 'front' || side === 'back') {
+    const startDepth = start.depth || 1;
+    const nextDepth = Math.max(0.02, startDepth + amount);
+    const actual = nextDepth - startDepth;
+    const next = {
+      ...object,
+      depth: nextDepth,
+      matrix: M4.multiply(
+        M4.translate(normal[0] * actual / 2, normal[1] * actual / 2, normal[2] * actual / 2),
+        start.matrix,
+      ),
+    };
+    next.faces = buildExtrusionFaces(next);
+    return replaceObjectRecord(object, next);
+  }
+  if (!side || !side.startsWith('side')) return object;
+  // A silhouette side is not a rectangle, so a true side extrusion would need
+  // a new cross-section. Scale the solid along that side's world normal while
+  // keeping the opposite extent as the hinge; front and back textures stretch
+  // with the object and the side face moves out or in.
+  const corners = objectCorners(start);
+  const projected = corners.map((point) => (
+    point[0] * normal[0] + point[1] * normal[1] + point[2] * normal[2]
+  ));
+  const extent = Math.max(...projected) - Math.min(...projected);
+  if (extent < 1e-6) return object;
+  const factor = Math.max(0.05, (extent + amount) / extent);
+  const scale = factor - 1;
+  const [nx, ny, nz] = normal;
+  const linear = [
+    1 + scale * nx * nx, scale * nx * ny, scale * nx * nz, 0,
+    scale * ny * nx, 1 + scale * ny * ny, scale * ny * nz, 0,
+    scale * nz * nx, scale * nz * ny, 1 + scale * nz * nz, 0,
+    0, 0, 0, 1,
+  ];
+  const next = {
+    ...object,
+    matrix: M4.multiply(
+      M4.translate(nx * amount / 2, ny * amount / 2, nz * amount / 2),
+      M4.multiply(linear, start.matrix),
+    ),
+  };
+  return replaceObjectRecord(object, next);
+}
 
 function addCubePrimitive() {
   const historyBefore = captureHistorySnapshot(true);
-  const faces = Object.fromEntries(
-    CUBE_SIDES.map((side) => [side, createCubeFace("#4e8caa", CUBE_ROTATIONS[side])]),
-  );
+  const faces = createCubeFaces([100, 100, 100]);
   const position = imagePlacement(100);
   const object = {
     id: `object${++state.objectSeq}`,
@@ -3468,6 +3785,7 @@ function setMouseMode(mode) {
     ? mode
     : 'select';
   state.mouseMode = next;
+  canvas.classList.toggle('extrude-mode', next === 'extrude');
   for (const button of mouseModeButtons) {
     button.setAttribute('aria-pressed', String(button.dataset.mouseMode === next));
   }
@@ -5198,7 +5516,7 @@ function sceneEntriesForCamera(camera) {
   return state.objects
     .filter(objectVisible)
     .flatMap((object) => {
-      if (object.kind === 'cube' && object.faces) {
+      if ((object.kind === 'cube' || object.kind === 'extrusion') && object.faces) {
         const base = objectDisplayMatrix(object, camera);
         return Object.entries(object.faces).map(([side, face]) => {
           const world = M4.multiply(base, face.matrix);
@@ -5210,7 +5528,8 @@ function sceneEntriesForCamera(camera) {
             camera.view[1] * normal[0] + camera.view[5] * normal[1] + camera.view[9] * normal[2],
             camera.view[2] * normal[0] + camera.view[6] * normal[1] + camera.view[10] * normal[2],
           ];
-          if (camera.nearClip !== false && normalView[0] * centerView[0] + normalView[1] * centerView[1] + normalView[2] * centerView[2] >= 0) return null;
+          if (!face.doubleSided && camera.nearClip !== false
+            && normalView[0] * centerView[0] + normalView[1] * centerView[1] + normalView[2] * centerView[2] >= 0) return null;
           const viewZ = viewZOf(camera, center);
           return {
             object,
@@ -5662,7 +5981,7 @@ function renderLegacy(quality) {
         ? (entry.side === 'top'
           ? (entry.object.materialScene || entry.object.materialFlatScene || entry.object.materialSideScene || entry.scene)
           : (entry.object.materialSideScene || entry.object.materialScene || entry.object.materialFlatScene || entry.scene))
-        : sceneForObject(entry.object);
+        : (entry.scene || sceneForObject(entry.object));
       const result = renderFrame(scene, {
         camera,
         width,
@@ -6113,9 +6432,10 @@ function renderExportCanvas({
         ? (entry.side === 'top'
           ? (entry.object.materialScene || entry.object.materialSideScene || entry.scene)
           : (entry.object.materialSideScene || entry.object.materialScene || entry.scene))
-        : (renderMode === 'rendered' && entry.object.materialScene
-          ? entry.object.materialScene
-          : entry.object.renderScene);
+        : (entry.scene
+          || (renderMode === 'rendered' && entry.object.materialScene
+            ? entry.object.materialScene
+            : entry.object.renderScene));
       const result = renderFrame(scene, {
         camera,
         width: w,
@@ -7319,6 +7639,186 @@ function waterOverlayHitAt(x, y, camera) {
   return null;
 }
 
+function extrudeTargetAt(event) {
+  if (!state.last || !state.lastCamera) return null;
+  const camera = state.lastCamera;
+  const region = state.lastRegion;
+  if (!region) return null;
+  const rect = canvas.getBoundingClientRect();
+  const scale = canvasCssScale();
+  const cssX = (event.clientX - rect.left) * scale.x;
+  const cssY = (event.clientY - rect.top) * scale.y;
+  if (cssX < region.x || cssX > region.x + region.w
+    || cssY < region.y || cssY > region.y + region.h) return null;
+  const renderX = ((cssX - region.x) * state.last.width) / region.w;
+  const renderY = ((cssY - region.y) * state.last.height) / region.h;
+  const ray = camera.rayFromScreen(renderX, renderY);
+  const sx = clamp(Math.floor(renderX), 0, Math.max(0, state.last.width - 1));
+  const sy = clamp(Math.floor(renderY), 0, Math.max(0, state.last.height - 1));
+  let best = null;
+  for (const entry of state.last.entries || []) {
+    if (!entry.off || !objectVisible(entry.object)) continue;
+    let alpha = 0;
+    try {
+      alpha = entry.off.getContext('2d').getImageData(sx, sy, 1, 1).data[3];
+    } catch {
+      alpha = 0;
+    }
+    if (alpha <= 8) continue;
+    const t = planeRayT(entryViewPlane(entry.root, camera), ray.origin, ray.direction);
+    if (t == null) continue;
+    const priority = Number(entry.priority) || 0;
+    if (!best || priority > best.priority || (priority === best.priority && t < best.t)) {
+      best = { object: entry.object, entry, side: entry.side || null, priority, t, root: entry.root };
+    }
+  }
+  if (!best) {
+    const byBounds = pickByBounds(camera, renderX, renderY);
+    if (!byBounds || byBounds.object.faces || byBounds.object.kind === 'cube'
+      || byBounds.object.kind === 'raster') return null;
+    const root = objectRoot(byBounds.object, camera);
+    const t = planeRayT(entryViewPlane(root, camera), ray.origin, ray.direction);
+    if (t == null) return null;
+    best = { object: byBounds.object, entry: null, side: null, priority: 0, t, root };
+  }
+  let normal = normalize3([best.root[8], best.root[9], best.root[10]]);
+  const origin = [best.root[12], best.root[13], best.root[14]];
+  if (best.side && best.side.startsWith('side')) {
+    const center = positionOf(best.object.matrix);
+    const outward = [
+      origin[0] - center[0],
+      origin[1] - center[1],
+      origin[2] - center[2],
+    ];
+    if (normal[0] * outward[0] + normal[1] * outward[1] + normal[2] * outward[2] < 0) {
+      normal = [-normal[0], -normal[1], -normal[2]];
+    }
+  }
+  const p0 = projectWorld(origin, M4.identity(), camera);
+  const p1 = projectWorld([
+    origin[0] + normal[0] * 10,
+    origin[1] + normal[1] * 10,
+    origin[2] + normal[2] * 10,
+  ], M4.identity(), camera);
+  let screenDir = [0, -1];
+  let screenPerWorld = 1;
+  if (p0 && p1) {
+    const dx = p1[0] - p0[0];
+    const dy = p1[1] - p0[1];
+    const length = Math.hypot(dx, dy);
+    if (length > 0.5) {
+      screenDir = [dx / length, dy / length];
+      screenPerWorld = length / 10;
+    }
+  }
+  if (screenPerWorld <= 0.02) {
+    // The normal is nearly end-on, so its projected direction carries no useful
+    // scale. Use the camera's world-per-pixel instead: dragging still changes
+    // depth by the distance the pointer moved in the view plane.
+    screenPerWorld = 1 / Math.max(1e-6, camera.worldPerPixel || 1);
+  }
+  return {
+    object: best.object,
+    entry: best.entry,
+    side: best.side,
+    vector: !best.object.faces && best.object.kind !== 'cube',
+    normal,
+    screenDir,
+    screenPerWorld,
+  };
+}
+
+function startExtrudeDrag(event, target) {
+  const historyBefore = captureHistorySnapshot();
+  selectObject(target.object.id);
+  state.extrude = {
+    id: target.object.id,
+    target,
+    object: target.object,
+    startObject: target.object,
+    historyBefore,
+    startX: event.clientX,
+    startY: event.clientY,
+    pointerId: event.pointerId,
+    converted: false,
+    changed: false,
+  };
+  canvas.setPointerCapture(event.pointerId);
+  canvas.classList.add('extruding');
+  setCameraInteracting(false);
+}
+
+function updateExtrudeDrag(event) {
+  const drag = state.extrude;
+  if (!drag) return;
+  const dx = event.clientX - drag.startX;
+  const dy = event.clientY - drag.startY;
+  if (Math.hypot(dx, dy) < 2) return;
+  const scale = canvasCssScale();
+  const region = state.lastRegion;
+  if (!region || !state.last) return;
+  const renderDx = dx * scale.x * (state.last.width / Math.max(1, region.w));
+  const renderDy = dy * scale.y * (state.last.height / Math.max(1, region.h));
+  let current = state.objects.find((object) => object.id === drag.id);
+  if (!current) return;
+  if (drag.target.vector && !drag.converted) {
+    const next = convertObjectToExtrusion(drag.startObject, 0.02);
+    if (!next) return;
+    drag.object = next;
+    drag.startObject = next;
+    drag.target = { ...drag.target, vector: false, entry: null, side: 'front' };
+    drag.converted = true;
+    drag.changed = true;
+    current = next;
+  }
+  const amount = (renderDx * drag.target.screenDir[0] + renderDy * drag.target.screenDir[1])
+    / Math.max(0.02, drag.target.screenPerWorld);
+  let next = current;
+  if (current.kind === 'cube') {
+    next = extrudeCubeFace(current, drag.target.side, amount, drag.target.normal, drag.startObject);
+  } else if (current.kind === 'extrusion') {
+    next = extrudeExtrusionFace(current, drag.target.side, amount, drag.target.normal, drag.startObject);
+  }
+  if (next && next !== current) {
+    drag.object = next;
+    drag.changed = drag.changed || Math.abs(amount) > 0.05;
+  }
+  requestRender(0.5);
+}
+
+function finishExtrudeDrag(event) {
+  const drag = state.extrude;
+  if (!drag) return;
+  if (drag.changed) {
+    pushHistory(drag.historyBefore);
+    updateObjectList();
+    updateInspector();
+    updateSceneMeta();
+  } else {
+    selectObject(drag.id);
+  }
+  state.extrude = null;
+  canvas.classList.remove('extruding');
+  if (event?.pointerId != null && canvas.hasPointerCapture(event.pointerId)) {
+    canvas.releasePointerCapture(event.pointerId);
+  }
+  requestFullRender();
+}
+
+function cancelExtrudeDrag() {
+  const drag = state.extrude;
+  if (!drag) return;
+  if (drag.pointerId != null && canvas.hasPointerCapture(drag.pointerId)) {
+    canvas.releasePointerCapture(drag.pointerId);
+  }
+  restoreHistorySnapshot(drag.historyBefore);
+  state.extrude = null;
+  canvas.classList.remove('extruding');
+  updateObjectList();
+  updateInspector();
+  requestFullRender();
+}
+
 async function pickAt(event) {
   if (!state.lastCamera || !state.last) return;
   const rect = canvas.getBoundingClientRect();
@@ -8412,6 +8912,13 @@ function objectToDocument(object) {
     );
     entry.size = Array.isArray(object.size) ? object.size.slice(0, 3) : [100, 100, 100];
   }
+  if (kind === 'extrusion') {
+    entry.depth = Number(object.depth) || 1;
+    entry.size = Array.isArray(object.size) ? object.size.slice(0, 2) : [100, 100];
+    entry.extrusionContours = (object.extrusionContours || []).map((contour) => (
+      contour.map(([x, y]) => [x, y])
+    ));
+  }
   if (kind === 'shape') {
     entry.plane = {
       size: Array.isArray(object.size) ? object.size.slice(0, 2) : [100, 100],
@@ -8588,7 +9095,7 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
     base.path = cached.meta.src;
   }
 
-  if (kind === 'svg') {
+  if (kind === 'svg' || kind === 'extrusion') {
     if (!asset?.text) throw new Error(`SVG object ${id} has no asset`);
     const doc = parseSvg(asset.text);
     const decodeImage = await createImageDecoder(doc, { baseUrl: sources.baseUrl || null });
@@ -8610,7 +9117,17 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
     base.bakeTarget = baked ? 1280 : null;
     base.texture = baked ? baked.raster : null;
     base.size = Array.isArray(entry.size) ? entry.size.slice(0, 2) : userSpaceOf(doc);
-    base.kindLabel = 'SVG';
+    base.kindLabel = kind === 'extrusion' ? 'EXTRUDE' : 'SVG';
+    if (kind === 'extrusion') {
+      base.depth = Math.max(0.02, Number(entry.depth) || 1);
+      base.extrusionContours = Array.isArray(entry.extrusionContours)
+        ? entry.extrusionContours
+          .filter((contour) => Array.isArray(contour) && contour.length >= 3)
+          .map((contour) => contour.map(([x, y]) => [Number(x) || 0, Number(y) || 0]))
+        : null;
+      if (!base.extrusionContours?.length) base.extrusionContours = extrusionContours(base);
+      base.faces = buildExtrusionFaces(base);
+    }
   } else if (kind === 'raster') {
     if (!asset?.bytes) throw new Error(`raster object ${id} has no asset`);
     const file = new File([asset.bytes], asset.name, { type: asset.mime || 'application/octet-stream' });
@@ -8653,26 +9170,17 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
     base.path = 'primitive/plane';
     base.kindLabel = 'PLANE';
   } else if (kind === 'cube') {
-    const rotations = {
-      front: M4.identity(),
-      back: M4.rotateY(180),
-      left: M4.rotateY(-90),
-      right: M4.rotateY(90),
-      top: M4.rotateX(-90),
-      bottom: M4.rotateX(90),
-    };
     const fills = entry.faces || {};
-    const faces = Object.fromEntries(
-      Object.entries(rotations).map(([side, rotation]) => [
-        side,
-        createCubeFace(fills[side]?.fill || '#4e8caa', rotation),
-      ]),
+    const colors = Object.fromEntries(
+      CUBE_SIDES.map((side) => [side, fills[side]?.fill || '#4e8caa']),
     );
+    const size = Array.isArray(entry.size) ? entry.size.slice(0, 3) : [100, 100, 100];
+    const faces = createCubeFaces(size, colors);
     base.doc = faces.front.doc;
     base.scene = faces.front.scene;
     base.renderScene = faces.front.scene;
     base.faces = faces;
-    base.size = Array.isArray(entry.size) ? entry.size.slice(0, 3) : [100, 100, 100];
+    base.size = size;
     base.path = 'primitive/cube';
     base.kindLabel = 'CUBE';
   } else {
@@ -9474,6 +9982,12 @@ canvas.addEventListener('pointerdown', (event) => {
     return;
   }
   if (event.button !== 0 && event.button !== 1) return;
+  if (state.mouseMode === 'extrude') {
+    if (event.button !== 0) return;
+    const target = extrudeTargetAt(event);
+    if (target) startExtrudeDrag(event, target);
+    return;
+  }
   canvas.setPointerCapture(event.pointerId);
   state.dragging = { x: event.clientX, y: event.clientY };
   state.panning = event.shiftKey || event.button === 1;
@@ -9493,6 +10007,10 @@ canvas.addEventListener('pointermove', (event) => {
   state.pointer = { x: event.clientX, y: event.clientY };
   if (state.modal) {
     updateModal(event);
+    return;
+  }
+  if (state.extrude) {
+    updateExtrudeDrag(event);
     return;
   }
   if (!state.dragging) return;
@@ -9533,6 +10051,10 @@ canvas.addEventListener('pointermove', (event) => {
 });
 
 function endDrag(event) {
+  if (state.extrude) {
+    finishExtrudeDrag(event);
+    return;
+  }
   if (!state.dragging) return;
   stopCameraDragLoop();
   state.waterQuadFallback = false;
@@ -9560,9 +10082,20 @@ function endDrag(event) {
   else requestFullRender();
 }
 canvas.addEventListener('pointerup', endDrag);
-canvas.addEventListener('pointercancel', endDrag);
+canvas.addEventListener('pointercancel', (event) => {
+  if (state.extrude) {
+    cancelExtrudeDrag();
+    return;
+  }
+  endDrag(event);
+});
 
 canvas.addEventListener('contextmenu', (event) => {
+  if (state.extrude) {
+    event.preventDefault();
+    cancelExtrudeDrag();
+    return;
+  }
   if (state.modal) {
     event.preventDefault();
     cancelModal();
@@ -9679,6 +10212,12 @@ canvas.addEventListener('wheel', (event) => {
 
 window.addEventListener('keydown', (event) => {
   if (!exportBackdrop.hidden) return;
+  if (state.extrude && (event.key === 'Escape' || event.key === 'Enter')) {
+    event.preventDefault();
+    if (event.key === 'Escape') cancelExtrudeDrag();
+    else finishExtrudeDrag(event);
+    return;
+  }
   const tag = event.target && event.target.tagName;
   if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
   const commandKey = (event.ctrlKey || event.metaKey) && !event.altKey;
@@ -9881,6 +10420,9 @@ window.__scene3d = {
   addPlane() {
     return addPlanePrimitive();
   },
+  addCube() {
+    return addCubePrimitive();
+  },
   setRenderMode(mode) {
     setRenderMode(mode);
   },
@@ -9889,6 +10431,42 @@ window.__scene3d = {
   },
   setMouseMode(mode) {
     setMouseMode(mode);
+  },
+  extrudeProbe(clientX, clientY) {
+    const target = extrudeTargetAt({ clientX, clientY });
+    if (!target) return null;
+    return {
+      id: target.object.id,
+      kind: target.object.kind,
+      side: target.side,
+      vector: target.vector,
+      normal: target.normal,
+    };
+  },
+  extrudeObject(id, depth = 2) {
+    const object = state.objects.find((entry) => entry.id === id);
+    if (!object) return false;
+    const historyBefore = captureHistorySnapshot();
+    const next = convertObjectToExtrusion(object, depth);
+    if (!next) return false;
+    selectObject(next.id);
+    pushHistory(historyBefore);
+    requestFullRender();
+    return true;
+  },
+  async sceneSnapshot() {
+    const { doc, files } = await serializeSceneDocument();
+    return {
+      doc,
+      files: files.map((file) => ({ src: file.src, bytes: Array.from(file.bytes) })),
+    };
+  },
+  async loadSceneSnapshot(snapshot) {
+    const files = new Map((snapshot.files || []).map((file) => [
+      file.src,
+      Uint8Array.from(file.bytes || []),
+    ]));
+    await applySceneDocument(snapshot.doc, { files });
   },
   setRendererMode(mode) {
     setRendererPreference(mode);
@@ -10274,6 +10852,16 @@ window.__scene3d = {
         id: object.id,
         name: object.name,
         kind: object.kind || null,
+        extrusion: object.kind === 'extrusion' ? {
+          depth: object.depth,
+          contours: object.extrusionContours?.length || 0,
+          points: (object.extrusionContours || []).reduce((sum, contour) => sum + contour.length, 0),
+          faces: Object.keys(object.faces || {}).length,
+          sideFaces: Object.keys(object.faces || {}).filter((side) => side.startsWith('side')).length,
+          frontDocument: object.faces?.front?.doc === object.doc,
+          backDocument: object.faces?.back?.doc === object.doc,
+          sideFill: object.faces?.side0?.fill || null,
+        } : null,
         matrix: object.matrix,
         transform: decompose(object.matrix),
         renderPriority: object.renderPriority || 0,
