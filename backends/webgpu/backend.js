@@ -410,6 +410,12 @@ export async function createWebGPUBackend(canvas, options = {}) {
       vectorSegments: state.vectorSegments,
       fallbackReasons: [...state.fallbackReasons].sort(),
       lost: state.lost,
+      adapterInfo: adapter.info ? {
+        vendor: adapter.info.vendor || '',
+        architecture: adapter.info.architecture || '',
+        device: adapter.info.device || '',
+        description: adapter.info.description || '',
+      } : null,
     };
   }
 

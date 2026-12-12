@@ -18,12 +18,16 @@ import {
   startWorkspaceServer,
   launchGpuBrowser,
   launchWebGLBrowser,
+  launchHardwareGpuBrowser,
   interceptWorkspace,
   compareRGBA,
+  readGpuInfo,
 } from './gpu-harness.mjs';
 
 const OUT = 'out/gpu-parity';
 mkdirSync(OUT, { recursive: true });
+const HARDWARE = process.argv.includes('--hardware');
+const gpuReports = [];
 
 const SCENES = [
   {
@@ -70,9 +74,13 @@ async function settle(page, camera) {
 }
 
 async function runRenderer(renderer) {
-  const browser = renderer === 'webgl2' ? await launchWebGLBrowser() : await launchGpuBrowser();
+  const browser = HARDWARE
+    ? await launchHardwareGpuBrowser()
+    : (renderer === 'webgl2' ? await launchWebGLBrowser() : await launchGpuBrowser());
   const page = await browser.newPage();
   await page.setViewport({ width: 1280, height: 800 });
+  const gpu = await readGpuInfo(page);
+  gpuReports.push({ renderer, hardware: HARDWARE, ...gpu });
   page.on('pageerror', (error) => pageErrors.push(`${renderer}: ${error}`));
   page.on('console', (message) => {
     if (message.type() === 'error') pageErrors.push(`${renderer}: ${message.text()}`);
@@ -169,6 +177,39 @@ async function checkInsecureFallback() {
   await browser.close();
 }
 
+if (HARDWARE) {
+  const preflightBrowser = await launchHardwareGpuBrowser();
+  const preflightPage = await preflightBrowser.newPage();
+  const gpu = await readGpuInfo(preflightPage);
+  const adapter = await preflightPage.evaluate(async () => {
+    const candidate = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' });
+    return candidate?.info ? {
+      vendor: candidate.info.vendor || '',
+      architecture: candidate.info.architecture || '',
+      device: candidate.info.device || '',
+      description: candidate.info.description || '',
+    } : null;
+  }).catch(() => null);
+  await preflightBrowser.close();
+  gpuReports.push({ renderer: 'preflight', hardware: true, ...gpu, adapter });
+  if (!gpu.webgl2) {
+    const report = {
+      hardware: true,
+      gpu: gpuReports,
+      ok: false,
+      failures: ['hardware mode needs a GPU-backed WebGL2 context; this host only exposes software rendering'],
+      runs: [],
+    };
+    writeFileSync(join(OUT, 'report.json'), JSON.stringify(report, null, 2));
+    console.log(JSON.stringify(report, null, 2));
+    await server.close();
+    process.exit(1);
+  }
+  if (gpu.software) {
+    console.warn(`[gpu-parity] hardware mode fell back to software WebGL: ${gpu.webglRenderer}`);
+  }
+}
+
 await runRenderer('webgl2');
 await runRenderer('webgpu');
 await checkInsecureFallback();
@@ -190,6 +231,8 @@ for (const scene of SCENES) {
 if (pageErrors.length) failures.push(...pageErrors);
 
 const report = {
+  hardware: HARDWARE,
+  gpu: gpuReports,
   ok: failures.length === 0,
   scenes: SCENES.map((scene) => ({ name: scene.name, scene: scene.scene, parity: scene.parity })),
   runs,

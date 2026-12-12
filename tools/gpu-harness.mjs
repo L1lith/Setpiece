@@ -80,10 +80,53 @@ export function launchWebGLBrowser() {
       '--no-sandbox',
       '--disable-dev-shm-usage',
       '--disable-gpu-sandbox',
+      // Fallback only; Chrome still prefers a hardware adapter when one is
+      // exposed. The CI sandbox has no GPU, so this is what runs there.
       '--enable-unsafe-swiftshader',
       '--no-proxy-server',
       '--force-color-profile=srgb',
     ],
+  });
+}
+
+/**
+ * Hardware-first browser. Unlike launchGpuBrowser this does not force the
+ * SwiftShader Vulkan backend; Chrome uses hardware when available and falls
+ * back to SwiftShader only if it has no usable adapter. Use it for local
+ * performance measurements, not for deterministic CI parity.
+ */
+export function launchHardwareGpuBrowser() {
+  return puppeteer.launch({
+    headless: true,
+    args: [
+      '--no-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-gpu-sandbox',
+      '--enable-unsafe-swiftshader',
+      '--enable-unsafe-webgpu',
+      '--enable-features=Vulkan',
+      // Keep the ANGLE Vulkan path for canvas presentation, but do not pin it
+      // to the software Vulkan driver.
+      '--use-angle=vulkan',
+      '--no-proxy-server',
+      '--force-color-profile=srgb',
+    ],
+  });
+}
+
+export async function readGpuInfo(page) {
+  return page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl2', { powerPreference: 'high-performance' });
+    const debug = gl?.getExtension('WEBGL_debug_renderer_info');
+    const renderer = debug
+      ? gl.getParameter(debug.UNMASKED_RENDERER_WEBGL)
+      : null;
+    return {
+      webgl2: Boolean(gl),
+      webglRenderer: renderer,
+      software: Boolean(renderer && /swiftshader|llvmpipe|software/i.test(renderer)),
+    };
   });
 }
 
