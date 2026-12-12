@@ -121,6 +121,7 @@ node tools/gpu-parity.mjs                      # WebGL2/WebGPU scene parity, bak
 node tools/renderer-check.mjs                  # scene editor renderer/style modes, auto FPS, GPU picking
 node tools/water-drag-check.mjs                # live water surface and animation during camera drags
 node tools/editor-perf-check.mjs               # startup deferral, continuous drag rendering, DPR backing
+node tools/vector-perf-check.mjs [--hardware]  # retained vector drag: quality, draw count, FPS
 npm run build:graph                           # rebuild the committed Rete bundle
 node tools/3d.mjs corpus/user/X.svg --montage  # camera views -> out/3d/
 node tools/shot.mjs out/viewer.png            # Chromium screenshot
@@ -927,8 +928,8 @@ Each of these was a real bug. Do not reintroduce them.
      scene (`unsupportedSceneObjects` rejects it first); do not benchmark CPU
      for a material scene when WebGL2 is available; and derive the live FPS from
      the existing frame ledger instead of rendering 400 ms of forced full-quality
-     frames. The graph editor and water template are mounted only after the
-     default artwork has had a chance to paint.
+     frames. The default vector scene never mounts Rete; the graph editor and
+     water template are built only for the opt-in `?water=1` demo.
 
 119. **Drag performance follows the real frame interval and backing size.**
      Every render request is clamped to `dragQuality` while dragging. The drag
@@ -1082,6 +1083,12 @@ The scene editor's app settings popover has two independent selectors:
   warms both, measures median frame time and requires a 10% win; a tie stays
   Editor.
 
+A vector-only scene starts on the retained WebGPU path when the browser exposes
+WebGPU: object textures are baked once and the frame loop draws one quad per
+object. Successful GPU frames run a 60 Hz retained-vector loop, so the static
+scene stays at display rate without CPU rasterisation or drag blur. Auto still
+measures and may return to WebGL2/CPU if WebGPU is slower.
+
 Backend Auto warms all three modes, measures median frame time and prefers
 WebGPU or CPU only when it is meaningfully faster than WebGL2 (5-10%). CPU and
 WebGL2 share the same CPU raster path for flat artwork, so Auto normally keeps
@@ -1110,12 +1117,14 @@ scores all three and shows a live ~6-12 FPS for this headless flat scene. The
 flat-multi object's GPU bake is ~1.0-1.4 s; it is cached across style/backend
 changes. A camera drag now runs a preview rAF loop, adapts its quality to the
 render+paint budget, and renders continuously while the pointer is held still.
-Startup no longer blocks on Auto: a cached/default WebGL2 + Rendered frame is
-applied immediately, the graph editor and water template mount on an idle
-callback, and Auto measurement runs later and stores its winner. In the
-`editor-perf-check` headless WebGL run, first scene readiness is ~0.7 s and the
-water demo is ~1.7 s (down from ~2.2/3.1 s); Auto completes in the background
-after the page is usable.
+Startup no longer blocks on Auto: a cached/default backend/style is applied
+immediately, Auto measurement is deferred, and the graph editor/water template
+are only mounted for the opt-in `?water=1` demo. Vector-only Auto starts on the
+retained WebGPU path when the browser exposes WebGPU, so the default logo and
+additional flat vectors render from fixed-resolution textures with one quad per
+object instead of CPU rasterising every camera frame. In the
+`editor-perf-check` headless WebGL run, first scene readiness is ~0.9 s and the
+vector default is usable immediately; Auto completes in the background.
 
 During a drag, every `requestRender` is clamped to `dragQuality`, the loop uses
 the real rAF interval as well as render+paint, the canvas backing store drops
@@ -1452,7 +1461,11 @@ surface texture. The node connectors are drawn to the visible socket edges; the
 node wrapper must stay `overflow: visible` so sockets are not clipped. The Add menu has Primitives > Plane and Primitives > Cube entries. A plane is a
 fixed 100 x 100 SVG-backed scene object; a cube is one object with six 100 x 100
 faces composed through the painter order. Neither is an editable mesh. The
-On startup the scene adds a cube, selects it, mounts the graph editor and applies the Cartoon Water Simulator template in Rendered mode; this is the repeatable browser smoke test. The Graph header also opens a Templates menu; choosing a template replaces the
+The default scene is the vector-only DeepSand logo. The water cube/graph demo is
+opt-in with `?water=1`: it adds the cube, selects it, mounts the graph editor and
+applies the Cartoon Water Simulator template in Rendered mode. Water-dependent
+checks use that query; the normal startup never mounts Rete or builds the water
+template. The Graph header also opens a Templates menu; choosing a template replaces the
 selected object graph and loads a fitted view in the existing graph panel; it
 does not enter fullscreen. Cartoon Water Simulator is a 27-node primitive graph
 (UV/Time, split/combine vector, flow math, two Voronoi-edge masks and a
@@ -2042,7 +2055,7 @@ interpretable.
   image node with pixels and must not report `image` as unsupported.
 
 - Picking/group checks: `node tools/pick-check.mjs` clicks real pixels to select
-  the default water cube, click through the logo's transparent rounded corner to
+  the opt-in `?water=1` water cube, click through the logo's transparent rounded corner to
   the plane behind, verify click-through off selects the front rectangle, check
   nearest-plane and renderPriority order, group two objects and hide/show the
   group and one child, reload the serialized group/visibility state, rename the
@@ -2102,6 +2115,12 @@ interpretable.
   The three stacked canvases are also what the existing camera/pick checks read
   in headless mode.
 
+- Retained-vector performance: `node tools/vector-perf-check.mjs` builds a
+  16-object vector grid, drags it on WebGPU and WebGL2, and reports draw calls,
+  drag quality and FPS. The WebGPU path must keep quality 1 (no drag blur) and
+  one draw per object. Use `--hardware` on a real GPU; without it the harness
+  runs the deterministic SwiftShader WebGPU path.
+
 - Editor startup/drag performance: `node tools/editor-perf-check.mjs` loads the
   scene editor at DPR 2 with Auto preferences, asserts the page is usable and
   the Auto benchmark is still deferred at first paint, then waits for the
@@ -2111,7 +2130,7 @@ interpretable.
   `out/editor-perf/report.json` and `drag.png`.
 
 - Live-water drag check: `node tools/water-drag-check.mjs` loads the default
-  water cube, waits for the displaced top surface, drags the orbit camera, and
+  `?water=1` water cube, waits for the displaced top surface, drags the orbit camera, and
   asserts a live top surface is still active (displaced mesh on a fast host,
   textured-quad fallback on a slow one), the water animation advanced, the mesh
   was not permanently disabled, quality did not collapse to the old 0.15

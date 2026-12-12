@@ -64,6 +64,15 @@ import {
 const HEADLESS_RENDER = typeof navigator !== 'undefined'
   && (navigator.webdriver === true || window.__SETPIECE_HEADLESS__ === true);
 
+const WATER_DEMO = (() => {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('water') === '1' || params.has('water-demo');
+  } catch {
+    return false;
+  }
+})();
+
 const DOCUMENTS = [
   { path: 'user/1796378247323-Deepsandlogo.svg', label: 'Deepsand logo' },
   { path: 'user/1796371618831-Skultulaartwork.svg', label: 'Skulltula artwork' },
@@ -1961,6 +1970,7 @@ function applyRendererEffective(mode) {
   const next = mode === 'webgpu' ? 'webgpu' : (mode === 'cpu' ? 'cpu' : 'webgl2');
   state.rendererEffective = next;
   state.cpuRenderer = next === 'cpu';
+  if (next !== 'webgpu') stopVectorFrameLoop();
   if (next === 'cpu') {
     // The water frame loop is a WebGL2 mesh path; stop it and let Rendered
     // style use the flat CPU material raster instead.
@@ -4974,6 +4984,23 @@ function updateFpsMeter() {
   renderedFrameTimes = renderedFrameTimes.filter((time) => now - time < 1000);
   fpsMeter.textContent = `${renderedFrameTimes.length} FPS`;
 }
+function startVectorFrameLoop() {
+  if (state.vectorFrameLoop || HEADLESS_RENDER) return;
+  if (state.rendererEffective !== 'webgpu' || !state.objects.length) return;
+  const step = () => {
+    state.vectorFrameLoop = 0;
+    if (state.rendererEffective !== 'webgpu' || !state.objects.length) return;
+    requestRender(1);
+    state.vectorFrameLoop = requestAnimationFrame(step);
+  };
+  state.vectorFrameLoop = requestAnimationFrame(step);
+}
+
+function stopVectorFrameLoop() {
+  if (state.vectorFrameLoop) cancelAnimationFrame(state.vectorFrameLoop);
+  state.vectorFrameLoop = 0;
+}
+
 let waterFrameLoop = 0;
 let waterQuality = 1;
 let waterFrameEma = 0;
@@ -5341,7 +5368,9 @@ function frameContext(quality) {
 
 function renderLegacy(quality) {
   // A fallback frame must not leave the last GPU scene composited on top of
-  // the legacy result.
+  // the legacy result. A WebGPU frame cannot hold this scene; do not keep a
+  // 60 fps vector loop retrying it.
+  if (state.rendererEffective === 'webgpu') stopVectorFrameLoop();
   if (gpuCanvas && state.rendererEffective === 'webgpu') gpuCanvas.hidden = true;
   const { region, width, height, camera } = frameContext(quality);
   // A baked clip/mask/filter plane is a fixed-resolution texture. Raise it
@@ -5642,7 +5671,9 @@ function renderWebGPU(quality) {
     if (result.reason === 'pending') scheduleGpuPrepare();
     return false;
   }
+  const hadGpuReason = Boolean(state.gpuReason);
   state.gpuReason = null;
+  if (hadGpuReason) updateRendererStatus();
   const images = sorted.map((entry) => ({
     object: entry.object,
     off: null,
@@ -5659,7 +5690,10 @@ function renderWebGPU(quality) {
   state.rasterMs = 0;
   state.draws = result.drawCalls;
   state.renderMs = result.frameMs;
-  state.lastRenderQuality = quality;
+  // The retained GPU pass always renders at the overlay resolution; the drag
+  // quality argument only gates scheduling, so the displayed surface stays
+  // sharp even when a CPU-preview quality would be lower.
+  state.lastRenderQuality = 1;
   state.gpuFrame = result;
   if (gpuCanvas) gpuCanvas.hidden = false;
   const paintStarted = performance.now();
@@ -5667,6 +5701,7 @@ function renderWebGPU(quality) {
   state.paintMs = performance.now() - paintStarted;
   recordRenderedFrame();
   updateStats(result.drawCalls, 0, 0, 0, 0);
+  startVectorFrameLoop();
   return true;
 }
 
@@ -10354,10 +10389,10 @@ addDocument(DOCUMENTS[0].path, { history: false })
     } catch (error) {
       console.error('project restore failed', error);
     }
-    if (!restored) {
-      // Let the default artwork paint and the shell become interactive before
-      // mounting Rete and building the 27-node water template. Those were the
-      // second half of a multi-second blank startup on slow machines.
+    if (!restored && WATER_DEMO) {
+      // The water cube is an opt-in demo (`?water=1`). The default scene is
+      // vector-only so startup does not mount Rete or build a 27-node water
+      // graph before the user can work.
       requestRender(1);
       await new Promise((resolve) => {
         const run = async () => {
@@ -10372,6 +10407,8 @@ addDocument(DOCUMENTS[0].path, { history: false })
         if ('requestIdleCallback' in window) requestIdleCallback(run, { timeout: 1200 });
         else setTimeout(run, 50);
       });
+    } else if (!restored) {
+      requestRender(1);
     }
     projectStorageHint();
     window.__waterDemoReady = true;
@@ -10390,7 +10427,13 @@ addDocument(DOCUMENTS[0].path, { history: false })
         }
         if (initial === 'cpu' && hasMaterialObjects() && hasWebGL2()) initial = 'webgl2';
         if (!initial || initial === 'cpu' && !hasWebGL2()) {
-          initial = hasWebGL2() ? 'webgl2' : 'cpu';
+          // A vector-only scene is the case the retained WebGPU path was built
+          // for: fixed-resolution object textures, one quad per object, and no
+          // per-frame CPU raster/blur. Start there when the browser exposes
+          // WebGPU; the deferred Auto measurement can still reject it.
+          initial = !hasMaterialObjects() && navigator.gpu
+            ? 'webgpu'
+            : (hasWebGL2() ? 'webgl2' : 'cpu');
         }
         applyRendererEffective(initial);
       } else {

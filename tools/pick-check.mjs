@@ -167,7 +167,7 @@ async function main() {
 
   await step('load scene editor', async () => {
     await page.setViewport({ width: 1440, height: 900 });
-    await page.goto('http://viewer.local/app/scene.html', { waitUntil: 'load', timeout: stepMs });
+    await page.goto('http://viewer.local/app/scene.html?water=1', { waitUntil: 'load', timeout: stepMs });
     const ready = await page.waitForFunction(
       'window.__waterDemoReady === true || window.__waterDemoError',
       { timeout: stepMs },

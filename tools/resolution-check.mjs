@@ -129,7 +129,7 @@ async function main() {
 
 
   const view = await step('viewport and material textures scale to device pixels', async () => {
-    await page.goto('http://localhost/app/scene.html', { waitUntil: 'load', timeout: stepMs });
+    await page.goto('http://localhost/app/scene.html?water=1', { waitUntil: 'load', timeout: stepMs });
     await page.waitForFunction('window.__waterDemoReady === true || window.__waterDemoError', { timeout: stepMs });
     await page.waitForFunction(() => {
       const m = window.__scene3d.measure();
