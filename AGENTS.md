@@ -1001,25 +1001,27 @@ Each of these was a real bug. Do not reintroduce them.
      Inkscape-authored DeepSand logo's opaque rounded-square background does,
      that outer contour is the exact silhouette and embedded reference images
      are ignored. Other overlapping or clipped/masked/filtered artwork is
-     rendered filter-free at up to 1024 px, traced at solid alpha (>128), and
+     rendered filter-free at up to 2048 px, traced at solid alpha (>128), and
      simplified to at most 1600 contour points. Dropping filters keeps blurred
      shadow halos out of the silhouette; tracing solid alpha keeps them out of
      the side colours. Front and back reuse the source document. Side colour is
-     discrete, never smoothed or gradient-filled. Long contour edges take the
-     deep fill colour; runs of short contour edges (a rounded corner) take the
-     shallow edge colour and one representative per run, so a corner sliver is
-     one clean flat region instead of one stripe per segment. A plane uses its
+     sampled just inside each contour edge. The inspector's Side colors control
+     has two modes: Exact paints each quad with that flat sample; Smooth
+     interpolates the two adjacent samples across the quad. A plane uses its
      plane fill. Each quad is filled and stroked separately with its own colour;
      grouping quads into one compound path caused nonzero-winding cancellation
-     and transparent side bands. The band is one separate entry, painted before
-     the end faces, so changing which end survives culling cannot make it
-     disappear: the logo's 132 edges would otherwise mean 132 full-canvas
-     rasters per frame. Side quads are near-clipped as polygons rather than
-     dropped. Edge-on, when both end faces are culled, that same side
-     entry keeps the solid visible. Cube face docs/scenes
-     and the one-pixel side document are cached, because a drag rebuilds every
-     side matrix on each pointer move. Side picking tests the
-     exact silhouette, not the document rectangle, so a star's bands remain
+     and transparent side bands. The side wall is pushed a hair past both end
+     planes so antialiasing cannot leave a transparent hairline where it meets
+     an end face. The band is one separate entry, painted before the end faces,
+     so changing which end survives culling cannot make it disappear: the logo's
+     132 edges would otherwise mean 132 full-canvas rasters per frame. Side
+     quads are near-clipped as polygons rather than dropped. Edge-on, when both
+     end faces are culled, that same side entry keeps the solid visible. Cube
+     face docs/scenes and the one-pixel side document are cached, because a drag
+     rebuilds every side matrix on each pointer move; the side entry cache key
+     includes `sideColorMode`, or switching Exact/Smooth would keep the old
+     canvas. Side picking tests the exact silhouette, not the document
+     rectangle, so a star's bands remain
      grab-able. A cube face drag resizes one box dimension; an extrusion
      front/back changes signed depth. Signed depth lets a flat plane extrude in
      either direction, and dragging the active end through the fixed end swaps
@@ -1441,10 +1443,10 @@ box dimension while the opposite face stays fixed. Dragging a vector shape
 converts it into a `kind: 'extrusion'` object on the first real movement: a
 single fill, disjoint fills, or a fill that contains every other fill uses its
 exact flattened path contour as the side profile; the source document is kept
-on both end faces, and side faces use discrete flat colours: deep fill samples
-on long edges, one shallow sampled colour per curved corner run, and the plane
-colour for plane objects. A corner sliver is therefore one clean shape, not a
-gradient or a set of stripes. This is what lets the Inkscape-authored logo use its outer rounded-square
+on both end faces. Side faces use colour sampled just inside the silhouette
+edge. The inspector's Side colors row switches between Exact (one flat sample
+per quad) and Smooth (the adjacent samples interpolated across the quad); plane
+objects use their plane colour. This is what lets the Inkscape-authored logo use its outer rounded-square
 vector rather than a raster trace. Other overlapping or clipped/masked/filtered
 artwork uses a filter-free, high-resolution alpha union so shadows do not
 become the silhouette and internal overlaps do not create side walls. The side
@@ -1458,7 +1460,7 @@ navigation. Front/back faces change depth; a silhouette side face scales the sol
 along that side's outward normal. A click without movement only selects.
 `Escape`/right-click cancels and `Enter` commits; the whole drag is one history
 entry. `measure().objects[]` reports `extrusion` with contour, point, face,
-side and end-document counts, and `window.__scene3d.extrudeObject(id, depth)`,
+side and end-document counts plus `sideColorMode`, and `window.__scene3d.extrudeObject(id, depth)`,
 `extrudeProbe(x, y)`, `sceneSnapshot()` and `loadSceneSnapshot(snapshot)` expose
 it for checks. `tools/pick-check.mjs` asserts the strip geometry, gaps, sidebar
 distance, default, icon centering, placeholder selection and the sliding
