@@ -1008,11 +1008,13 @@ Each of these was a real bug. Do not reintroduce them.
      colours rather than a neutral grey. They are projected into the visible end
      face's canvas with `destination-over`, not rendered as one full-canvas entry
      each: the logo's 68 edges previously meant 68 extra Canvas2D rasters per
-     frame. Each quad is also stroked in its own colour because separate
-     antialiased fills left hairline holes at shared edges. Edge-on, when both
-     end faces are culled, a side-only entry keeps the solid visible. Cube face
-     docs/scenes and the one-pixel side document are cached, because a drag
-     rebuilds every side matrix on each pointer move. Side picking tests the
+     frame. The side band is always its own entry, painted before the end faces,
+     so changing which end survives culling cannot make the band disappear.
+     Each quad is also stroked in its own colour because separate antialiased
+     fills left hairline holes at shared edges. Edge-on, when both end faces are
+     culled, that same side entry keeps the solid visible. Cube face docs/scenes
+     and the one-pixel side document are cached, because a drag rebuilds every
+     side matrix on each pointer move. Side picking tests the
      exact silhouette, not the document rectangle, so a star's bands remain
      grab-able. A cube face drag resizes one box dimension; an extrusion
      front/back changes depth; an extrusion side scales about the opposite side's
@@ -1439,8 +1441,9 @@ overlapping fills and clipped/masked/filtered artwork use a user-space alpha
 union so internal overlaps do not become visible side walls. Side quads are
 projected into the visible end-face canvas, not allocated as separate
 full-canvas entries, are stroked to close antialiased seams, and use the exact
-silhouette for picking. If both end faces are culled edge-on, a side-only entry
-keeps the band visible. Dragging empty space with Extrude active falls back to
+silhouette for picking. The side band is a separate entry from the end faces and
+always paints first, so it cannot vanish when the visible end changes or the
+solid goes edge-on. Dragging empty space with Extrude active falls back to
 normal orbit/pan navigation. Front/back faces change depth; a silhouette side face scales the solid
 along that side's outward normal. A click without movement only selects.
 `Escape`/right-click cancels and `Enter` commits; the whole drag is one history
