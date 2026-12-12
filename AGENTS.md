@@ -936,6 +936,18 @@ Each of these was a real bug. Do not reintroduce them.
      the live water mesh is capped at 384 px during the drag. This removes the
      remaining 30 fps DPR-2/compositor case without making the idle render soft.
 
+120. **SwiftShader is the deterministic CI fallback, not the product renderer.**
+     The app asks WebGL2 and WebGPU for `high-performance` adapters, and the
+     browser uses hardware when it exposes one. `launchGpuBrowser` pins the
+     SwiftShader Vulkan path because the GPU checks must be reproducible on
+     machines with no GPU; that path has no WebGL2, so it runs one browser per
+     backend. Do not treat those timings as hardware performance. Use
+     `node tools/gpu-parity.mjs --hardware` for a hardware-first local run;
+     `readGpuInfo`/`adapterInfo` report the actual adapter, and the settings
+     status appends `software WebGL` or `software GPU` when the browser fell
+     back. A real swap is a browser/driver setting (hardware acceleration on),
+     not an application constant.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
@@ -2044,6 +2056,11 @@ interpretable.
   % > 48 and alpha error. Current worst: donut SSIM 0.9971, MAE 0.0834, and all
   error is edge coverage. GPU bake time is reported beside CPU time.
 
+- Hardware performance: `node tools/gpu-parity.mjs --hardware` runs the same
+  parity scenes through a hardware-first browser. It reports the WebGL renderer
+  and WebGPU adapter and exits with a clear message when the host exposes only
+  software rendering. The default run remains SwiftShader/CI.
+
 - WebGPU runtime parity: `node tools/gpu-parity.mjs` runs the flat scene (GPU
   vector path) and the logo scene (CPU fallback) through WebGL2 and WebGPU at a
   fixed camera and 1280x800, compares screenshots (flat SSIM 0.99967 / MAE
@@ -2107,7 +2124,10 @@ SSIM alone hides structured error.
   canvas presentation through SwiftShader additionally needs
   `--enable-features=Vulkan --use-vulkan=swiftshader --use-angle=vulkan`.
   That path does not expose WebGL2, so `gpu-parity.mjs` uses one browser per
-  backend. The adapter reports `architecture: swiftshader`.
+  backend. The adapter reports `architecture: swiftshader`. This is a CI
+  fallback: the product and `--hardware` runs leave adapter choice to the
+  browser. `readGpuInfo` reads `WEBGL_debug_renderer_info`, and the editor's
+  `measure().renderer.webgl` / `gpu.adapterInfo` expose the chosen adapter.
 - The reference build is chosen by `tools/inkscape.mjs`: the newest of
   `vendor/ink14/inkscape` and `inkscape` on PATH, and **never anything below
   1.4**. `/usr/bin/inkscape` here is 1.2.2; when it won by default the probe

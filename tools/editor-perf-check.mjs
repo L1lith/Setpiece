@@ -8,7 +8,7 @@
 
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { startWorkspaceServer, launchWebGLBrowser } from './gpu-harness.mjs';
+import { startWorkspaceServer, launchWebGLBrowser, readGpuInfo } from './gpu-harness.mjs';
 
 const OUT = 'out/editor-perf';
 mkdirSync(OUT, { recursive: true });
@@ -29,6 +29,10 @@ await page.evaluateOnNewDocument(() => {
   localStorage.setItem('setpiece-render-style-mode', 'auto');
 });
 
+const gpu = await readGpuInfo(page);
+if (gpu.software) {
+  console.warn(`[editor-perf] software WebGL adapter: ${gpu.webglRenderer || 'unknown'}`);
+}
 await page.goto(`${server.url}/app/scene.html`, { waitUntil: 'load', timeout: 30_000 });
 await page.waitForFunction('window.__sceneReady === true || window.__sceneError', { timeout: 30_000 });
 const sceneReady = await page.evaluate(() => performance.now());
@@ -117,6 +121,7 @@ for (const error of errors) {
 }
 const report = {
   ok: failures.length === 0,
+  gpu,
   startup: { sceneReady, demoReady, atDemo, afterAuto },
   drag: { before, held, heldStill, after },
   errors,

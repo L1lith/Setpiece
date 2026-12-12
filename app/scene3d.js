@@ -1840,16 +1840,26 @@ function readAutoChoice(key, allowed) {
   }
 }
 
-let webgl2Support = null;
-function hasWebGL2() {
-  if (webgl2Support !== null) return webgl2Support;
+let webgl2Info = null;
+function getWebGL2Info() {
+  if (webgl2Info) return webgl2Info;
   try {
     const probe = document.createElement('canvas');
-    webgl2Support = Boolean(probe.getContext('webgl2'));
+    const gl = probe.getContext('webgl2', { powerPreference: 'high-performance' });
+    const debug = gl?.getExtension('WEBGL_debug_renderer_info');
+    const renderer = debug ? gl.getParameter(debug.UNMASKED_RENDERER_WEBGL) : null;
+    webgl2Info = {
+      available: Boolean(gl),
+      renderer,
+      software: Boolean(renderer && /swiftshader|llvmpipe|software/i.test(renderer)),
+    };
   } catch {
-    webgl2Support = false;
+    webgl2Info = { available: false, renderer: null, software: false };
   }
-  return webgl2Support;
+  return webgl2Info;
+}
+function hasWebGL2() {
+  return getWebGL2Info().available;
 }
 
 function updateRendererStatus() {
@@ -1864,8 +1874,17 @@ function updateRendererStatus() {
   const style = state.renderMode === 'rendered' ? 'Rendered' : 'Editor';
   const fps = state.liveFps ?? state.rendererInfo?.fps ?? state.styleInfo?.fps;
   const auto = state.rendererMode === 'auto' ? 'Auto · ' : '';
+  let software = '';
+  if (state.rendererEffective === 'webgl2' && getWebGL2Info().software) {
+    software = ' · software WebGL';
+  } else if (state.rendererEffective === 'webgpu' && state.sceneGPU) {
+    const adapter = state.sceneGPU.measure()?.adapterInfo;
+    if (adapter && /swiftshader|llvmpipe|software/i.test(
+      `${adapter.vendor} ${adapter.architecture} ${adapter.description}`,
+    )) software = ' · software GPU';
+  }
   const reason = state.gpuReason ? ` · ${state.gpuReason}` : '';
-  rendererStatusEl.textContent = `${auto}${backend} · ${style}${fps ? ` · ${Math.round(fps)} FPS` : ''}${reason}`;
+  rendererStatusEl.textContent = `${auto}${backend} · ${style}${fps ? ` · ${Math.round(fps)} FPS` : ''}${software}${reason}`;
 }
 
 function measureLiveFps(duration = 600) {
@@ -9642,6 +9661,7 @@ window.__scene3d = {
         styleInfo: state.styleInfo,
         liveFps: state.liveFps,
         gpu: state.sceneGPU ? state.sceneGPU.measure() : null,
+        webgl: getWebGL2Info(),
       },
       sidebarCollapsed: state.sidebarCollapsed,
       cameraInSelection: state.cameraInSelection,
