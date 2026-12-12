@@ -948,6 +948,15 @@ Each of these was a real bug. Do not reintroduce them.
      back. A real swap is a browser/driver setting (hardware acceleration on),
      not an application constant.
 
+121. **When the displaced water mesh misses the drag budget, use two textured
+     triangles, not a flat solid top.** The material raster is copied to a 2D
+     canvas once per material tick; the drag preview draws the cube top with two
+     affine texture triangles, keeping the foam/colour live without a per-frame
+     WebGL-to-2D readback. The displaced mesh returns on release. This is the
+     browser-only 30 fps fix for machines where the surface transfer cannot hold
+     the frame budget; it is deliberately a geometry approximation, not a
+     lower-resolution solid.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
@@ -2091,9 +2100,10 @@ interpretable.
 
 - Live-water drag check: `node tools/water-drag-check.mjs` loads the default
   water cube, waits for the displaced top surface, drags the orbit camera, and
-  asserts the top mesh is still active, the water animation advanced, the mesh
+  asserts a live top surface is still active (displaced mesh on a fast host,
+  textured-quad fallback on a slow one), the water animation advanced, the mesh
   was not permanently disabled, quality did not collapse to the old 0.15
-  preview, and the surface returns after release. It records
+  preview, and the displaced mesh returns after release. It records
   `out/water-drag/drag.png` and `report.json`.
 
 - `corpus/gpu/` — five solid-fill probes: overlapping rects, circles/arcs, an
