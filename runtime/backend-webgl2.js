@@ -19,6 +19,7 @@ const VERTEX_SOURCE = `#version 300 es
   uniform int u_ortho;
   uniform float u_near;
   uniform float u_far;
+  uniform int u_flip_y;
   out vec2 v_uv;
 
   void main() {
@@ -43,7 +44,7 @@ const VERTEX_SOURCE = `#version 300 es
         depth * view.z,
         view.z);
     }
-    v_uv = a_uv;
+    v_uv = vec2(a_uv.x, u_flip_y == 1 ? 1.0 - a_uv.y : a_uv.y);
   }`;
 
 const FRAGMENT_SOURCE = `#version 300 es
@@ -67,9 +68,9 @@ function compile(gl, type, source) {
   return shader;
 }
 
-export function createWebGL2Backend(canvas) {
+export function createWebGL2Backend(canvas, options = {}) {
   const gl = canvas.getContext('webgl2', {
-    alpha: false,
+    alpha: options.alpha === true,
     antialias: false,
     premultipliedAlpha: false,
     preserveDrawingBuffer: false,
@@ -93,6 +94,7 @@ export function createWebGL2Backend(canvas) {
     ortho: gl.getUniformLocation(program, 'u_ortho'),
     near: gl.getUniformLocation(program, 'u_near'),
     far: gl.getUniformLocation(program, 'u_far'),
+    flipY: gl.getUniformLocation(program, 'u_flip_y'),
     texture: gl.getUniformLocation(program, 'u_texture'),
     opacity: gl.getUniformLocation(program, 'u_opacity'),
   };
@@ -122,7 +124,8 @@ export function createWebGL2Backend(canvas) {
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   gl.disable(gl.DEPTH_TEST);
   gl.depthMask(false);
-  gl.clearColor(0.05, 0.055, 0.06, 1);
+  const clear = options.clearColor || [0.05, 0.055, 0.06, 1];
+  gl.clearColor(clear[0], clear[1], clear[2], clear[3]);
 
   const state = { drawCalls: 0, frameMs: 0, bakeMs: 0 };
 
@@ -162,6 +165,7 @@ export function createWebGL2Backend(canvas) {
       texWidth,
       texHeight,
       texture,
+      image: result.image,
       mode: 'baked',
       bakeMs,
       reasons: [],
@@ -175,6 +179,7 @@ export function createWebGL2Backend(canvas) {
       texWidth: width,
       texHeight: height,
       texture: uploadTexture(null, bitmap),
+      image: bitmap ? null : null,
       mode: 'raster',
       bakeMs: 0,
       reasons: [],
@@ -195,6 +200,7 @@ export function createWebGL2Backend(canvas) {
       texWidth: 2,
       texHeight: 2,
       texture: uploadTexture({ texWidth: 2, texHeight: 2, data }),
+      image: { width: 2, height: 2, data },
       mode: 'solid',
       bakeMs: 0,
       reasons: [],
@@ -205,9 +211,13 @@ export function createWebGL2Backend(canvas) {
     return null;
   }
 
-  function render({ objects, view, camera, width, height }) {
+  function render({ objects, view, camera, width, height, viewport = null, flipY = false }) {
     const started = performance.now();
-    gl.viewport(0, 0, width, height);
+    if (viewport) {
+      gl.viewport(viewport.x ?? 0, viewport.y ?? 0, viewport.width ?? viewport.w, viewport.height ?? viewport.h);
+    } else {
+      gl.viewport(0, 0, width, height);
+    }
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.useProgram(program);
     gl.bindVertexArray(vao);
@@ -220,6 +230,7 @@ export function createWebGL2Backend(canvas) {
     gl.uniform1i(uniforms.ortho, camera.lens === 'orthographic' ? 1 : 0);
     gl.uniform1f(uniforms.near, 0.05);
     gl.uniform1f(uniforms.far, 100000);
+    gl.uniform1i(uniforms.flipY, flipY ? 1 : 0);
     state.drawCalls = 0;
     for (const object of objects) {
       gl.uniformMatrix4fv(uniforms.model, false, new Float32Array(object.model));

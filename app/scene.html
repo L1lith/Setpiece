@@ -449,6 +449,8 @@
   #view { position: absolute; inset: 0; z-index: 0; }
   #water-view { position: absolute; z-index: 1; pointer-events: none; }
   #water-view[hidden] { display: none; }
+  #gl-view { position: absolute; inset: 0; z-index: 1; pointer-events: none; }
+  #gl-view[hidden] { display: none; }
   #gpu-view { position: absolute; inset: 0; z-index: 1; pointer-events: none; }
   #gpu-view[hidden] { display: none; }
   #overlay-view { position: absolute; inset: 0; z-index: 2; pointer-events: none; }
@@ -1515,6 +1517,7 @@
 <main>
   <canvas id="view"></canvas>
   <canvas id="water-view" aria-hidden="true" hidden></canvas>
+  <canvas id="gl-view" aria-hidden="true" hidden></canvas>
   <canvas id="gpu-view" aria-hidden="true" hidden></canvas>
   <canvas id="overlay-view" aria-hidden="true" hidden></canvas>
   <div class="drop-overlay" id="drop-overlay" hidden>Drop image</div>
@@ -1624,6 +1627,7 @@
     </label>
     <div class="settings-status" id="renderer-status"></div>
     <label><input type="checkbox" id="fps-toggle" checked> FPS meter</label>
+    <label title="Redraw every frame even when nothing changes"><input type="checkbox" id="continuous-render-toggle"> Continuous rendering</label>
     <label title="Clicks on a transparent pixel pass through to whatever is visible behind it"><input type="checkbox" id="pick-transparent-toggle" checked> Click through transparency</label>
   </div>
 
