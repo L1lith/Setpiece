@@ -106,6 +106,32 @@ const after = await page.evaluate(() => ({
   render: window.__scene3d.measure().render,
 }));
 
+// Continuous rendering is an explicit opt-in. It must drive the frame counter
+// in a legacy CPU mode, and switching it off must let the scene go idle again.
+await page.evaluate(() => window.__scene3d.setRendererMode('cpu'));
+await new Promise((resolve) => setTimeout(resolve, 250));
+const idleBefore = await page.evaluate(() => window.__scene3d.measure().renderCount);
+await page.evaluate(() => window.__scene3d.setContinuousRendering(true));
+await new Promise((resolve) => setTimeout(resolve, 500));
+const continuousOn = await page.evaluate(() => ({
+  count: window.__scene3d.measure().renderCount,
+  enabled: window.__scene3d.measure().continuousRender,
+}));
+await page.evaluate(() => window.__scene3d.setContinuousRendering(false));
+await new Promise((resolve) => setTimeout(resolve, 300));
+const continuousOffA = await page.evaluate(() => window.__scene3d.measure().renderCount);
+await new Promise((resolve) => setTimeout(resolve, 300));
+const continuousOffB = await page.evaluate(() => window.__scene3d.measure().renderCount);
+const continuous = {
+  before: idleBefore,
+  on: continuousOn.count,
+  offA: continuousOffA,
+  offB: continuousOffB,
+};
+if (!continuousOn.enabled) failures.push('continuous rendering did not enable');
+if (continuousOn.count - idleBefore < 2) failures.push('continuous rendering did not drive frames');
+if (continuousOffB - continuousOffA > 1) failures.push('scene kept rendering after continuous mode was disabled');
+
 if (before.backing <= before.css * 1.5) failures.push('test viewport is not DPR 2');
 if (held.backing > held.css * 1.1) failures.push('drag did not lower the backing store to DPR 1');
 if (held.render?.quality > 1 || held.render?.quality < 0.15) {
@@ -124,6 +150,7 @@ const report = {
   gpu,
   startup: { sceneReady, demoReady, atDemo, afterAuto },
   drag: { before, held, heldStill, after },
+  continuous,
   errors,
   failures,
 };

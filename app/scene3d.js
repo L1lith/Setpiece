@@ -22,6 +22,7 @@ import { planeDepth } from '../engine/src/project.js';
 import * as M4 from '../engine/src/mat4.js';
 import { createImageDecoder } from './svg-images.js';
 import { createSceneGPURenderer, unsupportedSceneObjects } from './scene-gpu.js';
+import { createSceneGL2Renderer, unsupportedSceneObjectsGL2 } from './scene-gl2.js';
 import {
   MAX_EXPORT_SIDE,
   MAX_SOURCE_PIXELS,
@@ -110,6 +111,7 @@ function snapToStep(value, step) {
 
 const canvas = document.getElementById('view');
 const waterCanvas = document.getElementById('water-view');
+const glCanvas = document.getElementById('gl-view');
 const gpuCanvas = document.getElementById('gpu-view');
 const overlayCanvas = document.getElementById('overlay-view');
 const sidebar = document.getElementById('sidebar');
@@ -161,6 +163,7 @@ const projectModeFolder = document.getElementById('project-mode-folder');
 const projectModeTip = document.querySelector('.project-mode-tip');
 const projectImportInput = document.getElementById('project-import-input');
 const fpsToggle = document.getElementById('fps-toggle');
+const continuousRenderToggle = document.getElementById('continuous-render-toggle');
 const pickTransparentToggle = document.getElementById('pick-transparent-toggle');
 const rendererModeSelect = document.getElementById('renderer-mode');
 const renderStyleModeSelect = document.getElementById('render-style-mode');
@@ -1829,6 +1832,7 @@ const RENDERER_PREF_KEY = 'setpiece-renderer-mode';
 const STYLE_PREF_KEY = 'setpiece-render-style-mode';
 const AUTO_RENDERER_KEY = 'setpiece-renderer-auto';
 const AUTO_STYLE_KEY = 'setpiece-render-style-auto';
+const CONTINUOUS_PREF_KEY = 'setpiece-continuous-render';
 const AUTO_CHOICE_MAX_AGE = 7 * 24 * 60 * 60 * 1000;
 
 function persistPreference(key, value) {
@@ -1966,11 +1970,62 @@ async function prepareGpuScene({ request = true } = {}) {
   return true;
 }
 
+function ensureSceneGL2() {
+  if (HEADLESS_RENDER) return null;
+  if (state.sceneGL2) return state.sceneGL2;
+  const reason = unsupportedSceneObjectsGL2(state.objects, state.renderMode);
+  if (reason) {
+    state.glReason = reason;
+    return null;
+  }
+  try {
+    state.sceneGL2 = createSceneGL2Renderer(glCanvas);
+    state.glReason = null;
+    return state.sceneGL2;
+  } catch (error) {
+    state.glReason = String(error?.message || error);
+    state.sceneGL2 = null;
+    return null;
+  }
+}
+
+function scheduleGL2Prepare() {
+  if (state.rendererEffective !== 'webgl2' || !state.sceneGL2) return;
+  if (state.glPrepareScheduled || state.glPreparePromise) return;
+  state.glPrepareScheduled = true;
+  setTimeout(() => {
+    state.glPrepareScheduled = false;
+    prepareGL2Scene();
+  }, 0);
+}
+
+async function prepareGL2Scene({ request = true } = {}) {
+  if (!state.sceneGL2) return false;
+  if (state.glPreparePromise) return state.glPreparePromise;
+  const style = state.renderMode;
+  state.glPreparePromise = (async () => {
+    for (const object of state.objects) {
+      try {
+        await state.sceneGL2.prepareObject(object, style);
+      } catch (error) {
+        state.glReason = String(error?.message || error);
+      }
+    }
+    if (request) requestRender(1);
+    updateRendererStatus();
+    return true;
+  })();
+  try {
+    return await state.glPreparePromise;
+  } finally {
+    state.glPreparePromise = null;
+  }
+}
+
 function applyRendererEffective(mode) {
   const next = mode === 'webgpu' ? 'webgpu' : (mode === 'cpu' ? 'cpu' : 'webgl2');
   state.rendererEffective = next;
   state.cpuRenderer = next === 'cpu';
-  if (next !== 'webgpu') stopVectorFrameLoop();
   if (next === 'cpu') {
     // The water frame loop is a WebGL2 mesh path; stop it and let Rendered
     // style use the flat CPU material raster instead.
@@ -1981,8 +2036,13 @@ function applyRendererEffective(mode) {
     startWaterFrameLoop();
   }
   if (gpuCanvas) gpuCanvas.hidden = next !== 'webgpu';
-  if (overlayCanvas) overlayCanvas.hidden = next !== 'webgpu';
+  if (glCanvas) glCanvas.hidden = next !== 'webgl2';
+  if (overlayCanvas) overlayCanvas.hidden = next === 'cpu';
   state.last = null;
+  if (next === 'webgl2') {
+    ensureSceneGL2();
+    prepareGL2Scene();
+  }
   if (next === 'webgpu') {
     ensureSceneGPU().then((gpu) => {
       if (!gpu) {
@@ -2043,9 +2103,9 @@ async function benchmarkRenderer(mode) {
   if (gpuCanvas) gpuCanvas.hidden = mode !== 'webgpu';
   try {
     if (mode === 'webgpu') {
-      // Reject before creating a device or compiling shaders. The default
-      // water demo is a cube/material scene, which WebGPU cannot draw; doing
-      // the full init first added seconds to startup and then returned 0.
+      // Reject before creating a device or compiling shaders. A cube/material
+      // scene cannot use WebGPU; doing the full init first then returning 0
+      // added seconds to startup.
       if (unsupportedSceneObjects(state.objects, state.renderMode)) return 0;
       if (!(await ensureSceneGPU())) return 0;
       const support = state.sceneGPU.supportsObjects(state.objects, state.renderMode);
@@ -2053,6 +2113,10 @@ async function benchmarkRenderer(mode) {
       await prepareGpuScene({ request: false });
       if (!renderWebGPU(1)) return 0;
       await state.sceneGPU.flush();
+    } else if (mode === 'webgl2' && !unsupportedSceneObjectsGL2(state.objects, state.renderMode)) {
+      if (!ensureSceneGL2()) return 0;
+      await prepareGL2Scene({ request: false });
+      if (!renderWebGL2Retained(1)) return 0;
     } else {
       renderLegacy(1);
     }
@@ -2060,6 +2124,8 @@ async function benchmarkRenderer(mode) {
       if (mode === 'webgpu') {
         if (!renderWebGPU(1)) throw new Error('webgpu-unsupported');
         await state.sceneGPU.flush();
+      } else if (mode === 'webgl2' && !unsupportedSceneObjectsGL2(state.objects, state.renderMode)) {
+        if (!renderWebGL2Retained(1)) throw new Error('webgl2-retained-unsupported');
       } else {
         renderLegacy(1);
       }
@@ -2071,6 +2137,7 @@ async function benchmarkRenderer(mode) {
     state.rendererEffective = previous;
     state.cpuRenderer = previousCpu;
     if (gpuCanvas) gpuCanvas.hidden = previous !== 'webgpu';
+    if (glCanvas) glCanvas.hidden = previous !== 'webgl2';
   }
 }
 
@@ -2247,6 +2314,7 @@ function loadRendererPreferences() {
     }
     state.autoRendererDefault = readAutoChoice(AUTO_RENDERER_KEY, ['cpu', 'webgl2', 'webgpu']);
     state.autoStyleDefault = readAutoChoice(AUTO_STYLE_KEY, ['editor', 'rendered']);
+    state.continuousRender = localStorage.getItem(CONTINUOUS_PREF_KEY) === 'on';
   } catch {}
   // Screenshot and regression harnesses run headless and read pixels from the
   // 2D canvas. Keep their reference deterministic; the interactive app still
@@ -2257,6 +2325,7 @@ function loadRendererPreferences() {
   }
   if (rendererModeSelect) rendererModeSelect.value = state.rendererMode;
   if (renderStyleModeSelect) renderStyleModeSelect.value = state.renderStyleMode;
+  if (continuousRenderToggle) continuousRenderToggle.checked = state.continuousRender;
 }
 
 function applyRenderMode(mode, { request = true } = {}) {
@@ -4984,21 +5053,28 @@ function updateFpsMeter() {
   renderedFrameTimes = renderedFrameTimes.filter((time) => now - time < 1000);
   fpsMeter.textContent = `${renderedFrameTimes.length} FPS`;
 }
-function startVectorFrameLoop() {
-  if (state.vectorFrameLoop || HEADLESS_RENDER) return;
-  if (state.rendererEffective !== 'webgpu' || !state.objects.length) return;
+function startContinuousFrameLoop() {
+  if (state.continuousLoop || !state.continuousRender) return;
   const step = () => {
-    state.vectorFrameLoop = 0;
-    if (state.rendererEffective !== 'webgpu' || !state.objects.length) return;
+    state.continuousLoop = 0;
+    if (!state.continuousRender) return;
     requestRender(1);
-    state.vectorFrameLoop = requestAnimationFrame(step);
+    state.continuousLoop = requestAnimationFrame(step);
   };
-  state.vectorFrameLoop = requestAnimationFrame(step);
+  state.continuousLoop = requestAnimationFrame(step);
 }
 
-function stopVectorFrameLoop() {
-  if (state.vectorFrameLoop) cancelAnimationFrame(state.vectorFrameLoop);
-  state.vectorFrameLoop = 0;
+function stopContinuousFrameLoop() {
+  if (state.continuousLoop) cancelAnimationFrame(state.continuousLoop);
+  state.continuousLoop = 0;
+}
+
+function setContinuousRendering(enabled) {
+  state.continuousRender = Boolean(enabled);
+  if (continuousRenderToggle) continuousRenderToggle.checked = state.continuousRender;
+  persistPreference(CONTINUOUS_PREF_KEY, state.continuousRender ? 'on' : 'off');
+  if (state.continuousRender) startContinuousFrameLoop();
+  else stopContinuousFrameLoop();
 }
 
 let waterFrameLoop = 0;
@@ -5370,8 +5446,10 @@ function renderLegacy(quality) {
   // A fallback frame must not leave the last GPU scene composited on top of
   // the legacy result. A WebGPU frame cannot hold this scene; do not keep a
   // 60 fps vector loop retrying it.
-  if (state.rendererEffective === 'webgpu') stopVectorFrameLoop();
+  if (state.rendererEffective === 'webgpu' || state.rendererEffective === 'webgl2') {
+  }
   if (gpuCanvas && state.rendererEffective === 'webgpu') gpuCanvas.hidden = true;
+  if (glCanvas) glCanvas.hidden = true;
   const { region, width, height, camera } = frameContext(quality);
   // A baked clip/mask/filter plane is a fixed-resolution texture. Raise it
   // only on full-quality frames, so dragging stays responsive.
@@ -5696,18 +5774,88 @@ function renderWebGPU(quality) {
   state.lastRenderQuality = 1;
   state.gpuFrame = result;
   if (gpuCanvas) gpuCanvas.hidden = false;
+  if (glCanvas) glCanvas.hidden = true;
   const paintStarted = performance.now();
   paint();
   state.paintMs = performance.now() - paintStarted;
   recordRenderedFrame();
   updateStats(result.drawCalls, 0, 0, 0, 0);
-  startVectorFrameLoop();
+  return true;
+}
+
+function renderWebGL2Retained(quality) {
+  // Screenshot/regression harnesses read deterministic CPU pixels from #view.
+  // The retained GL context is for interactive use only.
+  if (HEADLESS_RENDER) return false;
+  if (state.rendererEffective !== 'webgl2') return false;
+  const reason = unsupportedSceneObjectsGL2(state.objects, state.renderMode);
+  if (reason) {
+    state.glReason = reason;
+    return false;
+  }
+  if (!state.sceneGL2 && !ensureSceneGL2()) return false;
+  const { region, camera } = frameContext(1);
+  const width = region.w;
+  const height = region.h;
+  const sorted = sceneEntriesForCamera(camera);
+  if (sorted.length > 1 && compositeProblemRects(sorted, width, height, camera).length) {
+    state.glReason = 'intersect';
+    return false;
+  }
+  const result = state.sceneGL2.render({
+    entries: sorted,
+    camera,
+    width,
+    height,
+    viewport: region,
+    style: state.renderMode,
+  });
+  if (!result.ok) {
+    state.glReason = result.reason || 'unsupported';
+    if (result.reason === 'pending') scheduleGL2Prepare();
+    return false;
+  }
+  state.glReason = null;
+  const images = sorted.map((entry) => ({
+    object: entry.object,
+    off: null,
+    depth: entry.depth,
+    root: entry.root,
+    priority: entry.priority,
+    side: entry.side,
+  }));
+  state.last = {
+    region,
+    camera,
+    composite: null,
+    width,
+    height,
+    entries: images,
+    gpu: true,
+    retained: true,
+  };
+  state.lastCamera = camera;
+  state.lastRegion = region;
+  state.compositeMs = 0;
+  state.compileMs = 0;
+  state.rasterMs = 0;
+  state.draws = result.drawCalls;
+  state.renderMs = result.frameMs;
+  state.lastRenderQuality = 1;
+  if (glCanvas) glCanvas.hidden = false;
+  if (gpuCanvas) gpuCanvas.hidden = true;
+  const paintStarted = performance.now();
+  paint();
+  state.paintMs = performance.now() - paintStarted;
+  recordRenderedFrame();
+  updateStats(result.drawCalls, 0, 0, 0, 0);
   return true;
 }
 
 function render(quality) {
   state.renderCount = (state.renderCount || 0) + 1;
   if (state.rendererEffective === 'webgpu' && renderWebGPU(quality)) return;
+  if (state.rendererEffective === 'webgl2' && renderWebGL2Retained(quality)) return;
   renderLegacy(quality);
 }
 
@@ -5771,7 +5919,8 @@ function drawWaterOverlay(records, width, height, region) {
 function paint() {
   const w = canvas.width;
   const h = canvas.height;
-  const gpu = state.last?.gpu === true && state.rendererEffective === 'webgpu';
+  const gpu = state.last?.gpu === true
+    && (state.rendererEffective === 'webgpu' || state.last?.retained === true);
   ctx2d = underlayCtx;
   ctx2d.setTransform(1, 0, 0, 1, 0, 0);
   drawBackground(w, h);
@@ -7113,7 +7262,10 @@ function pickByBounds(camera, renderX, renderY) {
     const [uw, uh] = object.size;
     if (point[0] < 0 || point[0] > uw || point[1] < 0 || point[1] > uh) continue;
     const depth = planeDepth(root, camera);
-    if (!best || depth < best.depth) best = { object, depth };
+    const priority = Number(object.renderPriority) || 0;
+    if (!best || priority > best.priority || (priority === best.priority && depth < best.depth)) {
+      best = { object, depth, priority };
+    }
   }
   return best;
 }
@@ -7209,6 +7361,28 @@ async function pickAt(event) {
       state.gpuReason = String(error?.message || error);
       updateRendererStatus();
     }
+  }
+
+  if (state.rendererEffective === 'webgl2' && state.last?.retained && state.sceneGL2) {
+    const objectId = state.sceneGL2.pick({
+      entries: state.last.entries,
+      camera,
+      width: state.last.width,
+      height: state.last.height,
+      style: state.renderMode,
+      x: renderX,
+      y: renderY,
+    });
+    if (objectId) {
+      selectObject(objectId, { additive });
+    } else {
+      // Shape primitives have their own local quad origin; use the plane-bounds
+      // fallback when the retained texture mapping cannot produce a sample.
+      const bounds = pickByBounds(camera, renderX, renderY);
+      if (bounds) selectObject(bounds.object.id, { additive });
+      else if (!additive) clearSelection();
+    }
+    return;
   }
 
   // The displaced water top is a transparent placeholder in the 2D compositor;
@@ -9097,6 +9271,10 @@ function resizeBacking() {
     overlayCanvas.width = canvas.width;
     overlayCanvas.height = canvas.height;
   }
+  if (glCanvas) {
+    glCanvas.width = canvas.width;
+    glCanvas.height = canvas.height;
+  }
 }
 
 function resize() {
@@ -9680,6 +9858,9 @@ window.__scene3d = {
   setRenderMode(mode) {
     setRenderMode(mode);
   },
+  setContinuousRendering(enabled) {
+    setContinuousRendering(enabled);
+  },
   setRendererMode(mode) {
     setRendererPreference(mode);
   },
@@ -9694,6 +9875,17 @@ window.__scene3d = {
     return pickAt({ clientX: x, clientY: y, shiftKey: false, metaKey: false, ctrlKey: false });
   },
   async pickAtPoint(x, y) {
+    if (state.rendererEffective === 'webgl2' && state.last?.retained && state.sceneGL2) {
+      return state.sceneGL2.pick({
+        entries: state.last.entries,
+        camera: state.lastCamera,
+        width: state.last.width,
+        height: state.last.height,
+        style: state.renderMode,
+        x,
+        y,
+      });
+    }
     if (!state.sceneGPU || !state.last?.gpu) return null;
     return state.sceneGPU.pick({
       entries: state.last.entries,
@@ -10035,6 +10227,8 @@ window.__scene3d = {
         styleInfo: state.styleInfo,
         liveFps: state.liveFps,
         gpu: state.sceneGPU ? state.sceneGPU.measure() : null,
+        gl: state.sceneGL2 ? state.sceneGL2.measure() : null,
+        glReason: state.glReason,
         webgl: getWebGL2Info(),
       },
       sidebarCollapsed: state.sidebarCollapsed,
@@ -10092,6 +10286,7 @@ window.__scene3d = {
       },
       cameraFitInfo: state.cameraFitInfo,
       renderCount: state.renderCount || 0,
+      continuousRender: state.continuousRender,
       waterSteps: state.waterSteps || 0,
       waterLastStepAt: state.waterLastStepAt || 0,
       axisDebug: state.axisDebug || [],
@@ -10113,6 +10308,7 @@ window.__scene3d = {
           topMesh: state.last.topMesh || 0,
           waterQuad: state.last.waterQuad || 0,
           waterOverlays: (state.last.waterOverlays || []).length,
+          retained: Boolean(state.last.retained),
           draws: state.draws || 0,
           quality: state.lastRenderQuality || 1,
           waterActive: Boolean(state.waterRenderActive),
@@ -10297,6 +10493,7 @@ settingsOpenButton?.addEventListener('click', (event) => {
   settingsOpenButton.setAttribute('aria-expanded', String(!settingsPopover.hidden));
 });
 fpsToggle?.addEventListener('change', () => setFpsMeterVisible(fpsToggle.checked));
+continuousRenderToggle?.addEventListener('change', () => setContinuousRendering(continuousRenderToggle.checked));
 document.addEventListener('pointerdown', (event) => {
   if (!settingsPopover || settingsPopover.hidden) return;
   if (settingsPopover.contains(event.target) || settingsOpenButton?.contains(event.target)) return;
@@ -10448,6 +10645,7 @@ addDocument(DOCUMENTS[0].path, { history: false })
         applyRenderMode(state.renderStyleMode);
       }
       scheduleLiveFps();
+      if (state.continuousRender) startContinuousFrameLoop();
       // Measurement is deferred until the page is idle. It is allowed to
       // refine the choice later; it must not block first paint or the water
       // demo's graph/template setup.

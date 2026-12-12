@@ -45,7 +45,7 @@ backends/webgpu/       retained-geometry WebGPU backend
   backend.js           prepare/render/flush/measure + CPU fallback
 app/                   2D viewer (index.html + viewer.js), part editor
                        (3d.html + viewer3d.js), scene editor
-                       (scene.html + scene3d.js + scene-gpu.js), project storage
+                       (scene.html + scene3d.js + scene-gpu.js + scene-gl2.js), project storage
                        (project.js), browser SVG image decoding
                        (svg-images.js), vendored zip codec
                        (vendor/fflate.js), and Rete graph source
@@ -61,8 +61,10 @@ tools/                 render, batch, parity, compare, isolate, sheet, shot, ser
                        parts (list/verify/check), 3d (camera views +
                        self-test), camera-check, clip-check, pick-check, project-check,
                        svg-image-check and resolution-check (bounded browser
-                       checks), gpu-harness/gpu-raster-check/gpu-parity (WebGPU
-                       secure-context browser checks), image (Node embedded-PNG
+                       checks), gpu-harness/gpu-raster-check/gpu-parity,
+                       renderer-check, water-drag-check, editor-perf-check and
+                       vector-perf-check (secure-context/retained-vector browser
+                       checks), image (Node embedded-PNG
                        decode hook), inkscape (reference build selection)
 vendor/ProGPU-main     read-only reference checkout
 vendor/ink14           Inkscape 1.4.2 AppImage + library shim
@@ -884,9 +886,10 @@ Each of these was a real bug. Do not reintroduce them.
      layering.** That copy read the WebGPU surface back on every frame and cost
      ~300 ms/frame under SwiftShader. Use stacked canvases: `#view` for
      background and grid, `#water-view` for the transparent displaced-water
-     surface, `#gpu-view` for the WebGPU scene, and `#overlay-view` for
-     selection, camera icon, origin marker and gizmo. Pointer events stay on the
-     underlay; the other two are `pointer-events: none`.
+     surface, `#gl-view` for the retained WebGL2 vector scene, `#gpu-view` for
+     the WebGPU scene, and `#overlay-view` for selection, camera icon, origin
+     marker and gizmo. Pointer events stay on the underlay; the GPU/water layers
+     are `pointer-events: none`.
 
 113. **The editor's GPU quad needs a V flip; the runtime's does not.** The
      editor's CPU path maps y-down user-space geometry through
@@ -965,6 +968,22 @@ Each of these was a real bug. Do not reintroduce them.
      cached between camera/material-version changes, sized to the preview and
      CSS-scaled to the viewport region, with selection on `#overlay-view` above
      it. Export still renders the mesh into its own offscreen canvas.
+
+123. **A vector-only scene gets a retained WebGL2 path too.** `app/scene-gl2.js`
+     CPU-bakes each document once and draws one textured quad per object into
+     `#gl-view`; `scene-gpu.js` does the same through WebGPU. Auto starts a
+     vector-only scene on hardware WebGPU when available, otherwise retained
+     WebGL2; CPU is the legacy fallback. Retained frames ignore preview quality,
+     so vector edges stay sharp while dragging. Rendering stays on-demand while
+     still; only the Continuous rendering setting drives an idle frame loop. The
+     CPU textures double as the picking source, sampling the baked alpha at the
+     ray/plane UV so transparent logo corners still click through.
+124. **Continuous rendering is an explicit setting, not the idle default.**
+     `#continuous-render-toggle` is off by default and stored in localStorage.
+     When on, a rAF loop requests a full render every frame so the FPS meter
+     reflects the draw rate; when off, normal on-demand rendering stops when the
+     scene is still. Do not add a permanent idle render loop to make the meter
+     look busy.
 
 ## Retained textured-plane runtime
 
@@ -1068,16 +1087,16 @@ textures or GPU meshes offline.
 
 The scene editor's app settings popover has two independent selectors:
 
-- **Renderer: Auto | CPU | WebGL2 | WebGPU.** `app/scene-gpu.js` wraps the
-  retained backend for whole objects. WebGPU bakes each object's `doc` once,
-  draws the retained quads into `#gpu-view`, and keeps the existing per-pixel
-  compositor for frames it cannot represent: cubes, material graphs, fisheye,
+- **Renderer: Auto | CPU | WebGL2 | WebGPU.** `app/scene-gpu.js` and
+  `app/scene-gl2.js` wrap retained textured-quad backends. WebGPU bakes each
+  object's `doc` once and draws into `#gpu-view`; WebGL2 bakes through the CPU
+  reference and draws into `#gl-view`. Both keep the existing per-pixel
+  compositor for frames they cannot represent: cubes, material graphs, fisheye,
   and intersecting non-parallel planes. Fallback reasons appear in the settings
-  status line. WebGL2 is the existing Canvas2D/CPU compositor with its WebGL2
-  material and water paths. CPU forces the same Canvas2D/CPU compositor but
-  disables the WebGL2 water mesh; Rendered style uses the flat CPU material
-  raster. It is the compatibility mode for machines where WebGL2 is unavailable
-  or slower.
+  status line. CPU is the legacy Canvas2D/CPU compositor, kept as the
+  compatibility mode. A vector-only Auto scene starts on WebGPU when the
+  browser exposes it, otherwise on retained WebGL2; neither lowers texture
+  resolution while dragging.
 - **Style: Auto | Editor | Rendered.** Auto skips measurement when the scene has
   no material graph or cube, where the two styles are identical. Otherwise it
   warms both, measures median frame time and requires a 10% win; a tie stays
@@ -1085,9 +1104,14 @@ The scene editor's app settings popover has two independent selectors:
 
 A vector-only scene starts on the retained WebGPU path when the browser exposes
 WebGPU: object textures are baked once and the frame loop draws one quad per
-object. Successful GPU frames run a 60 Hz retained-vector loop, so the static
-scene stays at display rate without CPU rasterisation or drag blur. Auto still
+object. Static scenes stay on-demand unless Continuous rendering is enabled;
+the retained path still avoids CPU rasterisation and drag blur. Auto still
 measures and may return to WebGL2/CPU if WebGPU is slower.
+
+App settings also has **Continuous rendering**, off by default and stored in
+`localStorage`. When on, a rAF loop requests a full render every frame even when
+nothing changed, so the FPS meter shows the real draw rate; when off, normal
+on-demand rendering stops once the scene is still.
 
 Backend Auto warms all three modes, measures median frame time and prefers
 WebGPU or CPU only when it is meaningfully faster than WebGL2 (5-10%). CPU and
@@ -2126,8 +2150,10 @@ interpretable.
   the Auto benchmark is still deferred at first paint, then waits for the
   background Auto result. It replaces the demo with a flat artwork and drags:
   the backing store must halve to DPR 1, keep rendering while the pointer is
-  held still, and restore DPR 2 with a full-quality release frame. It records
-  `out/editor-perf/report.json` and `drag.png`.
+  held still, and restore DPR 2 with a full-quality release frame. It also
+  enables/disables Continuous rendering in CPU mode and asserts the frame
+  counter runs then stops. It records `out/editor-perf/report.json` and
+  `drag.png`.
 
 - Live-water drag check: `node tools/water-drag-check.mjs` loads the default
   `?water=1` water cube, waits for the displaced top surface, drags the orbit camera, and

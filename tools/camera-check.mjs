@@ -540,6 +540,9 @@ async function main() {
   await step('FOV redraws the viewport', async () => {
     await page.evaluate(() => {
       const s = window.__scene3d;
+      // The retained WebGL2 path paints into #gl-view; this check reads the
+      // legacy #view pixels for its FOV extent, so use CPU for this block.
+      s.setRendererMode('cpu');
       for (const object of s.measure().objects) s.remove(object.id);
       s.addPlane();
       const id = s.measure().objects[0].id;
