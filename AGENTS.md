@@ -1003,9 +1003,10 @@ Each of these was a real bug. Do not reintroduce them.
      are ignored. Other overlapping fills and clipped/masked/filtered artwork
      fall back to a 192 px alpha union, built in user space, so internal
      overlaps do not become visible side walls. Front and back reuse the source
-     document. Each side face samples the colour just inside its contour edge
-     (a plane uses its plane fill), so the extrusion carries the artwork's edge
-     colours rather than a neutral grey. They are projected into the visible end
+     document. Each side face samples five exact colours along its contour edge
+     just inside the boundary (a plane uses its plane fill) and paints them as a
+     linear gradient, so the extrusion carries the artwork's edge colours rather
+     than a neutral grey. They are projected into the visible end
      face's canvas with `destination-over`, not rendered as one full-canvas entry
      each: the logo's 68 edges previously meant 68 extra Canvas2D rasters per
      frame. The side band is always its own entry, painted before the end faces,
@@ -1017,8 +1018,11 @@ Each of these was a real bug. Do not reintroduce them.
      side matrix on each pointer move. Side picking tests the
      exact silhouette, not the document rectangle, so a star's bands remain
      grab-able. A cube face drag resizes one box dimension; an extrusion
-     front/back changes depth; an extrusion side scales about the opposite side's
-     plane so that side stays fixed instead of sliding along the normal. These objects carry `faces`, so the retained GPU
+     front/back changes signed depth. Signed depth lets a flat plane extrude in
+     either direction, and dragging the active end through the fixed end swaps
+     which face points outward while the fixed face stays in place. An extrusion
+     side scales about the opposite side's plane so that side stays fixed instead
+     of sliding along the normal. These objects carry `faces`, so the retained GPU
      backends reject them and the per-plane compositor draws them. One drag is
      one undo step.
 
@@ -1435,16 +1439,19 @@ converts it into a `kind: 'extrusion'` object on the first real movement: a
 single fill, disjoint fills, or a fill that contains every other fill uses its
 exact flattened path contour as the side profile; the source document is kept
 on both end faces, and side faces sample the colour just inside their contour
-edge (a plane uses its plane colour). This is what lets the Inkscape-authored
-logo use its outer rounded-square vector rather than a raster trace. Other
+edge (a plane uses its plane colour) and returns a gradient strip along that
+edge. This is what lets the Inkscape-authored logo use its outer rounded-square
+vector rather than a raster trace. Other
 overlapping fills and clipped/masked/filtered artwork use a user-space alpha
 union so internal overlaps do not become visible side walls. Side quads are
 projected into the visible end-face canvas, not allocated as separate
 full-canvas entries, are stroked to close antialiased seams, and use the exact
 silhouette for picking. The side band is a separate entry from the end faces and
 always paints first, so it cannot vanish when the visible end changes or the
-solid goes edge-on. Dragging empty space with Extrude active falls back to
-normal orbit/pan navigation. Front/back faces change depth; a silhouette side face scales the solid
+solid goes edge-on. Depth is signed: a flat plane can extrude either way, and the
+active end can pass through the fixed end, swapping which end faces outward.
+Dragging empty space with Extrude active falls back to normal orbit/pan
+navigation. Front/back faces change depth; a silhouette side face scales the solid
 along that side's outward normal. A click without movement only selects.
 `Escape`/right-click cancels and `Enter` commits; the whole drag is one history
 entry. `measure().objects[]` reports `extrusion` with contour, point, face,
@@ -2155,7 +2162,8 @@ interpretable.
   scene.json save/reload round-trip. It also loads the Inkscape-authored
   DeepSand logo and asserts that its outer vector contour is used (68 points,
   full 178.468 bounds) rather than a cropped alpha mask, and that its side
-  colour is sampled from the artwork rather than left neutral grey. The star's
+  colour is sampled from the artwork rather than left neutral grey. A negative
+depth conversion and a drag through the fixed face are both checked. The star's
   side bands are dragged to prove they stay pickable and scale the solid; a
   plane side drag asserts the opposite bound stays fixed; an edge-on rotation
   asserts the side-only entry still renders; an empty-space drag asserts
