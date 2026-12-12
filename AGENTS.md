@@ -781,6 +781,14 @@ Each of these was a real bug. Do not reintroduce them.
      canvases has moved the CPU cost back into the game loop and is not
      acceptable.
 
+103. **A perspective vertex shader must keep the divide in `w`.** Dividing
+     `view.xy` by `view.z` and emitting `vec4(ndc, depth, 1.0)` makes varyings
+     affine per triangle, so straight texture lines kink at the quad diagonal
+     when the plane is tilted. Emit `vec4(view.x * scale, view.y * scale,
+     depth * view.z, view.z)` instead. Runtime-check's single-line probe
+     measures 29.18 px of deviation with the old form and under 2.5 px with the
+     perspective-correct form.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
@@ -801,12 +809,16 @@ textured-quad draw per visible object.
 - renderPriority and per-object opacity
 - group visibility inheritance
 - one-time asset bake timing and per-frame draw/stat reporting
+- perspective-correct interpolation: the vertex shader keeps the projection
+  divide in `w`, so texture lines stay straight on tilted planes
 
 The current demo is `runtime/demo/scene.json`; it loads the DeepSand logo from
 the corpus under three transforms. `tools/runtime-check.mjs` loads it, verifies
 one shared texture and three draw calls, and measures idle plus moving-camera
 FPS. A 3-object demo measures 60 FPS with a ~0.1–0.3 ms GPU frame on the
-software backend; load-time bake is ~350 ms.
+software backend; load-time bake is ~350 ms. A second probe scene
+(`runtime/demo/probe.json`) renders one straight white line on a tilted plane;
+`runtime-check` fits the line's pixel centroid and fails above 2.5 px deviation.
 
 Limits for this first milestone: cubes/material graphs, fisheye, clips, masks,
 filters and face-camera behaviour are not yet in the runtime. Those remain
