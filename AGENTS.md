@@ -1003,19 +1003,18 @@ Each of these was a real bug. Do not reintroduce them.
      are ignored. Other overlapping fills and clipped/masked/filtered artwork
      fall back to a 192 px alpha union, built in user space, so internal
      overlaps do not become visible side walls. Front and back reuse the source
-     document. Each side segment samples one exact fill colour a small distance
-     inside its contour edge (a plane uses its plane fill); adjacent samples
-     within a colour threshold are grouped into flat runs, so the side changes
-     colour discretely where the artwork's edge does. There is no smoothing or
-     cross-edge gradient. A same-colour hairline stroke closes the antialiased
-     seam between neighbouring quads. They are projected into the visible end
-     face's canvas with `destination-over`, not rendered as one full-canvas entry
-     each: the logo's 132 edges previously meant 132 extra Canvas2D rasters per
-     frame. The side band is always its own entry, painted before the end faces,
-     so changing which end survives culling cannot make the band disappear.
-     Each quad is also stroked in its own colour because separate antialiased
-     fills left hairline holes at shared edges. Edge-on, when both end faces are
-     culled, that same side entry keeps the solid visible. Cube face docs/scenes
+     document. Side colour is discrete, never smoothed or gradient-filled. Long
+     contour edges take the deep fill colour; runs of short contour edges (a
+     rounded corner) take the shallow edge colour and one representative per
+     run, so a corner sliver is one clean flat region instead of one stripe per
+     segment. A plane uses its plane fill. A uniform opaque underlay backs the
+     quads and a same-colour hairline stroke closes antialiased seams. The band is one separate entry, painted
+     before the end faces, so changing which end survives culling cannot make it
+     disappear: the logo's 132 edges would otherwise mean 132 full-canvas
+     rasters per frame. A uniform opaque underlay closes seams before the flat
+     segment fills are painted over it. Side quads are near-clipped as polygons
+     rather than dropped. Edge-on, when both end faces are culled, that same side
+     entry keeps the solid visible. Cube face docs/scenes
      and the one-pixel side document are cached, because a drag rebuilds every
      side matrix on each pointer move. Side picking tests the
      exact silhouette, not the document rectangle, so a star's bands remain
@@ -1440,17 +1439,17 @@ box dimension while the opposite face stays fixed. Dragging a vector shape
 converts it into a `kind: 'extrusion'` object on the first real movement: a
 single fill, disjoint fills, or a fill that contains every other fill uses its
 exact flattened path contour as the side profile; the source document is kept
-on both end faces, and side faces sample the colour just inside their contour
-edge (a plane uses its plane colour), groups adjacent similar samples into
-flat runs, and gives each side quad one discrete fill colour. This is what lets the Inkscape-authored logo use its outer rounded-square
+on both end faces, and side faces use discrete flat colours: deep fill samples
+on long edges, one shallow sampled colour per curved corner run, and the plane
+colour for plane objects. A corner sliver is therefore one clean shape, not a
+gradient or a set of stripes. This is what lets the Inkscape-authored logo use its outer rounded-square
 vector rather than a raster trace. Other
 overlapping fills and clipped/masked/filtered artwork use a user-space alpha
-union so internal overlaps do not become visible side walls. Side quads are
-projected into the visible end-face canvas, not allocated as separate
-full-canvas entries, are stroked to close antialiased seams, and use the exact
-silhouette for picking. The side band is a separate entry from the end faces and
-always paints first, so it cannot vanish when the visible end changes or the
-solid goes edge-on. Depth is signed: a flat plane can extrude either way, and the
+union so internal overlaps do not become visible side walls. The side band is
+one separate entry, not one full-canvas entry per edge, with an opaque underlay
+and discrete flat fills. It always paints before the end faces, so it cannot
+vanish when the visible end changes or the solid goes edge-on. Side picking uses
+the exact silhouette. Both main faces are separately pickable and draggable. Depth is signed: a flat plane can extrude either way, and the
 active end can pass through the fixed end, swapping which end faces outward.
 Dragging empty space with Extrude active falls back to normal orbit/pan
 navigation. Front/back faces change depth; a silhouette side face scales the solid
@@ -2169,8 +2168,10 @@ interpretable.
   to produce negative depth. The star's side bands are dragged to prove they
   stay pickable and scale the solid; a plane side drag asserts the opposite
   bound stays fixed; an edge-on rotation asserts the side-only entry still
-  renders; an empty-space drag asserts Extrude falls back to orbit; and the
-  logo side quads must stay under 15 draws because they are one side entry.
+  renders; an empty-space drag asserts Extrude falls back to orbit; front and
+  back main faces are asserted to be separately pickable, with a back-face drag
+  holding the front fixed; and the logo side quads must stay under 15 draws
+  because they are one side entry.
 - Embedded-raster SVG checks: `node tools/svg-image-check.mjs` uploads
   `corpus/user/1796935015205-bluemountain.svg` into the scene editor and loads
   it in the 2D viewer. The file is a `baseProfile="tiny"` wrapper whose visible

@@ -368,6 +368,47 @@ check('a flat plane can extrude through the fixed face',
   && Math.abs(through.bounds.max[2]) < 0.1,
   JSON.stringify({ extrusion: through.extrusion, bounds: through.bounds }));
 
+// Both main faces must be individually pickable, and dragging the back face
+// must move it rather than the front face.
+await page.evaluate(() => {
+  const s = window.__scene3d;
+  for (const object of s.measure().objects) s.remove(object.id);
+  s.addPlane();
+  const id = s.measure().objects[0].id;
+  s.setTransform(id, { position: [0, 0, 0] });
+  s.extrudeObject(id, 50);
+  s.setTarget(0, 0, 0);
+  s.setView(0, 15, 1);
+  s.setMouseMode('extrude');
+});
+await new Promise((resolve) => setTimeout(resolve, 350));
+const frontProbe = await page.evaluate(([x, y]) => window.__scene3d.extrudeProbe(x, y), [centerX, centerY]);
+await page.evaluate(() => window.__scene3d.setView(180, 15, 1));
+await new Promise((resolve) => setTimeout(resolve, 350));
+const backProbe = await page.evaluate(([x, y]) => window.__scene3d.extrudeProbe(x, y), [centerX, centerY]);
+check('front and back main faces are separately pickable',
+  frontProbe && backProbe && ['front', 'back'].includes(frontProbe.side)
+  && ['front', 'back'].includes(backProbe.side) && frontProbe.side !== backProbe.side,
+  JSON.stringify({ front: frontProbe?.side, back: backProbe?.side }));
+
+await page.evaluate(() => window.__scene3d.setView(0, 15, 1));
+await new Promise((resolve) => setTimeout(resolve, 300));
+const faceBefore = await page.evaluate(() => {
+  const s = window.__scene3d;
+  return { bounds: s.measure().objects[0].bounds, target: s.extrudeProbe(...[0, 0]) };
+});
+const faceTarget = await page.evaluate(([x, y]) => window.__scene3d.extrudeProbe(x, y), [centerX, centerY]);
+await page.mouse.move(centerX, centerY);
+await page.mouse.down();
+await page.mouse.move(centerX, centerY - 80, { steps: 10 });
+await page.mouse.up();
+await new Promise((resolve) => setTimeout(resolve, 350));
+const faceAfter = await page.evaluate(() => window.__scene3d.measure().objects[0].bounds);
+const fixedAxis = faceTarget.normal[2] > 0 ? 'min' : 'max';
+check('dragging one main face holds the other main face fixed',
+  faceTarget && Math.abs(faceAfter[fixedAxis][2] - faceBefore.bounds[fixedAxis][2]) < 0.5,
+  JSON.stringify({ target: faceTarget, before: faceBefore.bounds, after: faceAfter }));
+
 await check('no page errors', pageErrors.length === 0, pageErrors.join('; '));
 
 const report = { checks: results.length, failures, pageErrors, results, outputs: OUT };
