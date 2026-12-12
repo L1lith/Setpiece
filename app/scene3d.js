@@ -3310,6 +3310,78 @@ function extrusionContours(object) {
   }
 }
 
+function sampleSideColor(image, x, y, radius = 2) {
+  const { width, height, data } = image;
+  let r = 0, g = 0, b = 0, weight = 0;
+  for (let dy = -radius; dy <= radius; dy++) {
+    for (let dx = -radius; dx <= radius; dx++) {
+      const px = Math.round(x + dx);
+      const py = Math.round(y + dy);
+      if (px < 0 || px >= width || py < 0 || py >= height) continue;
+      const index = (py * width + px) * 4;
+      const alpha = data[index + 3];
+      if (alpha < 32) continue;
+      r += data[index] * alpha;
+      g += data[index + 1] * alpha;
+      b += data[index + 2] * alpha;
+      weight += alpha;
+    }
+  }
+  if (!weight) return null;
+  const hex = (value) => Math.round(value / weight).toString(16).padStart(2, '0');
+  return `#${hex(r)}${hex(g)}${hex(b)}`;
+}
+
+function extrusionSideColors(object, contours) {
+  const count = contours.reduce((sum, contour) => sum + contour.length, 0);
+  if (object.planeFill) return Array.from({ length: count }, () => object.planeFill);
+  const fallback = object.planeFill || EXTRUSION_SIDE_FILL;
+  const colors = Array.from({ length: count }, () => fallback);
+  const [uw, uh] = object.size || [100, 100];
+  const longest = Math.max(uw, uh, 1);
+  const scale = Math.min(1, 256 / longest);
+  const width = Math.max(1, Math.round(uw * scale));
+  const height = Math.max(1, Math.round(uh * scale));
+  let image = null;
+  try {
+    const scene = buildScene(object.doc, {
+      viewMatrix: [scale, 0, 0, scale, 0, 0],
+      space: 'user',
+      decodeImage: object.imageDecoder || (() => null),
+    });
+    image = renderFrame(scene, { width, height, background: null }).image;
+  } catch {
+    return colors;
+  }
+  let index = 0;
+  for (const contour of contours) {
+    for (let i = 0; i < contour.length; i++) {
+      const a = contour[i];
+      const b = contour[(i + 1) % contour.length];
+      const dx = b[0] - a[0];
+      const dy = b[1] - a[1];
+      const length = Math.hypot(dx, dy);
+      if (length > 1e-6) {
+        const nx = -dy / length;
+        const ny = dx / length;
+        const mx = (a[0] + b[0]) / 2;
+        const my = (a[1] + b[1]) / 2;
+        const px = (mx + uw / 2) * scale;
+        const py = (uh / 2 - my) * scale;
+        // Sample both sides of the contour: the outside is transparent and the
+        // inside carries the visible edge colour. A small offset avoids the
+        // antialiased boundary itself.
+        const color = sampleSideColor(image, px + nx * scale * 2, py - ny * scale * 2)
+          || sampleSideColor(image, px - nx * scale * 2, py + ny * scale * 2)
+          || sampleSideColor(image, px, py, 3);
+        if (color) colors[index] = color;
+      }
+      index += 1;
+    }
+  }
+  return colors;
+}
+
 function buildExtrusionFaces(object) {
   const [uw, uh] = object.size || [100, 100];
   const depth = Math.max(0.02, Math.abs(Number(object.depth) || 1));
@@ -3349,10 +3421,11 @@ function buildExtrusionFaces(object) {
         a[1] + ex[1] * 0.5 + ey[1] * 0.5,
         a[2] + ex[2] * 0.5 + ey[2] * 0.5,
       ];
-      faces[`side${index++}`] = {
+      const color = object.extrusionSideColors?.[index] || EXTRUSION_SIDE_FILL;
+      faces[`side${index}`] = {
         doc: sideDoc,
         scene: sideScene,
-        fill: EXTRUSION_SIDE_FILL,
+        fill: color,
         size: [1, 1],
         doubleSided: true,
         matrix: [
@@ -3362,6 +3435,7 @@ function buildExtrusionFaces(object) {
           t[0], t[1], t[2], 1,
         ],
       };
+      index += 1;
     }
   }
   return faces;
@@ -3383,6 +3457,7 @@ function convertObjectToExtrusion(object, depth = 2) {
     kindLabel: 'EXTRUDE',
     depth: Math.max(0.02, Number(depth) || 2),
     extrusionContours: contours,
+    extrusionSideColors: extrusionSideColors(object, contours),
     faces: null,
     renderCacheMap: null,
   };
@@ -3447,7 +3522,9 @@ function extrudeExtrusionFace(object, side, amount, normal, start = object) {
   const projected = corners.map((point) => (
     point[0] * normal[0] + point[1] * normal[1] + point[2] * normal[2]
   ));
-  const extent = Math.max(...projected) - Math.min(...projected);
+  const minimum = Math.min(...projected);
+  const maximum = Math.max(...projected);
+  const extent = maximum - minimum;
   if (extent < 1e-6) return object;
   const factor = Math.max(0.05, (extent + amount) / extent);
   const scale = factor - 1;
@@ -3458,10 +3535,14 @@ function extrudeExtrusionFace(object, side, amount, normal, start = object) {
     scale * nz * nx, scale * nz * ny, 1 + scale * nz * nz, 0,
     0, 0, 0, 1,
   ];
+  // The opposite side is the hinge. Scale about the minimum projection plane
+  // rather than the object origin: translating by amount/2 moved the whole
+  // solid along the normal and made the far side slide.
+  const shift = -minimum * scale;
   const next = {
     ...object,
     matrix: M4.multiply(
-      M4.translate(nx * amount / 2, ny * amount / 2, nz * amount / 2),
+      M4.translate(nx * shift, ny * shift, nz * shift),
       M4.multiply(linear, start.matrix),
     ),
   };
@@ -5628,11 +5709,28 @@ function sceneEntriesForCamera(camera) {
             entries.push(entry);
           }
         }
-        // Side quads are flat neutral fills. Drawing them into the visible end
+        // Side quads are flat edge-coloured fills. Drawing them into the visible end
         // face's canvas avoids one full-canvas render per contour edge: the
         // logo's 68 edges would otherwise be 68 extra Canvas2D rasters per frame.
         if (sides.length) {
-          for (const entry of entries) entry.sideFaces = sides;
+          if (entries.length) {
+            for (const entry of entries) entry.sideFaces = sides;
+          } else {
+            // Edge-on, both end faces are culled. The side band is the only
+            // visible part of the solid, so it needs its own entry; otherwise
+            // the whole extrusion disappears.
+            const center = objectCenter(object);
+            const viewZ = viewZOf(camera, center);
+            entries.push({
+              object,
+              side: 'sides',
+              scene: null,
+              depth: camera.nearClip === false ? Math.abs(viewZ) : viewZ,
+              priority: Number(object.renderPriority) || 0,
+              root: cubeFaceRoot(object, object.faces.front, camera),
+              sideFaces: sides,
+            });
+          }
         }
         return entries;
       }
@@ -5885,6 +5983,12 @@ function projectionQuad(face, camera) {
 }
 
 function drawExtrusionSides(context, faces, camera) {
+  context.save();
+  // Adjacent quads share an edge, but Canvas antialiases each fill separately;
+  // with destination-over those soft shared edges left hairline holes through
+  // the side band. Stroking each quad with its own colour covers the seam.
+  context.lineJoin = 'round';
+  context.lineWidth = 1.5;
   for (const face of faces || []) {
     const points = projectionQuad(face, camera);
     if (points.some((point) => !point)) continue;
@@ -5892,9 +5996,13 @@ function drawExtrusionSides(context, faces, camera) {
     context.moveTo(points[0][0], points[0][1]);
     for (let i = 1; i < points.length; i++) context.lineTo(points[i][0], points[i][1]);
     context.closePath();
-    context.fillStyle = face.fill || EXTRUSION_SIDE_FILL;
+    const fill = face.fill || EXTRUSION_SIDE_FILL;
+    context.fillStyle = fill;
+    context.strokeStyle = fill;
     context.fill();
+    context.stroke();
   }
+  context.restore();
 }
 
 function pointInPolygon(x, y, points) {
@@ -5982,7 +6090,15 @@ function renderLegacy(quality) {
     let entryDraws = 0;
     let entryCompile = 0;
     let entryRaster = 0;
-    if (topMesh) {
+    if (entry.side === 'sides') {
+      off = document.createElement('canvas');
+      off.width = width;
+      off.height = height;
+      const sideContext = off.getContext('2d');
+      sideContext.clearRect(0, 0, width, height);
+      drawExtrusionSides(sideContext, entry.sideFaces, camera);
+      entryDraws = 1;
+    } else if (topMesh) {
       const overlayRenderer = getWaterOverlayRenderer();
       if (overlayRenderer) {
         topMeshCount += 1;
@@ -6550,9 +6666,15 @@ function renderExportCanvas({
     const off = document.createElement('canvas');
     off.width = w;
     off.height = h;
+    let entryDraws = 0;
     let entryCompile = 0;
     let entryRaster = 0;
-    if (topMesh) {
+    if (entry.side === 'sides') {
+      const sideContext = off.getContext('2d');
+      sideContext.clearRect(0, 0, w, h);
+      drawExtrusionSides(sideContext, entry.sideFaces, camera);
+      entryDraws = 1;
+    } else if (topMesh) {
       // The mesh is the whole top surface; a base render underneath would add
       // a second, opaque layer the viewport never draws.
       drawTexturedTopMesh(
@@ -9106,6 +9228,7 @@ function objectToDocument(object) {
     entry.extrusionContours = (object.extrusionContours || []).map((contour) => (
       contour.map(([x, y]) => [x, y])
     ));
+    entry.extrusionSideColors = (object.extrusionSideColors || []).slice();
   }
   if (kind === 'shape') {
     entry.plane = {
@@ -9314,6 +9437,9 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
           .map((contour) => contour.map(([x, y]) => [Number(x) || 0, Number(y) || 0]))
         : null;
       if (!base.extrusionContours?.length) base.extrusionContours = extrusionContours(base);
+      base.extrusionSideColors = Array.isArray(entry.extrusionSideColors)
+        ? entry.extrusionSideColors.map((color) => String(color))
+        : extrusionSideColors(base, base.extrusionContours);
       base.faces = buildExtrusionFaces(base);
     }
   } else if (kind === 'raster') {
@@ -10170,11 +10296,14 @@ canvas.addEventListener('pointerdown', (event) => {
     return;
   }
   if (event.button !== 0 && event.button !== 1) return;
-  if (state.mouseMode === 'extrude') {
-    if (event.button !== 0) return;
+  if (state.mouseMode === 'extrude' && event.button === 0) {
     const target = extrudeTargetAt(event);
-    if (target) startExtrudeDrag(event, target);
-    return;
+    if (target) {
+      startExtrudeDrag(event, target);
+      return;
+    }
+    // Nothing extrudable under the pointer: fall through to the normal orbit /
+    // pan gesture. A tool must not make empty space un-navigable.
   }
   canvas.setPointerCapture(event.pointerId);
   state.dragging = { x: event.clientX, y: event.clientY };
@@ -11040,6 +11169,7 @@ window.__scene3d = {
         id: object.id,
         name: object.name,
         kind: object.kind || null,
+        planeFill: object.planeFill || null,
         extrusion: object.kind === 'extrusion' ? {
           depth: object.depth,
           contours: object.extrusionContours?.length || 0,
