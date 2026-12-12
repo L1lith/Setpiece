@@ -14,7 +14,7 @@ struct FrameUniforms {
   near: f32,
   far: f32,
   pad0: u32,
-  pad1: u32,
+  flipY: u32,
 };
 
 struct ObjectUniforms {
@@ -48,7 +48,8 @@ fn vertexMain(@builtin(vertex_index) index: u32) -> VertexOutput {
   let p = positions[index];
   let view = frame.view * object.model * vec4<f32>(p, 0.0, 1.0);
   var output: VertexOutput;
-  output.uv = uvs[index];
+  let uv = uvs[index];
+  output.uv = vec2<f32>(uv.x, select(uv.y, 1.0 - uv.y, frame.flipY == 1u));
 
   // Match the WebGL2 shader's near-plane behaviour: a vertex behind the near
   // plane is moved far outside clip space so the triangle is not drawn.
@@ -78,4 +79,14 @@ fn vertexMain(@builtin(vertex_index) index: u32) -> VertexOutput {
 fn fragmentMain(input: VertexOutput) -> @location(0) vec4<f32> {
   let color = textureSample(source, sourceSampler, input.uv);
   return vec4<f32>(color.rgb, color.a * object.opacity);
+}
+
+// The same draw with premultiplied output for a transparent canvas. The editor
+// layers this over its CSS background; the runtime keeps the straight-alpha
+// variant because its canvas is opaque.
+@fragment
+fn fragmentMainPremultiplied(input: VertexOutput) -> @location(0) vec4<f32> {
+  let color = textureSample(source, sourceSampler, input.uv);
+  let alpha = color.a * object.opacity;
+  return vec4<f32>(color.rgb * alpha, alpha);
 }

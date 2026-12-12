@@ -13,6 +13,7 @@ import {
   loadShaders,
   createBakePipelines,
   createQuadPipeline,
+  createPickPipeline,
   bakeVectorGeometry,
   uploadRGBA,
 } from './bake.js';
@@ -20,7 +21,7 @@ import { buildObjectGeometry } from './geometry.js';
 
 const CLEAR = { r: 0.05, g: 0.055, b: 0.06, a: 1 };
 
-export async function createWebGPUBackend(canvas) {
+export async function createWebGPUBackend(canvas, options = {}) {
   const { device, adapter } = await createWebGPUDevice();
   // Load and compile the shaders before taking the canvas's WebGPU context.
   // If a shader fails, the runtime can still fall back to WebGL2 on the same
@@ -31,8 +32,13 @@ export async function createWebGPUBackend(canvas) {
   const context = canvas.getContext('webgpu');
   if (!context) throw new Error('canvas has no WebGPU context');
   const format = navigator.gpu.getPreferredCanvasFormat();
-  context.configure({ device, format, alphaMode: 'opaque' });
-  const quad = createQuadPipeline(device, shaders, format);
+  const alphaMode = options.alphaMode === 'premultiplied' ? 'premultiplied' : 'opaque';
+  const clearValue = options.clearValue || CLEAR;
+  context.configure({ device, format, alphaMode });
+  const quad = createQuadPipeline(device, shaders, format, {
+    premultiplied: options.premultiplied === true,
+  });
+  const pickPipeline = createPickPipeline(device, shaders, 'rgba8unorm');
   const sampler = device.createSampler({
     magFilter: 'linear',
     minFilter: 'linear',
@@ -49,6 +55,14 @@ export async function createWebGPUBackend(canvas) {
     entries: [{ binding: 0, resource: { buffer: frameBuffer } }],
   });
   const objectLayout = quad.pipeline.getBindGroupLayout(1);
+  const pickFrameLayout = pickPipeline.pipeline.getBindGroupLayout(0);
+  const pickObjectLayout = pickPipeline.pipeline.getBindGroupLayout(1);
+  const pickFrameBindGroup = device.createBindGroup({
+    layout: pickFrameLayout,
+    entries: [{ binding: 0, resource: { buffer: frameBuffer } }],
+  });
+  let pickTexture = null;
+  let pickTextureSize = [0, 0];
 
   const state = {
     drawCalls: 0,
@@ -180,10 +194,155 @@ export async function createWebGPUBackend(canvas) {
         { binding: 2, resource: sampler },
       ],
     });
-    return { uniform, bindGroup };
+    return { uniform, bindGroup, model: object.model.slice(), opacity: object.opacity };
   }
 
-  function render({ objects, view, camera, width, height }) {
+  function updateObject(handle, object) {
+    const model = object.model;
+    const opacity = object.opacity;
+    let changed = handle.opacity !== opacity;
+    if (!changed) {
+      for (let index = 0; index < 16; index++) {
+        if (handle.model[index] !== model[index]) { changed = true; break; }
+      }
+    }
+    if (!changed) return;
+    const data = new ArrayBuffer(80);
+    const floats = new Float32Array(data);
+    floats.set(model, 0);
+    floats[16] = opacity;
+    device.queue.writeBuffer(handle.uniform, 0, data);
+    handle.model = model.slice();
+    handle.opacity = opacity;
+  }
+
+  function createPickObject(object, id) {
+    const objectData = new ArrayBuffer(80);
+    const objectFloats = new Float32Array(objectData);
+    objectFloats.set(object.model, 0);
+    objectFloats[16] = object.opacity;
+    const uniform = device.createBuffer({
+      size: 80,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(uniform, 0, objectData);
+    const idData = new Float32Array([0, 0, 0, 0]);
+    idData[0] = (id & 255) / 255;
+    idData[1] = ((id >> 8) & 255) / 255;
+    idData[2] = ((id >> 16) & 255) / 255;
+    idData[3] = 1;
+    const idBuffer = device.createBuffer({
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(idBuffer, 0, idData);
+    const bindGroup = device.createBindGroup({
+      layout: pickObjectLayout,
+      entries: [
+        { binding: 0, resource: { buffer: uniform } },
+        { binding: 1, resource: object.resource.view },
+        { binding: 2, resource: sampler },
+        { binding: 3, resource: { buffer: idBuffer } },
+      ],
+    });
+    return { uniform, idBuffer, bindGroup, model: object.model.slice(), opacity: object.opacity, id };
+  }
+
+  function updatePickObject(handle, object) {
+    const model = object.model;
+    const opacity = object.opacity;
+    let changed = handle.opacity !== opacity;
+    if (!changed) {
+      for (let index = 0; index < 16; index++) {
+        if (handle.model[index] !== model[index]) { changed = true; break; }
+      }
+    }
+    if (!changed) return;
+    const objectData = new ArrayBuffer(80);
+    const objectFloats = new Float32Array(objectData);
+    objectFloats.set(model, 0);
+    objectFloats[16] = opacity;
+    device.queue.writeBuffer(handle.uniform, 0, objectData);
+    handle.model = model.slice();
+    handle.opacity = opacity;
+  }
+
+  async function pick({ objects, view, camera, width, height, viewport = null, flipY = false, x, y }) {
+    if (!(width > 0) || !(height > 0)) return null;
+    if (!pickTexture || pickTextureSize[0] !== width || pickTextureSize[1] !== height) {
+      pickTexture?.destroy();
+      pickTexture = device.createTexture({
+        size: [width, height],
+        format: 'rgba8unorm',
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+      });
+      pickTextureSize = [width, height];
+    }
+    const projectionWidth = viewport ? (viewport.width ?? viewport.w) : width;
+    const projectionHeight = viewport ? (viewport.height ?? viewport.h) : height;
+    const frameData = new ArrayBuffer(112);
+    const floats = new Float32Array(frameData);
+    const integers = new Uint32Array(frameData);
+    floats.set(view, 0);
+    floats[16] = projectionWidth;
+    floats[17] = projectionHeight;
+    floats[18] = projectionWidth / (2 * Math.tan((camera.fov * Math.PI) / 360));
+    floats[19] = projectionHeight / Math.max(camera.orthoHeight, 1e-6);
+    integers[20] = camera.lens === 'orthographic' ? 1 : 0;
+    floats[21] = 0.05;
+    floats[22] = 100000;
+    integers[24] = flipY ? 1 : 0;
+    device.queue.writeBuffer(frameBuffer, 0, frameData);
+
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [{
+        view: pickTexture.createView(),
+        loadOp: 'clear',
+        storeOp: 'store',
+        clearValue: { r: 0, g: 0, b: 0, a: 0 },
+      }],
+    });
+    pass.setPipeline(pickPipeline.pipeline);
+    pass.setBindGroup(0, pickFrameBindGroup);
+    if (viewport) {
+      pass.setViewport(
+        viewport.x ?? 0,
+        viewport.y ?? 0,
+        viewport.width ?? viewport.w,
+        viewport.height ?? viewport.h,
+        0,
+        1,
+      );
+    }
+    for (const object of objects) {
+      if (!object.pickHandle) continue;
+      pass.setBindGroup(1, object.pickHandle.bindGroup);
+      pass.draw(6);
+    }
+    pass.end();
+
+    const clampedX = Math.max(0, Math.min(width - 1, Math.floor(x)));
+    const clampedY = Math.max(0, Math.min(height - 1, Math.floor(y)));
+    const readback = device.createBuffer({
+      size: 256,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    encoder.copyTextureToBuffer(
+      { texture: pickTexture, origin: { x: clampedX, y: clampedY } },
+      { buffer: readback, bytesPerRow: 256 },
+      [1, 1],
+    );
+    device.queue.submit([encoder.finish()]);
+    await readback.mapAsync(GPUMapMode.READ);
+    const bytes = new Uint8Array(readback.getMappedRange().slice(0, 4));
+    readback.unmap();
+    readback.destroy();
+    if (bytes[3] === 0) return null;
+    return bytes[0] | (bytes[1] << 8) | (bytes[2] << 16);
+  }
+
+  function render({ objects, view, camera, width, height, viewport = null, flipY = false }) {
     const started = performance.now();
     const frameData = new ArrayBuffer(112);
     const floats = new Float32Array(frameData);
@@ -197,7 +356,7 @@ export async function createWebGPUBackend(canvas) {
     floats[21] = 0.05;
     floats[22] = 100000;
     integers[23] = 0;
-    integers[24] = 0;
+    integers[24] = flipY ? 1 : 0;
     device.queue.writeBuffer(frameBuffer, 0, frameData);
 
     const encoder = device.createCommandEncoder();
@@ -206,11 +365,21 @@ export async function createWebGPUBackend(canvas) {
         view: context.getCurrentTexture().createView(),
         loadOp: 'clear',
         storeOp: 'store',
-        clearValue: CLEAR,
+        clearValue,
       }],
     });
     pass.setPipeline(quad.pipeline);
     pass.setBindGroup(0, frameBindGroup);
+    if (viewport) {
+      pass.setViewport(
+        viewport.x ?? 0,
+        viewport.y ?? 0,
+        viewport.width ?? viewport.w,
+        viewport.height ?? viewport.h,
+        0,
+        1,
+      );
+    }
     state.drawCalls = 0;
     for (const object of objects) {
       if (!object.handle) continue;
@@ -256,6 +425,10 @@ export async function createWebGPUBackend(canvas) {
     prepareRaster,
     prepareSolid,
     createObject,
+    updateObject,
+    createPickObject,
+    updatePickObject,
+    pick,
     render,
     flush,
     measure,

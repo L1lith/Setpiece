@@ -4,7 +4,7 @@
 // are uploaded once, coverage is produced by a compute pass, and the result is
 // a normal sampled texture. Camera motion afterwards only updates uniforms.
 
-const SHADER_NAMES = ['rasterizer.wgsl', 'composite.wgsl', 'finalize.wgsl', 'quad.wgsl'];
+const SHADER_NAMES = ['rasterizer.wgsl', 'composite.wgsl', 'finalize.wgsl', 'quad.wgsl', 'pick.wgsl'];
 const shaderBase = new URL('./', import.meta.url);
 let shaderCache = null;
 
@@ -14,11 +14,23 @@ export async function loadShaders() {
       const response = await fetch(new URL(name, shaderBase));
       if (!response.ok) throw new Error(`shader ${name} failed: HTTP ${response.status}`);
       return response.text();
-    })).then(([rasterizer, composite, finalize, quad]) => ({
-      rasterizer, composite, finalize, quad,
+    })).then(([rasterizer, composite, finalize, quad, pick]) => ({
+      rasterizer, composite, finalize, quad, pick,
     }));
   }
   return shaderCache;
+}
+
+export function createPickPipeline(device, shaders, format) {
+  const module = shaderModule(device, 'object-pick', shaders.pick);
+  const pipeline = device.createRenderPipeline({
+    label: 'object-pick',
+    layout: 'auto',
+    vertex: { module, entryPoint: 'vertexMain' },
+    fragment: { module, entryPoint: 'fragmentMain', targets: [{ format }] },
+    primitive: { topology: 'triangle-list' },
+  });
+  return { module, pipeline };
 }
 
 export async function createWebGPUDevice() {
@@ -64,22 +76,26 @@ export function createBakePipelines(device, shaders) {
   return { coverage, composite, finalize };
 }
 
-export function createQuadPipeline(device, shaders, format) {
+export function createQuadPipeline(device, shaders, format, options = {}) {
   const module = shaderModule(device, 'retained-quad', shaders.quad);
+  const premultiplied = options.premultiplied === true;
+  const blend = premultiplied
+    ? {
+      color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+      alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+    }
+    : {
+      color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+      alpha: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+    };
   const pipeline = device.createRenderPipeline({
-    label: 'retained-quad',
+    label: premultiplied ? 'retained-quad-premultiplied' : 'retained-quad',
     layout: 'auto',
     vertex: { module, entryPoint: 'vertexMain' },
     fragment: {
       module,
-      entryPoint: 'fragmentMain',
-      targets: [{
-        format,
-        blend: {
-          color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-          alpha: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-        },
-      }],
+      entryPoint: premultiplied ? 'fragmentMainPremultiplied' : 'fragmentMain',
+      targets: [{ format, blend }],
     },
     primitive: { topology: 'triangle-list' },
   });

@@ -45,7 +45,7 @@ backends/webgpu/       retained-geometry WebGPU backend
   backend.js           prepare/render/flush/measure + CPU fallback
 app/                   2D viewer (index.html + viewer.js), part editor
                        (3d.html + viewer3d.js), scene editor
-                       (scene.html + scene3d.js), project storage
+                       (scene.html + scene3d.js + scene-gpu.js), project storage
                        (project.js), browser SVG image decoding
                        (svg-images.js), vendored zip codec
                        (vendor/fflate.js), and Rete graph source
@@ -118,6 +118,7 @@ node tools/resolution-check.mjs                # view DPR, material/bake/export 
 node tools/runtime-check.mjs                   # retained WebGL2 runtime: bake once, 60 FPS camera
 node tools/gpu-raster-check.mjs                # GPU coverage vs CPU reference on flat probes
 node tools/gpu-parity.mjs                      # WebGL2/WebGPU scene parity, bake and frame timing
+node tools/renderer-check.mjs                  # scene editor renderer/style modes, auto FPS, GPU picking
 npm run build:graph                           # rebuild the committed Rete bundle
 node tools/3d.mjs corpus/user/X.svg --montage  # camera views -> out/3d/
 node tools/shot.mjs out/viewer.png            # Chromium screenshot
@@ -862,6 +863,53 @@ Each of these was a real bug. Do not reintroduce them.
      and keep band height 16 (flat-multi 640x480: 199 ms, circle 512: 292 ms).
      `sampleGrid` is 4 by default; 8 is available for a quality pass.
 
+111. **Scene-editor renderer mode is a backend choice, not a scene style.** Auto
+     warms each mode before timing, compares median frame time, and uses a
+     margin (5% for renderer, 10% for style) so cold caches and measurement
+     order do not decide. Style Auto skips measurement when the scene has no
+     material/cube because Editor and Rendered are identical there. Headless
+     screenshot/regression harnesses default to WebGL2/Editor when no preference
+     is stored; the interactive app defaults to Auto. `tools/renderer-check.mjs`
+     sets Auto explicitly and drives the real settings selects.
+
+112. **Do not `drawImage` a WebGPU canvas into the 2D canvas to preserve
+     layering.** That copy read the WebGPU surface back on every frame and cost
+     ~300 ms/frame under SwiftShader. Use three stacked canvases: `#view` for
+     background and grid, `#gpu-view` for the scene, `#overlay-view` for
+     selection, camera icon, origin marker and gizmo. Pointer events stay on the
+     underlay; the other two are `pointer-events: none`.
+
+113. **The editor's GPU quad needs a V flip; the runtime's does not.** The
+     editor's CPU path maps y-down user-space geometry through
+     `artworkPlacement`, while the retained quad samples the baked texture with
+     the opposite V orientation. `flipY` is a frame-uniform flag used by
+     `app/scene-gpu.js`; leaving it off keeps the runtime output unchanged.
+
+114. **GPU picking is a click-time ID pass, not a CPU raster cache.** The pick
+     fragment discards alpha <= 8/255 and writes the object ID; the host reads
+     one pixel back. Dense back-to-back readbacks are not the interaction the
+     picker is designed for and made a test grid scan flaky. Probe a few known
+     pixels (one hit, one miss) instead.
+
+115. **A GPU fallback frame must hide the GPU canvas.** If WebGPU cannot draw the
+     frame (cube, material, fisheye, intersecting planes, or pending resources),
+     `renderLegacy()` hides `#gpu-view`; otherwise the last retained scene stays
+     composited over the legacy result. A successful GPU frame re-shows it.
+
+116. **Camera drags render on animation frames, not on pointermove.** Demand-only
+     `requestRender(0.15)` made the FPS meter follow the pointer event rate: a
+     40 Hz mouse read as 40 FPS even when a preview frame took 5 ms. Start a
+     preview rAF loop on pointerdown, keep previewing while the pointer is held
+     still, and stop it before the release full render. The meter then reports
+     the render/display rate instead of the mouse polling rate.
+
+117. **The preview budget includes paint, not just raster.** `renderMs` covered
+     compile + raster + composite, so an expensive background gradient, grid,
+     upscale or final canvas composite still showed up as a drag-time dip.
+     Cache the viewport background by canvas size, use nearest-neighbour
+     upscaling while dragging, and adapt preview quality (0.15 down toward 0.07)
+     from `renderMs + paintMs`. The release frame is always full resolution.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
@@ -960,6 +1008,53 @@ clips, masks, filters and face-camera behaviour remain editor features. The CPU
 bake is a load-time convenience; a real asset pipeline should pre-generate atlas
 textures or GPU meshes offline.
 
+### Scene editor renderer and style modes
+
+The scene editor's app settings popover has two independent selectors:
+
+- **Renderer: Auto | CPU | WebGL2 | WebGPU.** `app/scene-gpu.js` wraps the
+  retained backend for whole objects. WebGPU bakes each object's `doc` once,
+  draws the retained quads into `#gpu-view`, and keeps the existing per-pixel
+  compositor for frames it cannot represent: cubes, material graphs, fisheye,
+  and intersecting non-parallel planes. Fallback reasons appear in the settings
+  status line. WebGL2 is the existing Canvas2D/CPU compositor with its WebGL2
+  material and water paths. CPU forces the same Canvas2D/CPU compositor but
+  disables the WebGL2 water mesh; Rendered style uses the flat CPU material
+  raster. It is the compatibility mode for machines where WebGL2 is unavailable
+  or slower.
+- **Style: Auto | Editor | Rendered.** Auto skips measurement when the scene has
+  no material graph or cube, where the two styles are identical. Otherwise it
+  warms both, measures median frame time and requires a 10% win; a tie stays
+  Editor.
+
+Backend Auto warms all three modes, measures median frame time and prefers
+WebGPU or CPU only when it is meaningfully faster than WebGL2 (5-10%). CPU and
+WebGL2 share the same CPU raster path for flat artwork, so Auto normally keeps
+WebGL2 on a tie. A short rAF sample after the choice gives the status line a
+real FPS rather than the synthetic benchmark number.
+`measure().renderer` exposes `mode`, `effective`, `reason`, `info`,
+`styleInfo`, `liveFps` and the GPU backend's own metrics.
+
+Layer order is three canvases: `#view` draws the background and grid,
+`#gpu-view` draws the WebGPU scene, and `#overlay-view` draws selection,
+camera icon, origin marker and gizmo. This preserves the legacy
+background → grid → artwork → overlays order without a WebGPU readback.
+
+GPU picking uses a click-time object-ID pass. The pick shader tests sampled
+alpha at 8/255, writes the object ID, and the host reads one pixel; this keeps
+click-through transparency working without retaining CPU rasters for every
+object. The editor passes `flipY` to the retained quad and pick shaders because
+its CPU path uses user-space y-down geometry through `artworkPlacement`; the
+runtime's output convention is unchanged.
+
+Measured with `tools/renderer-check.mjs` on SwiftShader: manual WebGPU and
+WebGL2 editor screenshots agree at SSIM 0.9952, MAE 0.230, 0.21% of pixels over
+48; CPU and WebGL2 agree at SSIM 0.99994; GPU picking hits the artwork and clears
+on an empty pixel; the settings selects drive CPU, WebGL2, WebGPU and Auto; Auto
+scores all three and shows a live ~6-12 FPS for this headless flat scene. The
+flat-multi object's GPU bake is ~1.0-1.4 s; it is cached across style/backend
+changes. A camera drag now runs a preview rAF loop, adapts its quality to the
+render+paint budget, and renders continuously while the pointer is held still.
 
 ## Coordinate spaces
 
@@ -1918,6 +2013,16 @@ interpretable.
   with a reported reason. The two backends run in separate browser processes
   because the SwiftShader Vulkan canvas path does not expose WebGL2.
 
+- Scene-editor renderer checks: `node tools/renderer-check.mjs` loads the scene
+  editor on localhost, replaces the demo scene with `corpus/gpu/flat-multi.svg`,
+  drives the real `#renderer-mode` and `#render-style-mode` selects through
+  WebGPU, WebGL2, CPU and Auto, and asserts the GPU bake, WebGPU/WebGL2 parity
+  (SSIM 0.9952, MAE 0.230), CPU/WebGL2 parity (SSIM 0.99997), GPU picking (a hit
+  selects the object, an empty pixel clears), Auto's CPU/WebGL2/WebGPU scores and
+  live FPS, and that a camera drag keeps rendering at 0.15 preview quality while
+  the pointer is held still. The three stacked canvases are also what the
+  existing camera/pick checks read in headless mode.
+
 - `corpus/gpu/` — five solid-fill probes: overlapping rects, circles/arcs, an
   even-odd donut with a triangle, a transformed multi-shape with fill-opacity
   and a stroke, and a skewed curve. `runtime/demo/flat.json` uses
@@ -2088,6 +2193,22 @@ scenes shipped inside games. That shapes what comes next, in this order:
 20. Firefox and Safari cannot write to a user-chosen folder; they are locked to
     Static bundle mode. Folder auto-save is Chromium-only. A native Tauri shell
     is the route to filesystem access in those browsers.
+21. The scene editor's WebGPU renderer supports flat SVG, raster and plane
+    objects in Editor (and material-free Rendered) style. Cubes, material
+    graphs, fisheye lenses and frames with intersecting non-parallel planes
+    fall back to the existing per-pixel Canvas2D compositor; a single GPU frame
+    cannot represent those cases. Clips/masks/filters inside an object still
+    use the backend's CPU bake fallback.
+22. Auto renderer timing is measured on the actual browser. On SwiftShader the
+    scene editor's WebGPU frame is slower than WebGL2, so Auto chooses WebGL2 or
+    CPU for flat scenes; the same comparison may reverse on hardware. Auto style
+    skips measurement when no material/cube exists because the two styles are
+    identical. Headless screenshot harnesses default to WebGL2/Editor unless a
+    preference is stored.
+23. CPU mode removes the WebGL2 water mesh and uses the flat CPU material
+    raster in Rendered style; the material graph preview panel may still use its
+    own WebGL2 canvas. It is a compatibility fallback, not a promise that every
+    material effect is CPU-evaluated at full animation rate.
 
 ## Conventions
 
