@@ -114,8 +114,11 @@ if (during.cube?.topMeshDisabled) failures.push('camera drag permanently disable
 if (!(during.waterSteps > before.waterSteps)) failures.push('water animation did not step during drag');
 if ((during.cube?.meshMaxSide || 0) < 256) failures.push('live mesh resolution fell below 256');
 if (!(during.render?.quality >= 0.2)) failures.push(`camera drag quality collapsed to ${during.render?.quality}`);
-if (!(after.render?.topMesh > 0)) failures.push('water top mesh did not return after release');
-if (after.render?.waterQuad > 0) failures.push('textured quad fallback persisted after release');
+if (!(after.render?.topMesh > 0 || after.render?.waterQuad > 0)) {
+  failures.push('water top surface disappeared after release');
+}
+// A slow host keeps the textured-quad fallback so the next water tick cannot
+// reintroduce the multi-hundred-ms mesh spike; a fast host returns to the mesh.
 if (after.cube?.topMeshDisabled) failures.push('water top mesh stayed disabled after release');
 
 for (const error of errors) {

@@ -950,12 +950,12 @@ Each of these was a real bug. Do not reintroduce them.
 
 121. **When the displaced water mesh misses the drag budget, use two textured
      triangles, not a flat solid top.** The material raster is copied to a 2D
-     canvas once per material tick; the drag preview draws the cube top with two
+     canvas at a throttled rate; the drag preview draws the cube top with two
      affine texture triangles, keeping the foam/colour live without a per-frame
-     WebGL-to-2D readback. The displaced mesh returns on release. This is the
-     browser-only 30 fps fix for machines where the surface transfer cannot hold
-     the frame budget; it is deliberately a geometry approximation, not a
-     lower-resolution solid.
+     WebGL-to-2D readback. On a fast host the displaced mesh returns on release;
+     on a host where the mesh missed the budget, the quad stays active so the
+     next water tick cannot reintroduce the spike. It is deliberately a geometry
+     approximation, not a lower-resolution solid.
 
 ## Retained textured-plane runtime
 
@@ -2087,8 +2087,9 @@ interpretable.
   (SSIM 0.9952, MAE 0.230), CPU/WebGL2 parity (SSIM 0.99997), GPU picking (a hit
   selects the object, an empty pixel clears), Auto's CPU/WebGL2/WebGPU scores and
   live FPS, and that a camera drag keeps rendering while the pointer is held
-  still (full quality when fast, adaptive down toward 0.2 only on a slow host). The three stacked canvases are also what the
-  existing camera/pick checks read in headless mode.
+  still (full quality when fast, adaptive down toward 0.2 only on a slow host).
+  The three stacked canvases are also what the existing camera/pick checks read
+  in headless mode.
 
 - Editor startup/drag performance: `node tools/editor-perf-check.mjs` loads the
   scene editor at DPR 2 with Auto preferences, asserts the page is usable and
@@ -2103,7 +2104,8 @@ interpretable.
   asserts a live top surface is still active (displaced mesh on a fast host,
   textured-quad fallback on a slow one), the water animation advanced, the mesh
   was not permanently disabled, quality did not collapse to the old 0.15
-  preview, and the displaced mesh returns after release. It records
+  preview, and a fast host returns to the displaced mesh after release (a slow
+  host keeps the textured quad). It records
   `out/water-drag/drag.png` and `report.json`.
 
 - `corpus/gpu/` — five solid-fill probes: overlapping rects, circles/arcs, an

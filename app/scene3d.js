@@ -324,6 +324,7 @@ const state = {
   dragLastAt: 0,
   dragDprCap: null,
   waterQuadFallback: false,
+  waterQuadMode: false,
   waterSlowFrames: 0,
   autoRendererDefault: null,
   autoStyleDefault: null,
@@ -2561,17 +2562,42 @@ function drawTexturedTriangle(context, texture, a, b, c, texWidth, texHeight) {
   context.restore();
 }
 
-function texturedQuadTexture(object, raster) {
-  if (object.materialQuadTexture) return object.materialQuadTexture;
-  if (!raster?.data) return object.materialTopTexture || null;
-  const canvas = document.createElement('canvas');
-  canvas.width = raster.width;
-  canvas.height = raster.height;
-  canvas.getContext('2d').putImageData(
-    new ImageData(raster.data, raster.width, raster.height), 0, 0,
-  );
-  object.materialQuadTexture = canvas;
+function updateMaterialQuadTexture(object, image) {
+  let canvas = object.materialQuadTexture;
+  if (!canvas) {
+    canvas = document.createElement('canvas');
+    object.materialQuadTexture = canvas;
+  }
+  const width = image.width || 0;
+  const height = image.height || 0;
+  if (!width || !height) return canvas;
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+  const context = canvas.getContext('2d');
+  context.clearRect(0, 0, width, height);
+  if (image.canvas) {
+    context.drawImage(image.canvas, 0, 0, width, height);
+  } else if (image.data) {
+    context.putImageData(new ImageData(image.data, width, height), 0, 0);
+  }
+  object.materialQuadTextureVersion = object.materialTextureVersion || 0;
+  object.materialQuadUpdatedAt = performance.now();
   return canvas;
+}
+
+function texturedQuadTexture(object, raster) {
+  const version = object.materialTextureVersion || 0;
+  if (object.materialQuadTexture && object.materialQuadTextureVersion === version) {
+    return object.materialQuadTexture;
+  }
+  if (raster?.data) {
+    return updateMaterialQuadTexture(object, raster);
+  }
+  // During a drag the preview callback refreshes the canvas while the WebGL
+  // source is still current; outside that window use the last copy.
+  return object.materialQuadTexture || null;
 }
 
 function drawTexturedTopQuad(context, object, entry, camera, raster) {
@@ -2776,6 +2802,7 @@ function queueMaterialPreview(raster, { initial = false, active = false } = {}) 
       object.materialMeshGraceUntil = performance.now() + 1200;
       object.materialMeshSlowCount = 0;
       object.materialMeshFastCount = 0;
+      state.waterQuadMode = false;
     }
     const nextWaveHeight = Number(image.waveHeight);
     object.materialWaveHeight = Number.isFinite(nextWaveHeight) ? nextWaveHeight : 20;
@@ -2787,35 +2814,17 @@ function queueMaterialPreview(raster, { initial = false, active = false } = {}) 
     object.materialWaterOpacity = nextWaterOpacity;
     object.materialTopTexture = image.canvas || null;
     object.materialTextureVersion = (object.materialTextureVersion || 0) + 1;
-    // One WebGL-to-2D copy per material tick, not per viewport frame. The
-    // textured-quad drag fallback samples this canvas directly, so camera
-    // movement no longer pays a WebGL readback for the water surface.
-    if (image.canvas) {
-      let quad = object.materialQuadTexture;
-      if (!quad) {
-        quad = document.createElement('canvas');
-        object.materialQuadTexture = quad;
-      }
-      if (quad.width !== image.width || quad.height !== image.height) {
-        quad.width = image.width;
-        quad.height = image.height;
-      }
-      const context = quad.getContext('2d');
-      context.clearRect(0, 0, quad.width, quad.height);
-      context.drawImage(image.canvas, 0, 0, quad.width, quad.height);
-    } else if (image.data) {
-      let quad = object.materialQuadTexture;
-      if (!quad) {
-        quad = document.createElement('canvas');
-        object.materialQuadTexture = quad;
-      }
-      if (quad.width !== image.width || quad.height !== image.height) {
-        quad.width = image.width;
-        quad.height = image.height;
-      }
-      quad.getContext('2d').putImageData(
-        new ImageData(image.data, image.width, image.height), 0, 0,
-      );
+    // Do not read the WebGL material surface back on every 10 Hz tick. The
+    // textured-quad fallback refreshes its 2D copy lazily and only while it is
+    // actually drawing a drag preview.
+    const now = performance.now();
+    const quadInterval = state.dragging ? 150 : 250;
+    const quadDue = !object.materialQuadUpdatedAt
+      || now - object.materialQuadUpdatedAt >= quadInterval;
+    if ((state.dragging || state.waterQuadMode) && quadDue && (image.canvas || image.data)) {
+      updateMaterialQuadTexture(object, image);
+    } else if (!state.waterQuadMode && object.materialQuadTextureVersion !== object.materialTextureVersion) {
+      object.materialQuadTextureVersion = null;
     }
     if (object.kind === "shape" || object.kind === "cube") {
       const now = performance.now();
@@ -2870,9 +2879,13 @@ function queueMaterialPreview(raster, { initial = false, active = false } = {}) 
     state.waterRenderActive = Boolean(image.heightExpression);
     if (state.waterRenderActive) startWaterFrameLoop();
     scheduleMaterialResolutionSync();
-    // Material ticks are 10 Hz. During a drag they must not enqueue a
-    // full-resolution frame that breaks the 60 fps preview cadence.
-    requestRender(state.dragging ? state.dragQuality : 1);
+    // Material ticks are 10 Hz. They must not enqueue a full-resolution frame
+    // while the water loop is running at a reduced preview quality.
+    requestRender(
+      state.dragging
+        ? state.dragQuality
+        : (state.waterRenderActive ? waterQuality : 1),
+    );
   });
 }
 
@@ -4936,6 +4949,17 @@ let waterQuality = 1;
 let waterFrameEma = 0;
 let waterQualityCheckedAt = 0;
 let waterQualityGraceUntil = 0;
+function resetWaterMeshForDrag() {
+  for (const object of state.objects) {
+    if (!object.materialHeightExpression) continue;
+    object.materialMeshMaxSide = 512;
+    object.materialMeshFastCount = 0;
+    object.materialMeshSlowCount = 0;
+    object.materialMeshGraceUntil = performance.now() + 600;
+    object.materialTopMeshKey = '';
+    object.materialTopMeshCameraKey = '';
+  }
+}
 function startWaterFrameLoop() {
   if (state.cpuRenderer) {
     state.waterRenderActive = false;
@@ -5304,7 +5328,7 @@ function renderLegacy(quality) {
   const gaps = new Set();
   for (const entry of sorted) {
     const waterQuad = state.renderMode === 'rendered' && !state.cpuRenderer
-      && state.waterQuadFallback
+      && (state.waterQuadFallback || state.waterQuadMode)
       && entry.object.kind === 'cube' && entry.side === 'top'
       && entry.object.materialHeightExpression && entry.object.materialRaster
       && Boolean(entry.object.materialQuadTexture || entry.object.materialRaster?.data);
@@ -5359,18 +5383,27 @@ function renderLegacy(quality) {
         entry.object.materialTopCanvas = document.createElement('canvas');
         entry.object.materialTopCanvas.width = width;
         entry.object.materialTopCanvas.height = height;
+        entry.object.materialTopMeshKey = '';
+        entry.object.materialTopMeshCameraKey = '';
       }
       off = entry.object.materialTopCanvas;
       const meshStarted = performance.now();
-      const viewKey = `${width}x${height}|${lensKey}|${camera.view.join(',')}|${entry.root.join(',')}`;
-      const cooldownUntil = entry.object.materialTopMeshCooldownUntil || 0;
-      if (entry.object.materialTopMeshViewKey !== viewKey || meshStarted >= cooldownUntil) {
+      const cameraKey = `${width}x${height}|${lensKey}|${camera.view.join(',')}|${entry.root.join(',')}`;
+      const viewKey = `${cameraKey}|${entry.object.materialTextureVersion || 0}`;
+      const viewChanged = entry.object.materialTopMeshCameraKey !== cameraKey;
+      const cooldownActive = meshStarted < (entry.object.materialTopMeshCooldownUntil || 0);
+      // Reuse the last surface between 10 Hz material ticks. The old condition
+      // also redrew whenever the cooldown was zero, which meant every idle water
+      // frame paid for a full mesh readback and made the FPS collapse after a
+      // drag. Camera/quality changes still redraw immediately.
+      if (viewChanged || (!cooldownActive && entry.object.materialTopMeshKey !== viewKey)) {
         const meshContext = off.getContext('2d');
         meshContext.clearRect(0, 0, width, height);
         drawTexturedTopMesh(meshContext, entry.object, entry, camera, entry.object.materialRaster, entry.object.materialHeightExpression, quality);
         const meshCost = performance.now() - meshStarted;
         entryRaster += meshCost;
-        entry.object.materialTopMeshViewKey = viewKey;
+        entry.object.materialTopMeshCameraKey = cameraKey;
+        entry.object.materialTopMeshKey = viewKey;
         // A shader-surface readback is expensive on software GPUs. Keep the
         // surface live and shrink its internal resolution instead of replacing
         // it with a flat top: a flat cube was the visible regression at high
@@ -5393,6 +5426,17 @@ function renderLegacy(quality) {
           );
           entry.object.materialTopMeshCooldownUntil = meshStarted
             + Math.min(1000, Math.max(200, meshCost * 4));
+          if (entry.object.materialMeshSlowCount >= 2) {
+            state.waterQuadMode = true;
+            if (entry.object.materialTopTexture) {
+              updateMaterialQuadTexture(entry.object, {
+                width: entry.object.materialTopTexture.width,
+                height: entry.object.materialTopTexture.height,
+                canvas: entry.object.materialTopTexture,
+              });
+            }
+          }
+
         } else if (meshCost > 16) {
           entry.object.materialMeshSlowCount = 0;
           entry.object.materialTopMeshCooldownUntil = meshStarted
@@ -5401,7 +5445,12 @@ function renderLegacy(quality) {
           entry.object.materialMeshSlowCount = 0;
           entry.object.materialTopMeshCooldownUntil = 0;
           entry.object.materialMeshFastCount = (entry.object.materialMeshFastCount || 0) + 1;
-          if (entry.object.materialMeshFastCount > 15
+          // Never grow the water surface resolution during a drag. A fast
+          // preview would otherwise climb to 1024 px and make the first idle
+          // frame after release several times more expensive than the scene the
+          // user started with.
+          if (!state.dragging && !state.waterQuadMode
+            && entry.object.materialMeshFastCount > 15
             && (entry.object.materialMeshMaxSide || 512) < 1024) {
             entry.object.materialMeshMaxSide = Math.min(
               1024,
@@ -8283,6 +8332,10 @@ async function refreshLoadedMaterials() {
 
 async function applySceneDocument(doc, sources = {}) {
   if (!doc || doc.format !== SCENE_FORMAT) throw new Error('not a Setpiece scene');
+  // A project load starts a fresh scene; do not carry a previous project's
+  // performance fallback into it.
+  state.waterQuadMode = false;
+  state.waterQuadFallback = false;
   if (Number(doc.version || 1) > SCENE_VERSION) {
     throw new Error(`scene version ${doc.version} is newer than this editor supports`);
   }
@@ -8956,6 +9009,13 @@ function startCameraDragLoop() {
   state.dragLastAt = performance.now();
   state.waterQuadFallback = false;
   state.waterSlowFrames = 0;
+  // Do not carry a previous slow drag's water preview quality into the next
+  // interaction or the idle frame after release.
+  waterQuality = 1;
+  waterFrameEma = 0;
+  waterQualityCheckedAt = 0;
+  waterQualityGraceUntil = performance.now() + 1000;
+  resetWaterMeshForDrag();
   const step = () => {
     state.dragLoop = null;
     if (!state.dragging) return;
@@ -8989,7 +9049,19 @@ function startCameraDragLoop() {
     // If that cannot hold the budget, switch the drag preview to two textured
     // triangles over the material raster. The water texture still animates;
     // only the height displacement is deferred until release.
-    if (state.waterSlowFrames >= 2) state.waterQuadFallback = true;
+    if (state.waterSlowFrames >= 2) {
+      state.waterQuadFallback = true;
+      state.waterQuadMode = true;
+      for (const object of state.objects) {
+        if (object.materialHeightExpression && object.materialTopTexture) {
+          updateMaterialQuadTexture(object, {
+            width: object.materialTopTexture.width,
+            height: object.materialTopTexture.height,
+            canvas: object.materialTopTexture,
+          });
+        }
+      }
+    }
     // Start at full quality. On a fast machine the water surface and the
     // artwork stay sharp while the camera moves; only back off when the measured
     // render+paint budget cannot hold 60 fps. The old unconditional 0.15
@@ -9081,6 +9153,11 @@ function endDrag(event) {
   stopCameraDragLoop();
   state.waterQuadFallback = false;
   state.waterSlowFrames = 0;
+  waterQuality = 1;
+  waterFrameEma = 0;
+  waterQualityCheckedAt = 0;
+  waterQualityGraceUntil = performance.now() + 1000;
+  resetWaterMeshForDrag();
   if (state.dragDprCap) {
     state.dragDprCap = null;
     resizeBacking();
