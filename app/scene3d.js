@@ -21,7 +21,7 @@ import { createCamera, userSpaceOf, artworkPlacement, planeUnprojector } from '.
 import { planeDepth } from '../engine/src/project.js';
 import * as M4 from '../engine/src/mat4.js';
 import { createImageDecoder } from './svg-images.js';
-import { createSceneGPURenderer } from './scene-gpu.js';
+import { createSceneGPURenderer, unsupportedSceneObjects } from './scene-gpu.js';
 import {
   MAX_EXPORT_SIDE,
   MAX_SOURCE_PIXELS,
@@ -321,6 +321,11 @@ const state = {
   dragLoop: null,
   dragQuality: 1,
   dragFrameEma: 0,
+  dragLastAt: 0,
+  dragDprCap: null,
+  autoRendererDefault: null,
+  autoStyleDefault: null,
+  autoBenchmarkTimer: null,
   pendingQuality: null,
   renderMs: 0,
   pointer: { x: 0, y: 0 },
@@ -1810,9 +1815,41 @@ async function waitForMaterialResolution(object, target, timeout = 3000) {
 
 const RENDERER_PREF_KEY = 'setpiece-renderer-mode';
 const STYLE_PREF_KEY = 'setpiece-render-style-mode';
+const AUTO_RENDERER_KEY = 'setpiece-renderer-auto';
+const AUTO_STYLE_KEY = 'setpiece-render-style-auto';
+const AUTO_CHOICE_MAX_AGE = 7 * 24 * 60 * 60 * 1000;
 
 function persistPreference(key, value) {
   try { localStorage.setItem(key, value); } catch {}
+}
+
+function persistAutoChoice(key, mode) {
+  try {
+    localStorage.setItem(key, JSON.stringify({ mode, at: Date.now() }));
+  } catch {}
+}
+
+function readAutoChoice(key, allowed) {
+  try {
+    const value = JSON.parse(localStorage.getItem(key) || 'null');
+    if (!value || !allowed.includes(value.mode)) return null;
+    if (!Number.isFinite(value.at) || Date.now() - value.at > AUTO_CHOICE_MAX_AGE) return null;
+    return value.mode;
+  } catch {
+    return null;
+  }
+}
+
+let webgl2Support = null;
+function hasWebGL2() {
+  if (webgl2Support !== null) return webgl2Support;
+  try {
+    const probe = document.createElement('canvas');
+    webgl2Support = Boolean(probe.getContext('webgl2'));
+  } catch {
+    webgl2Support = false;
+  }
+  return webgl2Support;
 }
 
 function updateRendererStatus() {
@@ -1831,32 +1868,23 @@ function updateRendererStatus() {
   rendererStatusEl.textContent = `${auto}${backend} · ${style}${fps ? ` · ${Math.round(fps)} FPS` : ''}${reason}`;
 }
 
-async function measureLiveFps(duration = 400) {
-  const started = performance.now();
-  let frames = 0;
-  await new Promise((resolve) => {
-    const step = () => {
-      render(1);
-      frames += 1;
-      if (performance.now() - started < duration) requestAnimationFrame(step);
-      else resolve();
-    };
-    requestAnimationFrame(step);
-  });
-  const elapsed = performance.now() - started;
-  return elapsed > 0 ? frames / (elapsed / 1000) : 0;
+function measureLiveFps(duration = 600) {
+  // The old sampler forced full-quality frames for 400 ms, which added a
+  // visible startup hitch and made changing renderer settings pause the page.
+  // The frame ledger already records every real render, so derive the rate from
+  // it instead of rendering extra frames.
+  const now = performance.now();
+  const recent = renderedFrameTimes.filter((time) => now - time <= duration);
+  return recent.length / (duration / 1000);
 }
 
-function scheduleLiveFps(delay = 120) {
+function scheduleLiveFps(delay = 150) {
   if (state.liveFpsPending) return;
   state.liveFpsPending = true;
-  setTimeout(async () => {
-    try {
-      state.liveFps = await measureLiveFps();
-    } finally {
-      state.liveFpsPending = false;
-      updateRendererStatus();
-    }
+  setTimeout(() => {
+    state.liveFps = measureLiveFps();
+    state.liveFpsPending = false;
+    updateRendererStatus();
   }, delay);
 }
 
@@ -1983,12 +2011,13 @@ async function benchmarkRenderer(mode) {
   if (gpuCanvas) gpuCanvas.hidden = mode !== 'webgpu';
   try {
     if (mode === 'webgpu') {
+      // Reject before creating a device or compiling shaders. The default
+      // water demo is a cube/material scene, which WebGPU cannot draw; doing
+      // the full init first added seconds to startup and then returned 0.
+      if (unsupportedSceneObjects(state.objects, state.renderMode)) return 0;
       if (!(await ensureSceneGPU())) return 0;
       const support = state.sceneGPU.supportsObjects(state.objects, state.renderMode);
-      if (!support.ok) {
-        state.gpuReason = support.reason;
-        return 0;
-      }
+      if (!support.ok) return 0;
       await prepareGpuScene({ request: false });
       if (!renderWebGPU(1)) return 0;
       await state.sceneGPU.flush();
@@ -2018,29 +2047,54 @@ async function chooseRendererAuto() {
   state.autoBackendBenchmarking = true;
   updateRendererStatus();
   try {
-    // Warm each mode's render caches before comparing; otherwise the first
-    // style/backend measured pays the cold raster cost and loses on order.
-    const cpuEquivalent = !hasMaterialObjects();
-    await benchmarkRenderer('webgl2');
-    await benchmarkRenderer('webgpu');
-    if (!cpuEquivalent) await benchmarkRenderer('cpu');
+    const materials = hasMaterialObjects();
+    if (!hasWebGL2() && materials) {
+      // The water mesh needs WebGL2. A material-free WebGPU scene is still a
+      // better fallback than CPU; a cube/material scene cannot use WebGPU, so
+      // CPU is the only live path left.
+      const gpuReason = unsupportedSceneObjects(state.objects, state.renderMode);
+      if (!gpuReason) {
+        const gpuFps = await benchmarkRenderer('webgpu');
+        if (gpuFps > 0) {
+          state.rendererInfo = { cpu: 0, webgl2: 0, webgpu: gpuFps, fps: gpuFps };
+          applyRendererEffective('webgpu');
+          persistAutoChoice(AUTO_RENDERER_KEY, 'webgpu');
+          return;
+        }
+      }
+      state.rendererInfo = { cpu: 0, webgl2: 0, webgpu: 0, fps: 0, reason: 'no-webgl2' };
+      applyRendererEffective('cpu');
+      persistAutoChoice(AUTO_RENDERER_KEY, 'cpu');
+      return;
+    }
+    // benchmarkRenderer already warms once and then takes a median; the old
+    // extra warm pass ran every backend twice and doubled startup time.
     const webglFps = await benchmarkRenderer('webgl2');
-    const webgpuFps = await benchmarkRenderer('webgpu');
-    // Without a material/water mesh CPU and WebGL2 execute the same code, so
-    // their timing difference is noise; keep WebGL2's acceleration on a tie.
-    const cpuFps = cpuEquivalent ? webglFps : await benchmarkRenderer('cpu');
+    const webgpuReason = unsupportedSceneObjects(state.objects, state.renderMode);
+    const webgpuFps = webgpuReason ? 0 : await benchmarkRenderer('webgpu');
+    // CPU and WebGL2 execute the same code without materials. With materials,
+    // WebGL2 is the only backend with the live water mesh, so do not spend a
+    // full benchmark pass on CPU and do not auto-degrade to it.
+    const cpuFps = materials ? null : webglFps;
     let winner = 'webgl2';
     let bestFps = webglFps;
     if (webgpuFps > 0 && webgpuFps > bestFps * 1.05) {
       winner = 'webgpu';
       bestFps = webgpuFps;
     }
-    if (cpuFps > 0 && cpuFps > bestFps * 1.05) {
+    if (!materials && cpuFps > bestFps * 1.05) {
       winner = 'cpu';
       bestFps = cpuFps;
     }
-    state.rendererInfo = { cpu: cpuFps, webgl2: webglFps, webgpu: webgpuFps, fps: bestFps };
+    state.rendererInfo = {
+      cpu: cpuFps,
+      webgl2: webglFps,
+      webgpu: webgpuFps,
+      fps: bestFps,
+      reason: webgpuReason || null,
+    };
     applyRendererEffective(winner);
+    persistAutoChoice(AUTO_RENDERER_KEY, winner);
     if (state.renderStyleMode !== 'auto') scheduleLiveFps();
   } finally {
     state.autoBackendBenchmarking = false;
@@ -2102,6 +2156,7 @@ async function chooseStyleAuto() {
   if (!hasMaterialObjects()) {
     state.styleInfo = { editor: null, rendered: null, fps: null, reason: 'no-material' };
     applyRenderMode('editor');
+    persistAutoChoice(AUTO_STYLE_KEY, 'editor');
     scheduleLiveFps();
     updateRendererStatus();
     return;
@@ -2109,19 +2164,41 @@ async function chooseStyleAuto() {
   state.autoStyleBenchmarking = true;
   updateRendererStatus();
   try {
-    // Same warm-then-measure rule as the backend comparison.
-    await benchmarkStyle('editor');
-    await benchmarkStyle('rendered');
+    // benchmarkStyle warms its own target; measuring each style twice made the
+    // startup benchmark twice as long as necessary.
     const editorFps = await benchmarkStyle('editor');
     const renderedFps = await benchmarkStyle('rendered');
     const useRendered = renderedFps > 0 && renderedFps > editorFps * 1.10;
     state.styleInfo = { editor: editorFps, rendered: renderedFps, fps: useRendered ? renderedFps : editorFps };
     applyRenderMode(useRendered ? 'rendered' : 'editor');
+    persistAutoChoice(AUTO_STYLE_KEY, state.renderMode);
     scheduleLiveFps();
   } finally {
     state.autoStyleBenchmarking = false;
     updateRendererStatus();
   }
+}
+
+function scheduleAutoBenchmark(delay = 2500) {
+  if (state.rendererMode !== 'auto' && state.renderStyleMode !== 'auto') return;
+  if (state.autoBenchmarkTimer) clearTimeout(state.autoBenchmarkTimer);
+  state.autoBenchmarkTimer = setTimeout(() => {
+    state.autoBenchmarkTimer = null;
+    if (document.visibilityState === 'hidden' || state.dragging || state.modal || state.graphLoading) {
+      scheduleAutoBenchmark(900);
+      return;
+    }
+    const run = () => {
+      if (state.dragging || state.modal) {
+        scheduleAutoBenchmark(900);
+        return;
+      }
+      if (state.rendererMode === 'auto') chooseRendererAuto();
+      else if (state.renderStyleMode === 'auto') chooseStyleAuto();
+    };
+    if ('requestIdleCallback' in window) requestIdleCallback(run, { timeout: 4000 });
+    else run();
+  }, delay);
 }
 
 function loadRendererPreferences() {
@@ -2136,6 +2213,8 @@ function loadRendererPreferences() {
     if (storedStyle === 'auto' || storedStyle === 'editor' || storedStyle === 'rendered') {
       state.renderStyleMode = storedStyle;
     }
+    state.autoRendererDefault = readAutoChoice(AUTO_RENDERER_KEY, ['cpu', 'webgl2', 'webgpu']);
+    state.autoStyleDefault = readAutoChoice(AUTO_STYLE_KEY, ['editor', 'rendered']);
   } catch {}
   // Screenshot and regression harnesses run headless and read pixels from the
   // 2D canvas. Keep their reference deterministic; the interactive app still
@@ -2505,9 +2584,13 @@ function drawTexturedTopMesh(context, object, entry, camera, raster, heightExpre
     // A preview at 0.2 quality must not request a 512/1024 px mesh surface;
     // that made the water both expensive and inconsistent with the rest of the
     // preview. At quality 1 (fast machines) the full surface is used.
-    const previewCap = quality < 0.99
+    let previewCap = quality < 0.99
       ? Math.max(256, Math.round(requestedMeshSide * quality))
       : requestedMeshSide;
+    // The WebGL-to-2D surface transfer is the part that scales worst on a
+    // moving camera. Cap it while dragging; the idle surface can use the full
+    // 512-1024 adaptive resolution.
+    if (state.dragging) previewCap = Math.min(previewCap, 384);
     const MESH_MAX_SIDE = Math.min(requestedMeshSide, previewCap);
     const meshScale = Math.min(1, MESH_MAX_SIDE / Math.max(width, height));
     const meshWidth = Math.max(1, Math.round(width * meshScale));
@@ -4826,6 +4909,10 @@ function setFpsMeterVisible(visible) {
   try { localStorage.setItem('setpiece-fps-meter', visible ? 'on' : 'off'); } catch {}
 }
 function requestRender(quality = 1) {
+  // A full-quality request from a material tick, selection or toolbar update
+  // must not leapfrog the drag budget and reintroduce a 30 fps spike while the
+  // camera is moving.
+  if (state.dragging && quality > state.dragQuality) quality = state.dragQuality;
   if (!state.objects.length && !state.last) {
     // The empty scene still needs a first paint for the grid and camera icon.
   }
@@ -8054,7 +8141,10 @@ async function waitForObjectMaterial(object, timeout = 1000) {
 }
 
 async function refreshLoadedMaterials() {
-  if (state.renderMode !== 'rendered') return;
+  // Regenerate material textures even when the project opens in Editor style:
+  // the graphs are scene data, and a later switch to Rendered must be instant.
+  // The old early return made a reloaded material-bearing object report no
+  // material until the style was toggled.
   const targets = state.objects.filter((object) => (
     object.graph && (object.graph.nodes || []).some((node) => node.kind && node.kind !== 'output')
   ));
@@ -8636,9 +8726,11 @@ function updateStats(draws, compileMs, rasterMs, gaps, compositeMs = 0) {
 
 // --- interaction -----------------------------------------------------------
 
-function resize() {
+function resizeBacking() {
   const rect = canvas.getBoundingClientRect();
-  const ratio = viewPixelRatio();
+  const ratio = state.dragDprCap
+    ? Math.min(viewPixelRatio(), state.dragDprCap)
+    : viewPixelRatio();
   canvas.width = Math.max(1, Math.round(rect.width * ratio));
   canvas.height = Math.max(1, Math.round(rect.height * ratio));
   if (gpuCanvas) {
@@ -8649,6 +8741,11 @@ function resize() {
     overlayCanvas.width = canvas.width;
     overlayCanvas.height = canvas.height;
   }
+}
+
+function resize() {
+  resizeBacking();
+  const rect = canvas.getBoundingClientRect();
   state.pointer = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
   scheduleMaterialResolutionSync();
   requestFullRender();
@@ -8737,9 +8834,13 @@ function startCameraDragLoop() {
   if (state.dragLoop) return;
   state.dragQuality = 1;
   state.dragFrameEma = 0;
+  state.dragLastAt = performance.now();
   const step = () => {
     state.dragLoop = null;
     if (!state.dragging) return;
+    const now = performance.now();
+    const interval = state.dragLastAt ? now - state.dragLastAt : 16.7;
+    state.dragLastAt = now;
     // Demand-only rendering made the FPS meter follow the pointer event rate:
     // a 40 Hz mouse drag read as 40 FPS even when a preview frame took 5 ms.
     requestRender(state.dragQuality);
@@ -8748,7 +8849,13 @@ function startCameraDragLoop() {
     // frame budget is met. Raster and paint are both included: the old
     // renderMs only counted the composite, so an expensive grid/upscale still
     // showed up as a drag-time FPS dip.
-    const cost = (state.renderMs || 0) + (state.paintMs || 0);
+    // Include the real animation-frame interval: a frame can exceed the
+    // budget because of canvas compositing or a WebGL readback even when the
+    // render+paint timers are small. That was the remaining 30 fps case.
+    const measured = (state.renderMs || 0) + (state.paintMs || 0);
+    const cost = Number.isFinite(interval) && interval < 200
+      ? Math.max(measured, interval)
+      : measured;
     state.dragFrameEma = state.dragFrameEma
       ? state.dragFrameEma * 0.8 + cost * 0.2
       : cost;
@@ -8807,6 +8914,13 @@ canvas.addEventListener('pointermove', (event) => {
   if (!dx && !dy) return;
   state.dragging = { x: event.clientX, y: event.clientY };
   state.moved += Math.abs(dx) + Math.abs(dy);
+  // A DPR-2 backing store doubles the cost of the full-canvas composite. A drag
+  // is a preview, so drop to DPR 1 once movement is real (not on a click) and
+  // restore the authored backing size for the release render.
+  if (!state.dragDprCap && window.devicePixelRatio > 1 && state.moved >= 5) {
+    state.dragDprCap = 1;
+    resizeBacking();
+  }
   if (state.view.mode === 'camera') {
     if (state.panning) panSceneCamera(dx, dy);
     else orbitSceneCamera(dx, dy);
@@ -8834,6 +8948,10 @@ canvas.addEventListener('pointermove', (event) => {
 function endDrag(event) {
   if (!state.dragging) return;
   stopCameraDragLoop();
+  if (state.dragDprCap) {
+    state.dragDprCap = null;
+    resizeBacking();
+  }
   const wasClick = state.moved < 5;
   const cameraDragHistory = state.cameraDragHistory;
   state.cameraDragHistory = null;
@@ -9876,24 +9994,60 @@ addDocument(DOCUMENTS[0].path, { history: false })
       console.error('project restore failed', error);
     }
     if (!restored) {
-      try {
-        await startWaterDemo();
-      } catch (error) {
-        console.error(error);
-        window.__waterDemoError = error.message;
-      }
+      // Let the default artwork paint and the shell become interactive before
+      // mounting Rete and building the 27-node water template. Those were the
+      // second half of a multi-second blank startup on slow machines.
+      requestRender(1);
+      await new Promise((resolve) => {
+        const run = async () => {
+          try {
+            await startWaterDemo();
+          } catch (error) {
+            console.error(error);
+            window.__waterDemoError = error.message;
+          }
+          resolve();
+        };
+        if ('requestIdleCallback' in window) requestIdleCallback(run, { timeout: 1200 });
+        else setTimeout(run, 50);
+      });
     }
     projectStorageHint();
     window.__waterDemoReady = true;
     // Measure only after the demo scene has settled, or the first benchmark
     // races the water demo's add/fit and records a different camera.
     setTimeout(() => {
-      if (state.rendererMode === 'auto') chooseRendererAuto();
-      else {
+      const autoBackend = state.rendererMode === 'auto';
+      const autoStyle = state.renderStyleMode === 'auto';
+      if (autoBackend) {
+        // Apply a usable backend immediately. The last measured Auto winner is
+        // a good default, but a cached CPU/WebGPU choice from a different scene
+        // must not flatten the water demo or initialize an unsupported device.
+        let initial = state.autoRendererDefault;
+        if (initial === 'webgpu' && unsupportedSceneObjects(state.objects, state.renderMode)) {
+          initial = null;
+        }
+        if (initial === 'cpu' && hasMaterialObjects() && hasWebGL2()) initial = 'webgl2';
+        if (!initial || initial === 'cpu' && !hasWebGL2()) {
+          initial = hasWebGL2() ? 'webgl2' : 'cpu';
+        }
+        applyRendererEffective(initial);
+      } else {
         applyRendererEffective(state.rendererMode);
-        if (state.renderStyleMode === 'auto') chooseStyleAuto();
-        else applyRenderMode(state.renderStyleMode);
       }
+      if (autoStyle) {
+        applyRenderMode(
+          state.autoStyleDefault
+          || (hasMaterialObjects() ? 'rendered' : 'editor'),
+        );
+      } else {
+        applyRenderMode(state.renderStyleMode);
+      }
+      scheduleLiveFps();
+      // Measurement is deferred until the page is idle. It is allowed to
+      // refine the choice later; it must not block first paint or the water
+      // demo's graph/template setup.
+      if (autoBackend || autoStyle) scheduleAutoBenchmark();
     }, 250);
   })
   .catch((error) => {

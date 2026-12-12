@@ -42,6 +42,14 @@ function unsupportedReason(object, style) {
   return null;
 }
 
+export function unsupportedSceneObjects(objects, style = 'editor') {
+  for (const object of objects || []) {
+    const reason = unsupportedReason(object, style);
+    if (reason) return reason;
+  }
+  return null;
+}
+
 export async function createSceneGPURenderer(canvas, options = {}) {
   const backend = await createWebGPUBackend(canvas, {
     alphaMode: 'premultiplied',
@@ -59,11 +67,8 @@ export async function createSceneGPURenderer(canvas, options = {}) {
   let prepareCount = 0;
 
   function supportsObjects(objects, style = 'editor') {
-    for (const object of objects || []) {
-      const reason = unsupportedReason(object, style);
-      if (reason) return { ok: false, reason };
-    }
-    return { ok: true };
+    const reason = unsupportedSceneObjects(objects, style);
+    return reason ? { ok: false, reason } : { ok: true };
   }
 
   function pickIdFor(objectId) {
