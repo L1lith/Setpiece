@@ -334,6 +334,40 @@ check('Extrude mode orbits when the pointer is over empty space',
     || Math.abs(afterOrbit.pitch - beforeOrbit.pitch) > 1),
   JSON.stringify({ emptyProbe, before: beforeOrbit, after: afterOrbit }));
 
+// Dragging a flat plane through the fixed face must flip the signed depth and
+// leave the fixed face in place while the active face crosses to the far side.
+await page.evaluate(() => {
+  const s = window.__scene3d;
+  for (const object of s.measure().objects) s.remove(object.id);
+  s.addPlane();
+  const id = s.measure().objects[0].id;
+  s.setTransform(id, { position: [0, 0, 0] });
+  s.setCamera({ position: [-260, 190, -500], rotation: [0, 0, 0], lens: 'perspective', fov: 48, resolution: [1280, 960] });
+  s.setMouseMode('extrude');
+});
+await new Promise((resolve) => setTimeout(resolve, 350));
+await page.mouse.move(centerX, centerY);
+await page.mouse.down();
+await page.mouse.move(centerX, centerY + 260, { steps: 20 });
+await page.mouse.up();
+await new Promise((resolve) => setTimeout(resolve, 350));
+let through = await page.evaluate(() => window.__scene3d.measure().objects[0]);
+if (through.extrusion?.depth >= 0) {
+  await page.evaluate(() => window.__scene3d.undo());
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  await page.mouse.move(centerX, centerY);
+  await page.mouse.down();
+  await page.mouse.move(centerX, centerY - 260, { steps: 20 });
+  await page.mouse.up();
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  through = await page.evaluate(() => window.__scene3d.measure().objects[0]);
+}
+await page.screenshot({ path: join(OUT, 'through.png') });
+check('a flat plane can extrude through the fixed face',
+  through.kind === 'extrusion' && through.extrusion?.depth < -1
+  && Math.abs(through.bounds.max[2]) < 0.1,
+  JSON.stringify({ extrusion: through.extrusion, bounds: through.bounds }));
+
 await check('no page errors', pageErrors.length === 0, pageErrors.join('; '));
 
 const report = { checks: results.length, failures, pageErrors, results, outputs: OUT };

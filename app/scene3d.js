@@ -3344,9 +3344,9 @@ function sampleSideColor(image, x, y, radius = 2) {
 
 function extrusionSideColors(object, contours) {
   const count = contours.reduce((sum, contour) => sum + contour.length, 0);
-  if (object.planeFill) return Array.from({ length: count }, () => object.planeFill);
+  if (object.planeFill) return Array.from({ length: count }, () => [object.planeFill, object.planeFill]);
   const fallback = object.planeFill || EXTRUSION_SIDE_FILL;
-  const colors = Array.from({ length: count }, () => fallback);
+  const colors = Array.from({ length: count }, () => [fallback, fallback]);
   const [uw, uh] = object.size || [100, 100];
   const longest = Math.max(uw, uh, 1);
   const scale = Math.min(1, 512 / longest);
@@ -3374,17 +3374,22 @@ function extrusionSideColors(object, contours) {
       if (length > 1e-6) {
         const nx = -dy / length;
         const ny = dx / length;
+        const sampleAt = (x, y) => {
+          const px = (x + uw / 2) * scale;
+          const py = (uh / 2 - y) * scale;
+          return sampleSideColor(image, px + nx * 1.5, py - ny * 1.5)
+            || sampleSideColor(image, px - nx * 1.5, py + ny * 1.5)
+            || sampleSideColor(image, px, py, 3);
+        };
         const mx = (a[0] + b[0]) / 2;
         const my = (a[1] + b[1]) / 2;
-        const px = (mx + uw / 2) * scale;
-        const py = (uh / 2 - my) * scale;
-        // Sample both sides of the contour: the outside is transparent and the
-        // inside carries the visible edge colour. A small offset avoids the
-        // antialiased boundary itself.
-        const color = sampleSideColor(image, px + nx * 1.5, py - ny * 1.5)
-          || sampleSideColor(image, px - nx * 1.5, py + ny * 1.5)
-          || sampleSideColor(image, px, py, 3);
-        if (color) colors[index] = color;
+        const middle = sampleAt(mx, my) || fallback;
+        const stops = [];
+        for (let sample = 0; sample < 5; sample++) {
+          const t = sample / 4;
+          stops.push(sampleAt(a[0] + dx * t, a[1] + dy * t) || middle);
+        }
+        colors[index] = stops;
       }
       index += 1;
     }
@@ -3394,7 +3399,10 @@ function extrusionSideColors(object, contours) {
 
 function buildExtrusionFaces(object) {
   const [uw, uh] = object.size || [100, 100];
-  const depth = Math.max(0.02, Math.abs(Number(object.depth) || 1));
+  const rawDepth = Number(object.depth);
+  const depth = Number.isFinite(rawDepth) && rawDepth !== 0 ? rawDepth : 0.02;
+  const half = depth / 2;
+  const positive = depth > 0;
   const frontScene = object.renderScene || object.scene;
   const faces = {
     front: {
@@ -3402,14 +3410,22 @@ function buildExtrusionFaces(object) {
       scene: frontScene,
       fill: object.planeFill || EXTRUSION_SIDE_FILL,
       size: [uw, uh],
-      matrix: M4.translate(0, 0, depth / 2),
+      // The front face is the actively extruded one. When depth goes negative
+      // it has crossed the fixed face and now points the other way.
+      matrix: positive
+        ? M4.translate(0, 0, half)
+        : M4.multiply(M4.rotateY(180), M4.translate(0, 0, -half)),
     },
     back: {
       doc: object.doc,
       scene: frontScene,
       fill: object.planeFill || EXTRUSION_SIDE_FILL,
       size: [uw, uh],
-      matrix: M4.multiply(M4.rotateY(180), M4.translate(0, 0, depth / 2)),
+      // The fixed face stays put in the world but its outward normal swaps when
+      // the active face passes through it.
+      matrix: positive
+        ? M4.multiply(M4.rotateY(180), M4.translate(0, 0, half))
+        : M4.translate(0, 0, -half),
     },
   };
   const { doc: sideDoc, scene: sideScene } = extrusionSideResources();
@@ -3431,11 +3447,18 @@ function buildExtrusionFaces(object) {
         a[1] + ex[1] * 0.5 + ey[1] * 0.5,
         a[2] + ex[2] * 0.5 + ey[2] * 0.5,
       ];
-      const color = object.extrusionSideColors?.[index] || EXTRUSION_SIDE_FILL;
+      const rawColor = object.extrusionSideColors?.[index];
+      let colors = Array.isArray(rawColor)
+        ? rawColor.slice()
+        : (rawColor ? [rawColor, rawColor] : []);
+      if (!colors.length) colors = [EXTRUSION_SIDE_FILL, EXTRUSION_SIDE_FILL];
+      colors = colors.map((value) => value || EXTRUSION_SIDE_FILL);
+      const color = colors[0];
       faces[`side${index}`] = {
         doc: sideDoc,
         scene: sideScene,
         fill: color,
+        colors,
         size: [1, 1],
         doubleSided: true,
         matrix: [
@@ -3465,7 +3488,10 @@ function convertObjectToExtrusion(object, depth = 2) {
     ...object,
     kind: 'extrusion',
     kindLabel: 'EXTRUDE',
-    depth: Math.max(0.02, Number(depth) || 2),
+    depth: (() => {
+      const value = Number(depth);
+      return Number.isFinite(value) && Math.abs(value) >= 0.02 ? value : 2;
+    })(),
     extrusionContours: contours,
     extrusionSideColors: extrusionSideColors(object, contours),
     faces: null,
@@ -3477,7 +3503,9 @@ function convertObjectToExtrusion(object, depth = 2) {
 
 function setExtrusionDepth(object, depth) {
   if (!object || object.kind !== 'extrusion') return object;
-  const next = { ...object, depth: Math.max(0.02, Math.abs(Number(depth) || 0.02)) };
+  const value = Number(depth);
+  const signed = Number.isFinite(value) && Math.abs(value) >= 0.02 ? value : 0.02;
+  const next = { ...object, depth: signed };
   next.faces = buildExtrusionFaces(next);
   return replaceObjectRecord(object, next);
 }
@@ -3509,8 +3537,9 @@ function extrudeCubeFace(object, side, amount, normal, start = object) {
 
 function extrudeExtrusionFace(object, side, amount, normal, start = object) {
   if (side === 'front' || side === 'back') {
-    const startDepth = start.depth || 1;
-    const nextDepth = Math.max(0.02, startDepth + amount);
+    const startDepth = Number(start.depth) || 0.02;
+    let nextDepth = startDepth + amount;
+    if (Math.abs(nextDepth) < 0.02) nextDepth = nextDepth < 0 ? -0.02 : 0.02;
     const actual = nextDepth - startDepth;
     const next = {
       ...object,
@@ -6006,8 +6035,19 @@ function drawExtrusionSides(context, faces, camera) {
     for (let i = 1; i < points.length; i++) context.lineTo(points[i][0], points[i][1]);
     context.closePath();
     const fill = face.fill || EXTRUSION_SIDE_FILL;
-    context.fillStyle = fill;
-    context.strokeStyle = fill;
+    const colors = face.colors || [fill, fill];
+    let paint = fill;
+    if (colors.length > 1) {
+      const gradient = context.createLinearGradient(
+        points[0][0], points[0][1], points[1][0], points[1][1],
+      );
+      for (let i = 0; i < colors.length; i++) {
+        gradient.addColorStop(i / (colors.length - 1), colors[i]);
+      }
+      paint = gradient;
+    }
+    context.fillStyle = paint;
+    context.strokeStyle = paint;
     context.fill();
     context.stroke();
   }
@@ -9237,7 +9277,9 @@ function objectToDocument(object) {
     entry.extrusionContours = (object.extrusionContours || []).map((contour) => (
       contour.map(([x, y]) => [x, y])
     ));
-    entry.extrusionSideColors = (object.extrusionSideColors || []).slice();
+    entry.extrusionSideColors = (object.extrusionSideColors || []).map((colors) => (
+      Array.isArray(colors) ? colors.slice() : [colors, colors]
+    ));
   }
   if (kind === 'shape') {
     entry.plane = {
@@ -9439,7 +9481,10 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
     base.size = Array.isArray(entry.size) ? entry.size.slice(0, 2) : userSpaceOf(doc);
     base.kindLabel = kind === 'extrusion' ? 'EXTRUDE' : 'SVG';
     if (kind === 'extrusion') {
-      base.depth = Math.max(0.02, Number(entry.depth) || 1);
+      {
+        const value = Number(entry.depth);
+        base.depth = Number.isFinite(value) && Math.abs(value) >= 0.02 ? value : 0.02;
+      }
       base.extrusionContours = Array.isArray(entry.extrusionContours)
         ? entry.extrusionContours
           .filter((contour) => Array.isArray(contour) && contour.length >= 3)
@@ -9447,7 +9492,9 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
         : null;
       if (!base.extrusionContours?.length) base.extrusionContours = extrusionContours(base);
       base.extrusionSideColors = Array.isArray(entry.extrusionSideColors)
-        ? entry.extrusionSideColors.map((color) => String(color))
+        ? entry.extrusionSideColors.map((colors) => (
+          Array.isArray(colors) ? colors.map((color) => String(color)) : [String(colors), String(colors)]
+        ))
         : extrusionSideColors(base, base.extrusionContours);
       base.faces = buildExtrusionFaces(base);
     }
