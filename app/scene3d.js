@@ -3312,7 +3312,9 @@ function extrusionContours(object) {
 
 function sampleSideColor(image, x, y, radius = 2) {
   const { width, height, data } = image;
-  let r = 0, g = 0, b = 0, weight = 0;
+  let best = null;
+  let bestAlpha = -1;
+  let bestDistance = Infinity;
   for (let dy = -radius; dy <= radius; dy++) {
     for (let dx = -radius; dx <= radius; dx++) {
       const px = Math.round(x + dx);
@@ -3320,16 +3322,24 @@ function sampleSideColor(image, x, y, radius = 2) {
       if (px < 0 || px >= width || py < 0 || py >= height) continue;
       const index = (py * width + px) * 4;
       const alpha = data[index + 3];
-      if (alpha < 32) continue;
-      r += data[index] * alpha;
-      g += data[index + 1] * alpha;
-      b += data[index + 2] * alpha;
-      weight += alpha;
+      const distance = dx * dx + dy * dy;
+      // Keep the exact edge pixel. Averaging a neighbourhood mixed the fill
+      // with the antialiased boundary and the transparent side, so the side
+      // never matched the colour the user saw at the edge.
+      if (alpha > bestAlpha || (alpha === bestAlpha && distance < bestDistance)) {
+        bestAlpha = alpha;
+        bestDistance = distance;
+        if (alpha >= 32) {
+          best = [
+            data[index].toString(16).padStart(2, '0'),
+            data[index + 1].toString(16).padStart(2, '0'),
+            data[index + 2].toString(16).padStart(2, '0'),
+          ];
+        }
+      }
     }
   }
-  if (!weight) return null;
-  const hex = (value) => Math.round(value / weight).toString(16).padStart(2, '0');
-  return `#${hex(r)}${hex(g)}${hex(b)}`;
+  return best ? `#${best.join('')}` : null;
 }
 
 function extrusionSideColors(object, contours) {
@@ -3339,7 +3349,7 @@ function extrusionSideColors(object, contours) {
   const colors = Array.from({ length: count }, () => fallback);
   const [uw, uh] = object.size || [100, 100];
   const longest = Math.max(uw, uh, 1);
-  const scale = Math.min(1, 256 / longest);
+  const scale = Math.min(1, 512 / longest);
   const width = Math.max(1, Math.round(uw * scale));
   const height = Math.max(1, Math.round(uh * scale));
   let image = null;
@@ -3371,8 +3381,8 @@ function extrusionSideColors(object, contours) {
         // Sample both sides of the contour: the outside is transparent and the
         // inside carries the visible edge colour. A small offset avoids the
         // antialiased boundary itself.
-        const color = sampleSideColor(image, px + nx * scale * 2, py - ny * scale * 2)
-          || sampleSideColor(image, px - nx * scale * 2, py + ny * scale * 2)
+        const color = sampleSideColor(image, px + nx * 1.5, py - ny * 1.5)
+          || sampleSideColor(image, px - nx * 1.5, py + ny * 1.5)
           || sampleSideColor(image, px, py, 3);
         if (color) colors[index] = color;
       }
@@ -5713,24 +5723,23 @@ function sceneEntriesForCamera(camera) {
         // face's canvas avoids one full-canvas render per contour edge: the
         // logo's 68 edges would otherwise be 68 extra Canvas2D rasters per frame.
         if (sides.length) {
-          if (entries.length) {
-            for (const entry of entries) entry.sideFaces = sides;
-          } else {
-            // Edge-on, both end faces are culled. The side band is the only
-            // visible part of the solid, so it needs its own entry; otherwise
-            // the whole extrusion disappears.
-            const center = objectCenter(object);
-            const viewZ = viewZOf(camera, center);
-            entries.push({
-              object,
-              side: 'sides',
-              scene: null,
-              depth: camera.nearClip === false ? Math.abs(viewZ) : viewZ,
-              priority: Number(object.renderPriority) || 0,
-              root: cubeFaceRoot(object, object.faces.front, camera),
-              sideFaces: sides,
-            });
-          }
+          // Side bands are always their own entry and always painted before
+          // the end faces. Hanging them off whichever end survived culling made
+          // the band disappear when the visible end changed or went edge-on.
+          const center = objectCenter(object);
+          const viewZ = viewZOf(camera, center);
+          const sideDepth = entries.length
+            ? Math.max(...entries.map((entry) => entry.depth)) + 0.01
+            : (camera.nearClip === false ? Math.abs(viewZ) : viewZ);
+          entries.push({
+            object,
+            side: 'sides',
+            scene: null,
+            depth: sideDepth,
+            priority: Number(object.renderPriority) || 0,
+            root: cubeFaceRoot(object, object.faces.front, camera),
+            sideFaces: sides,
+          });
         }
         return entries;
       }
