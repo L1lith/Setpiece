@@ -5073,8 +5073,12 @@ function setContinuousRendering(enabled) {
   state.continuousRender = Boolean(enabled);
   if (continuousRenderToggle) continuousRenderToggle.checked = state.continuousRender;
   persistPreference(CONTINUOUS_PREF_KEY, state.continuousRender ? 'on' : 'off');
-  if (state.continuousRender) startContinuousFrameLoop();
-  else stopContinuousFrameLoop();
+  if (state.continuousRender) {
+    startContinuousFrameLoop();
+    scheduleLiveFps(350);
+  } else {
+    stopContinuousFrameLoop();
+  }
 }
 
 let waterFrameLoop = 0;
