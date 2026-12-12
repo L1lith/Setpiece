@@ -117,6 +117,7 @@ const overlayCanvas = document.getElementById('overlay-view');
 const sidebar = document.getElementById('sidebar');
 const sidebarToggle = document.getElementById('sidebar-toggle');
 const mouseModeButtons = [...document.querySelectorAll('[data-mouse-mode]')];
+const mouseModeIndicator = document.getElementById('mouse-mode-indicator');
 const underlayCtx = canvas.getContext('2d', { alpha: false, desynchronized: true });
 const overlayCtx = overlayCanvas.getContext('2d', { alpha: true });
 let ctx2d = underlayCtx;
@@ -3469,6 +3470,12 @@ function setMouseMode(mode) {
   state.mouseMode = next;
   for (const button of mouseModeButtons) {
     button.setAttribute('aria-pressed', String(button.dataset.mouseMode === next));
+  }
+  const selected = mouseModeButtons.find((button) => button.dataset.mouseMode === next);
+  const first = mouseModeButtons[0];
+  if (mouseModeIndicator && selected && first) {
+    const offset = selected.offsetTop - first.offsetTop;
+    mouseModeIndicator.style.transform = `translateY(${offset}px)`;
   }
 }
 
