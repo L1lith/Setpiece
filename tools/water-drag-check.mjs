@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Live-water camera-drag check.
 //
-// The water cube must keep its displaced surface (topMesh) while the camera
-// moves, and the water animation must keep stepping. The old preview path
-// forced 0.15 quality and a flat top during drags, which looked broken even on
-// machines with plenty of frame budget.
+// The water cube must keep a live top surface while the camera moves, and the
+// water animation must keep stepping. A fast machine keeps the displaced
+// topMesh; a slow drag may switch to the two-triangle textured-quad fallback.
+// The old preview path forced 0.15 quality and a flat solid top, which looked
+// broken even with plenty of frame budget.
 
 import puppeteer from 'puppeteer';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -102,13 +103,19 @@ await page.mouse.up();
 await new Promise((resolve) => setTimeout(resolve, 500));
 const after = await measure();
 
-if (!(during.render?.topMesh > 0)) failures.push('camera drag dropped the displaced top mesh');
+if (!(during.render?.topMesh > 0 || during.render?.waterQuad > 0)) {
+  failures.push('camera drag dropped the water top surface');
+}
+if (during.render?.waterQuad > 0 && !(during.cube?.meshMaxSide || 0)) {
+  failures.push('water quad fallback has no mesh resolution information');
+}
 if (!during.render?.waterActive) failures.push('water animation was inactive during drag');
 if (during.cube?.topMeshDisabled) failures.push('camera drag permanently disabled the top mesh');
 if (!(during.waterSteps > before.waterSteps)) failures.push('water animation did not step during drag');
 if ((during.cube?.meshMaxSide || 0) < 256) failures.push('live mesh resolution fell below 256');
 if (!(during.render?.quality >= 0.2)) failures.push(`camera drag quality collapsed to ${during.render?.quality}`);
 if (!(after.render?.topMesh > 0)) failures.push('water top mesh did not return after release');
+if (after.render?.waterQuad > 0) failures.push('textured quad fallback persisted after release');
 if (after.cube?.topMeshDisabled) failures.push('water top mesh stayed disabled after release');
 
 for (const error of errors) {

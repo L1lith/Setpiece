@@ -323,6 +323,8 @@ const state = {
   dragFrameEma: 0,
   dragLastAt: 0,
   dragDprCap: null,
+  waterQuadFallback: false,
+  waterSlowFrames: 0,
   autoRendererDefault: null,
   autoStyleDefault: null,
   autoBenchmarkTimer: null,
@@ -2524,6 +2526,72 @@ function getTexturedMeshRenderer() {
   return texturedMeshRenderer;
 }
 
+function drawTexturedTriangle(context, texture, a, b, c, texWidth, texHeight) {
+  const au = a.u * texWidth;
+  const av = a.v * texHeight;
+  const bu = b.u * texWidth;
+  const bv = b.v * texHeight;
+  const cu = c.u * texWidth;
+  const cv = c.v * texHeight;
+  const dx1 = bu - au;
+  const dy1 = bv - av;
+  const dx2 = cu - au;
+  const dy2 = cv - av;
+  const determinant = dx1 * dy2 - dx2 * dy1;
+  if (Math.abs(determinant) < 1e-6) return;
+  const X1 = b.x - a.x;
+  const Y1 = b.y - a.y;
+  const X2 = c.x - a.x;
+  const Y2 = c.y - a.y;
+  const ma = (X1 * dy2 - X2 * dy1) / determinant;
+  const mb = (Y1 * dy2 - Y2 * dy1) / determinant;
+  const mc = (X2 * dx1 - X1 * dx2) / determinant;
+  const md = (Y2 * dx1 - Y1 * dx2) / determinant;
+  const me = a.x - ma * au - mc * av;
+  const mf = a.y - mb * au - md * av;
+  context.save();
+  context.beginPath();
+  context.moveTo(a.x, a.y);
+  context.lineTo(b.x, b.y);
+  context.lineTo(c.x, c.y);
+  context.closePath();
+  context.clip();
+  context.setTransform(ma, mb, mc, md, me, mf);
+  context.drawImage(texture, 0, 0);
+  context.restore();
+}
+
+function texturedQuadTexture(object, raster) {
+  if (object.materialQuadTexture) return object.materialQuadTexture;
+  if (!raster?.data) return object.materialTopTexture || null;
+  const canvas = document.createElement('canvas');
+  canvas.width = raster.width;
+  canvas.height = raster.height;
+  canvas.getContext('2d').putImageData(
+    new ImageData(raster.data, raster.width, raster.height), 0, 0,
+  );
+  object.materialQuadTexture = canvas;
+  return canvas;
+}
+
+function drawTexturedTopQuad(context, object, entry, camera, raster) {
+  const texture = texturedQuadTexture(object, raster);
+  if (!texture) return false;
+  const size = 100;
+  const corners = [[0, 0], [size, 0], [size, size], [0, size]];
+  const points = [];
+  for (const [x, y] of corners) {
+    const world = M4.transformPoint(entry.root, x, y, 0);
+    const view = M4.transform(camera.view, world[0], world[1], world[2]);
+    const projected = camera.projectView(view[0], view[1], view[2]);
+    if (!projected || !Number.isFinite(projected[0]) || !Number.isFinite(projected[1])) return false;
+    points.push({ x: projected[0], y: projected[1], u: x / size, v: y / size });
+  }
+  drawTexturedTriangle(context, texture, points[0], points[1], points[2], texture.width, texture.height);
+  drawTexturedTriangle(context, texture, points[0], points[2], points[3], texture.width, texture.height);
+  return true;
+}
+
 function drawTexturedTopMesh(context, object, entry, camera, raster, heightExpression, quality = 1) {
   if (!heightExpression) return;
   const texture = object.materialTopTexture || (() => {
@@ -2647,38 +2715,7 @@ function drawTexturedTopMesh(context, object, entry, camera, raster, heightExpre
   for (const triangle of triangles) {
     const [a, b, c] = triangle.points;
     if (![a.x, a.y, b.x, b.y, c.x, c.y].every(Number.isFinite)) continue;
-    const au = a.u * raster.width;
-    const av = a.v * raster.height;
-    const bu = b.u * raster.width;
-    const bv = b.v * raster.height;
-    const cu = c.u * raster.width;
-    const cv = c.v * raster.height;
-    const dx1 = bu - au;
-    const dy1 = bv - av;
-    const dx2 = cu - au;
-    const dy2 = cv - av;
-    const determinant = dx1 * dy2 - dx2 * dy1;
-    if (Math.abs(determinant) < 1e-6) continue;
-    const X1 = b.x - a.x;
-    const Y1 = b.y - a.y;
-    const X2 = c.x - a.x;
-    const Y2 = c.y - a.y;
-    const ma = (X1 * dy2 - X2 * dy1) / determinant;
-    const mb = (Y1 * dy2 - Y2 * dy1) / determinant;
-    const mc = (X2 * dx1 - X1 * dx2) / determinant;
-    const md = (Y2 * dx1 - Y1 * dx2) / determinant;
-    const me = a.x - ma * au - mc * av;
-    const mf = a.y - mb * au - md * av;
-    context.save();
-    context.beginPath();
-    context.moveTo(a.x, a.y);
-    context.lineTo(b.x, b.y);
-    context.lineTo(c.x, c.y);
-    context.closePath();
-    context.clip();
-    context.setTransform(ma, mb, mc, md, me, mf);
-    context.drawImage(texture, 0, 0);
-    context.restore();
+    drawTexturedTriangle(context, texture, a, b, c, raster.width, raster.height);
   }
   context.restore();
 }
@@ -2750,6 +2787,36 @@ function queueMaterialPreview(raster, { initial = false, active = false } = {}) 
     object.materialWaterOpacity = nextWaterOpacity;
     object.materialTopTexture = image.canvas || null;
     object.materialTextureVersion = (object.materialTextureVersion || 0) + 1;
+    // One WebGL-to-2D copy per material tick, not per viewport frame. The
+    // textured-quad drag fallback samples this canvas directly, so camera
+    // movement no longer pays a WebGL readback for the water surface.
+    if (image.canvas) {
+      let quad = object.materialQuadTexture;
+      if (!quad) {
+        quad = document.createElement('canvas');
+        object.materialQuadTexture = quad;
+      }
+      if (quad.width !== image.width || quad.height !== image.height) {
+        quad.width = image.width;
+        quad.height = image.height;
+      }
+      const context = quad.getContext('2d');
+      context.clearRect(0, 0, quad.width, quad.height);
+      context.drawImage(image.canvas, 0, 0, quad.width, quad.height);
+    } else if (image.data) {
+      let quad = object.materialQuadTexture;
+      if (!quad) {
+        quad = document.createElement('canvas');
+        object.materialQuadTexture = quad;
+      }
+      if (quad.width !== image.width || quad.height !== image.height) {
+        quad.width = image.width;
+        quad.height = image.height;
+      }
+      quad.getContext('2d').putImageData(
+        new ImageData(image.data, image.width, image.height), 0, 0,
+      );
+    }
     if (object.kind === "shape" || object.kind === "cube") {
       const now = performance.now();
       if (opacityChanged) object.materialSideSample = null;
@@ -5233,19 +5300,26 @@ function renderLegacy(quality) {
   let rasterMs = 0;
   let draws = 0;
   let topMeshCount = 0;
+  let waterQuadCount = 0;
   const gaps = new Set();
   for (const entry of sorted) {
+    const waterQuad = state.renderMode === 'rendered' && !state.cpuRenderer
+      && state.waterQuadFallback
+      && entry.object.kind === 'cube' && entry.side === 'top'
+      && entry.object.materialHeightExpression && entry.object.materialRaster
+      && Boolean(entry.object.materialQuadTexture || entry.object.materialRaster?.data);
     const topMesh = state.renderMode === 'rendered' && !state.cpuRenderer
+      && !waterQuad
       && !entry.object.materialTopMeshDisabled
       && entry.object.materialHeightExpression && entry.object.materialRaster
       && ((entry.object.kind === 'cube' && entry.side === 'top')
         || (entry.object.kind === 'shape' && entry.object.materialRaster));
     const sideCacheable = entry.object.kind === 'cube' && entry.side !== 'top' && entry.object.materialSideScene;
     const flatTopCacheable = entry.object.kind === 'cube' && entry.side === 'top'
-      && entry.object.materialTopMeshDisabled && entry.object.materialSideScene;
+      && !waterQuad && entry.object.materialTopMeshDisabled && entry.object.materialSideScene;
     const plainCacheable = !entry.object.materialScene && !entry.object.materialRaster
       && !entry.object.materialHeight && !entry.object.materialHeightExpression && entry.object.kind !== 'cube';
-    const cacheable = !topMesh && (sideCacheable || flatTopCacheable || plainCacheable);
+    const cacheable = !topMesh && !waterQuad && (sideCacheable || flatTopCacheable || plainCacheable);
     // FOV, warp and orthographic scale do not appear in the view matrix, so a
     // cache keyed only by the matrix reuses rasters drawn at the previous lens
     // setting. That made the FOV slider and camera Fit move the selection
@@ -5337,6 +5411,22 @@ function renderLegacy(quality) {
         }
       }
       entryDraws = 1;
+    } else if (waterQuad) {
+      waterQuadCount += 1;
+      if (!entry.object.materialTopCanvas
+        || entry.object.materialTopCanvas.width !== width
+        || entry.object.materialTopCanvas.height !== height) {
+        entry.object.materialTopCanvas = document.createElement('canvas');
+        entry.object.materialTopCanvas.width = width;
+        entry.object.materialTopCanvas.height = height;
+      }
+      off = entry.object.materialTopCanvas;
+      const quadContext = off.getContext('2d');
+      quadContext.clearRect(0, 0, width, height);
+      const quadStarted = performance.now();
+      drawTexturedTopQuad(quadContext, entry.object, entry, camera, entry.object.materialRaster);
+      entryRaster += performance.now() - quadStarted;
+      entryDraws = 1;
     } else {
       const hasCubeMaterial = entry.object.kind === 'cube'
         && state.renderMode === 'rendered' && (entry.object.materialScene || entry.object.materialFlatScene || entry.object.materialSideScene);
@@ -5397,7 +5487,17 @@ function renderLegacy(quality) {
   const composite = compositeEntryCanvases(images, width, height, camera);
   const compositeMs = performance.now() - compositeStarted;
 
-  state.last = { region, camera, composite, width, height, entries: images, gpu: false, topMesh: topMeshCount };
+  state.last = {
+    region,
+    camera,
+    composite,
+    width,
+    height,
+    entries: images,
+    gpu: false,
+    topMesh: topMeshCount,
+    waterQuad: waterQuadCount,
+  };
   state.gpuFrame = null;
   state.lastCamera = camera;
   state.lastRegion = region;
@@ -8854,6 +8954,8 @@ function startCameraDragLoop() {
   state.dragQuality = 1;
   state.dragFrameEma = 0;
   state.dragLastAt = performance.now();
+  state.waterQuadFallback = false;
+  state.waterSlowFrames = 0;
   const step = () => {
     state.dragLoop = null;
     if (!state.dragging) return;
@@ -8878,6 +8980,16 @@ function startCameraDragLoop() {
     state.dragFrameEma = state.dragFrameEma
       ? state.dragFrameEma * 0.8 + cost * 0.2
       : cost;
+    if (state.dragFrameEma > 18) {
+      state.waterSlowFrames += 1;
+    } else {
+      state.waterSlowFrames = 0;
+    }
+    // A live displaced mesh needs a WebGL-to-2D surface transfer every frame.
+    // If that cannot hold the budget, switch the drag preview to two textured
+    // triangles over the material raster. The water texture still animates;
+    // only the height displacement is deferred until release.
+    if (state.waterSlowFrames >= 2) state.waterQuadFallback = true;
     // Start at full quality. On a fast machine the water surface and the
     // artwork stay sharp while the camera moves; only back off when the measured
     // render+paint budget cannot hold 60 fps. The old unconditional 0.15
@@ -8967,6 +9079,8 @@ canvas.addEventListener('pointermove', (event) => {
 function endDrag(event) {
   if (!state.dragging) return;
   stopCameraDragLoop();
+  state.waterQuadFallback = false;
+  state.waterSlowFrames = 0;
   if (state.dragDprCap) {
     state.dragDprCap = null;
     resizeBacking();
@@ -9737,6 +9851,7 @@ window.__scene3d = {
           paintMs: state.paintMs || 0,
           dragQuality: state.dragQuality,
           topMesh: state.last.topMesh || 0,
+          waterQuad: state.last.waterQuad || 0,
           draws: state.draws || 0,
           quality: state.lastRenderQuality || 1,
           waterActive: Boolean(state.waterRenderActive),
