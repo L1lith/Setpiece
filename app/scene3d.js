@@ -3346,7 +3346,43 @@ function sampleSideColor(image, x, y, radius = 3) {
   return best ? `#${best}` : null;
 }
 
-function groupSideColors(values, threshold = 18) {
+function mergeSliverRuns(values) {
+  const parse = (value) => {
+    const hex = String(value || EXTRUSION_SIDE_FILL).replace('#', '');
+    return [
+      Number.parseInt(hex.slice(0, 2), 16),
+      Number.parseInt(hex.slice(2, 4), 16),
+      Number.parseInt(hex.slice(4, 6), 16),
+    ];
+  };
+  const isSliver = ([r, g, b]) => Math.max(r, g, b) - Math.min(r, g, b) < 32
+    && Math.max(r, g, b) < 100;
+  const parsed = values.map(parse);
+  const flags = parsed.map(isSliver);
+  if (!flags.some(Boolean)) return values.slice();
+  const sliver = parsed.filter((_, index) => flags[index]);
+  const representative = sliver.reduce((sum, color) => [
+    sum[0] + color[0], sum[1] + color[1], sum[2] + color[2],
+  ], [0, 0, 0]).map((value) => Math.round(value / sliver.length));
+  // Close short blue gaps between dark samples so a curved shadow is one
+  // region, not one stripe per path segment.
+  const maxGap = Math.max(4, Math.round(values.length * 0.15));
+  const filled = flags.slice();
+  for (let i = 0; i < flags.length; i++) {
+    if (!flags[i]) continue;
+    let distance = 1;
+    while (distance <= maxGap && !flags[(i + distance) % flags.length]) distance += 1;
+    if (distance <= maxGap && flags[(i + distance) % flags.length]) {
+      for (let step = 1; step < distance; step++) filled[(i + step) % flags.length] = true;
+    }
+  }
+  return parsed.map((color, index) => {
+    const chosen = filled[index] ? representative : color;
+    return `#${chosen.map((value) => value.toString(16).padStart(2, '0')).join('')}`;
+  });
+}
+
+function groupSideColors(values, threshold = 30) {
   if (values.length < 2) return values.slice();
   const parse = (value) => {
     const hex = String(value || EXTRUSION_SIDE_FILL).replace('#', '');
@@ -3412,7 +3448,6 @@ function extrusionSideColors(object, contours) {
   const fallback = object.planeFill || EXTRUSION_SIDE_FILL;
   const [uw, uh] = object.size || [100, 100];
   const longest = Math.max(uw, uh, 1);
-  const edgeOffset = Math.min(12, Math.max(2, longest * 0.08));
   const scale = Math.min(1, 512 / longest);
   const width = Math.max(1, Math.round(uw * scale));
   const height = Math.max(1, Math.round(uh * scale));
@@ -3429,29 +3464,101 @@ function extrusionSideColors(object, contours) {
   }
   const colors = [];
   for (const contour of contours) {
-    const edgeColors = [];
-    for (let i = 0; i < contour.length; i++) {
-      const a = contour[i];
-      const b = contour[(i + 1) % contour.length];
+    const n = contour.length;
+    const shallowColors = [];
+    const deepColors = [];
+    const lengths = [];
+    const sampleEdge = (a, b, offset) => {
       const dx = b[0] - a[0];
       const dy = b[1] - a[1];
       const length = Math.hypot(dx, dy);
-      let color = fallback;
-      if (length > 1e-6) {
-        const nx = -dy / length;
-        const ny = dx / length;
-        const mx = (a[0] + b[0]) / 2;
-        const my = (a[1] + b[1]) / 2;
-        const px = (mx + uw / 2) * scale;
-        const py = (uh / 2 - my) * scale;
-        color = sampleSideColor(image, px + nx * edgeOffset, py - ny * edgeOffset)
-          || sampleSideColor(image, px - nx * edgeOffset, py + ny * edgeOffset)
-          || sampleSideColor(image, px, py, 3)
-          || fallback;
-      }
-      edgeColors.push(color);
+      if (length < 1e-6) return null;
+      const nx = -dy / length;
+      const ny = dx / length;
+      const mx = (a[0] + b[0]) / 2;
+      const my = (a[1] + b[1]) / 2;
+      const px = (mx + uw / 2) * scale;
+      const py = (uh / 2 - my) * scale;
+      return sampleSideColor(image, px + nx * offset, py - ny * offset)
+        || sampleSideColor(image, px - nx * offset, py + ny * offset)
+        || sampleSideColor(image, px, py, 3);
+    };
+    for (let i = 0; i < n; i++) {
+      const a = contour[i];
+      const b = contour[(i + 1) % n];
+      // The shallow colour catches a real corner sliver; the deep colour is the
+      // stable fill of a straight edge. Only curved runs use the shallow sample.
+      const shallow = sampleEdge(a, b, 2.5) || fallback;
+      const deep = sampleEdge(a, b, 12) || shallow;
+      shallowColors.push(shallow);
+      deepColors.push(deep);
+      lengths.push(Math.hypot(b[0] - a[0], b[1] - a[1]));
     }
-    colors.push(...groupSideColors(edgeColors));
+    // A rounded corner is a run of short contour edges; a straight side is one
+    // long edge. Grouping by edge length keeps a whole corner sliver together
+    // without treating the straight sides as slivers.
+    const maxLength = Math.max(1, ...lengths);
+    const curved = lengths.map((length) => length < maxLength * 0.25);
+    const runs = [];
+    if (curved.every(Boolean)) {
+      runs.push({ start: 0, end: n - 1 });
+    } else {
+      const start = curved.findIndex((value) => !value);
+      for (let offset = 1; offset <= n; offset++) {
+        const index = (start + offset) % n;
+        if (!curved[index]) continue;
+        let end = index;
+        let length = 1;
+        while (length < n && curved[(end + 1) % n]) {
+          end = (end + 1) % n;
+          length += 1;
+        }
+        runs.push({ start: index, end });
+      }
+    }
+    const isDark = (color) => {
+      const value = String(color).replace('#', '');
+      const r = Number.parseInt(value.slice(0, 2), 16);
+      const g = Number.parseInt(value.slice(2, 4), 16);
+      const b = Number.parseInt(value.slice(4, 6), 16);
+      return Math.max(r, g, b) - Math.min(r, g, b) < 32 && Math.max(r, g, b) < 100;
+    };
+    const finalColors = deepColors.slice();
+    for (const run of runs) {
+      const indices = [];
+      const length = (run.end - run.start + n) % n + 1;
+      for (let offset = -1; offset < length; offset++) {
+        indices.push((run.start + offset + n) % n);
+      }
+      const values = indices.map((index) => shallowColors[index]);
+      const dark = values.filter(isDark);
+      let representative;
+      if (dark.length >= Math.max(1, Math.round(values.length * 0.25))) {
+        const sum = dark.reduce((acc, color) => {
+          const value = color.replace('#', '');
+          return [
+            acc[0] + Number.parseInt(value.slice(0, 2), 16),
+            acc[1] + Number.parseInt(value.slice(2, 4), 16),
+            acc[2] + Number.parseInt(value.slice(4, 6), 16),
+          ];
+        }, [0, 0, 0]);
+        representative = `#${sum.map((value) => Math.round(value / dark.length)
+          .toString(16).padStart(2, '0')).join('')}`;
+      } else {
+        const counts = new Map();
+        for (const color of values) counts.set(color, (counts.get(color) || 0) + 1);
+        representative = values[0];
+        let best = 0;
+        for (const [color, count] of counts) {
+          if (count > best) {
+            representative = color;
+            best = count;
+          }
+        }
+      }
+      for (const index of indices) finalColors[index] = representative;
+    }
+    colors.push(...groupSideColors(finalColors));
   }
   return colors;
 }
@@ -3592,14 +3699,17 @@ function extrudeCubeFace(object, side, amount, normal, start = object) {
 function extrudeExtrusionFace(object, side, amount, normal, start = object) {
   if (side === 'front' || side === 'back') {
     const startDepth = Number(start.depth) || 0.02;
-    let nextDepth = startDepth + amount;
+    const direction = startDepth < 0 ? -1 : 1;
+    let nextDepth = startDepth + direction * amount;
     if (Math.abs(nextDepth) < 0.02) nextDepth = nextDepth < 0 ? -0.02 : 0.02;
-    const actual = nextDepth - startDepth;
+    const applied = direction * (nextDepth - startDepth);
+    // The dragged face moves along its own outward normal and the opposite
+    // face stays fixed, whichever of the two faces the pointer grabbed.
     const next = {
       ...object,
       depth: nextDepth,
       matrix: M4.multiply(
-        M4.translate(normal[0] * actual / 2, normal[1] * actual / 2, normal[2] * actual / 2),
+        M4.translate(normal[0] * applied / 2, normal[1] * applied / 2, normal[2] * applied / 2),
         start.matrix,
       ),
     };
@@ -6070,29 +6180,86 @@ function frameContext(quality) {
 }
 
 function projectionQuad(face, camera) {
-  return [[0, 0], [1, 0], [1, 1], [0, 1]]
-    .map(([x, y]) => projectWorld([x, y, 0], face.root, camera));
+  const m = M4.multiply(camera.view, face.root);
+  let points = [[0, 0], [1, 0], [1, 1], [0, 1]].map(([x, y]) => [
+    m[0] * x + m[4] * y + m[12],
+    m[1] * x + m[5] * y + m[13],
+    m[2] * x + m[6] * y + m[14],
+  ]);
+  if (camera.nearClip !== false) {
+    const near = camera.near;
+    const clipped = [];
+    for (let i = 0; i < points.length; i++) {
+      const a = points[i];
+      const b = points[(i + 1) % points.length];
+      const aInside = a[2] > near;
+      const bInside = b[2] > near;
+      if (aInside) clipped.push(a);
+      if (aInside !== bInside) {
+        const t = (near - a[2]) / (b[2] - a[2]);
+        clipped.push([
+          a[0] + (b[0] - a[0]) * t,
+          a[1] + (b[1] - a[1]) * t,
+          near,
+        ]);
+      }
+    }
+    points = clipped;
+  }
+  return points.map(([x, y, z]) => camera.projectView(x, y, z))
+    .filter((point) => point && Number.isFinite(point[0]) && Number.isFinite(point[1]));
 }
 
 function drawExtrusionSides(context, faces, camera) {
   context.save();
+  context.globalAlpha = 1;
+  context.globalCompositeOperation = 'source-over';
   // Discrete flat fills, one per contour segment. A same-colour hairline
   // stroke closes the antialiased seam between adjacent quads without mixing
   // or smoothing the source edge colours.
-  context.lineJoin = 'round';
-  context.lineWidth = 1.5;
+  const quads = [];
+  const counts = new Map();
   for (const face of faces || []) {
     const points = projectionQuad(face, camera);
-    if (points.some((point) => !point)) continue;
+    if (points.length < 3) continue;
+    quads.push({ face, points });
+    const fill = face.fill || EXTRUSION_SIDE_FILL;
+    counts.set(fill, (counts.get(fill) || 0) + 1);
+  }
+  if (!quads.length) {
+    context.restore();
+    return;
+  }
+  let base = EXTRUSION_SIDE_FILL;
+  let baseCount = 0;
+  for (const [fill, count] of counts) {
+    if (count > baseCount) {
+      base = fill;
+      baseCount = count;
+    }
+  }
+  // One opaque underlay closes seams between quads and guarantees the band
+  // cannot become translucent. The per-segment flat fills still provide the
+  // discrete colour changes.
+  context.lineJoin = 'round';
+  context.beginPath();
+  for (const { points } of quads) {
+    context.moveTo(points[0][0], points[0][1]);
+    for (let i = 1; i < points.length; i++) context.lineTo(points[i][0], points[i][1]);
+    context.closePath();
+  }
+  context.fillStyle = base;
+  context.strokeStyle = base;
+  context.lineWidth = 1.5;
+  context.fill();
+  context.stroke();
+  for (const { face, points } of quads) {
     context.beginPath();
     context.moveTo(points[0][0], points[0][1]);
     for (let i = 1; i < points.length; i++) context.lineTo(points[i][0], points[i][1]);
     context.closePath();
-    const fill = face.fill || EXTRUSION_SIDE_FILL;
-    context.fillStyle = fill;
-    context.strokeStyle = fill;
+    context.fillStyle = face.fill || EXTRUSION_SIDE_FILL;
     context.fill();
-    context.stroke();
   }
   context.restore();
 }
@@ -8046,7 +8213,7 @@ function extrudeTargetAt(event) {
       if (!insideFront) {
         for (const face of entry.sideFaces) {
           const quad = projectionQuad(face, camera);
-          if (quad.some((point) => !point) || !pointInPolygon(renderX, renderY, quad)) continue;
+          if (quad.length < 3 || !pointInPolygon(renderX, renderY, quad)) continue;
           const t = planeRayT(entryViewPlane(face.root, camera), ray.origin, ray.direction);
           if (t == null) continue;
           if (!sideHit || t < sideHit.t) sideHit = { ...face, t };
@@ -8067,6 +8234,9 @@ function extrudeTargetAt(event) {
       }
       continue;
     }
+    // The side band is a picking surface only where its quads are actually
+    // outside the silhouette. It must never masquerade as an end face.
+    if (entry.side === 'sides') continue;
     const t = planeRayT(entryViewPlane(entry.root, camera), ray.origin, ray.direction);
     if (t == null) continue;
     const priority = Number(entry.priority) || 0;
