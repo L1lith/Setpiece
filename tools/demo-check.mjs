@@ -155,25 +155,26 @@ try {
     const labels = [...document.querySelectorAll('#timeline-state-switch .timeline-state-btn')]
       .map((button) => button.textContent);
     const buttons = [...document.querySelectorAll('#timeline-state-switch .timeline-state-btn')];
-    buttons.find((button) => button.textContent === 'idle')?.click();
-    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    editor.setTimelineTime(0.5);
-    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    const idleState = editor.timelineState();
-    const idlePose = editor.measure().objects.find((object) => object.id === 'actor').displayMatrix;
-    const walkButton = [...document.querySelectorAll('#timeline-state-switch .timeline-state-btn')]
-      .find((button) => button.textContent === 'walk');
-    walkButton?.click();
-    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    editor.setTimelineTime(0.2);
-    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    const walkState = editor.timelineState();
-    const walkPose = editor.measure().objects.find((object) => object.id === 'actor').displayMatrix;
+    const readState = () => ({
+      timeline: editor.timelineState(),
+      pose: editor.measure().objects.find((object) => object.id === 'actor').displayMatrix,
+    });
+    const clickState = async (name) => {
+      const button = [...document.querySelectorAll('#timeline-state-switch .timeline-state-btn')]
+        .find((entry) => entry.textContent === name);
+      button?.click();
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return readState();
+    };
+    const idle = await clickState('idle');
+    const walk = await clickState('walk');
+    const jump = await clickState('jump');
     const layout = editor.timelineGraphLayout();
     return {
       labels,
-      idle: { clipId: idleState.clipId, previewState: idleState.previewState, pose: idlePose },
-      walk: { clipId: walkState.clipId, previewState: walkState.previewState, pose: walkPose },
+      idle: { clipId: idle.timeline.clipId, previewState: idle.timeline.previewState, time: idle.timeline.time, pose: idle.pose },
+      walk: { clipId: walk.timeline.clipId, previewState: walk.timeline.previewState, time: walk.timeline.time, pose: walk.pose },
+      jump: { clipId: jump.timeline.clipId, previewState: jump.timeline.previewState, time: jump.timeline.time, pose: jump.pose },
       tracks: layout?.rows?.length || 0,
     };
   });
@@ -183,8 +184,14 @@ try {
     `demo idle state preview ${JSON.stringify(timeline.idle)}`);
   assert(timeline.walk.previewState === 'walk' && timeline.walk.clipId === 'walk',
     `demo walk state preview ${JSON.stringify(timeline.walk)}`);
-  assert(JSON.stringify(timeline.idle.pose) !== JSON.stringify(timeline.walk.pose),
-    'switching demo state changes the previewed pose');
+  assert(timeline.jump.previewState === 'jump' && timeline.jump.clipId === 'jump',
+    `demo jump state preview ${JSON.stringify(timeline.jump)}`);
+  assert(timeline.idle.time > 0 && timeline.walk.time > 0 && timeline.jump.time > 0,
+    'state previews choose a representative non-zero keyframe');
+  assert(JSON.stringify(timeline.idle.pose) !== JSON.stringify(timeline.walk.pose)
+    && JSON.stringify(timeline.walk.pose) !== JSON.stringify(timeline.jump.pose)
+    && JSON.stringify(timeline.idle.pose) !== JSON.stringify(timeline.jump.pose),
+  'switching demo state changes the previewed pose');
   assert(timeline.tracks >= 2, `demo timeline graph tracks ${timeline.tracks}`);
   await page.screenshot({ path: join(OUT, 'timeline.png'), timeout: 20_000 });
 
@@ -334,7 +341,50 @@ try {
   assert(play.level === 'second', `browser loading zone swaps level (${play.level})`);
   assert(/second/.test(play.status), `play status shows level (${play.status})`);
   await playPage.screenshot({ path: join(OUT, 'demo-play.png'), timeout: 20_000 });
-  browserReport = { orbit, selection: playSelection, orbitNav: { before: orbitBefore, after: orbitAfter }, playNav: { before: playNavBefore, after: playOrbitAfter }, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined } }, play };
+
+  // Opening Timeline while Play runs auto-pauses and state pills preview the
+  // paused world, even during the second level.
+  const playTimeline = await playPage.evaluate(async () => {
+    const editor = window.__scene3d;
+    editor.select('actor');
+    await editor.play();
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    const running = editor.measure().play;
+    document.getElementById('workbench-timeline').click();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const opened = editor.measure().play;
+    const status = document.getElementById('play-status')?.textContent || '';
+    const clickState = async (name) => {
+      const button = [...document.querySelectorAll('#timeline-state-switch .timeline-state-btn')]
+        .find((entry) => entry.textContent === name);
+      button?.click();
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return {
+        timeline: editor.timelineState(),
+        pose: editor.measure().objects.find((object) => object.id === 'actor').displayMatrix,
+      };
+    };
+    const idle = await clickState('idle');
+    const walk = await clickState('walk');
+    return {
+      running,
+      opened,
+      status,
+      idle: { clipId: idle.timeline.clipId, previewState: idle.timeline.previewState, time: idle.timeline.time, pose: idle.pose },
+      walk: { clipId: walk.timeline.clipId, previewState: walk.timeline.previewState, time: walk.timeline.time, pose: walk.pose },
+    };
+  });
+  assert(playTimeline.running.active && !playTimeline.running.paused,
+    `Play can resume before opening Timeline (${JSON.stringify(playTimeline.running)})`);
+  assert(playTimeline.opened.active && playTimeline.opened.paused && /Paused/.test(playTimeline.status),
+    `opening Timeline auto-pauses Play (${JSON.stringify({ play: playTimeline.opened, status: playTimeline.status })})`);
+  assert(playTimeline.idle.clipId === 'idle' && playTimeline.walk.clipId === 'walk'
+    && playTimeline.walk.previewState === 'walk',
+  `Play-paused state preview switches clips (${JSON.stringify({ idle: playTimeline.idle, walk: playTimeline.walk })})`);
+  assert(JSON.stringify(playTimeline.idle.pose) !== JSON.stringify(playTimeline.walk.pose),
+    'state preview changes the paused Play world pose');
+
+  browserReport = { orbit, selection: playSelection, orbitNav: { before: orbitBefore, after: orbitAfter }, playNav: { before: playNavBefore, after: playOrbitAfter }, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined }, jump: { ...timeline.jump, pose: undefined } }, playTimeline, play };
   if (errors.length) failures.push(...errors.map((error) => `page error: ${error}`));
 } finally {
   await browser.close();
