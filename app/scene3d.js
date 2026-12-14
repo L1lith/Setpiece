@@ -142,6 +142,7 @@ import { buildBoxMesh } from '../engine/src/material.js';
 import { renderMaterialMesh } from '../engine/src/raster/material.js';
 import { muxWebM } from '../engine/src/webm.js';
 import { createGame } from '../runtime/game.js';
+import { voxelFromImageData, voxelMesh, voxelRaycast, volumeSize } from '../engine/src/voxel.js';
 
 // Headless screenshot/export runs must render on demand, never animate.
 //
@@ -329,6 +330,8 @@ const undoButton = document.getElementById('undo');
 const redoButton = document.getElementById('redo');
 const addImageButton = document.getElementById('add-image');
 const imageFileInput = document.getElementById('image-file');
+const addVoxelButton = document.getElementById('add-voxel');
+const voxelFileInput = document.getElementById('voxel-file');
 const dropOverlay = document.getElementById('drop-overlay');
 const viewportEl = canvas.parentElement;
 const alignCountEl = document.getElementById('align-count');
@@ -630,11 +633,12 @@ function objectDisplayMatrix(object, camera = null) {
 }
 
 function objectRoot(object, camera = null) {
+  if (object.kind === 'voxel') return objectDisplayMatrix(object, camera);
   return M4.multiply(objectDisplayMatrix(object, camera), artworkPlacement(object.doc));
 }
 
 function objectCorners(object, camera = null) {
-  if (object.kind === 'cube' || object.kind === 'extrusion') {
+  if (object.kind === 'cube' || object.kind === 'extrusion' || object.kind === 'voxel') {
     const root = objectDisplayMatrix(object, camera);
     const w = Number(object.size?.[0]) || 100;
     const h = Number(object.size?.[1]) || 100;
@@ -1472,6 +1476,85 @@ async function decodeRasterFile(file) {
   return { width, height, data: imageData.data };
 }
 
+const voxelMeshCache = new WeakMap();
+
+function voxelMeshForObject(object) {
+  if (object?.kind !== 'voxel' || !object.voxel) return null;
+  let mesh = voxelMeshCache.get(object.voxel);
+  if (!mesh) {
+    mesh = voxelMesh(object.voxel);
+    voxelMeshCache.set(object.voxel, mesh);
+  }
+  return mesh;
+}
+
+function addVoxelObjectFromImageData(image, options = {}) {
+  const volume = voxelFromImageData(image, {
+    depth: options.depth ?? 4,
+    cellSize: options.cellSize ?? 1,
+    alphaThreshold: options.alphaThreshold ?? 128,
+    maxPalette: options.maxPalette ?? 256,
+    faces: options.faces || null,
+  });
+  const size = volumeSize(volume);
+  const position = imagePlacement(size[0]);
+  position[1] = size[1] / 2;
+  const historyBefore = captureHistorySnapshot(true);
+  const object = {
+    id: `object${++state.objectSeq}`,
+    name: uniqueName(options.name || 'Voxel'),
+    path: 'primitive/voxel',
+    doc: null,
+    scene: null,
+    renderScene: null,
+    voxel: volume,
+    baked: false,
+    texture: null,
+    size,
+    matrix: M4.translate(position[0], position[1], position[2]),
+    renderPriority: 0,
+    opacity: 1,
+    faceCamera: { x: false, y: false, z: false, mode: 'active' },
+    visible: true,
+    groupId: null,
+    kind: 'voxel',
+    kindLabel: 'VOXEL',
+  };
+  insertNewObject(object, { historyBefore, select: true });
+  requestRender(1);
+  return object;
+}
+
+async function decodeVoxelSource(source, name = 'Voxel') {
+  if (source && typeof source === 'object' && source.data && source.width && source.height) {
+    return source;
+  }
+  if (typeof source === 'string') {
+    const response = await fetch(source);
+    const blob = await response.blob();
+    const file = new File([blob], name, { type: blob.type || 'image/png' });
+    return decodeRasterFile(file);
+  }
+  if (source && typeof source.arrayBuffer === 'function') {
+    return decodeRasterFile(source);
+  }
+  throw new Error('voxel import needs an image file, data URL or ImageData');
+}
+
+function voxelObjectRaycast(object, worldOrigin, worldDirection) {
+  if (object?.kind !== 'voxel' || !object.voxel) return null;
+  const base = objectDisplayMatrix(object);
+  const inverse = M4.invert(base);
+  if (!inverse) return null;
+  const origin = M4.transformPoint(inverse, worldOrigin[0], worldOrigin[1], worldOrigin[2]);
+  const direction = [
+    inverse[0] * worldDirection[0] + inverse[4] * worldDirection[1] + inverse[8] * worldDirection[2],
+    inverse[1] * worldDirection[0] + inverse[5] * worldDirection[1] + inverse[9] * worldDirection[2],
+    inverse[2] * worldDirection[0] + inverse[6] * worldDirection[1] + inverse[10] * worldDirection[2],
+  ];
+  return voxelRaycast(object.voxel, origin, direction);
+}
+
 function nextAssetId() {
   return `asset${++state.assetSeq}`;
 }
@@ -1676,6 +1759,24 @@ imageFileInput.addEventListener('change', async () => {
   await addImageFiles(files);
 });
 
+addVoxelButton?.addEventListener('click', () => voxelFileInput?.click());
+voxelFileInput?.addEventListener('change', async () => {
+  const file = voxelFileInput.files?.[0];
+  voxelFileInput.value = '';
+  if (!file) return;
+  try {
+    const image = await decodeRasterFile(file);
+    addVoxelObjectFromImageData(image, {
+      name: assetBaseName(file.name, 'voxel').replace(/\.[^.]+$/, ''),
+      depth: 4,
+      cellSize: 1,
+    });
+    badgeEl.textContent = `imported voxel ${file.name}`;
+  } catch (error) {
+    badgeEl.textContent = `voxel import failed: ${error.message}`;
+  }
+});
+
 function playInfoFromState() {
   const playback = state.playback;
   if (!playback?.active) {
@@ -1818,6 +1919,7 @@ function setObjectPlayVolume(objectId, spec = {}) {
     level: spec.level || object.level || 'main',
     tag: spec.tag || '',
   };
+  if (shape === 'voxel-grid') base.voxelObjectId = spec.voxelObjectId || objectId;
   if (spec.trigger) {
     const trigger = {
       id: nextVolumeId('trigger', state.triggers),
@@ -6813,6 +6915,20 @@ function sceneEntriesForCamera(camera) {
     .filter(objectVisible)
     .flatMap((object) => {
       const mapMaterial = materialForObject(object);
+      if (object.kind === 'voxel' && object.voxel) {
+        const base = objectDisplayMatrix(object, camera);
+        const center = [base[12], base[13], base[14]];
+        const viewZ = viewZOf(camera, center);
+        return [{
+          object,
+          side: null,
+          scene: null,
+          depth: camera.nearClip === false ? Math.abs(viewZ) : viewZ,
+          priority: Number(object.renderPriority) || 0,
+          root: base,
+          voxelMesh: true,
+        }];
+      }
       if (object.kind === 'cube' && mapMaterial) {
         // A mapped cube is one mesh instead of six independent face rasters.
         // The box mesh is centred on the object origin, so the entry root is the
@@ -7520,6 +7636,20 @@ function renderLegacy(quality) {
       drawTexturedTopQuad(quadContext, entry.object, entry, camera, entry.object.materialRaster);
       entryRaster += performance.now() - quadStarted;
       entryDraws = 1;
+    } else if (entry.voxelMesh) {
+      const mesh = voxelMeshForObject(entry.object);
+      const result = renderMaterialMesh(mesh, {
+        world: entry.root,
+        camera,
+        width,
+        height,
+        background: null,
+      });
+      off = document.createElement('canvas');
+      off.width = width;
+      off.height = height;
+      off.getContext('2d').putImageData(new ImageData(result.data, width, height), 0, 0);
+      entryDraws = 1;
     } else if (entry.meshMaterial && entry.material) {
       // CPU oracle for a map-material box. The same z-buffered rasterizer is the
       // material-check reference for the WebGL2 mesh shader.
@@ -8060,6 +8190,17 @@ function renderExportCanvas({
         entry.object.materialHeightExpression,
         1,
       );
+    } else if (entry.voxelMesh) {
+      const mesh = voxelMeshForObject(entry.object);
+      const result = renderMaterialMesh(mesh, {
+        world: entry.root,
+        camera,
+        width: w,
+        height: h,
+        background: null,
+      });
+      off.getContext('2d').putImageData(new ImageData(result.data, w, h), 0, 0);
+      entryDraws = 1;
     } else if (entry.meshMaterial && entry.material) {
       const mesh = buildBoxMesh(entry.object.size || [100, 100, 100]);
       const result = renderMaterialMesh(mesh, {
@@ -9658,6 +9799,24 @@ function niceStep(raw) {
 function pickByBounds(camera, renderX, renderY) {
   let best = null;
   for (const object of visibleObjects()) {
+    if (object.kind === 'voxel' && object.voxel) {
+      const ray = camera.rayFromScreen(renderX, renderY);
+      const inverseView = M4.invert(camera.view);
+      if (!inverseView) continue;
+      const origin = M4.transformPoint(inverseView, ray.origin[0], ray.origin[1], ray.origin[2]);
+      const direction = [
+        inverseView[0] * ray.direction[0] + inverseView[4] * ray.direction[1] + inverseView[8] * ray.direction[2],
+        inverseView[1] * ray.direction[0] + inverseView[5] * ray.direction[1] + inverseView[9] * ray.direction[2],
+        inverseView[2] * ray.direction[0] + inverseView[6] * ray.direction[1] + inverseView[10] * ray.direction[2],
+      ];
+      const hit = voxelObjectRaycast(object, origin, direction);
+      if (!hit) continue;
+      const priority = Number(object.renderPriority) || 0;
+      if (!best || priority > best.priority || (priority === best.priority && hit.distance < best.depth)) {
+        best = { object, depth: hit.distance, priority, voxelHit: hit };
+      }
+      continue;
+    }
     const root = objectRoot(object, camera);
     const unproject = planeUnprojector(camera, root);
     const point = unproject ? unproject(renderX, renderY) : null;
@@ -11138,6 +11297,15 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
     base.size = size;
     base.path = 'primitive/cube';
     base.kindLabel = 'CUBE';
+  } else if (kind === 'voxel') {
+    if (!entry.voxel) throw new Error(`voxel object ${id} has no volume`);
+    base.voxel = entry.voxel;
+    base.doc = null;
+    base.scene = null;
+    base.renderScene = null;
+    base.size = Array.isArray(entry.size) ? entry.size.slice(0, 3) : volumeSize(entry.voxel);
+    base.path = 'primitive/voxel';
+    base.kindLabel = 'VOXEL';
   } else {
     throw new Error(`unknown object kind: ${kind}`);
   }
@@ -12498,6 +12666,38 @@ window.__scene3d = {
   addCube() {
     return addCubePrimitive();
   },
+  async addVoxel(source, options = {}) {
+    const image = await decodeVoxelSource(source, options.name || 'Voxel');
+    const object = addVoxelObjectFromImageData(image, options);
+    return {
+      id: object.id,
+      name: object.name,
+      kind: object.kind,
+      size: object.size.slice(),
+      dimensions: object.voxel.dimensions.slice(),
+      palette: object.voxel.palette.length,
+      cells: object.voxel.cells.length,
+      faces: voxelMeshForObject(object)?.faces || 0,
+    };
+  },
+  voxelInfo(id) {
+    const object = state.objects.find((entry) => entry.id === id);
+    if (!object || object.kind !== 'voxel' || !object.voxel) return null;
+    const mesh = voxelMeshForObject(object);
+    return {
+      dimensions: object.voxel.dimensions.slice(),
+      palette: object.voxel.palette.length,
+      cells: object.voxel.cells.length,
+      faces: mesh?.faces || 0,
+      vertices: mesh?.vertexCount || 0,
+      triangles: mesh?.triangleCount || 0,
+      size: object.size.slice(),
+    };
+  },
+  raycastVoxel(id, origin, direction) {
+    const object = state.objects.find((entry) => entry.id === id);
+    return voxelObjectRaycast(object, origin, direction);
+  },
   addTestActor() {
     const object = createTestActor();
     return object ? { id: object.id, name: object.name, kind: object.kind } : null;
@@ -13171,6 +13371,14 @@ window.__scene3d = {
             }
             return { faces: sides.length, maxRaw: Math.round(maxRaw), maxSmooth: Math.round(maxSmooth), graded };
           })(),
+        } : null,
+        voxel: object.kind === 'voxel' && object.voxel ? {
+          dimensions: object.voxel.dimensions.slice(),
+          palette: object.voxel.palette.length,
+          cells: object.voxel.cells.length,
+          faces: voxelMeshForObject(object)?.faces || 0,
+          vertices: voxelMeshForObject(object)?.vertexCount || 0,
+          triangles: voxelMeshForObject(object)?.triangleCount || 0,
         } : null,
         matrix: object.matrix,
         transform: decompose(object.matrix),

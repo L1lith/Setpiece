@@ -49,6 +49,7 @@ function entityFromObject(object, scene) {
     kind: base.kind,
     asset: object.asset || null,
     materialId: object.materialId || null,
+    voxel: object.kind === 'voxel' && object.voxel ? object.voxel : null,
     x: base.x,
     y: base.y,
     z: base.z,
@@ -127,6 +128,7 @@ function volumeEntity(entry, objectsById, trigger) {
     mask: Number.isFinite(Number(entry.mask)) ? Number(entry.mask) : 0xffffffff,
     tag: String(entry.tag || ''),
   };
+  if (shape === 'voxel-grid') spec.voxelObjectId = entry.voxelObjectId || entry.objectId || '';
   if (trigger) {
     spec.once = entry.once === true;
     spec.actions = Array.isArray(entry.actions)

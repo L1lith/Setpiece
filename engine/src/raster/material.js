@@ -21,6 +21,9 @@ function clipTriangleNear(vertices, near) {
         world: a.world.map((value, axis) => value + (b.world[axis] - value) * t),
         normal: a.normal.map((value, axis) => value + (b.normal[axis] - value) * t),
         view: a.view.map((value, axis) => value + (b.view[axis] - value) * t),
+        colour: a.colour
+          ? a.colour.map((value, axis) => value + (b.colour[axis] - value) * t)
+          : null,
       });
     }
   }
@@ -75,7 +78,10 @@ export function renderMaterialMesh(mesh, {
         0, 0, 0, 1],
       normals[index * 3], normals[index * 3 + 1], normals[index * 3 + 2],
     );
-    transformed.push({ world: worldPoint, normal, view });
+    const vertexColour = mesh.colors
+      ? [mesh.colors[index * 4], mesh.colors[index * 4 + 1], mesh.colors[index * 4 + 2]]
+      : null;
+    transformed.push({ world: worldPoint, normal, view, colour: vertexColour });
   }
   const indices = mesh.indices || new Uint16Array(
     Array.from({ length: vertexCount / 3 }, (_, triangle) => triangle * 3)
@@ -117,16 +123,20 @@ export function renderMaterialMesh(mesh, {
           const total = perspective[0] + perspective[1] + perspective[2];
           const worldPoint = [0, 0, 0];
           const normal = [0, 0, 0];
+          const vertexColour = [0, 0, 0];
           for (let corner = 0; corner < 3; corner++) {
             const weight = perspective[corner] / total;
             for (let axis = 0; axis < 3; axis++) {
               worldPoint[axis] += triangle[corner].world[axis] * weight;
               normal[axis] += triangle[corner].normal[axis] * weight;
+              if (triangle[corner].colour) {
+                vertexColour[axis] += triangle[corner].colour[axis] * weight;
+              }
             }
           }
           const colour = material
             ? evaluateMaterial(material, worldPoint, normal)
-            : [1, 1, 1];
+            : (mesh.colors ? vertexColour : [1, 1, 1]);
           depth[pixelIndex] = pixelDepth;
           const offset = pixelIndex * 4;
           data[offset] = colour[0] * 255;

@@ -17,6 +17,7 @@ import { MAX_SOURCE_PIXELS, MAX_SOURCE_SIDE } from '../engine/src/resolution.js'
 import * as M4 from '../engine/src/mat4.js';
 import { createWebGL2Backend } from '../runtime/backend-webgl2.js';
 import { buildBoxMesh } from '../engine/src/material.js';
+import { voxelMesh } from '../engine/src/voxel.js';
 
 const BAKE_TARGET = 1024;
 // Same neutral as scene3d.js EXTRUSION_SIDE_FILL: an unreadable side sample
@@ -28,6 +29,7 @@ function clamp(value, min, max) {
 }
 
 function unsupportedReason(object, style) {
+  if (object?.kind === 'voxel') return object.voxel ? null : 'voxel-empty';
   if (!object?.doc) return 'no-document';
   // An ordinary cube is six independent plane entries with no band mesh. A cube
   // with a map material is one material mesh and does render here. Extrusions
@@ -224,6 +226,7 @@ export function createSceneGL2Renderer(canvas) {
   // (depth, contour, sideColorMode, sideSolidColor) replaces `object.faces`.
   const meshes = new Map();
   const boxMeshes = new Map();
+  const voxelMeshes = new Map();
   let prepareCount = 0;
 
   function supportsObjects(objects, style = 'editor') {
@@ -344,11 +347,42 @@ export function createSceneGL2Renderer(canvas) {
     return record;
   }
 
+  function voxelMeshResource(object) {
+    const cached = voxelMeshes.get(object.id);
+    if (cached && cached.volume === object.voxel) return cached;
+    const geometry = voxelMesh(object.voxel);
+    const resource = cached?.resource || backend.createMesh();
+    backend.uploadMesh(resource, geometry.positions, geometry.normals, null, geometry.colors);
+    const record = {
+      volume: object.voxel,
+      resource,
+      positions: geometry.positions,
+      normals: geometry.normals,
+      colors: geometry.colors,
+      triangles: geometry.triangleCount,
+      faces: geometry.faces,
+    };
+    voxelMeshes.set(object.id, record);
+    return record;
+  }
+
   function buildObjects(entries, style) {
     const objects = [];
     for (const entry of entries) {
       const reason = unsupportedReason(entry.object, style);
       if (reason) return { ok: false, reason };
+      if (entry.voxelMesh && entry.object.kind === 'voxel') {
+        const mesh = voxelMeshResource(entry.object);
+        objects.push({
+          objectId: entry.object.id,
+          model: entry.root,
+          opacity: clamp(Number(entry.object.opacity ?? 1), 0, 1),
+          mesh: mesh.resource,
+          record: mesh,
+          entry,
+        });
+        continue;
+      }
       if (entry.meshMaterial && entry.object.kind === 'cube') {
         const mesh = materialBoxMesh(entry.object, entry.material);
         objects.push({

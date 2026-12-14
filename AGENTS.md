@@ -35,6 +35,14 @@ engine/src/            shared core, plain ESM, zero dependencies
   pick.js              screen -> part picking and projected selection bounds
   compile.js           render tree -> flat display list
   raster/cpu.js        reference rasterizer (AET scanline, analytic coverage)
+  raster/material.js   z-buffered CPU mesh oracle (material or vertex colors)
+  scene-schema.js      setpiece.scene v2 document, migrations, optional sections
+  animation.js         clip/easing/blend/part-track sampling
+  state-machine.js     parameters, transitions, blend, triggers
+  collision.js         deterministic box/capsule/plane/voxel-grid physics
+  material.js          world-space checker/grid/triplanar + box/plane meshes
+  voxel.js             palette voxels: image import, face-culled mesh, DDA raycast
+  webm.js              EBML/WebM muxer for WebCodecs chunks
   png.js / png-decode.js
 backends/webgpu/       retained-geometry WebGPU backend
   rasterizer.wgsl      banded analytic-winding coverage (ProGPU reference)
@@ -52,10 +60,14 @@ app/                   2D viewer (index.html + viewer.js), part editor
                        (vendor/fflate.js), and Rete graph source
                        (graph/editor.jsx + built graph-editor.bundle.js)
 runtime/               retained textured-plane game runtime: shared boot,
-                       camera and input in runtime.js; playable WebGL2
-                       default in backend-webgl2.js; WebGPU opt-in through
+                       camera and input in runtime.js; fixed-step shared
+                       simulation in game.js; playable WebGL2 default in
+                       backend-webgl2.js; WebGPU opt-in through
                        backends/webgpu/backend.js; demo scenes and
                        gpu-probe.html
+integrations/lilis/    Lili's Game Engine integration: renderer, 3D physics
+                       plugin, levels/entities, coordinate module, game API,
+                       exported-project templates and vendor file list
 corpus/                test documents, see below; corpus/gpu/ holds solid-fill
                        raster parity probes
 tools/                 render, batch, parity, compare, isolate, sheet, shot, serve,
@@ -65,8 +77,11 @@ tools/                 render, batch, parity, compare, isolate, sheet, shot, ser
                        checks), gpu-harness/gpu-raster-check/gpu-parity,
                        renderer-check, water-drag-check, editor-perf-check and
                        vector-perf-check (secure-context/retained-vector browser
-                       checks), image (Node embedded-PNG
-                       decode hook), inkscape (reference build selection)
+                       checks), schema-check, play-check, collision-check,
+                       anim-check, material-check, lilis-check, video-check,
+                       video-encode (external ffmpeg fallback), voxel-check,
+                       image (Node embedded-PNG decode hook), inkscape
+                       (reference build selection)
 vendor/ProGPU-main     read-only reference checkout
 vendor/ink14           Inkscape 1.4.2 AppImage + library shim
 out/                   generated images and reports
@@ -126,6 +141,15 @@ node tools/renderer-check.mjs                  # scene editor renderer/style mod
 node tools/water-drag-check.mjs                # live water surface and animation during camera drags
 node tools/editor-perf-check.mjs               # startup deferral, continuous drag rendering, DPR backing
 node tools/vector-perf-check.mjs [--hardware]  # retained vector drag: quality, draw count, FPS
+node tools/schema-check.mjs                    # scene.json v2, migrations, optional sections
+node tools/play-check.mjs                      # deterministic Play, restore, colliders/triggers
+node tools/collision-check.mjs                 # pure deterministic collision and loading zone
+node tools/anim-check.mjs                      # clips, part tracks, state machines, timeline UI
+node tools/material-check.mjs                  # world-space material + CPU/WebGL2 cube parity
+node tools/lilis-check.mjs                     # Lili plugin stack + exported project parity
+node tools/video-check.mjs                     # deterministic PNG-ZIP, Play parity, WebM
+node tools/voxel-check.mjs                     # voxel import, mesh, pick, collision, parity
+node tools/video-encode.mjs clip.zip out.webm --fps=30  # external ffmpeg encode fallback
 npm run build:graph                           # rebuild the committed Rete bundle
 node tools/3d.mjs corpus/user/X.svg --montage  # camera views -> out/3d/
 node tools/shot.mjs out/viewer.png            # Chromium screenshot
@@ -1240,6 +1264,150 @@ Each of these was a real bug. Do not reintroduce them.
      the render frame rather than using a page screenshot: the desynchronized
      `#view` underlay can come back blank in a headless screenshot, and the
      retained overlay lives on a separate canvas.
+
+
+132. **The scene document is `setpiece.scene` v2, and only authored data is
+     serialized.** `engine/src/scene-schema.js` owns the format, migrations,
+     normalization and object/camera converters; every optional section
+     (`colliders`, `triggers`, `rig`, `animations`, `stateMachines`,
+     `materials`, `voxel`, `play`) normalizes through one function. Object
+     records keep their authored fields (`voxel`, `size`, transforms, levels,
+     material IDs) and never their parsed SVG docs, render trees, baked
+     textures, face-culled meshes or runtime state. `scene.json` stays
+     runtime-shaped so the editor, Play and the Lili game read the same file;
+     `schema-check` pins version 2 and fixed-step determinism.
+
+133. **One fixed-step simulation serves editor Play and the exported Lili
+     game.** `runtime/game.js` owns `createGame({ scene, input, seed })` with
+     `stepFixed()`, `renderState(alpha)`, entity collision, trigger actions,
+     animation tracks and state machines; it never reads wall-clock time in
+     `stepFixed` and clamps frame deltas. `app/editor/play-controller.js`
+     drives the same game through a fixed 60 Hz accumulator and render
+     interpolation, and `integrations/lilis/physics-3d.js` wraps the same
+     `engine/src/collision.js` world on Lili's plugin contract (delta in
+     milliseconds). Stopping Play restores the authored view and never mutates
+     the document; previews and exports overlay render maps, not saved
+     matrices.
+
+134. **Collision is pure, deterministic and shared; the Lili plugin is only a
+     bridge.** `engine/src/collision.js` implements box, capsule, plane and
+     voxel-grid shapes with axis-separated movement, step-up retries, gravity,
+     grounded state, triggers and queued collision events. The Lili plugin
+     converts entities to world bodies, writes back only changed components
+     (Jabr warns on redundant writes), preserves `voxelObjectId` on collider
+     specs, and collects `entity.voxel` volumes into the physics world. The
+     runtime game and the Lili plugin both land the same actor on the same
+     voxel top (y=16 in `collision-check`/`voxel-check`).
+
+135. **Lili's stock 2D conventions are not the 3D core.** Setpiece's 3D
+     integration lives only in `integrations/lilis/`: `createSetpiecePlugin`
+     (WebGL2 retained renderer reading entity x/y/z, rotation, visibility,
+     animation and renderPriority), `createSetpiecePhysicsPlugin`,
+     `createSetpieceLevel(s)` (player stays on the root list across level
+     swaps), `coordinates.js`, `game-api.js` and the exported project
+     template. `lilis-engine` is pinned to 1.1.6; exported projects include
+     the ESMV license notice, `fs`/`util` shims for Jabr, and work around the
+     1.1.6 getPlugins/removePlugin/level-loader quirks without editing Lili.
+     Editor Play and the exported project render the same frame at the same
+     simulated time (SSIM 0.9867, MAE 0.78, residual 1 px antialiasing edges).
+
+136. **Animation sampling puts easing on the outgoing key and clamps scrub
+     wrap.** `sampleTrack` uses `a.easing || b.easing`, so a `step` key holds
+     until the next key; `sampleClip` loops or clamps; `blendSamples` blends
+     poses for transitions. Previewing a clip at its exact duration clamps to
+     `duration - 1e-6`, otherwise a looping clip wraps to frame 0 and the
+     preview looks unchanged. Transform tracks are offsets/scale factors
+     composed onto the authored matrix; part tracks key `target|part`; the
+     display override chain is export → preview → playback → authored matrix.
+
+137. **State machines are data and the renderer ticks them, not the timeline.**
+     `engine/src/state-machine.js` is pure: bool/number/trigger parameters,
+     condition evaluation, transitions with blend times, trigger consumption
+     and `snapshot()`. `runtime/game.js` feeds `speed`, `grounded`, `moving`,
+     `jumping` per fixed step; the editor Play panel and Lili renderer call the
+     same evaluator. A graph edit or clip change never mutates another object's
+     machine.
+
+138. **Material evaluation is world-space and CPU is the oracle.** Checker,
+     grid and triplanar presets evaluate from world position/normal in surface
+     units, so scaling an object keeps tile size fixed (doubling a cube keeps
+     checker size fixed: parity across scale is intentionally ~0.58 SSIM,
+     MAE 44.9 because the pattern stays world-sized). Box/plane meshes are
+     triangle lists (a box is 36 triangles / 108 vertices); the retained
+     WebGL2 shader mirrors `evaluateMaterial` and matches the CPU rasterizer at
+     SSIM 0.9985/0.9965, MAE 0.010/0.012. Perspective mesh depth must stay
+     affine in `1/view.z`; linear view-z made a 20-unit floor's bottom face win
+     half the pixels and dropped Lili parity from 0.9867 to 0.687.
+
+139. **Animation export is deterministic and reuses the still compositor.**
+     `exportAnimatedScene` steps the same fixed-step game (Play motion) or
+     samples one clip at `fps` and sets an exclusive `state.exportOverride` for
+     each frame; the override is always cleared in `finally` and never mutates
+     authored matrices. A 3 s clip at 10 fps produces 30 PNGs in a ZIP; frame 0
+     equals the still export (MAE 0), repeated exports are byte-identical, and
+     a Play export matches the editor Play crop at the same simulated time
+     (MAE 0.70, residual 1 px edges). Export renders at the requested output
+     size and preserves the same scene order as the viewport.
+
+140. **WebCodecs video is a secure-context path; PNG ZIP is the portable
+     fallback.** `VideoEncoder` exists on `http://localhost`/HTTPS in Chromium
+     and is undefined on `http://viewer.local`; the export dialog reports the
+     missing capability and points at `tools/video-encode.mjs`. The WebM muxer
+     writes VP9/VP8 SimpleBlocks with millisecond cluster timestamps from
+     microsecond chunks; Chromium decodes the result as 128x72 at 3 s for a
+     3 s 10 fps clip. The external encoder unpacks the ZIP deterministically,
+     invokes ffmpeg when installed, and otherwise prints the exact command.
+
+141. **A voxel volume is a centred palette-indexed grid, and a 2D image becomes
+     an extruded volume.** `engine/src/voxel.js` maps cell `(x,y,z)` to
+     `[x - dx/2, x + 1 - dx/2] * cellSize` (and y/z) so the object matrix
+     places the centre directly. Import thresholds alpha (>128 default),
+     flips image y to up, extrudes every opaque pixel through `depth` cells on
+     z with one palette index, and keeps palette order deterministic; images
+     over 256 colours quantise to 6 levels per channel (216 colours). Because
+     all depth cells share the pixel's colour, front and back faces preserve
+     the source pixels; sides sample the same edge cells automatically.
+     `faces` overrides may name a face (`front`/`back`/`left`/`right`/`top`/
+     `bottom`) or a cell `x,y,z` with per-face hex colours.
+
+142. **Voxel meshes are face-culled triangle lists with normalized vertex
+     colours, and CPU/WebGL2 share the colour convention.** `voxelMesh` emits
+     only exposed cell faces, two triangles per face, positions/normals and
+     RGBA colours in 0..1; `uploadMesh` stores the floats directly, and the CPU
+     rasterizer must likewise read `mesh.colors` as 0..1 (dividing by 255
+     painted voxels black). Retained WebGL2 and the CPU mesh rasterizer agree
+     to SSIM 0.9998, MAE 0.003 on the railing fixture. The derived mesh is
+     cached by volume identity and never serialized; loading a saved scene
+     rebuilds identical face/vertex counts.
+
+143. **Voxel picking understands both the rendered silhouette and the sparse
+     grid.** The DDA raycast works in the volume's local centred space and
+     returns cell, palette colour, face normal and distance; it powers the
+     legacy rectangular bounds path, while retained WebGL2 picks the same
+     triangle mesh and CPU picks the baked entry alpha. Both modes select the
+     voxel through its real pixels (and a transparent gap ray misses), and
+     `window.__scene3d.raycastVoxel` exposes the grid query for checks.
+
+144. **A voxel collider is a centred voxel grid, not an AABB approximation.**
+     `shape: 'voxel-grid'` resolves `voxelObjectId` (the editor links it when a
+     voxel object gets that collider), starts at
+     `collider.position - dimensions * cellSize / 2`, and tests only occupied
+     cells. The object mesh is centred the same way, so a voxel railing placed
+     at y=6 with 12 cells is 12 units tall and an actor lands at y=16 (8-unit
+     body) in the runtime game and the Lili physics plugin; the editor Play
+     actor (44 units tall) lands at y=34. The Lili physics plugin must collect
+     `entity.voxel` volumes and preserve `voxelObjectId` on collider specs, or
+     the actor silently falls through to the ground plane.
+
+145. **A voxel object stays in the existing world view, with no separate page
+     or document stub.** The sidebar Voxel button imports a PNG/WebP/JPEG/GIF
+     at depth 4 and cell size 1; the object is `kind: 'voxel'` with
+     `doc/scene/renderScene = null`, and `objectRoot`/`objectCorners` use the
+     centred object matrix and 3D size. CPU viewport/export, retained WebGL2
+     and the Lili renderer render the shared mesh; WebGPU rejects it as
+     document-less and Auto adapts to WebGL2. Scene JSON round-trips the
+     volume and size, and Play collision uses the same volume. Paint, carve,
+     fill and palette-authoring tools are Milestone B (B4), not A8.
 
 ## Retained textured-plane runtime
 
@@ -3064,6 +3232,19 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
     end cap is the same baked quad and the side band is one coloured mesh, while
     WebGPU still rejects every `faces` object and falls back to the legacy CPU
     compositor (item 131).
+25. Voxel editing is import-only in Milestone A: `kind: 'voxel'` stores a
+    palette-indexed sparse volume and optional global/per-cell face colour
+    overrides, but there is no paint/carve/fill workspace yet (B4). Faces are
+    flat palette colours with no material graph, lighting or ambient occlusion;
+    the derived face-culled mesh is never serialized. Retained WebGPU rejects
+    voxel objects (no document texture), so Auto uses retained WebGL2 and
+    explicit WebGPU falls back to the CPU compositor. Image import caps the
+    palette at 256 colours and quantises larger images to 6 levels per channel.
+26. Animated WebM export needs WebCodecs `VideoEncoder`, which Chromium exposes
+    only in a secure context (`http://localhost`, HTTPS); on an insecure origin
+    or a browser without WebCodecs, export a PNG sequence ZIP and run
+    `tools/video-encode.mjs`, which prints the exact ffmpeg command when ffmpeg
+    is not installed. WebM has no audio track yet.
 
 ## Conventions
 

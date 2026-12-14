@@ -13,6 +13,7 @@ import { MAX_SOURCE_PIXELS, MAX_SOURCE_SIDE } from '../../engine/src/resolution.
 import { createImageDecoder } from '../../app/svg-images.js';
 import { migrateSceneDocument } from '../../engine/src/scene-schema.js';
 import { buildBoxMesh } from '../../engine/src/material.js';
+import { voxelMesh } from '../../engine/src/voxel.js';
 import {
   sampleClip,
   blendSamples,
@@ -150,6 +151,21 @@ export function createSetpiecePlugin(entities, options = {}) {
         width: Number(object.size?.[0]) || 100,
         height: Number(object.size?.[1]) || 100,
         depth: Number(object.size?.[2]) || 100,
+      });
+      return;
+    }
+    if (object.kind === 'voxel' && object.voxel) {
+      const geometry = voxelMesh(object.voxel);
+      const mesh = backend.createMesh();
+      backend.uploadMesh(mesh, geometry.positions, geometry.normals, null, geometry.colors);
+      records.set(id, {
+        object,
+        kind: 'mesh',
+        mesh,
+        material: null,
+        width: Number(object.size?.[0]) || object.voxel.dimensions[0],
+        height: Number(object.size?.[1]) || object.voxel.dimensions[1],
+        depth: Number(object.size?.[2]) || object.voxel.dimensions[2],
       });
       return;
     }
