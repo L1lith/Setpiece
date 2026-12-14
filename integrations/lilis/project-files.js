@@ -39,6 +39,7 @@ export const SETPIECE_VENDOR_FILES = [
   'engine/src/style.js',
   'engine/src/units.js',
   'engine/src/xml.js',
+  'engine/src/voxel.js',
   'runtime/backend-webgl2.js',
   'runtime/game.js',
   'app/svg-images.js',

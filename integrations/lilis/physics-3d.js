@@ -69,6 +69,7 @@ function colliderFromEntity(entity, trigger = false) {
     layer: Number(spec.layer) || 1,
     mask: Number.isFinite(Number(spec.mask)) ? Number(spec.mask) : 0xffffffff,
     tag: String(spec.tag || ''),
+    voxelObjectId: typeof spec.voxelObjectId === 'string' ? spec.voxelObjectId : null,
     once: spec.once === true,
     actions: (Array.isArray(spec.actions) ? spec.actions : [])
       .filter((action) => action && typeof action === 'object')
@@ -138,6 +139,17 @@ export function createSetpiecePhysicsPlugin(entities, options = {}) {
   const rebuildWorld = () => {
     const colliders = explicitColliders.slice();
     const triggers = explicitTriggers.slice();
+    const voxels = new Map();
+    if (options.voxels instanceof Map) {
+      for (const [id, volume] of options.voxels) voxels.set(String(id), volume);
+    } else if (options.voxels && typeof options.voxels === 'object') {
+      for (const [id, volume] of Object.entries(options.voxels)) voxels.set(String(id), volume);
+    }
+    for (const entity of listEntities()) {
+      if (!entity.voxel) continue;
+      const id = entity.setpieceId || entity.sourceId || entity.id;
+      if (id) voxels.set(String(id), entity.voxel);
+    }
     for (const entity of listEntities()) {
       // A character's `collider` describes its own body, not world geometry.
       // Treating it as a static collider made the actor collide with itself and
@@ -154,6 +166,7 @@ export function createSetpiecePhysicsPlugin(entities, options = {}) {
     world = createPhysicsWorld({
       colliders,
       triggers,
+      voxels,
       gravity,
       groundY: options.groundY === null ? null : Number(options.groundY ?? 0),
       level: options.level || null,
