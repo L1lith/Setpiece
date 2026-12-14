@@ -1601,6 +1601,29 @@ Each of these was a real bug. Do not reintroduce them.
      coordinates and clicks it during active Play, asserting `selected.id ===
      'actor'`.
 
+
+157. **Timeline previews win over paused Play, and state buttons show a
+     representative pose.** Two independent causes made the animation pane look
+     dead: a running Play masked `animationPreview` (and graph pointerdown
+     returned early), and idle/walk/jump clips all start from the same neutral
+     t=0 pose, so clicking a state at playhead 0 produced no visible change.
+     Opening the Timeline workbench while Play runs now pauses it, and any
+     timeline interaction (state pill/row, clip/duration/loop, Add/Delete key,
+     scrub, track row, value input or graph pointerdown) also pauses a running
+     Play. While paused with Timeline open, `previewEntry` takes precedence over
+     the frozen playback render map; while running — or paused with Timeline
+     closed — the simulation pose wins. Clicking a state pill/row (or changing
+     Default / a state's clip) previews the clip's keyframe with the largest
+     numeric deviation from its t=0 pose (`timelineRepresentativeTime`), bounded
+     to the clip duration; an explicit `previewTimelineState(name, time)` still
+     honors the requested time. Graph key hit-testing uses a 10 px radius, the
+     selected diamond gets a larger white ring, selecting a diamond updates the
+     side property/value controls and enables Delete key, and picking a key
+     during paused Play no longer touches the animated texture.
+     `demo-check` clicks state pills directly and requires non-zero preview times
+     and three different display poses, then resumes Play, opens Timeline, and
+     verifies auto-pause plus a changed paused-Play pose when switching states.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the

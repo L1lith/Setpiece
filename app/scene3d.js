@@ -559,7 +559,13 @@ function exportOverrideEntry(object) {
 }
 
 function previewEntry(object) {
-  if (state.playback?.active) return null;
+  // Timeline previews are hidden while the simulation is actively running, and
+  // while a paused Play is viewed with the Timeline panel closed (the frozen
+  // simulation pose should win there). With Timeline open and Play paused the
+  // preview takes precedence so state buttons and key scrubbing update the world
+  // instead of being masked by the paused playback render map.
+  if (state.playback?.active
+    && (!state.playback.paused || state.workbenchPanel !== 'timeline')) return null;
   const preview = state.animationPreview;
   if (!preview) return null;
   if (preview.entries instanceof Map) return preview.entries.get(object.id) || null;
@@ -569,10 +575,12 @@ function previewEntry(object) {
 function displayAnimationEntry(object) {
   const exported = exportOverrideEntry(object);
   if (exported) return exported;
+  const preview = previewEntry(object);
+  if (preview) return preview;
   if (state.playback?.active) {
     return state.playback.renderMap?.get(object.id) || null;
   }
-  return previewEntry(object);
+  return null;
 }
 
 function objectPartPlacesFor(object) {
@@ -762,7 +770,7 @@ function objectVisible(object) {
   if (state.exportOverride?.exclusive && !exported) return false;
   // Play renders only the active level's simulation entities. An object on
   // another level (or hidden by the simulation) must not leak into the frame.
-  if (state.playback?.active) {
+  if (state.playback?.active && !previewEntry(object)) {
     const rendered = state.playback.renderMap?.get(object.id);
     if (!rendered || rendered.visible === false) return false;
   }
@@ -2162,6 +2170,63 @@ function cloneTimelineValue(value) {
   return Array.isArray(value) ? value.slice() : value;
 }
 
+function timelineValueDelta(a, b) {
+  if (Array.isArray(a) || Array.isArray(b)) {
+    const length = Math.max(a?.length || 0, b?.length || 0);
+    let sum = 0;
+    for (let index = 0; index < length; index++) {
+      sum += Math.abs((Number(a?.[index]) || 0) - (Number(b?.[index]) || 0));
+    }
+    return sum;
+  }
+  if (typeof a === 'boolean' || typeof b === 'boolean') return a === b ? 0 : 1;
+  return Math.abs((Number(a) || 0) - (Number(b) || 0));
+}
+
+/**
+ * Pick the non-zero keyframe time at which a clip differs most from its t=0
+ * pose. State buttons advance a zero playhead to that representative pose so
+ * switching idle/walk/jump — clips that all start neutral — visibly changes
+ * the character instead of appearing to do nothing.
+ */
+function timelineRepresentativeTime(clip) {
+  const duration = Math.max(0.05, Number(clip?.duration) || 1);
+  const base = sampleClip(clip, 0);
+  const candidates = new Set([duration * 0.5]);
+  for (const track of clip.tracks || []) {
+    for (const key of track.keys || []) {
+      const at = Number(key.time) || 0;
+      if (at > 1e-4) candidates.add(Math.min(duration - 1e-4, at));
+    }
+  }
+  let best = duration * 0.5;
+  let bestScore = -1;
+  for (const candidate of [...candidates].sort((a, b) => a - b)) {
+    const at = Math.min(duration - 1e-4, Math.max(1e-4, candidate));
+    const sample = sampleClip(clip, at);
+    let score = 0;
+    for (const [objectId, tracks] of sample.objects) {
+      const baseTracks = base.objects.get(objectId) || {};
+      for (const [property, value] of Object.entries(tracks)) {
+        const fallback = property === 'scale' ? [1, 1, 1] : property === 'opacity' ? 1 : property === 'visible' ? true : [0, 0, 0];
+        score += timelineValueDelta(value, baseTracks[property] ?? fallback);
+      }
+    }
+    for (const [key, tracks] of sample.parts) {
+      const baseTracks = base.parts.get(key) || {};
+      for (const [property, value] of Object.entries(tracks)) {
+        const fallback = property === 'scale' ? [1, 1, 1] : [0, 0, 0];
+        score += timelineValueDelta(value, baseTracks[property] ?? fallback);
+      }
+    }
+    if (score > bestScore + 1e-9) {
+      bestScore = score;
+      best = at;
+    }
+  }
+  return best;
+}
+
 function timelineChannelsFor(property) {
   return property === 'position' || property === 'rotation' || property === 'scale' ? 3 : 1;
 }
@@ -2206,8 +2271,20 @@ function selectedTimelineKey() {
   return { clip, track, key, keyIndex: track.keys.indexOf(key) };
 }
 
+function ensureTimelineEditable() {
+  if (!state.playback?.active) return false;
+  if (!state.playback.paused) {
+    // Authoring the timeline and running the simulation are separate modes;
+    // pause instead of ignoring the click so the state/key preview appears in
+    // the world immediately.
+    playController.pause();
+    return true;
+  }
+  return false;
+}
+
 function timelineEditingActive() {
-  return !state.playback?.active
+  return (!state.playback?.active || state.playback.paused === true)
     && state.workbenchPanel === 'timeline'
     && Boolean(selectedTimelineClip())
     && Boolean(state.animationPreview);
@@ -2370,6 +2447,7 @@ function syncTimelineTracks(clip) {
     meta.append(property, keys);
     row.append(target, meta);
     row.addEventListener('click', () => {
+      ensureTimelineEditable();
       if (timelinePartSelect) timelinePartSelect.value = track.part || '';
       if (timelinePropertySelect) timelinePropertySelect.value = track.property;
       const nearest = track.keys.reduce((best, key) => (
@@ -2463,7 +2541,7 @@ function syncTimelineStateMachines() {
     machine.defaultState = defaultSelect.value;
     pushHistory(historyBefore);
     markProjectDirty();
-    previewTimelineState(defaultSelect.value, { time: state.timelineTime });
+    previewTimelineState(defaultSelect.value);
   });
   const addButton = document.createElement('button');
   addButton.type = 'button';
@@ -2510,7 +2588,7 @@ function syncTimelineStateMachines() {
       timelineState.clip = clipSelect.value || null;
       pushHistory(historyBefore);
       markProjectDirty();
-      previewTimelineState(timelineState.name, { time: state.timelineTime });
+      previewTimelineState(timelineState.name);
     });
     const remove = document.createElement('button');
     remove.type = 'button';
@@ -2572,7 +2650,8 @@ function timelineStateSnapshot() {
   };
 }
 
-function previewTimelineState(name, { time = 0 } = {}) {
+function previewTimelineState(name, { time = null } = {}) {
+  ensureTimelineEditable();
   const object = selectedObject();
   const machine = object ? state.stateMachines.find((entry) => entry.objectId === object.id) || null : null;
   const stateEntry = machine?.states?.find((entry) => entry.name === name);
@@ -2581,8 +2660,15 @@ function previewTimelineState(name, { time = 0 } = {}) {
   if (stateEntry.clip && state.animations.some((clip) => clip.id === stateEntry.clip)) {
     state.animationClipId = stateEntry.clip;
     const clip = selectedTimelineClip();
-    const duration = Math.max(0.01, Number(clip?.duration) || 1);
-    state.timelineTime = Math.max(0, Math.min(duration, Number(time) || 0));
+    const duration = Math.max(0.05, Number(clip?.duration) || 1);
+    // State pills and state rows are explicit previews: jump to the clip's
+    // most expressive keyframe so idle/walk/jump — which often all start at a
+    // neutral pose — visibly differ. An explicit time argument keeps the old
+    // deterministic preview behaviour for callers/tests.
+    let at = time == null
+      ? timelineRepresentativeTime(clip)
+      : Math.max(0, Math.min(duration, Number(time) || 0));
+    state.timelineTime = at;
     state.timelineKey = null;
     syncTimelineUI();
     applyTimelinePreview();
@@ -2675,6 +2761,7 @@ function syncTimelineUI() {
 }
 
 function newTimelineClip() {
+  ensureTimelineEditable();
   const historyBefore = captureHistorySnapshot();
   const clip = {
     id: nextAnimationId(),
@@ -2695,6 +2782,7 @@ function newTimelineClip() {
 }
 
 function addTimelineKey() {
+  ensureTimelineEditable();
   const object = selectedObject();
   const clip = selectedTimelineClip();
   if (!object || !clip || !timelinePropertySelect) return null;
@@ -2714,6 +2802,7 @@ function addTimelineKey() {
 }
 
 function deleteTimelineKey() {
+  ensureTimelineEditable();
   const selection = selectedTimelineKey();
   if (!selection) return false;
   const historyBefore = captureHistorySnapshot();
@@ -3037,10 +3126,10 @@ function drawTimelineGraph() {
         const y = valueToY(timelineChannelValue(track, key.value, channel));
         const colour = timelineChannelColors(track, channel);
         const selected = Boolean(selection && selection.track === track && selection.key === key);
-        drawTimelineDiamond(ctx, x, y, selected ? 5 : 4.2);
+        drawTimelineDiamond(ctx, x, y, selected ? 5.6 : 4.2);
         ctx.fillStyle = colour;
         ctx.fill();
-        ctx.lineWidth = selected ? 1.7 : 1;
+        ctx.lineWidth = selected ? 2 : 1;
         ctx.strokeStyle = selected ? '#ffffff' : '#0c0e12';
         ctx.stroke();
         rowLayout.keyPoints.push({
@@ -3090,7 +3179,7 @@ function timelineGraphHitKey(x, y) {
     if (!row) return;
     for (const point of row.keyPoints) {
       const distance = Math.hypot(point.x - x, point.y - y);
-      if (distance <= 8 && (!best || distance < best.distance)) {
+      if (distance <= 10 && (!best || distance < best.distance)) {
         best = { distance, row, point, trackIndex };
       }
     }
@@ -3115,7 +3204,8 @@ function applyTimelineScrubTime(time) {
 }
 
 function onTimelineGraphPointerDown(event) {
-  if (event.button !== 0 || state.playback?.active) return;
+  if (event.button !== 0) return;
+  ensureTimelineEditable();
   const clip = selectedTimelineClip();
   if (!clip || !timelineGraphLayout) return;
   const { x, y } = timelineGraphPoint(event);
@@ -3138,6 +3228,7 @@ function onTimelineGraphPointerDown(event) {
     setTimelineValueInputs(track.property, key.value);
     if (timelineScrub) timelineScrub.value = String(state.timelineTime);
     if (timelineTimeEl) timelineTimeEl.textContent = `${state.timelineTime.toFixed(2)} s`;
+    if (timelineDeleteKeyButton) timelineDeleteKeyButton.disabled = false;
     syncTimelineTracks(clip);
     applyTimelinePreview();
     scheduleTimelineGraph();
@@ -3269,6 +3360,7 @@ function onTimelineGraphPointerCancel(event) {
 }
 
 timelineClipSelect?.addEventListener('change', () => {
+  ensureTimelineEditable();
   state.animationClipId = timelineClipSelect.value || null;
   state.timelineTime = 0;
   state.timelineKey = null;
@@ -3280,6 +3372,7 @@ timelineNewClipButton?.addEventListener('click', () => newTimelineClip());
 timelineAddKeyButton?.addEventListener('click', () => addTimelineKey());
 timelineDeleteKeyButton?.addEventListener('click', () => deleteTimelineKey());
 timelineScrub?.addEventListener('input', () => {
+  ensureTimelineEditable();
   state.timelineTime = Number(timelineScrub.value) || 0;
   if (timelineTimeEl) timelineTimeEl.textContent = `${state.timelineTime.toFixed(2)} s`;
   applyTimelinePreview();
@@ -3290,6 +3383,7 @@ timelineClearPreview?.addEventListener('click', () => {
   requestRender(1);
 });
 timelineDurationInput?.addEventListener('change', () => {
+  ensureTimelineEditable();
   const clip = selectedTimelineClip();
   if (!clip) return;
   const next = Math.max(0.05, Number(timelineDurationInput.value) || Number(clip.duration) || 1);
@@ -3303,6 +3397,7 @@ timelineDurationInput?.addEventListener('change', () => {
   applyTimelinePreview();
 });
 timelineLoopInput?.addEventListener('change', () => {
+  ensureTimelineEditable();
   const clip = selectedTimelineClip();
   if (!clip) return;
   const next = Boolean(timelineLoopInput.checked);
@@ -3332,7 +3427,10 @@ timelinePartSelect?.addEventListener('change', () => {
 let timelineValueEditBefore = null;
 timelineValueInputs.forEach((input) => {
   if (!input) return;
-  input.addEventListener('focus', () => { timelineValueEditBefore = captureHistorySnapshot(); });
+  input.addEventListener('focus', () => {
+    ensureTimelineEditable();
+    timelineValueEditBefore = captureHistorySnapshot();
+  });
   const applyValue = () => {
     const selection = selectedTimelineKey();
     if (!selection) return;
@@ -6100,7 +6198,10 @@ function setWorkbenchPanel(panel) {
     if (state.graphEditor) syncGraphTarget();
     else mountGraphEditor();
   }
-  if (panel === 'timeline') syncTimelineUI();
+  if (panel === 'timeline') {
+    ensureTimelineEditable();
+    syncTimelineUI();
+  }
 }
 
 function setCardCollapsed(card, collapsed) {
