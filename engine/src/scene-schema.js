@@ -1,0 +1,628 @@
+// Versioned scene document schema.
+//
+// One document is shared by the editor, the runtime, the exported Lili project
+// and the inspection tools. It stores only authored data: parsed SVG scenes,
+// baked textures, meshes, animation poses and runtime entities are derived and
+// rebuilt on load, so they never belong in scene.json. Keeping the migration
+// and normalization in engine/ means the game runtime cannot drift from what
+// the editor writes.
+
+import * as M4 from './mat4.js';
+
+export const SCENE_FORMAT = 'setpiece.scene';
+export const SCENE_VERSION = 2;
+
+// Optional sections every v2 document may carry. Absent sections normalize to
+// their defaults, which keeps a plain visual scene small and v1 files readable.
+export const OPTIONAL_SECTIONS = [
+  'colliders',
+  'triggers',
+  'rig',
+  'animations',
+  'stateMachines',
+  'materials',
+  'voxel',
+  'play',
+];
+
+// inverse(lookAt([-205.1, 125.8, -460.9], [0, 0, 0], [0, 1, 0])) — the editor's
+// original default camera, kept bit-identical so existing screenshots/tests do
+// not move when the schema gains a migration.
+const DEFAULT_CAMERA_MATRIX = [
+  0.9136234425836595, 0, -0.4065614408199361, 0,
+  0.09837106404451793, 0.9702865575370989, 0.22105910979092303, 0,
+  0.39448110084049887, -0.2419586664345917, 0.8864765449896925, 0,
+  -205.1, 125.80000000000001, -460.9, 1,
+];
+
+export function defaultCameraDocument() {
+  return {
+    matrix: DEFAULT_CAMERA_MATRIX.slice(),
+    lens: 'perspective',
+    fov: 48,
+    warp: 0.5,
+    resolution: [1280, 960],
+    orthoHeight: 360,
+    cropAspect: true,
+    aimFit: false,
+  };
+}
+
+export function defaultPlaySection() {
+  return {
+    startLevel: 'main',
+    fixedStep: 1 / 60,
+    gravity: [0, -9.81, 0],
+    seed: 1,
+    levels: ['main'],
+    playerObjectId: null,
+    actors: [],
+  };
+}
+
+export function defaultVoxelSection() {
+  return {
+    cellSize: 1,
+    defaultDepth: 4,
+    alphaThreshold: 128,
+    objects: {},
+  };
+}
+
+export function emptyOptionalSections() {
+  return {
+    colliders: [],
+    triggers: [],
+    rig: [],
+    animations: [],
+    stateMachines: [],
+    materials: [],
+    voxel: defaultVoxelSection(),
+    play: defaultPlaySection(),
+  };
+}
+
+function clone(value) {
+  if (value == null) return value;
+  return JSON.parse(JSON.stringify(value));
+}
+
+function finiteNumber(value, fallback) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : fallback;
+}
+
+function vec3(value, fallback = [0, 0, 0]) {
+  if (!Array.isArray(value) || value.length < 3) return fallback.slice();
+  return [
+    finiteNumber(value[0], fallback[0]),
+    finiteNumber(value[1], fallback[1]),
+    finiteNumber(value[2], fallback[2]),
+  ];
+}
+
+function normalizeHexColor(value) {
+  const text = String(value || '').trim().toLowerCase();
+  return /^#[0-9a-f]{6}$/.test(text) ? text : null;
+}
+
+export function normalizeCameraDocument(camera) {
+  const source = camera && typeof camera === 'object' ? camera : {};
+  const matrix = Array.isArray(source.matrix) && source.matrix.length === 16
+    && source.matrix.every((entry) => Number.isFinite(Number(entry)))
+    ? source.matrix.map(Number)
+    : DEFAULT_CAMERA_MATRIX.slice();
+  const resolution = Array.isArray(source.resolution) && source.resolution.length >= 2
+    ? source.resolution.slice(0, 2).map((value) => Math.max(16, Math.round(finiteNumber(value, 16))))
+    : [1280, 960];
+  return {
+    matrix,
+    lens: ['orthographic', 'perspective', 'fisheye'].includes(source.lens)
+      ? source.lens
+      : 'perspective',
+    fov: finiteNumber(source.fov, 48),
+    warp: source.warp == null ? 0.5 : Math.max(0, Math.min(1, finiteNumber(source.warp, 0.5))),
+    resolution,
+    orthoHeight: finiteNumber(source.orthoHeight, 360),
+    cropAspect: source.cropAspect !== false,
+    aimFit: source.aimFit === true,
+  };
+}
+
+export function normalizeGroups(groups) {
+  const list = (Array.isArray(groups) ? groups : [])
+    .filter((group) => group && typeof group.id === 'string' && group.id)
+    .map((group) => ({
+      id: group.id,
+      name: String(group.name || group.id),
+      visible: group.visible !== false,
+      collapsed: Boolean(group.collapsed),
+      parentId: typeof group.parentId === 'string' && group.parentId ? group.parentId : null,
+      order: Number.isFinite(Number(group.order)) ? Number(group.order) : null,
+    }));
+  const known = new Set(list.map((group) => group.id));
+  for (const group of list) {
+    if (!group.parentId || group.parentId === group.id || !known.has(group.parentId)) {
+      group.parentId = null;
+      continue;
+    }
+    const seen = new Set([group.id]);
+    let parent = group.parentId;
+    while (parent) {
+      if (seen.has(parent)) {
+        group.parentId = null;
+        break;
+      }
+      seen.add(parent);
+      parent = list.find((entry) => entry.id === parent)?.parentId || null;
+    }
+  }
+  return list;
+}
+
+function normalizeFaceCamera(value) {
+  return {
+    x: Boolean(value?.x),
+    y: Boolean(value?.y),
+    z: Boolean(value?.z),
+    mode: value?.mode === 'camera' ? 'camera' : 'active',
+  };
+}
+
+function normalizeObject(entry) {
+  const kind = entry.kind || 'svg';
+  const out = {
+    id: String(entry.id || ''),
+    name: String(entry.name || entry.id || kind),
+    kind,
+    matrix: Array.isArray(entry.matrix) && entry.matrix.length === 16
+      ? entry.matrix.map((value) => finiteNumber(value, 0))
+      : M4.identity(),
+    opacity: entry.opacity == null ? 1 : Math.max(0, Math.min(1, finiteNumber(entry.opacity, 1))),
+    renderPriority: Math.trunc(finiteNumber(entry.renderPriority, 0)),
+    faceCamera: normalizeFaceCamera(entry.faceCamera),
+    visible: entry.visible !== false,
+    group: typeof entry.group === 'string' && entry.group ? entry.group : null,
+    order: Number.isFinite(Number(entry.order)) ? Number(entry.order) : 0,
+  };
+  if (typeof entry.asset === 'string' && entry.asset) out.asset = entry.asset;
+  if (kind === 'raster' && Array.isArray(entry.size)) out.size = entry.size.slice(0, 2).map(Number);
+  if (kind === 'cube') {
+    out.faces = Object.fromEntries(
+      Object.entries(entry.faces || {}).map(([side, face]) => [
+        side,
+        { fill: normalizeHexColor(face?.fill) || '#4e8caa' },
+      ]),
+    );
+    out.size = Array.isArray(entry.size)
+      ? entry.size.slice(0, 3).map((value) => finiteNumber(value, 100))
+      : [100, 100, 100];
+  }
+  if (kind === 'extrusion') {
+    out.depth = finiteNumber(entry.depth, 1);
+    out.size = Array.isArray(entry.size) ? entry.size.slice(0, 2).map(Number) : [100, 100];
+    if (Array.isArray(entry.extrusionContours)) {
+      out.extrusionContours = entry.extrusionContours
+        .filter((contour) => Array.isArray(contour) && contour.length >= 3)
+        .map((contour) => contour.map(([x, y]) => [finiteNumber(x, 0), finiteNumber(y, 0)]));
+    }
+    if (Array.isArray(entry.extrusionSideColors)) {
+      out.extrusionSideColors = entry.extrusionSideColors.map((colors) => (
+        Array.isArray(colors)
+          ? [String(colors[0] || '#4e8caa'), String(colors[1] ?? colors[0] ?? '#4e8caa')]
+          : [String(colors), String(colors)]
+      ));
+    }
+    out.sideColorMode = ['smooth', 'solid', 'exact'].includes(entry.sideColorMode)
+      ? entry.sideColorMode
+      : 'exact';
+    out.sideSolidColor = normalizeHexColor(entry.sideSolidColor);
+  }
+  if (kind === 'shape') {
+    out.plane = {
+      size: Array.isArray(entry.plane?.size)
+        ? entry.plane.size.slice(0, 2).map(Number)
+        : Array.isArray(entry.size) ? entry.size.slice(0, 2).map(Number) : [100, 100],
+      fill: normalizeHexColor(entry.plane?.fill) || '#7894b8',
+    };
+  }
+  if (kind === 'voxel') {
+    if (entry.voxel && typeof entry.voxel === 'object') out.voxel = normalizeVoxelVolume(entry.voxel);
+    if (Array.isArray(entry.size)) out.size = entry.size.slice(0, 3).map(Number);
+    if (typeof entry.asset === 'string') out.asset = entry.asset;
+  }
+  // Authored extras that belong to the object rather than a section: material
+  // binding, level membership, and the material graph (kept for compatibility
+  // with the existing editor node graph).
+  if (typeof entry.materialId === 'string' && entry.materialId) out.materialId = entry.materialId;
+  if (typeof entry.level === 'string' && entry.level) out.level = entry.level;
+  if (entry.material && typeof entry.material === 'object') out.material = clone(entry.material);
+  return out;
+}
+
+export function normalizeVoxelVolume(volume) {
+  const source = volume && typeof volume === 'object' ? volume : {};
+  const dimensions = Array.isArray(source.dimensions)
+    ? source.dimensions.slice(0, 3).map((value) => Math.max(0, Math.trunc(finiteNumber(value, 0))))
+    : [0, 0, 0];
+  const palette = (Array.isArray(source.palette) ? source.palette : [])
+    .map((value) => normalizeHexColor(value) || '#000000');
+  // Sparse cells: [x, y, z, paletteIndex] or {x,y,z,c}. Sorted so a save/load
+  // round trip is stable and collision/query order is deterministic.
+  const rawCells = Array.isArray(source.cells) ? source.cells : [];
+  const cells = rawCells
+    .map((cell) => {
+      if (Array.isArray(cell)) {
+        return {
+          x: Math.trunc(finiteNumber(cell[0], 0)),
+          y: Math.trunc(finiteNumber(cell[1], 0)),
+          z: Math.trunc(finiteNumber(cell[2], 0)),
+          c: Math.max(0, Math.trunc(finiteNumber(cell[3], 0))),
+        };
+      }
+      return {
+        x: Math.trunc(finiteNumber(cell?.x, 0)),
+        y: Math.trunc(finiteNumber(cell?.y, 0)),
+        z: Math.trunc(finiteNumber(cell?.z, 0)),
+        c: Math.max(0, Math.trunc(finiteNumber(cell?.c, 0))),
+      };
+    })
+    .filter((cell) => cell.x >= 0 && cell.y >= 0 && cell.z >= 0
+      && cell.x < dimensions[0] && cell.y < dimensions[1] && cell.z < dimensions[2])
+    .filter((cell) => cell.c < palette.length)
+    .sort((a, b) => (a.z - b.z) || (a.y - b.y) || (a.x - b.x));
+  const out = {
+    dimensions,
+    palette,
+    cells,
+    cellSize: finiteNumber(source.cellSize, 1),
+  };
+  if (source.faces && typeof source.faces === 'object') out.faces = clone(source.faces);
+  return out;
+}
+
+function normalizeCollider(entry, index) {
+  const shape = ['box', 'capsule', 'plane', 'voxel-grid'].includes(entry?.shape)
+    ? entry.shape
+    : 'box';
+  const collider = {
+    id: String(entry?.id || `collider${index + 1}`),
+    name: String(entry?.name || entry?.id || `Collider ${index + 1}`),
+    shape,
+    position: vec3(entry?.position),
+    rotation: vec3(entry?.rotation),
+    size: Array.isArray(entry?.size) && entry.size.length >= 3
+      ? vec3(entry.size, [1, 1, 1])
+      : [1, 1, 1],
+    radius: finiteNumber(entry?.radius, 0.5),
+    height: finiteNumber(entry?.height, 1),
+    normal: vec3(entry?.normal, [0, 1, 0]),
+    static: entry?.static !== false,
+    kinematic: entry?.kinematic === true,
+    gravity: entry?.gravity === true,
+    layer: Math.trunc(finiteNumber(entry?.layer, 1)),
+    mask: Math.trunc(finiteNumber(entry?.mask, 0xffffffff)),
+    tag: typeof entry?.tag === 'string' ? entry.tag : '',
+  };
+  if (typeof entry?.objectId === 'string' && entry.objectId) collider.objectId = entry.objectId;
+  if (typeof entry?.voxelObjectId === 'string' && entry.voxelObjectId) {
+    collider.voxelObjectId = entry.voxelObjectId;
+  }
+  return collider;
+}
+
+function normalizeTrigger(entry, index) {
+  const trigger = {
+    id: String(entry?.id || `trigger${index + 1}`),
+    name: String(entry?.name || entry?.id || `Trigger ${index + 1}`),
+    shape: ['box', 'capsule', 'plane', 'voxel-grid'].includes(entry?.shape)
+      ? entry.shape
+      : 'box',
+    position: vec3(entry?.position),
+    rotation: vec3(entry?.rotation),
+    size: Array.isArray(entry?.size) && entry.size.length >= 3
+      ? vec3(entry.size, [1, 1, 1])
+      : [1, 1, 1],
+    radius: finiteNumber(entry?.radius, 0.5),
+    height: finiteNumber(entry?.height, 1),
+    normal: vec3(entry?.normal, [0, 1, 0]),
+    once: entry?.once === true,
+    tag: typeof entry?.tag === 'string' ? entry.tag : '',
+    actions: (Array.isArray(entry?.actions) ? entry.actions : [])
+      .filter((action) => action && typeof action === 'object')
+      .map((action) => clone(action)),
+  };
+  if (typeof entry?.objectId === 'string' && entry.objectId) trigger.objectId = entry.objectId;
+  if (typeof entry?.voxelObjectId === 'string' && entry.voxelObjectId) {
+    trigger.voxelObjectId = entry.voxelObjectId;
+  }
+  return trigger;
+}
+
+function normalizeMaterial(entry, index) {
+  const material = {
+    id: String(entry?.id || `material${index + 1}`),
+    name: String(entry?.name || entry?.id || `Material ${index + 1}`),
+    kind: ['triplanar', 'checker', 'grid'].includes(entry?.kind) ? entry.kind : 'triplanar',
+    preset: String(entry?.preset || entry?.kind || 'checker'),
+    tileSize: Math.max(1e-4, finiteNumber(entry?.tileSize, 100)),
+    rotation: finiteNumber(entry?.rotation, 0),
+    offset: vec3(entry?.offset),
+    colorA: normalizeHexColor(entry?.colorA) || '#5b8cff',
+    colorB: normalizeHexColor(entry?.colorB) || '#1b2430',
+    colorC: normalizeHexColor(entry?.colorC) || '#d9e6ff',
+    accent: normalizeHexColor(entry?.accent) || '#ffb347',
+  };
+  if (typeof entry?.tileImage === 'string' && entry.tileImage) material.tileImage = entry.tileImage;
+  return material;
+}
+
+function normalizeAnimation(entry, index) {
+  const clip = {
+    id: String(entry?.id || `animation${index + 1}`),
+    name: String(entry?.name || entry?.id || `Animation ${index + 1}`),
+    duration: Math.max(1e-4, finiteNumber(entry?.duration, 1)),
+    loop: entry?.loop !== false,
+    tracks: [],
+  };
+  for (const track of Array.isArray(entry?.tracks) ? entry.tracks : []) {
+    if (!track || typeof track !== 'object') continue;
+    const property = String(track.property || 'position');
+    clip.tracks.push({
+      target: String(track.target || track.objectId || ''),
+      part: track.part == null ? null : String(track.part),
+      property,
+      keys: (Array.isArray(track.keys) ? track.keys : [])
+        .filter((key) => key && Number.isFinite(Number(key.time)))
+        .map((key) => ({
+          time: Math.max(0, Number(key.time)),
+          value: clone(key.value),
+          easing: ['linear', 'step', 'easeIn', 'easeOut', 'easeInOut'].includes(key.easing)
+            ? key.easing
+            : 'linear',
+        }))
+        .sort((a, b) => a.time - b.time),
+    });
+  }
+  return clip;
+}
+
+function normalizeStateMachine(entry, index) {
+  const machine = {
+    id: String(entry?.id || `stateMachine${index + 1}`),
+    name: String(entry?.name || entry?.id || `State Machine ${index + 1}`),
+    objectId: String(entry?.objectId || ''),
+    defaultState: String(entry?.defaultState || ''),
+    parameters: (Array.isArray(entry?.parameters) ? entry.parameters : [])
+      .filter((parameter) => parameter && typeof parameter.name === 'string')
+      .map((parameter) => ({
+        name: parameter.name,
+        type: ['bool', 'number', 'trigger'].includes(parameter.type) ? parameter.type : 'bool',
+        default: parameter.type === 'number'
+          ? finiteNumber(parameter.default, 0)
+          : parameter.type === 'trigger' ? false : Boolean(parameter.default),
+      })),
+    states: (Array.isArray(entry?.states) ? entry.states : [])
+      .filter((state) => state && typeof state.name === 'string')
+      .map((state) => ({
+        name: state.name,
+        clip: state.clip == null ? null : String(state.clip),
+        speed: finiteNumber(state.speed, 1),
+        loop: state.loop !== false,
+      })),
+    transitions: (Array.isArray(entry?.transitions) ? entry.transitions : [])
+      .filter((transition) => transition && transition.from && transition.to)
+      .map((transition) => ({
+        from: String(transition.from),
+        to: String(transition.to),
+        conditions: (Array.isArray(transition.conditions) ? transition.conditions : [])
+          .filter((condition) => condition && typeof condition.parameter === 'string')
+          .map((condition) => ({
+            parameter: condition.parameter,
+            op: ['==', '!=', '>', '>=', '<', '<=', 'trigger'].includes(condition.op)
+              ? condition.op
+              : '==',
+            value: clone(condition.value ?? true),
+          })),
+        blend: Math.max(0, finiteNumber(transition.blend, 0)),
+      })),
+  };
+  return machine;
+}
+
+export function normalizeOptionalSections(doc = {}) {
+  const voxel = doc.voxel && typeof doc.voxel === 'object' ? doc.voxel : {};
+  const play = doc.play && typeof doc.play === 'object' ? doc.play : {};
+  return {
+    colliders: (Array.isArray(doc.colliders) ? doc.colliders : [])
+      .filter((entry) => entry && typeof entry === 'object')
+      .map(normalizeCollider),
+    triggers: (Array.isArray(doc.triggers) ? doc.triggers : [])
+      .filter((entry) => entry && typeof entry === 'object')
+      .map(normalizeTrigger),
+    rig: (Array.isArray(doc.rig) ? doc.rig : [])
+      .filter((entry) => entry && typeof entry === 'object')
+      .map((entry, index) => ({
+        id: String(entry.id || `rig${index + 1}`),
+        objectId: String(entry.objectId || ''),
+        parts: (Array.isArray(entry.parts) ? entry.parts : []).map((part) => clone(part)),
+      })),
+    animations: (Array.isArray(doc.animations) ? doc.animations : []).map(normalizeAnimation),
+    stateMachines: (Array.isArray(doc.stateMachines) ? doc.stateMachines : [])
+      .map(normalizeStateMachine),
+    materials: (Array.isArray(doc.materials) ? doc.materials : []).map(normalizeMaterial),
+    voxel: {
+      ...defaultVoxelSection(),
+      cellSize: Math.max(1e-4, finiteNumber(voxel.cellSize, 1)),
+      defaultDepth: Math.max(1, Math.trunc(finiteNumber(voxel.defaultDepth, 4))),
+      alphaThreshold: Math.max(1, Math.min(255, Math.trunc(finiteNumber(voxel.alphaThreshold, 128)))),
+      objects: voxel.objects && typeof voxel.objects === 'object'
+        ? Object.fromEntries(Object.entries(voxel.objects).map(([id, volume]) => [
+          id,
+          normalizeVoxelVolume(volume),
+        ]))
+        : {},
+    },
+    play: {
+      ...defaultPlaySection(),
+      startLevel: typeof play.startLevel === 'string' && play.startLevel ? play.startLevel : 'main',
+      fixedStep: Math.max(1 / 240, finiteNumber(play.fixedStep, 1 / 60)),
+      gravity: vec3(play.gravity, [0, -9.81, 0]),
+      seed: Math.trunc(finiteNumber(play.seed, 1)),
+      levels: (Array.isArray(play.levels) && play.levels.length
+        ? play.levels.map(String)
+        : ['main']),
+      playerObjectId: typeof play.playerObjectId === 'string' && play.playerObjectId
+        ? play.playerObjectId
+        : null,
+      actors: (Array.isArray(play.actors) ? play.actors : [])
+        .filter((actor) => actor && typeof actor === 'object')
+        .map((actor, index) => ({
+          id: String(actor.id || `actor${index + 1}`),
+          name: String(actor.name || actor.id || `Actor ${index + 1}`),
+          objectId: actor.objectId == null ? null : String(actor.objectId),
+          controller: actor.controller === 'character' ? 'character' : 'static',
+          spawn: vec3(actor.spawn),
+          width: finiteNumber(actor.width, 20),
+          height: finiteNumber(actor.height, 40),
+          depth: finiteNumber(actor.depth, 20),
+          speed: finiteNumber(actor.speed, 120),
+          jumpSpeed: finiteNumber(actor.jumpSpeed, 220),
+          level: typeof actor.level === 'string' && actor.level ? actor.level : null,
+        })),
+    },
+  };
+}
+
+/**
+ * Bring any older document up to the current schema version.
+ * v1 had only the core scene fields; v2 adds the optional play/collision,
+ * animation, state-machine, material and voxel sections. Absent sections are
+ * filled with defaults, so a v1 file loads without being rewritten.
+ */
+export function migrateSceneDocument(input) {
+  if (!input || typeof input !== 'object') throw new Error('scene document must be an object');
+  if (input.format !== SCENE_FORMAT) throw new Error('not a Setpiece scene');
+  const version = Number(input.version || 1);
+  if (version > SCENE_VERSION) {
+    throw new Error(`scene version ${version} is newer than this build supports (${SCENE_VERSION})`);
+  }
+  const doc = clone(input);
+  doc.format = SCENE_FORMAT;
+  doc.version = SCENE_VERSION;
+  doc.name = String(doc.name || 'Untitled').trim() || 'Untitled';
+  doc.assets = doc.assets && typeof doc.assets === 'object' ? doc.assets : {};
+  doc.groups = normalizeGroups(doc.groups);
+  doc.camera = normalizeCameraDocument(doc.camera);
+  doc.objects = (Array.isArray(doc.objects) ? doc.objects : [])
+    .filter((entry) => entry && typeof entry === 'object')
+    .map((entry) => normalizeObject(entry));
+  if (!doc.editor || typeof doc.editor !== 'object') doc.editor = {};
+  // v1 never had these sections; normalizeOptionalSections fills defaults.
+  // Voxel payloads stored in the legacy top-level map move onto their object
+  // records so an object document stays self-contained.
+  const sections = normalizeOptionalSections(doc);
+  if (doc.voxel && typeof doc.voxel === 'object' && doc.voxel.objects) {
+    for (const object of doc.objects) {
+      if (object.kind === 'voxel' && !object.voxel && sections.voxel.objects[object.id]) {
+        object.voxel = clone(sections.voxel.objects[object.id]);
+      }
+    }
+    delete sections.voxel.objects;
+  }
+  for (const key of OPTIONAL_SECTIONS) {
+    doc[key] = sections[key];
+  }
+  return doc;
+}
+
+/** Build a fresh v2 document from authored fields (used by serializers/tests). */
+export function createSceneDocument(fields = {}) {
+  const base = {
+    format: SCENE_FORMAT,
+    version: SCENE_VERSION,
+    name: String(fields.name || 'Untitled'),
+    assets: fields.assets || {},
+    groups: fields.groups || [],
+    camera: fields.camera || defaultCameraDocument(),
+    objects: fields.objects || [],
+    editor: fields.editor || {},
+    ...emptyOptionalSections(),
+  };
+  for (const key of OPTIONAL_SECTIONS) {
+    if (fields[key] !== undefined) base[key] = fields[key];
+  }
+  return migrateSceneDocument(base);
+}
+
+// --- editor <-> document helpers -------------------------------------------
+
+export function cameraToDocument(camera) {
+  return normalizeCameraDocument(camera);
+}
+
+export function cameraFromDocument(camera, fallback = null) {
+  const base = normalizeCameraDocument(camera || fallback || defaultCameraDocument());
+  return base;
+}
+
+export function faceCameraFromDocument(value) {
+  return normalizeFaceCamera(value);
+}
+
+/**
+ * Authored object record. Derived fields (parsed doc, render tree, baked
+ * textures, faces, material rasters) are deliberately omitted.
+ */
+export function objectToDocument(object) {
+  const kind = object.kind || 'svg';
+  const entry = {
+    id: object.id,
+    name: object.name,
+    kind,
+    matrix: [...object.matrix],
+    opacity: object.opacity ?? 1,
+    renderPriority: object.renderPriority || 0,
+    faceCamera: normalizeFaceCamera(object.faceCamera),
+    visible: object.visible !== false,
+    group: object.groupId || null,
+    order: Number.isFinite(object.order) ? object.order : 0,
+  };
+  if (object.asset) entry.asset = object.asset.id;
+  if (kind === 'raster' && Array.isArray(object.size)) entry.size = object.size.slice(0, 2);
+  if (kind === 'cube') {
+    entry.faces = Object.fromEntries(
+      Object.entries(object.faces || {}).map(([side, face]) => [side, { fill: face.fill || '#4e8caa' }]),
+    );
+    entry.size = Array.isArray(object.size) ? object.size.slice(0, 3) : [100, 100, 100];
+  }
+  if (kind === 'extrusion') {
+    entry.depth = Number(object.depth) || 1;
+    entry.size = Array.isArray(object.size) ? object.size.slice(0, 2) : [100, 100];
+    entry.extrusionContours = (object.extrusionContours || []).map((contour) => (
+      contour.map(([x, y]) => [x, y])
+    ));
+    entry.extrusionSideColors = (object.extrusionSideColors || []).map((colors) => (
+      Array.isArray(colors) ? colors.slice(0, 2) : [colors, colors]
+    ));
+    entry.sideColorMode = object.sideColorMode === 'smooth' || object.sideColorMode === 'solid'
+      ? object.sideColorMode
+      : 'exact';
+    entry.sideSolidColor = normalizeHexColor(object.sideSolidColor) || null;
+  }
+  if (kind === 'shape') {
+    entry.plane = {
+      size: Array.isArray(object.size) ? object.size.slice(0, 2) : [100, 100],
+      fill: object.planeFill || '#7894b8',
+    };
+  }
+  if (kind === 'voxel') {
+    if (object.voxel) entry.voxel = clone(object.voxel);
+    if (Array.isArray(object.size)) entry.size = object.size.slice(0, 3);
+    if (object.voxelAsset) entry.asset = object.voxelAsset;
+  }
+  if (object.materialId) entry.materialId = object.materialId;
+  if (object.level) entry.level = object.level;
+  if (object.graph) entry.material = clone(object.graph);
+  return entry;
+}

@@ -25,7 +25,8 @@
     "check:water-drag": "node tools/water-drag-check.mjs",
     "check:editor-perf": "node tools/editor-perf-check.mjs",
     "check:vector-perf": "node tools/vector-perf-check.mjs",
-    "check:extrude": "node tools/extrude-check.mjs"
+    "check:extrude": "node tools/extrude-check.mjs",
+    "check:schema": "node tools/schema-check.mjs"
   },
   "engines": {
     "node": ">=22"
