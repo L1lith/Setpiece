@@ -26,7 +26,9 @@
     "check:editor-perf": "node tools/editor-perf-check.mjs",
     "check:vector-perf": "node tools/vector-perf-check.mjs",
     "check:extrude": "node tools/extrude-check.mjs",
-    "check:schema": "node tools/schema-check.mjs"
+    "check:schema": "node tools/schema-check.mjs",
+    "check:play": "node tools/play-check.mjs",
+    "check:collision": "node tools/collision-check.mjs"
   },
   "engines": {
     "node": ">=22"

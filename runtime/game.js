@@ -9,6 +9,7 @@
 import { migrateSceneDocument, normalizeOptionalSections } from '../engine/src/scene-schema.js';
 import * as M4 from '../engine/src/mat4.js';
 import { createRng } from '../engine/src/random.js';
+import { createPhysicsWorld } from '../engine/src/collision.js';
 
 function readKey(input, code) {
   if (!input) return false;
@@ -93,7 +94,7 @@ export function entityFromSceneObject(object, doc = {}) {
     controller,
     actorId: actor?.id || (isPlayer ? 'player' : null),
     speed: actor?.speed ?? 120,
-    jumpSpeed: actor?.jumpSpeed ?? 220,
+    jumpSpeed: actor?.jumpSpeed ?? 560,
     source: object,
   };
 }
@@ -111,6 +112,51 @@ function createEntityMap(scene) {
   for (const object of scene.objects || []) {
     const entity = entityFromSceneObject(object, scene);
     map.set(entity.id, entity);
+  }
+  return map;
+}
+
+function resolveAuthoredBox(entry, objectsById) {
+  const object = entry.objectId ? objectsById.get(entry.objectId) : null;
+  const position = Array.isArray(entry.position) ? entry.position.slice(0, 3) : [0, 0, 0];
+  let size = Array.isArray(entry.size) ? entry.size.slice(0, 3) : [1, 1, 1];
+  if (object) {
+    const transform = M4.decompose(object.matrix || M4.identity());
+    position[0] += transform.position[0];
+    position[1] += transform.position[1];
+    position[2] += transform.position[2];
+    // Object-backed colliders default to the object's own extent. The schema's
+    // 1x1x1 default is only for a standalone collider with no object id.
+    if (entry.shape !== 'capsule' && entry.shape !== 'plane'
+      && Math.abs(size[0] - 1) < 1e-9 && Math.abs(size[1] - 1) < 1e-9 && Math.abs(size[2] - 1) < 1e-9) {
+      const extent = objectSize(object);
+      size = [
+        Math.max(1, Math.abs(extent[0] * transform.scale[0])),
+        Math.max(1, Math.abs(extent[1] * transform.scale[1])),
+        Math.max(1, Math.abs((extent[2] || 100) * transform.scale[2])),
+      ];
+    }
+  }
+  return {
+    ...entry,
+    position,
+    size,
+    level: entry.level || object?.level || 'main',
+  };
+}
+
+function sceneVoxelMap(scene, objectsById, sections) {
+  const map = new Map();
+  for (const object of scene.objects || []) {
+    if (object.kind !== 'voxel' || !object.voxel) continue;
+    map.set(object.id, {
+      ...object.voxel,
+      cellSize: Number(object.voxel.cellSize) || sections.voxel.cellSize || 1,
+    });
+  }
+  // A collider may also reference a top-level voxel volume.
+  for (const [id, volume] of Object.entries(sections.voxel.objects || {})) {
+    if (!map.has(id)) map.set(id, volume);
   }
   return map;
 }
@@ -136,11 +182,13 @@ export function createGame(options = {}) {
   const seed = options.seed ?? sections.play.seed ?? 1;
   const rng = createRng(seed);
   const entities = createEntityMap(scene);
+  const objectsById = new Map((scene.objects || []).map((object) => [object.id, object]));
   const input = options.input || { keys: new Set() };
   const events = [];
   let accumulator = 0;
   let clock = 0;
   let stepCount = 0;
+  let jumpHeld = false;
   let activeLevel = options.level || sections.play.startLevel || 'main';
   const levelNames = new Set([activeLevel, ...(sections.play.levels || [])]);
 
@@ -152,64 +200,109 @@ export function createGame(options = {}) {
   };
 
   const entityList = () => [...entities.values()];
-  const activeEntities = () => entityList().filter((entity) => entity.level === activeLevel);
+  // The player survives a level load; other objects belong to one level.
+  const activeEntities = () => {
+    const player = playerEntity();
+    return entityList().filter((entity) => entity.level === activeLevel || entity.id === player?.id);
+  };
+  const playerEntity = () => {
+    const id = sections.play.playerObjectId;
+    if (id && entities.has(id)) return entities.get(id);
+    return entityList().find((entity) => entity.controller === 'character') || null;
+  };
+  const voxels = sceneVoxelMap(scene, objectsById, sections);
+  const physics = createPhysicsWorld({
+    colliders: sections.colliders.map((entry) => resolveAuthoredBox(entry, objectsById)),
+    triggers: sections.triggers.map((entry) => resolveAuthoredBox(entry, objectsById)),
+    voxels,
+    gravity,
+    groundY: Number(options.groundY ?? sections.play.groundY ?? 0),
+    level: activeLevel,
+  });
+
+  const applyTriggerActions = (trigger) => {
+    for (const action of Array.isArray(trigger?.actions) ? trigger.actions : []) {
+      if (!action || typeof action !== 'object') continue;
+      if (action.type === 'loadLevel' && typeof action.level === 'string') {
+        setLevel(action.level, action.spawn || action.position || [0, 40, 0]);
+        continue;
+      }
+      if (action.type === 'spawn' || action.type === 'setPosition') {
+        const player = playerEntity();
+        const position = action.position || action.spawn;
+        if (player && Array.isArray(position)) {
+          player.x = Number(position[0]) || 0;
+          player.y = Number(position[1]) || 0;
+          player.z = Number(position[2]) || 0;
+          player.velocity = { x: 0, y: 0, z: 0 };
+          player.grounded = false;
+        }
+        emit('spawn', { action });
+        continue;
+      }
+      emit('action', { action, triggerId: trigger?.id || null });
+    }
+  };
 
   const setLevel = (level, spawn = null) => {
     if (typeof level === 'string' && level) {
       activeLevel = level;
       levelNames.add(level);
+      physics.setLevel(level);
       emit('level', { level });
     }
     const player = playerEntity();
     if (player && spawn) {
-      if (Array.isArray(spawn)) {
-        player.x = Number(spawn[0]) || 0;
-        player.y = Number(spawn[1]) || 0;
-        player.z = Number(spawn[2]) || 0;
+      const position = typeof spawn === 'string'
+        ? spawn.split(',').map((value) => Number(value))
+        : spawn;
+      if (Array.isArray(position) && position.length >= 3) {
+        player.x = Number(position[0]) || 0;
+        player.y = Number(position[1]) || 0;
+        player.z = Number(position[2]) || 0;
+        player.velocity = { x: 0, y: 0, z: 0 };
+        player.grounded = false;
       }
     }
-  };
-
-  const playerEntity = () => {
-    const id = sections.play.playerObjectId;
-    if (id && entities.has(id)) return entities.get(id);
-    return entityList().find((entity) => entity.controller === 'character') || null;
   };
 
   const stepFixed = () => {
     const dt = fixedStep;
     clock += dt;
     stepCount += 1;
-    const wasJumpHeld = readKey(input, 'Space');
+    const move = axis(input);
+    const jumpPressed = move.jump && !jumpHeld;
+    jumpHeld = move.jump;
     // Remember the previous fixed pose for render interpolation. Only moving
     // entities need it, but copying every active entity keeps the render map
     // uniform and cheap (a handful of objects per scene).
     for (const entity of activeEntities()) {
       entity.prev = { x: entity.x, y: entity.y, z: entity.z };
+      entity.inputMove = {
+        x: move.x,
+        z: move.z,
+        jump: jumpPressed,
+      };
     }
-    for (const entity of activeEntities()) {
-      if (entity.controller !== 'character') continue;
-      const move = axis(input);
-      const speed = Number(entity.speed) || 120;
-      entity.velocity.x = move.x * speed;
-      entity.velocity.z = move.z * speed;
-      // A minimal vertical model until the deterministic collision module
-      // replaces it (phase A3): gravity pulls the capsule down and the y = 0
-      // ground stops its feet.
-      const halfHeight = Math.max(0, entity.height) / 2;
-      entity.velocity.y += gravity[1] * dt;
-      if (move.jump && entity.grounded && !wasJumpHeld) entity.velocity.y = Number(entity.jumpSpeed) || 220;
-      entity.x += entity.velocity.x * dt;
-      entity.y += entity.velocity.y * dt;
-      entity.z += entity.velocity.z * dt;
-      const floor = halfHeight;
-      if (entity.y <= floor) {
-        entity.y = floor;
-        entity.velocity.y = 0;
-        entity.grounded = true;
-      } else {
-        entity.grounded = false;
+    const stepEvents = physics.step(activeEntities(), input, dt);
+    for (const event of stepEvents) {
+      if (event.type === 'triggerenter' || event.type === 'triggerexit') {
+        emit(event.type, {
+          triggerId: event.triggerId,
+          entityId: event.entityId,
+          name: event.trigger?.name || event.triggerId,
+          actions: event.trigger?.actions || [],
+        });
+      } else if (event.type === 'collisionstart' || event.type === 'collisionend') {
+        emit(event.type, {
+          colliderId: event.colliderId,
+          entityId: event.entityId,
+          tag: event.tag,
+        });
       }
+    }
+    for (const event of stepEvents) {
+      if (event.type === 'triggerenter') applyTriggerActions(event.trigger);
     }
     return dt;
   };
@@ -288,6 +381,7 @@ export function createGame(options = {}) {
     entities,
     events,
     input,
+    physics,
     get clock() { return clock; },
     get accumulator() { return accumulator; },
     get stepCount() { return stepCount; },
@@ -308,6 +402,7 @@ export function createGame(options = {}) {
         stepCount,
         level: activeLevel,
         rng: rng.getState(),
+        physics: physics.snapshot(),
         entities: entityList().map((entity) => ({
           id: entity.id,
           x: entity.x,

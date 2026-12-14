@@ -276,6 +276,19 @@ const playStopButton = document.getElementById('play-stop');
 const playPlayerSelect = document.getElementById('play-player');
 const playAddActorButton = document.getElementById('play-add-actor');
 const playStatusEl = document.getElementById('play-status');
+const playColliderShape = document.getElementById('play-collider-shape');
+const playColliderSizeRow = document.getElementById('play-collider-size-row');
+const playColliderSizeInputs = ['play-collider-size-x', 'play-collider-size-y', 'play-collider-size-z']
+  .map((id) => document.getElementById(id));
+const playTriggerEnabled = document.getElementById('play-trigger-enabled');
+const playTriggerAction = document.getElementById('play-trigger-action');
+const playTriggerActionRow = document.getElementById('play-trigger-action-row');
+const playTriggerLevel = document.getElementById('play-trigger-level');
+const playTriggerLevelRow = document.getElementById('play-trigger-level-row');
+const playTriggerSpawn = document.getElementById('play-trigger-spawn');
+const playTriggerSpawnRow = document.getElementById('play-trigger-spawn-row');
+const playTriggerEvent = document.getElementById('play-trigger-event');
+const playTriggerEventRow = document.getElementById('play-trigger-event-row');
 const undoButton = document.getElementById('undo');
 const redoButton = document.getElementById('redo');
 const addImageButton = document.getElementById('add-image');
@@ -1612,6 +1625,7 @@ function syncPlayUI(info = playInfoFromState()) {
   }
   if (playPauseButton) playPauseButton.disabled = !(info.active && !info.paused);
   if (playStopButton) playStopButton.disabled = !info.active;
+  syncPlayCollisionUI();
 }
 
 function createTestActor() {
@@ -1657,13 +1671,192 @@ function createTestActor() {
     height: uh,
     depth: uw,
     speed: 120,
-    jumpSpeed: 220,
+    jumpSpeed: 560,
     level: 'main',
   });
   const result = insertNewObject(object, { historyBefore, select: false });
   selectObject(object.id);
   syncPlayUI();
   return result;
+}
+
+function nextVolumeId(prefix, list) {
+  let index = list.length + 1;
+  const used = new Set(list.map((entry) => entry.id));
+  while (used.has(`${prefix}${index}`)) index += 1;
+  return `${prefix}${index}`;
+}
+
+function defaultPlayVolumeSize(object) {
+  const transform = decompose(object.matrix);
+  const size = Array.isArray(object.size) ? object.size.slice(0, 3) : [100, 100, 100];
+  return [
+    Math.max(1, Math.abs(size[0] * transform.scale[0])),
+    Math.max(1, Math.abs(size[1] * transform.scale[1])),
+    Math.max(1, Math.abs((size[2] || 100) * transform.scale[2])),
+  ];
+}
+
+function setObjectPlayVolume(objectId, spec = {}) {
+  const object = state.objects.find((entry) => entry.id === objectId);
+  if (!object) return null;
+  state.colliders = state.colliders.filter((entry) => entry.objectId !== objectId);
+  state.triggers = state.triggers.filter((entry) => entry.objectId !== objectId);
+  const shape = spec.shape || '';
+  if (!shape) return null;
+  const size = Array.isArray(spec.size) && spec.size.length >= 3
+    ? spec.size.slice(0, 3).map((value) => Math.max(1, Math.abs(Number(value) || 1)))
+    : defaultPlayVolumeSize(object);
+  const base = {
+    name: spec.name || object.name || shape,
+    shape,
+    objectId,
+    position: Array.isArray(spec.position) ? spec.position.slice(0, 3).map(Number) : [0, 0, 0],
+    rotation: Array.isArray(spec.rotation) ? spec.rotation.slice(0, 3).map(Number) : [0, 0, 0],
+    size,
+    radius: Math.max(1, Number(spec.radius) || Math.max(size[0], size[2]) * 0.42),
+    height: Math.max(1, Number(spec.height) || size[1]),
+    normal: Array.isArray(spec.normal) ? spec.normal.slice(0, 3).map(Number) : [0, 1, 0],
+    level: spec.level || object.level || 'main',
+    tag: spec.tag || '',
+  };
+  if (spec.trigger) {
+    const trigger = {
+      id: nextVolumeId('trigger', state.triggers),
+      ...base,
+      once: spec.once === true,
+      actions: (Array.isArray(spec.actions) ? spec.actions : [])
+        .filter((action) => action && typeof action === 'object')
+        .map((action) => ({ ...action })),
+    };
+    state.triggers.push(trigger);
+    return trigger;
+  }
+  const collider = {
+    id: nextVolumeId('collider', state.colliders),
+    ...base,
+    static: spec.static !== false,
+    kinematic: spec.kinematic === true,
+    gravity: spec.gravity === true,
+    layer: Math.trunc(Number(spec.layer) || 1),
+    mask: Number.isFinite(Number(spec.mask)) ? Number(spec.mask) : 0xffffffff,
+  };
+  state.colliders.push(collider);
+  return collider;
+}
+
+function selectedPlayVolume() {
+  const object = selectedObject();
+  if (!object) return { object: null, collider: null, trigger: null };
+  return {
+    object,
+    collider: state.colliders.find((entry) => entry.objectId === object.id) || null,
+    trigger: state.triggers.find((entry) => entry.objectId === object.id) || null,
+  };
+}
+
+function parseSpawnText(text) {
+  const values = String(text || '').split(',').map((value) => Number(value.trim()));
+  return values.length >= 3 && values.every((value) => Number.isFinite(value))
+    ? values.slice(0, 3)
+    : [0, 40, 0];
+}
+
+function primaryVolumeAction(trigger) {
+  return Array.isArray(trigger?.actions) && trigger.actions.length ? trigger.actions[0] : null;
+}
+
+function syncPlayCollisionUI() {
+  if (!playColliderShape) return;
+  const { object, collider, trigger } = selectedPlayVolume();
+  const volume = trigger || collider;
+  const disabled = Boolean(state.playback?.active) || !object;
+  playColliderShape.disabled = disabled;
+  playColliderShape.value = volume?.shape || '';
+  const hasVolume = Boolean(volume);
+  if (playColliderSizeRow) playColliderSizeRow.hidden = !hasVolume;
+  const size = volume?.size || (object ? defaultPlayVolumeSize(object) : [1, 1, 1]);
+  playColliderSizeInputs.forEach((input, index) => {
+    if (!input) return;
+    input.disabled = disabled;
+    input.value = String(Math.round((size[index] || 1) * 100) / 100);
+  });
+  if (playTriggerEnabled) {
+    playTriggerEnabled.disabled = disabled;
+    playTriggerEnabled.checked = Boolean(trigger);
+  }
+  const action = primaryVolumeAction(trigger);
+  const actionType = action?.type === 'loadLevel' || action?.type === 'emit' ? action.type : '';
+  if (playTriggerAction) {
+    playTriggerAction.disabled = disabled;
+    playTriggerAction.value = actionType;
+  }
+  if (playTriggerActionRow) playTriggerActionRow.hidden = !trigger;
+  if (playTriggerLevelRow) playTriggerLevelRow.hidden = !trigger || actionType !== 'loadLevel';
+  if (playTriggerSpawnRow) playTriggerSpawnRow.hidden = !trigger || actionType !== 'loadLevel';
+  if (playTriggerEventRow) playTriggerEventRow.hidden = !trigger || actionType !== 'emit';
+  if (playTriggerLevel) {
+    playTriggerLevel.disabled = disabled;
+    playTriggerLevel.value = actionType === 'loadLevel' ? String(action.level || '') : '';
+  }
+  if (playTriggerSpawn) {
+    playTriggerSpawn.disabled = disabled;
+    playTriggerSpawn.value = actionType === 'loadLevel' && Array.isArray(action.spawn)
+      ? action.spawn.join(',')
+      : '';
+  }
+  if (playTriggerEvent) {
+    playTriggerEvent.disabled = disabled;
+    playTriggerEvent.value = actionType === 'emit' ? String(action.event || '') : '';
+  }
+}
+
+function writePlayVolumeFromUI() {
+  const { object, collider, trigger } = selectedPlayVolume();
+  if (!object) return;
+  const shape = playColliderShape?.value || '';
+  const triggerEnabled = Boolean(playTriggerEnabled?.checked);
+  const previousSize = (trigger || collider)?.size || defaultPlayVolumeSize(object);
+  const size = playColliderSizeInputs.map((input, index) => {
+    const value = Number(input?.value);
+    return Number.isFinite(value) && value > 0 ? value : previousSize[index];
+  });
+  if (!shape) {
+    state.colliders = state.colliders.filter((entry) => entry.objectId !== object.id);
+    state.triggers = state.triggers.filter((entry) => entry.objectId !== object.id);
+    return;
+  }
+  let actions = trigger?.actions || [];
+  const actionType = playTriggerAction?.value || '';
+  if (triggerEnabled) {
+    if (actionType === 'loadLevel') {
+      actions = [{
+        type: 'loadLevel',
+        level: playTriggerLevel?.value?.trim() || 'main',
+        spawn: parseSpawnText(playTriggerSpawn?.value),
+      }];
+    } else if (actionType === 'emit') {
+      actions = [{ type: 'emit', event: playTriggerEvent?.value?.trim() || 'trigger' }];
+    } else {
+      actions = [];
+    }
+  }
+  setObjectPlayVolume(object.id, {
+    shape,
+    size,
+    trigger: triggerEnabled,
+    actions,
+    once: trigger?.once === true,
+  });
+}
+
+function commitPlayVolumeChange() {
+  const historyBefore = captureHistorySnapshot();
+  writePlayVolumeFromUI();
+  pushHistory(historyBefore);
+  syncPlayCollisionUI();
+  markProjectDirty();
+  requestFullRender();
 }
 
 function enterPlayView() {
@@ -7110,6 +7303,7 @@ function paint() {
     ctx2d.rect(region.x, region.y, region.w, region.h);
     ctx2d.clip();
   }
+  drawCollisionOverlays(camera, region);
   if (state.view.mode === 'orbit') drawCameraObject(camera, region);
   drawSelection(camera, region);
   drawAxisOriginMarker();
@@ -8269,6 +8463,89 @@ function projectWorld(point, world, camera) {
   if (camera.nearClip !== false && !(v[2] > camera.near)) return null;
   const s = camera.projectView(v[0], v[1], v[2]);
   return Number.isFinite(s[0]) && Number.isFinite(s[1]) ? s : null;
+}
+
+function playVolumeWorld(entry) {
+  const object = entry.objectId
+    ? state.objects.find((candidate) => candidate.id === entry.objectId)
+    : null;
+  const position = Array.isArray(entry.position) ? entry.position.slice(0, 3) : [0, 0, 0];
+  let size = Array.isArray(entry.size) ? entry.size.slice(0, 3) : [1, 1, 1];
+  if (object) {
+    const transform = decompose(object.matrix);
+    position[0] += transform.position[0];
+    position[1] += transform.position[1];
+    position[2] += transform.position[2];
+    const auto = Math.abs(size[0] - 1) < 1e-9
+      && Math.abs(size[1] - 1) < 1e-9
+      && Math.abs(size[2] - 1) < 1e-9;
+    if (auto) {
+      const extent = Array.isArray(object.size) ? object.size : [100, 100, 100];
+      size = [
+        Math.max(1, Math.abs((extent[0] || 100) * transform.scale[0])),
+        Math.max(1, Math.abs((extent[1] || 100) * transform.scale[1])),
+        Math.max(1, Math.abs((extent[2] || 100) * transform.scale[2])),
+      ];
+    }
+  }
+  if (entry.shape === 'capsule') {
+    size = [entry.radius * 2, entry.height, entry.radius * 2];
+  }
+  if (entry.shape === 'plane') size = [Math.max(40, size[0] || 200), 0.5, Math.max(40, size[2] || 200)];
+  return { center: position, size };
+}
+
+function drawPlayVolume(entry, color, label, camera, region) {
+  const { center, size } = playVolumeWorld(entry);
+  const half = size.map((value) => Math.max(0.5, value) / 2);
+  const corners = [
+    [-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
+    [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1],
+  ].map(([x, y, z]) => [
+    center[0] + x * half[0],
+    center[1] + y * half[1],
+    center[2] + z * half[2],
+  ]);
+  const projected = corners.map((point) => {
+    const pixel = projectWorld(point, M4.identity(), camera);
+    return pixel ? toScreen(pixel, region, camera) : null;
+  });
+  if (projected.some((point) => !point)) return;
+  ctx2d.save();
+  ctx2d.strokeStyle = color;
+  ctx2d.lineWidth = 1.2;
+  ctx2d.setLineDash([5, 4]);
+  ctx2d.globalAlpha = 0.85;
+  const edges = [
+    [0, 1], [1, 2], [2, 3], [3, 0],
+    [4, 5], [5, 6], [6, 7], [7, 4],
+    [0, 4], [1, 5], [2, 6], [3, 7],
+  ];
+  ctx2d.beginPath();
+  for (const [a, b] of edges) {
+    ctx2d.moveTo(projected[a][0], projected[a][1]);
+    ctx2d.lineTo(projected[b][0], projected[b][1]);
+  }
+  ctx2d.stroke();
+  ctx2d.setLineDash([]);
+  if (label) {
+    const top = projected.reduce((best, point) => (point[1] < best[1] ? point : best), projected[0]);
+    ctx2d.globalAlpha = 0.95;
+    ctx2d.fillStyle = color;
+    ctx2d.font = '10px ui-sans-serif, system-ui, sans-serif';
+    ctx2d.fillText(label, top[0] + 5, top[1] - 5);
+  }
+  ctx2d.restore();
+}
+
+function drawCollisionOverlays(camera, region) {
+  if (state.playback?.active) return;
+  for (const collider of state.colliders) {
+    drawPlayVolume(collider, '#63e0c0', '', camera, region);
+  }
+  for (const trigger of state.triggers) {
+    drawPlayVolume(trigger, '#ffb347', trigger.name || 'Trigger', camera, region);
+  }
 }
 
 function drawPageOutlines(camera, region) {
@@ -11147,6 +11424,15 @@ playPlayerSelect?.addEventListener('change', () => {
   syncPlayUI();
   markProjectDirty();
 });
+playColliderShape?.addEventListener('change', commitPlayVolumeChange);
+playTriggerEnabled?.addEventListener('change', commitPlayVolumeChange);
+for (const input of playColliderSizeInputs) input?.addEventListener('change', commitPlayVolumeChange);
+// Commit first: syncing would overwrite the newly chosen action with the old
+// trigger record before writePlayVolumeFromUI could read it.
+playTriggerAction?.addEventListener('change', commitPlayVolumeChange);
+for (const input of [playTriggerLevel, playTriggerSpawn, playTriggerEvent]) {
+  input?.addEventListener('change', commitPlayVolumeChange);
+}
 
 sidebarToggle.addEventListener('click', () => setSidebarCollapsed(!state.sidebarCollapsed));
 for (const button of mouseModeButtons) {
@@ -11206,6 +11492,34 @@ window.__scene3d = {
     state.play.playerObjectId = id || null;
     syncPlayUI();
     markProjectDirty();
+  },
+  setCollider(objectId, spec = {}) {
+    const historyBefore = captureHistorySnapshot();
+    const volume = setObjectPlayVolume(objectId, { ...spec, trigger: false });
+    pushHistory(historyBefore);
+    syncPlayUI();
+    markProjectDirty();
+    requestFullRender();
+    return volume ? { ...volume } : null;
+  },
+  setTrigger(objectId, spec = {}) {
+    const historyBefore = captureHistorySnapshot();
+    const volume = setObjectPlayVolume(objectId, { ...spec, trigger: true });
+    pushHistory(historyBefore);
+    syncPlayUI();
+    markProjectDirty();
+    requestFullRender();
+    return volume ? { ...volume } : null;
+  },
+  colliders() {
+    return {
+      colliders: state.colliders.map((entry) => ({ ...entry })),
+      triggers: state.triggers.map((entry) => ({ ...entry })),
+    };
+  },
+  playEvents() {
+    const session = playController.getSession();
+    return session ? session.game.events.map((event) => ({ ...event })) : [];
   },
   setRenderMode(mode) {
     setRenderMode(mode);
