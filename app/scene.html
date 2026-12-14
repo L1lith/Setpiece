@@ -1518,6 +1518,7 @@
   }
   .timeline-head strong { color: var(--text); font-size: 11.5px; font-weight: 600; }
   .timeline-head select,
+  .timeline-head input[type="number"],
   .timeline-field select,
   .timeline-field input[type="number"],
   .timeline-field input[type="text"] {
@@ -1531,6 +1532,12 @@
     font-size: 10.5px;
     outline: none;
   }
+  .timeline-inline { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); font-size: 10px; white-space: nowrap; }
+  .timeline-inline input[type="number"] { width: 58px; }
+  .timeline-inline input[type="checkbox"] { accent-color: var(--accent); margin: 0; }
+  .timeline-state-switch { margin-left: auto; display: flex; align-items: center; gap: 4px; }
+  .timeline-state-btn { padding: 4px 9px !important; border-radius: 999px !important; }
+  .timeline-state-btn[aria-pressed="true"] { background: #2a3b60 !important; border-color: #3d5685 !important; color: #fff !important; }
   .timeline-head button,
   .timeline-side button {
     border: 1px solid #303845;
@@ -1545,21 +1552,67 @@
   .timeline-head button:hover,
   .timeline-side button:hover { background: #252b34; }
   .timeline-body { flex: 1 1 auto; min-height: 0; display: flex; gap: 10px; padding: 8px 10px; }
-  .timeline-track-list { flex: 1 1 auto; min-width: 0; overflow: auto; display: grid; align-content: start; gap: 2px; }
-  .timeline-track {
+  .timeline-graph-wrap { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; }
+  .timeline-graph-scroll {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    overflow: auto;
+    display: flex;
+    align-items: stretch;
+    background: #111317;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+  }
+  .timeline-gutter {
+    flex: 0 0 142px;
+    min-height: 100%;
+    display: flex;
+    flex-direction: column;
+    background: #15171b;
+    border-right: 1px solid var(--line);
+  }
+  .timeline-gutter-ruler {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    flex: 0 0 24px;
+    height: 24px;
+    box-sizing: border-box;
     display: flex;
     align-items: center;
-    gap: 7px;
-    min-height: 22px;
-    padding: 3px 6px;
-    border-radius: 4px;
+    padding: 0 8px;
+    background: #181b20;
+    border-bottom: 1px solid var(--line);
+    color: var(--faint);
+    font-size: 9px;
+    letter-spacing: .05em;
+    text-transform: uppercase;
+  }
+  .timeline-track-list { flex: 1 1 auto; min-width: 0; display: grid; align-content: start; }
+  .timeline-track {
+    display: grid;
+    align-content: center;
+    gap: 2px;
+    min-height: 38px;
+    box-sizing: border-box;
+    padding: 4px 8px;
+    border-bottom: 1px solid #1d2026;
     color: var(--muted);
     font-size: 10.5px;
-    background: #17191d;
+    background: transparent;
+    cursor: pointer;
   }
-  .timeline-track .target { color: var(--text); }
-  .timeline-track .keys { margin-left: auto; color: var(--faint); font-variant-numeric: tabular-nums; }
-  .timeline-side { flex: 0 0 230px; display: grid; align-content: start; gap: 6px; }
+  .timeline-track:hover { background: #191c22; }
+  .timeline-track.selected { background: #1b2638; box-shadow: inset 2px 0 0 var(--accent); }
+  .timeline-track .target { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .timeline-track .meta { display: flex; justify-content: space-between; gap: 6px; color: var(--faint); font-size: 9px; }
+  .timeline-track .keys { color: var(--faint); font-variant-numeric: tabular-nums; }
+  .timeline-graph-area { flex: 1 1 auto; min-width: 0; position: relative; background: #111317; }
+  .timeline-graph-area canvas { display: block; }
+  .timeline-side { flex: 0 0 212px; display: grid; align-content: start; gap: 6px; }
+  .timeline-side-actions { display: flex; gap: 4px; }
+  .timeline-side-actions button { flex: 1 1 0; }
   .timeline-field { display: grid; grid-template-columns: 48px 1fr; gap: 6px; align-items: center; color: var(--muted); font-size: 10.5px; }
   .timeline-field input[type="range"] { width: 100%; accent-color: var(--accent); }
   .timeline-value { display: flex; gap: 4px; }
@@ -1580,7 +1633,9 @@
     color: var(--muted);
     font-size: 10.5px;
   }
-  .timeline-state-row .state-name { color: var(--text); min-width: 58px; }
+  .timeline-state-row .state-name { color: var(--text); min-width: 58px; cursor: pointer; }
+  .timeline-state-row.active .state-name { color: #fff; }
+  .timeline-state-row.active .state-name::before { content: ''; display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: var(--accent); margin-right: 5px; vertical-align: middle; }
   .timeline-state-row select { flex: 1 1 auto; min-width: 0; background: #1b1d21; color: var(--text); border: 1px solid var(--line); border-radius: 5px; padding: 3px 5px; font: inherit; font-size: 10px; }
   .timeline-state-row button { padding: 3px 6px; }
   .timeline-empty-text { color: var(--faint); font-size: 10.5px; padding: 4px 0; }
@@ -2090,9 +2145,24 @@
           <select id="timeline-clip" title="Animation clip"></select>
           <button id="timeline-new-clip" type="button">New clip</button>
           <button id="timeline-add-key" type="button">Add key</button>
+          <label class="timeline-inline" title="Clip duration in seconds"><span>Duration</span>
+            <input id="timeline-duration" type="number" min="0.05" step="0.1" value="1">
+          </label>
+          <label class="timeline-inline" title="Loop the clip while scrubbing"><input id="timeline-loop" type="checkbox" checked><span>Loop</span></label>
+          <span class="timeline-state-switch" id="timeline-state-switch" role="group" aria-label="State preview"></span>
         </div>
         <div class="timeline-body">
-          <div class="timeline-track-list" id="timeline-tracks"></div>
+          <div class="timeline-graph-wrap">
+            <div class="timeline-graph-scroll">
+              <div class="timeline-gutter">
+                <div class="timeline-gutter-ruler">Tracks</div>
+                <div class="timeline-track-list" id="timeline-tracks"></div>
+              </div>
+              <div class="timeline-graph-area" id="timeline-graph-area">
+                <canvas id="timeline-canvas" aria-label="Animation graph over time"></canvas>
+              </div>
+            </div>
+          </div>
           <div class="timeline-side">
             <label class="timeline-field"><span>Part</span><select id="timeline-part"></select></label>
             <label class="timeline-field"><span>Property</span>
@@ -2111,7 +2181,10 @@
             </div>
             <label class="timeline-field"><span>Scrub</span><input id="timeline-scrub" type="range" min="0" max="1" step="0.01" value="0"></label>
             <span class="timeline-time" id="timeline-time">0.00 s</span>
-            <button id="timeline-clear-preview" type="button">Clear preview</button>
+            <div class="timeline-side-actions">
+              <button id="timeline-delete-key" type="button" title="Delete the selected keyframe">Delete key</button>
+              <button id="timeline-clear-preview" type="button">Clear preview</button>
+            </div>
           </div>
         </div>
         <div class="timeline-states" id="timeline-states"></div>

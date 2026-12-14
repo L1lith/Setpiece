@@ -1481,6 +1481,66 @@ Each of these was a real bug. Do not reintroduce them.
      dragging, continuous rendering or water animation the real rate is shown
      (59-60 FPS on the demo).
 
+
+150. **Grid and world axes are editor navigation overlays in every view.**
+     Play switches to camera view, and camera view previously only drew the
+     letterbox mask, so the grid and axes disappeared in editor Play and in
+     Camera mode. `paint()` now draws the world grid, three axis guides and
+     guide markers clipped to the camera rectangle in camera view too, below
+     the artwork; Play also paints the origin crosshair above the frame. The
+     grid/axes are still editor overlays only: `paint()` is not used by image
+     or video export, so exported frames stay clean. The demo Play camera view
+     reports three finite `axisDebug` entries and a `gridDebug` patch.
+
+151. **The timeline is a graph over time and previews every clip target.**
+     The Timeline workbench renders a canvas with a time ruler, adaptive tick
+     marks, per-track rows (left gutter labels stay aligned with the canvas),
+     X/Y/Z coloured channel curves for position/rotation/scale, scalar/boolean
+     curves for opacity/visible, diamond keyframes, selected-key highlight and
+     a playhead. `applyTimelinePreview` samples the selected clip and creates
+     preview entries for every object referenced by any track (object or part),
+     so scrubbing previews the whole clip rather than only the selected object.
+     `#timeline-tracks .timeline-track` remains the accessible row list (one row
+     per track); Clip/Duration/Loop/Add key/Delete key and the scrub slider stay
+     wired. Graph interactions: clicking a key selects it and moves the
+     playhead there; dragging horizontally retimes (0.01 s steps) and
+     vertically edits the value within the row's auto-scaled domain (opacity
+     clamped 0..1, visible boolean, scale >= 0.001); dragging a key or clicking
+     the graph is one undo step for a completed key drag; pointercancel restores
+     the original time/value. `timelineGraphLayout()` exposes the hit geometry
+     for checks.
+
+152. **With the timeline open, editing the object in the world edits its
+     keyframe, not the authored transform.** `startModal` enters `keyMode` when
+     timeline preview is active; G/R/S starts from the previewed pose rather
+     than `object.matrix`, updates the preview entry map (multiple selected
+     objects share the group transform) and shows `Key · Move/Rotate/Scale` in
+     the modal HUD. Confirm writes/updates only the corresponding
+     position/rotation/scale track key at `state.timelineTime` using
+     `pose - authored` (scale factor = pose / authored), selects the new key,
+     pushes one history entry and re-samples the preview; cancel re-samples the
+     unchanged clip. The authored `object.matrix` is never touched, so stopping
+     or clearing the preview restores the base pose. The inspector shows the
+     previewed pose while key editing and applies position/rotation/scale
+     changes as keys; the opacity control edits an opacity key. Outside an
+     active timeline preview the same controls edit the authored object as
+     before. `anim-check` verifies the key value, unchanged authored matrix and
+     one-step undo through a real G drag plus a graph key retime/value drag.
+
+153. **State-machine states are directly previewable from the Timeline tab.**
+     The timeline header renders a pill per state of the selected object's
+     machine (`#timeline-state-switch`), and each state row's name is clickable
+     too. Choosing a state sets `state.timelineStateName`, selects that state's
+     clip, resets the playhead to 0, samples the clip and repaints the preview
+     (the top-level preview object and its `parts` count still reflect the
+     selected object for API compatibility). Default-state and state-clip
+     changes preview the affected state immediately; an active pill/row is
+     highlighted. `previewTimelineState(name, time)` and
+     `timelineState().previewState` expose the behavior for checks; the demo's
+     Pip pills idle/walk/jump switch clips and produce different previewed
+     poses. A state with no clip clears the preview rather than showing a stale
+     one.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
@@ -1972,7 +2032,15 @@ is committed so the editor still runs without a build step. Every scene object
 owns its own material graph. Selecting an object saves the previous graph to its
 owner and loads the selected object graph; a new object starts with its own
 inert graph (only a Material output node), not a copy of the previous graph.
-Graphs are not exported yet. Timeline is currently an empty shell. The graph
+Graphs are not exported yet. The Timeline tab is a functional graph-over-time
+editor: it shows the clip's tracks in a left gutter and an interactive canvas
+with a time ruler, per-channel curves, diamond keyframes and a playhead. Drag
+keys horizontally to retime and vertically to edit the value, click the graph
+to scrub, use Duration/Loop/Add key/Delete key, and use the state-machine pills
+in the header (or the state rows below) to preview a state's clip. While the
+timeline is open and previewing, G/R/S in the viewport and transform/opacity
+edits in the inspector write the previewed keyframe at the playhead instead of
+mutating the authored matrix; Clear preview returns to normal editing. The graph
 header has a Fullscreen button; it expands the workbench to the viewport,
 becomes Exit fullscreen, hides the dock tabs and grows the material preview from
 64 to 128 px while leaving the top toolbar accessible. Escape exits fullscreen without closing the graph. Double-click
@@ -3312,7 +3380,12 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
     voxel objects (no document texture), so Auto uses retained WebGL2 and
     explicit WebGPU falls back to the CPU compositor. Image import caps the
     palette at 256 colours and quantises larger images to 6 levels per channel.
-26. Animated WebM export needs WebCodecs `VideoEncoder`, which Chromium exposes
+26. Timeline authoring covers clips, duration/loop, per-track keys (add/delete,
+    select, graph drag retime/value, scrub preview), world/inspector keyframe
+    edits and state preview. B1 still owns richer curve/easing controls,
+    multi-key selection/copy-paste, events, cross-fades and rig pivot/attach
+    authoring; the graph draws linear/eased samples from the existing sampler.
+27. Animated WebM export needs WebCodecs `VideoEncoder`, which Chromium exposes
     only in a secure context (`http://localhost`, HTTPS); on an insecure origin
     or a browser without WebCodecs, export a PNG sequence ZIP and run
     `tools/video-encode.mjs`, which prints the exact ffmpeg command when ffmpeg

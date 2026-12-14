@@ -114,6 +114,49 @@ try {
   assert(orbit.actorAsset === 'assets/hero.svg', `demo SVG asset ${orbit.actorAsset}`);
   await page.screenshot({ path: join(OUT, 'demo-orbit.png'), timeout: 20_000 });
 
+  // Pip's timeline state buttons switch the previewed clip/pose, and the graph
+  // over time renders the selected clip's tracks.
+  const timeline = await page.evaluate(async () => {
+    const editor = window.__scene3d;
+    editor.select('actor');
+    document.getElementById('workbench-timeline').click();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const labels = [...document.querySelectorAll('#timeline-state-switch .timeline-state-btn')]
+      .map((button) => button.textContent);
+    const buttons = [...document.querySelectorAll('#timeline-state-switch .timeline-state-btn')];
+    buttons.find((button) => button.textContent === 'idle')?.click();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    editor.setTimelineTime(0.5);
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const idleState = editor.timelineState();
+    const idlePose = editor.measure().objects.find((object) => object.id === 'actor').displayMatrix;
+    const walkButton = [...document.querySelectorAll('#timeline-state-switch .timeline-state-btn')]
+      .find((button) => button.textContent === 'walk');
+    walkButton?.click();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    editor.setTimelineTime(0.2);
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const walkState = editor.timelineState();
+    const walkPose = editor.measure().objects.find((object) => object.id === 'actor').displayMatrix;
+    const layout = editor.timelineGraphLayout();
+    return {
+      labels,
+      idle: { clipId: idleState.clipId, previewState: idleState.previewState, pose: idlePose },
+      walk: { clipId: walkState.clipId, previewState: walkState.previewState, pose: walkPose },
+      tracks: layout?.rows?.length || 0,
+    };
+  });
+  assert(timeline.labels.includes('idle') && timeline.labels.includes('walk') && timeline.labels.includes('jump'),
+    `demo state buttons ${timeline.labels.join(',')}`);
+  assert(timeline.idle.previewState === 'idle' && timeline.idle.clipId === 'idle',
+    `demo idle state preview ${JSON.stringify(timeline.idle)}`);
+  assert(timeline.walk.previewState === 'walk' && timeline.walk.clipId === 'walk',
+    `demo walk state preview ${JSON.stringify(timeline.walk)}`);
+  assert(JSON.stringify(timeline.idle.pose) !== JSON.stringify(timeline.walk.pose),
+    'switching demo state changes the previewed pose');
+  assert(timeline.tracks >= 2, `demo timeline graph tracks ${timeline.tracks}`);
+  await page.screenshot({ path: join(OUT, 'timeline.png'), timeout: 20_000 });
+
   const playPage = await browser.newPage();
   await playPage.setViewport({ width: 1280, height: 800 });
   playPage.on('pageerror', (error) => errors.push(String(error?.stack || error)));
@@ -148,6 +191,10 @@ try {
       demoPlayReady: Boolean(window.__demoPlayReady),
       error: window.__demoPlayError || window.__demoSceneError || window.__viewerError || null,
     };
+    const overlays = {
+      axis: editor.measure().axisDebug?.length || 0,
+      grid: Boolean(editor.measure().gridDebug),
+    };
     editor.pausePlay();
     editor.setPlayInput([]);
     editor.playAdvance(30);
@@ -161,16 +208,18 @@ try {
     editor.playAdvance(45);
     const state = editor.playState();
     const status = document.getElementById('play-status')?.textContent || '';
-    return { ready, fpsText, landed, blocked, level: state.level, player: state.player, status };
+    return { ready, overlays, fpsText, landed, blocked, level: state.level, player: state.player, status };
   });
   assert(play.ready.demoPlayReady && !play.ready.error, `auto-play ready (${JSON.stringify(play.ready)})`);
   assert(parseFloat(play.fpsText) >= 30, `auto-play FPS meter reads ${play.fpsText}`);
+  assert(play.overlays.axis === 3 && play.overlays.grid,
+    `Play camera view draws grid and three axes (${JSON.stringify(play.overlays)})`);
   assert(near(play.landed.y, 22), `browser player settles (${play.landed.y})`);
   assert(play.blocked.x > 25 && play.blocked.x < 34, `browser railing blocks (${play.blocked.x})`);
   assert(play.level === 'second', `browser loading zone swaps level (${play.level})`);
   assert(/second/.test(play.status), `play status shows level (${play.status})`);
   await playPage.screenshot({ path: join(OUT, 'demo-play.png'), timeout: 20_000 });
-  browserReport = { orbit, play };
+  browserReport = { orbit, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined } }, play };
   if (errors.length) failures.push(...errors.map((error) => `page error: ${error}`));
 } finally {
   await browser.close();

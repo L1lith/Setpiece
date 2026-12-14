@@ -306,6 +306,184 @@ try {
     'Add key writes a key at the scrubbed time');
   await page.screenshot({ path: join(OUT, 'timeline.png'), timeout: 20_000 });
 
+  // The graph over time renders curves/keys; state buttons switch the previewed
+  // clip; clicking the graph scrubs; G in the viewport edits a keyframe rather
+  // than the authored object matrix.
+  const stateSwitch = await page.evaluate(async (actorId) => {
+    const editor = window.__scene3d;
+    editor.upsertAnimation({
+      id: 'ui-walk',
+      name: 'Walk UI',
+      duration: 1,
+      loop: true,
+      tracks: [{
+        target: actorId,
+        part: null,
+        property: 'position',
+        keys: [{ time: 0, value: [0, 0, 0] }, { time: 1, value: [0, 30, 0] }],
+      }],
+    });
+    const machine = editor.stateMachines()[0];
+    machine.states = machine.states.map((entry) => (
+      entry.name === 'walk' ? { ...entry, clip: 'ui-walk' } : entry
+    ));
+    editor.upsertStateMachine(machine);
+    editor.setTimelineClip('ui-idle');
+    editor.setTimelineTime(0.5);
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const buttons = [...document.querySelectorAll('#timeline-state-switch .timeline-state-btn')];
+    const idleButton = buttons.find((button) => button.textContent === 'idle');
+    idleButton.click();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    editor.setTimelineTime(0.5);
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const idle = editor.timelineState();
+    const idlePose = editor.measure().objects.find((object) => object.id === actorId).displayMatrix;
+    const walkButton = [...document.querySelectorAll('#timeline-state-switch .timeline-state-btn')]
+      .find((button) => button.textContent === 'walk');
+    walkButton.click();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    editor.setTimelineTime(0.5);
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const walk = editor.timelineState();
+    const walkPose = editor.measure().objects.find((object) => object.id === actorId).displayMatrix;
+    const canvas = document.getElementById('timeline-canvas');
+    const data = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+    let colored = 0;
+    for (let index = 0; index < data.length; index += 4) {
+      if (data[index + 3] > 0 && (data[index] > 45 || data[index + 1] > 45 || data[index + 2] > 45)) colored += 1;
+    }
+    return {
+      labels: buttons.map((button) => button.textContent),
+      idle: { clipId: idle.clipId, previewState: idle.previewState },
+      walk: { clipId: walk.clipId, previewState: walk.previewState, preview: walk.preview },
+      idleY: idlePose[13],
+      walkY: walkPose[13],
+      canvas: [canvas.width, canvas.height],
+      colored,
+    };
+  }, actor.id);
+  assert(stateSwitch.labels.includes('idle') && stateSwitch.labels.includes('walk'),
+    `state preview buttons ${stateSwitch.labels.join(',')}`);
+  assert(stateSwitch.idle.previewState === 'idle' && stateSwitch.idle.clipId === 'ui-idle',
+    `idle state preview switches clip (${JSON.stringify(stateSwitch.idle)})`);
+  assert(stateSwitch.walk.previewState === 'walk' && stateSwitch.walk.clipId === 'ui-walk',
+    `walk state preview switches clip (${JSON.stringify(stateSwitch.walk)})`);
+  assert(Math.abs((stateSwitch.walkY - stateSwitch.idleY) - 9) < 1e-3,
+    `state preview poses differ by walk/idle track (${stateSwitch.walkY - stateSwitch.idleY})`);
+  assert(stateSwitch.canvas[0] > 200 && stateSwitch.canvas[1] > 150 && stateSwitch.colored > 100,
+    `timeline graph draws curves/keys (${stateSwitch.canvas.join('x')}, ${stateSwitch.colored})`);
+
+  const graphBox = await page.evaluate(() => {
+    const rect = document.getElementById('timeline-canvas').getBoundingClientRect();
+    return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+  });
+  await page.mouse.click(graphBox.left + graphBox.width * 0.35, graphBox.top + 10);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  const scrubTime = await page.evaluate(() => window.__scene3d.timelineState().time);
+  assert(scrubTime > 0.2 && scrubTime < 0.5, `clicking graph scrubs time (${scrubTime})`);
+  await page.evaluate(() => window.__scene3d.setTimelineTime(0.5));
+
+  const beforeG = await page.evaluate((actorId) => {
+    const editor = window.__scene3d;
+    document.activeElement?.blur?.();
+    const object = editor.measure().objects.find((entry) => entry.id === actorId);
+    return {
+      authored: object.matrix,
+      undo: editor.historyState().undo,
+      view: (() => {
+        const rect = document.getElementById('view').getBoundingClientRect();
+        // Keep clear of the open timeline workbench at the bottom and the
+        // inspector on the right so the drag targets the viewport canvas.
+        return { x: rect.left + 120, y: rect.top + 180 };
+      })(),
+    };
+  }, actor.id);
+  await page.mouse.move(beforeG.view.x, beforeG.view.y);
+  await page.keyboard.press('g');
+  await page.mouse.move(beforeG.view.x + 60, beforeG.view.y + 12);
+  const modalDuring = await page.evaluate(() => {
+    const editor = window.__scene3d;
+    const measured = editor.measure();
+    return {
+      text: document.getElementById('modal-hud')?.textContent || '',
+      modal: measured.modal,
+      preview: editor.timelineState().preview,
+      display: measured.objects[0]?.displayMatrix || null,
+    };
+  });
+  const modalText = modalDuring.text;
+  await page.keyboard.press('Enter');
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const afterG = await page.evaluate((actorId) => {
+    const editor = window.__scene3d;
+    const clip = editor.animations().find((entry) => entry.id === 'ui-walk');
+    const track = clip.tracks.find((entry) => entry.target === actorId && entry.property === 'position');
+    const key = track?.keys.find((entry) => Math.abs(entry.time - 0.5) < 1e-4);
+    const object = editor.measure().objects.find((entry) => entry.id === actorId);
+    return {
+      key,
+      authored: object.matrix,
+      display: object.displayMatrix,
+      selection: editor.timelineState().selection,
+      undo: editor.historyState().undo,
+    };
+  }, actor.id);
+  afterG.modalDuring = modalDuring;
+  assert(/Key/.test(modalText) && /Move/.test(modalText), `modal HUD marks keyframe edit (${modalText})`);
+  assert(afterG.key && Array.isArray(afterG.key.value)
+    && (Math.abs(afterG.key.value[0]) > 0.1 || Math.abs(afterG.key.value[1] - 15) > 0.1),
+  `G created/updated the position key at the playhead (${JSON.stringify(afterG.key?.value)}) modal=${JSON.stringify(afterG.modalDuring)}`);
+  assert(JSON.stringify(afterG.authored) === JSON.stringify(beforeG.authored),
+    'keyframe edit does not mutate the authored matrix');
+  assert(afterG.selection?.property === 'position' && Math.abs(afterG.selection.time - 0.5) < 1e-4,
+    `world edit selects the position key (${JSON.stringify(afterG.selection)})`);
+  assert(afterG.undo === beforeG.undo + 1, `world key edit is one undo step (${afterG.undo - beforeG.undo})`);
+
+  const graphDragStart = await page.evaluate(async () => {
+    const editor = window.__scene3d;
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const layout = editor.timelineGraphLayout();
+    const row = layout?.rows?.[0];
+    const point = row?.keys.find((entry) => Math.abs(entry.time - 0.5) < 1e-3);
+    if (!point) return null;
+    const rect = document.getElementById('timeline-canvas').getBoundingClientRect();
+    const clip = editor.animations().find((entry) => entry.id === 'ui-walk');
+    const track = clip.tracks.find((entry) => entry.property === 'position');
+    const key = track.keys.find((entry) => Math.abs(entry.time - 0.5) < 1e-4);
+    return {
+      x: rect.left + point.x,
+      y: rect.top + point.y,
+      undo: editor.historyState().undo,
+      value: key.value.slice(),
+    };
+  });
+  assert(graphDragStart, 'timeline graph exposes the position key to drag');
+  await page.mouse.move(graphDragStart.x, graphDragStart.y);
+  await page.mouse.down();
+  await page.mouse.move(graphDragStart.x + 42, graphDragStart.y - 12, { steps: 4 });
+  await page.mouse.up();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const graphDragged = await page.evaluate(() => {
+    const editor = window.__scene3d;
+    const clip = editor.animations().find((entry) => entry.id === 'ui-walk');
+    const track = clip.tracks.find((entry) => entry.property === 'position');
+    return {
+      keys: track.keys,
+      selection: editor.timelineState().selection,
+      undo: editor.historyState().undo,
+    };
+  });
+  const movedKey = graphDragged.keys.find((entry) => entry.time > 0.55);
+  assert(!graphDragged.keys.some((entry) => Math.abs(entry.time - 0.5) < 1e-4),
+    'dragging a graph key retimes it');
+  assert(movedKey && JSON.stringify(movedKey.value) !== JSON.stringify(graphDragStart.value),
+    `dragging a graph key vertically edits its value (${JSON.stringify(movedKey?.value)})`);
+  assert(graphDragged.selection?.property === 'position',
+    `dragged graph key stays selected (${JSON.stringify(graphDragged.selection)})`);
+  assert(graphDragged.undo === graphDragStart.undo + 1,
+    `graph key drag is one undo step (${graphDragged.undo - graphDragStart.undo})`);
+
   // Editor Play runs the same state machine. Pause the real-time loop, feed
   // KeyD through the fixed-step API, and read the machine back from game state.
   const playMachine = await page.evaluate(async (actorId) => {
