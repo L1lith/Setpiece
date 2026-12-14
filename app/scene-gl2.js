@@ -16,6 +16,7 @@ import { userSpaceOf, artworkPlacement } from '../engine/src/camera.js';
 import { MAX_SOURCE_PIXELS, MAX_SOURCE_SIDE } from '../engine/src/resolution.js';
 import * as M4 from '../engine/src/mat4.js';
 import { createWebGL2Backend } from '../runtime/backend-webgl2.js';
+import { buildBoxMesh } from '../engine/src/material.js';
 
 const BAKE_TARGET = 1024;
 // Same neutral as scene3d.js EXTRUSION_SIDE_FILL: an unreadable side sample
@@ -28,9 +29,11 @@ function clamp(value, min, max) {
 
 function unsupportedReason(object, style) {
   if (!object?.doc) return 'no-document';
-  // Cubes are six independent plane entries with no band mesh; they still need
-  // the legacy compositor. Extrusions are caps + one band mesh and render here.
-  if (object.kind === 'cube' || (object.faces && object.kind !== 'extrusion')) return 'cube';
+  // An ordinary cube is six independent plane entries with no band mesh. A cube
+  // with a map material is one material mesh and does render here. Extrusions
+  // are caps + one band mesh.
+  if (object.kind === 'cube' && !object.materialId) return 'cube';
+  if (object.faces && object.kind !== 'extrusion' && !object.materialId) return 'cube';
   if (style === 'rendered' && (
     object.materialScene
     || object.materialFlatScene
@@ -108,26 +111,40 @@ function sideMeshGeometry(object) {
     ? 'smooth'
     : (object.sideColorMode === 'solid' ? 'solid' : 'exact');
   const positions = [];
+  const normals = [];
+  const uvs = [];
   const colors = [];
-  const push = (point, colour) => {
+  const depth = Math.abs(frontZ - backZ);
+  const push = (point, colour, normal, uv) => {
     positions.push(point[0], point[1], point[2]);
     colors.push(colour[0], colour[1], colour[2], 1);
+    normals.push(normal[0], normal[1], normal[2]);
+    uvs.push(uv[0], uv[1]);
   };
   let edge = 0;
   for (const contour of contours) {
     const count = contour.length;
+    let distance = 0;
     for (let i = 0; i < count; i++) {
       const face = faces[sideKeys[edge]];
       edge += 1;
       if (!face) continue;
       const p0 = contour[i];
       const p1 = contour[(i + 1) % count];
+      const dx = p1[0] - p0[0];
+      const dy = p1[1] - p0[1];
+      const edgeLength = Math.hypot(dx, dy) || 1;
+      const normal = [dy / edgeLength, -dx / edgeLength, 0];
+      const u0 = distance;
+      const u1 = distance + edgeLength;
+      distance = u1;
       const corners = [
         M4.transformPoint(toBand, p0[0], p0[1], frontZ),
         M4.transformPoint(toBand, p1[0], p1[1], frontZ),
         M4.transformPoint(toBand, p1[0], p1[1], backZ),
         M4.transformPoint(toBand, p0[0], p0[1], backZ),
       ];
+      const cornerUVs = [[u0, 0], [u1, 0], [u1, depth], [u0, depth]];
       let first;
       let second;
       if (mode === 'smooth') {
@@ -144,14 +161,16 @@ function sideMeshGeometry(object) {
       }
       const cornerColours = [first, second, second, first];
       for (const [a, b, c] of [[0, 1, 2], [0, 2, 3]]) {
-        push(corners[a], cornerColours[a]);
-        push(corners[b], cornerColours[b]);
-        push(corners[c], cornerColours[c]);
+        push(corners[a], cornerColours[a], normal, cornerUVs[a]);
+        push(corners[b], cornerColours[b], normal, cornerUVs[b]);
+        push(corners[c], cornerColours[c], normal, cornerUVs[c]);
       }
     }
   }
   return positions.length ? {
     positions: new Float32Array(positions),
+    normals: new Float32Array(normals),
+    uvs: new Float32Array(uvs),
     colors: new Float32Array(colors),
     triangles: positions.length / 9,
   } : null;
@@ -204,6 +223,7 @@ export function createSceneGL2Renderer(canvas) {
   // cache key for geometry because every command that can change the band
   // (depth, contour, sideColorMode, sideSolidColor) replaces `object.faces`.
   const meshes = new Map();
+  const boxMeshes = new Map();
   let prepareCount = 0;
 
   function supportsObjects(objects, style = 'editor') {
@@ -282,16 +302,45 @@ export function createSceneGL2Renderer(canvas) {
     // Reuse the buffer across depth-drag rebuilds; the vertex data is uploaded
     // again but the VAO/VBO pair is not recreated on every pointer move.
     const resource = cached?.resource || backend.createMesh();
-    backend.uploadMesh(resource, geometry.positions, geometry.colors);
+    backend.uploadMesh(resource, geometry.positions, geometry.normals, geometry.uvs, geometry.colors);
     const record = {
       faces: object.faces,
       key,
       resource,
       positions: geometry.positions,
+      normals: geometry.normals,
+      uvs: geometry.uvs,
       colors: geometry.colors,
       triangles: geometry.triangles,
     };
     meshes.set(object.id, record);
+    return record;
+  }
+
+  /**
+   * One box mesh for a map-material cube. The mesh is in object space and the
+   * entry root carries the object transform, so a camera move only changes the
+   * model uniform and a scale drag changes the mesh (its vertex positions are
+   * the box extents). The material samples world position, so tile size stays
+   * constant in world units across that scale change.
+   */
+  function materialBoxMesh(object, material) {
+    const size = (object.size || [100, 100, 100]).map((value) => Number(value) || 1);
+    const key = `box|${material?.id || ''}|${material?.tileSize || 100}|${material?.rotation || 0}|${size.join(',')}`;
+    const cached = boxMeshes.get(object.id);
+    if (cached && cached.key === key) return cached;
+    const geometry = buildBoxMesh(size);
+    const resource = cached?.resource || backend.createMesh();
+    backend.uploadMesh(resource, geometry.positions, geometry.normals, geometry.uvs);
+    const record = {
+      key,
+      resource,
+      positions: geometry.positions,
+      normals: geometry.normals,
+      uvs: geometry.uvs,
+      triangles: geometry.triangleCount,
+    };
+    boxMeshes.set(object.id, record);
     return record;
   }
 
@@ -300,6 +349,19 @@ export function createSceneGL2Renderer(canvas) {
     for (const entry of entries) {
       const reason = unsupportedReason(entry.object, style);
       if (reason) return { ok: false, reason };
+      if (entry.meshMaterial && entry.object.kind === 'cube') {
+        const mesh = materialBoxMesh(entry.object, entry.material);
+        objects.push({
+          objectId: entry.object.id,
+          model: entry.root,
+          opacity: clamp(Number(entry.object.opacity ?? 1), 0, 1),
+          mesh: mesh.resource,
+          material: entry.material || null,
+          record: mesh,
+          entry,
+        });
+        continue;
+      }
       if (entry.side === 'sides' && entry.object.kind === 'extrusion') {
         const mesh = sideMesh(entry.object);
         if (!mesh) return { ok: false, reason: 'mesh' };
@@ -308,6 +370,7 @@ export function createSceneGL2Renderer(canvas) {
           model: entry.root,
           opacity: clamp(Number(entry.object.opacity ?? 1), 0, 1),
           mesh: mesh.resource,
+          material: entry.material || null,
           record: mesh,
           entry,
         });

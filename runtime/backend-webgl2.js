@@ -7,6 +7,7 @@
 // object.
 
 import { renderFrame } from '../engine/src/frame.js';
+import { materialColors } from '../engine/src/material.js';
 
 const VERTEX_SOURCE = `#version 300 es
   layout(location = 0) in vec2 a_position;
@@ -67,7 +68,9 @@ const FRAGMENT_SOURCE = `#version 300 es
 // including keeping the perspective divide in w.
 const MESH_VERTEX_SOURCE = `#version 300 es
   layout(location = 0) in vec3 a_position;
-  layout(location = 1) in vec4 a_color;
+  layout(location = 1) in vec3 a_normal;
+  layout(location = 2) in vec2 a_uv;
+  layout(location = 3) in vec4 a_color;
   uniform mat4 u_view;
   uniform mat4 u_model;
   uniform vec2 u_viewport;
@@ -76,10 +79,14 @@ const MESH_VERTEX_SOURCE = `#version 300 es
   uniform int u_ortho;
   uniform float u_near;
   uniform float u_far;
+  out vec3 v_world;
+  out vec3 v_normal;
+  out vec2 v_uv;
   out vec4 v_color;
 
   void main() {
-    vec4 view = u_view * u_model * vec4(a_position, 1.0);
+    vec4 world = u_model * vec4(a_position, 1.0);
+    vec4 view = u_view * world;
     if (view.z < u_near) {
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       return;
@@ -97,15 +104,78 @@ const MESH_VERTEX_SOURCE = `#version 300 es
         depth * view.z,
         view.z);
     }
+    v_world = world.xyz;
+    v_normal = mat3(u_model) * a_normal;
+    v_uv = a_uv;
     v_color = a_color;
   }`;
 
+// The material formula mirrors engine/src/material.js exactly. World position
+// and normal are the inputs, so an object's scale changes how many tiles fit
+// across it without changing the tile size on the surface.
 const MESH_FRAGMENT_SOURCE = `#version 300 es
   precision highp float;
   uniform float u_opacity;
+  uniform int u_material_mode;
+  uniform int u_preset;
+  uniform float u_tile_size;
+  uniform float u_rotation;
+  uniform vec3 u_color_a;
+  uniform vec3 u_color_b;
+  uniform vec3 u_color_accent;
+  in vec3 v_world;
+  in vec3 v_normal;
+  in vec2 v_uv;
   in vec4 v_color;
   out vec4 outColor;
+
+  vec2 rotatePlane(vec2 p) {
+    float a = radians(u_rotation);
+    float c = cos(a);
+    float s = sin(a);
+    return vec2(p.x * c - p.y * s, p.x * s + p.y * c);
+  }
+
+  vec3 patternAt(vec2 uv) {
+    float u = uv.x;
+    float v = uv.y;
+    float parity = mod(floor(u) + floor(v), 2.0);
+    vec3 cell = parity < 0.5 ? u_color_a : u_color_b;
+    if (u_preset == 1) {
+      float fu = fract(u);
+      float fv = fract(v);
+      if (fu < 0.055 || fv < 0.055) cell = u_color_accent;
+    }
+    return cell;
+  }
+
+  vec2 projectionUV(vec3 p, vec3 n) {
+    float nx = abs(n.x);
+    float ny = abs(n.y);
+    float nz = abs(n.z);
+    vec2 plane;
+    if (ny >= nx && ny >= nz) plane = rotatePlane(vec2(p.x, p.z));
+    else if (nz >= nx) plane = rotatePlane(vec2(p.x, p.y));
+    else plane = rotatePlane(vec2(p.z, p.y));
+    return plane / max(u_tile_size, 1e-4);
+  }
+
   void main() {
+    if (u_material_mode == 1) {
+      vec3 n = normalize(v_normal);
+      vec3 colour;
+      if (u_preset == 2) {
+        vec3 weight = pow(abs(n), vec3(4.0));
+        float total = max(weight.x + weight.y + weight.z, 1e-6);
+        colour = patternAt(projectionUV(v_world, vec3(1.0, 0.0, 0.0))) * weight.x / total
+          + patternAt(projectionUV(v_world, vec3(0.0, 1.0, 0.0))) * weight.y / total
+          + patternAt(projectionUV(v_world, vec3(0.0, 0.0, 1.0))) * weight.z / total;
+      } else {
+        colour = patternAt(projectionUV(v_world, n));
+      }
+      outColor = vec4(colour, u_opacity);
+      return;
+    }
     outColor = vec4(v_color.rgb, v_color.a * u_opacity);
   }`;
 
@@ -152,6 +222,13 @@ export function createWebGL2Backend(canvas, options = {}) {
       flipY: gl.getUniformLocation(program, 'u_flip_y'),
       texture: gl.getUniformLocation(program, 'u_texture'),
       opacity: gl.getUniformLocation(program, 'u_opacity'),
+      materialMode: gl.getUniformLocation(program, 'u_material_mode'),
+      materialPreset: gl.getUniformLocation(program, 'u_preset'),
+      materialTileSize: gl.getUniformLocation(program, 'u_tile_size'),
+      materialRotation: gl.getUniformLocation(program, 'u_rotation'),
+      materialColorA: gl.getUniformLocation(program, 'u_color_a'),
+      materialColorB: gl.getUniformLocation(program, 'u_color_b'),
+      materialAccent: gl.getUniformLocation(program, 'u_color_accent'),
     };
   }
 
@@ -199,26 +276,38 @@ export function createWebGL2Backend(canvas, options = {}) {
     const meshVao = gl.createVertexArray();
     gl.bindVertexArray(meshVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-    // Interleaved position vec3 + colour vec4 = 28 bytes.
+    // Interleaved position vec3 + normal vec3 + uv vec2 + colour vec4 = 48 bytes.
+    // Normals and UVs are present for the material path; extrusion colours keep
+    // using the same vertex buffer instead of a second mesh layout.
     gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 28, 0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 48, 0);
     gl.enableVertexAttribArray(1);
-    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 28, 12);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 48, 12);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 48, 24);
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 48, 32);
     gl.bindVertexArray(null);
     return { mode: 'mesh', vao: meshVao, buffer, vertexCount: 0 };
   }
 
-  function uploadMesh(resource, positions, colors) {
+  function uploadMesh(resource, positions, normals = null, uvs = null, colors = null) {
     const count = Math.floor(positions.length / 3);
-    const data = new Float32Array(count * 7);
+    const data = new Float32Array(count * 12);
     for (let i = 0; i < count; i++) {
-      data[i * 7] = positions[i * 3];
-      data[i * 7 + 1] = positions[i * 3 + 1];
-      data[i * 7 + 2] = positions[i * 3 + 2];
-      data[i * 7 + 3] = colors[i * 4];
-      data[i * 7 + 4] = colors[i * 4 + 1];
-      data[i * 7 + 5] = colors[i * 4 + 2];
-      data[i * 7 + 6] = colors[i * 4 + 3];
+      const base = i * 12;
+      data[base] = positions[i * 3];
+      data[base + 1] = positions[i * 3 + 1];
+      data[base + 2] = positions[i * 3 + 2];
+      data[base + 3] = normals ? normals[i * 3] : 0;
+      data[base + 4] = normals ? normals[i * 3 + 1] : 0;
+      data[base + 5] = normals ? normals[i * 3 + 2] : 1;
+      data[base + 6] = uvs ? uvs[i * 2] : 0;
+      data[base + 7] = uvs ? uvs[i * 2 + 1] : 0;
+      data[base + 8] = colors ? colors[i * 4] : 1;
+      data[base + 9] = colors ? colors[i * 4 + 1] : 1;
+      data[base + 10] = colors ? colors[i * 4 + 2] : 1;
+      data[base + 11] = colors ? colors[i * 4 + 3] : 1;
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, resource.buffer);
     gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
@@ -372,6 +461,20 @@ export function createWebGL2Backend(canvas, options = {}) {
         gl.bindVertexArray(object.mesh.vao);
         gl.uniformMatrix4fv(meshUniforms.model, false, new Float32Array(object.model));
         gl.uniform1f(meshUniforms.opacity, object.opacity);
+        if (object.material) {
+          const colours = materialColors(object.material);
+          const preset = object.material.preset === 'grid'
+            ? 1 : (object.material.preset === 'triplanar' ? 2 : 0);
+          gl.uniform1i(meshUniforms.materialMode, 1);
+          gl.uniform1i(meshUniforms.materialPreset, preset);
+          gl.uniform1f(meshUniforms.materialTileSize, Number(object.material.tileSize) || 100);
+          gl.uniform1f(meshUniforms.materialRotation, Number(object.material.rotation) || 0);
+          gl.uniform3fv(meshUniforms.materialColorA, colours.a);
+          gl.uniform3fv(meshUniforms.materialColorB, colours.b);
+          gl.uniform3fv(meshUniforms.materialAccent, colours.accent);
+        } else {
+          gl.uniform1i(meshUniforms.materialMode, 0);
+        }
         gl.drawArrays(gl.TRIANGLES, 0, object.mesh.vertexCount);
       } else {
         useKind('textured');

@@ -1972,6 +1972,18 @@
       <input id="opacity-input" type="number" min="0" max="100" step="1" title="Object opacity percent">
     </div>
     <div id="material-properties"></div>
+    <div class="field-row" id="map-material-row" hidden>
+      <span>Map material</span>
+      <select id="map-material" title="Procedural surface material"></select>
+    </div>
+    <div class="field-row" id="map-material-size-row" hidden>
+      <span>Tile size</span>
+      <input id="map-material-size" type="number" min="1" step="1" title="World units per pattern tile">
+    </div>
+    <div class="field-row" id="map-material-rotation-row" hidden>
+      <span>Rotation</span>
+      <input id="map-material-rotation" type="number" step="1" title="Material rotation in degrees">
+    </div>
     <div class="field-row priority-row" id="priority-row">
       <span>Render Priority</span>
       <input id="render-priority" type="number" step="1" title="Higher priority renders on top">
