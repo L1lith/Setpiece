@@ -28,72 +28,99 @@ export function materialColors(material) {
   };
 }
 
-function rotatePlane(x, z, degrees) {
-  const angle = (Number(degrees) || 0) * Math.PI / 180;
-  const c = Math.cos(angle);
-  const s = Math.sin(angle);
-  return [x * c - z * s, x * s + z * c];
+// Resolve a material's colours, trig and tile size once per mesh raster, not
+// per pixel. The CPU oracle samples every covered pixel; hex parsing and
+// Math.cos/Math.sin inside that loop spent ~3 s of the 3 s Play profile on the
+// demo floor alone (the three hex regexes dominated at 7260 samples).
+export function prepareMaterial(material) {
+  const colours = materialColors(material);
+  const preset = material?.preset || material?.kind || 'checker';
+  const angle = (Number(material?.rotation) || 0) * Math.PI / 180;
+  return {
+    preset,
+    grid: preset === 'grid',
+    triplanar: preset === 'triplanar' || material?.kind === 'triplanar',
+    tileSize: Math.max(1e-4, Number(material?.tileSize) || 100),
+    cos: Math.cos(angle),
+    sin: Math.sin(angle),
+    a: colours.a,
+    b: colours.b,
+    accent: colours.accent,
+  };
 }
 
-function projectionUV(position, normal, tileSize, rotation) {
-  const nx = Math.abs(normal[0]);
-  const ny = Math.abs(normal[1]);
-  const nz = Math.abs(normal[2]);
-  const tile = Math.max(1e-4, Number(tileSize) || 100);
+function patternInto(prepared, u, v, out) {
+  const fu = Math.floor(u);
+  const fv = Math.floor(v);
+  const cell = ((fu + fv) & 1) === 0 ? prepared.a : prepared.b;
+  const colour = prepared.grid && ((u - fu) < 0.055 || (v - fv) < 0.055)
+    ? prepared.accent
+    : cell;
+  out[0] = colour[0];
+  out[1] = colour[1];
+  out[2] = colour[2];
+}
+
+/**
+ * Fast inner-loop sampler writing [r,g,b] into `out`. No per-pixel arrays,
+ * normalization allocations, regexes or trig calls.
+ */
+export function evaluatePreparedInto(prepared, px, py, pz, nx, ny, nz, out) {
+  const length = Math.hypot(nx, ny, nz) || 1;
+  const ax = Math.abs(nx / length);
+  const ay = Math.abs(ny / length);
+  const az = Math.abs(nz / length);
+  const c = prepared.cos;
+  const s = prepared.sin;
+  const tile = prepared.tileSize;
+  if (prepared.triplanar) {
+    const wx = ax * ax * ax * ax;
+    const wy = ay * ay * ay * ay;
+    const wz = az * az * az * az;
+    const total = wx + wy + wz || 1;
+    const temp = [0, 0, 0];
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    // X projects (z,y); Y projects (x,z); Z projects (x,y) — the same
+    // projectionUV axis rules as the shader and evaluateMaterial.
+    patternInto(prepared, (pz * c - py * s) / tile, (pz * s + py * c) / tile, temp);
+    r += temp[0] * wx; g += temp[1] * wx; b += temp[2] * wx;
+    patternInto(prepared, (px * c - pz * s) / tile, (px * s + pz * c) / tile, temp);
+    r += temp[0] * wy; g += temp[1] * wy; b += temp[2] * wy;
+    patternInto(prepared, (px * c - py * s) / tile, (px * s + py * c) / tile, temp);
+    r += temp[0] * wz; g += temp[1] * wz; b += temp[2] * wz;
+    out[0] = r / total;
+    out[1] = g / total;
+    out[2] = b / total;
+    return out;
+  }
   let u;
   let v;
-  if (ny >= nx && ny >= nz) {
-    [u, v] = rotatePlane(position[0], position[2], rotation);
-  } else if (nz >= nx) {
-    [u, v] = rotatePlane(position[0], position[1], rotation);
+  if (ay >= ax && ay >= az) {
+    u = px * c - pz * s;
+    v = px * s + pz * c;
+  } else if (az >= ax) {
+    u = px * c - py * s;
+    v = px * s + py * c;
   } else {
-    [u, v] = rotatePlane(position[2], position[1], rotation);
+    u = pz * c - py * s;
+    v = pz * s + py * c;
   }
-  return [u / tile, v / tile];
-}
-
-function patternAt(uv, preset, colors) {
-  const u = uv[0];
-  const v = uv[1];
-  const cell = ((Math.floor(u) + Math.floor(v)) & 1) === 0 ? colors.a : colors.b;
-  if (preset === 'grid') {
-    const line = fract(u) < 0.055 || fract(v) < 0.055;
-    return line ? colors.accent : cell;
-  }
-  return cell;
+  patternInto(prepared, u / tile, v / tile, out);
+  return out;
 }
 
 /** Evaluate one material sample. `normal` need not be normalized. */
 export function evaluateMaterial(material, position, normal, options = {}) {
-  const colors = materialColors(material);
-  const preset = material?.preset || material?.kind || 'checker';
-  const tileSize = Number(material?.tileSize) || 100;
-  const rotation = Number(material?.rotation) || 0;
-  const length = Math.hypot(normal[0], normal[1], normal[2]) || 1;
-  const n = [normal[0] / length, normal[1] / length, normal[2] / length];
-  if (preset === 'triplanar' || material?.kind === 'triplanar') {
-    const weights = [Math.pow(Math.abs(n[0]), 4), Math.pow(Math.abs(n[1]), 4), Math.pow(Math.abs(n[2]), 4)];
-    const total = weights[0] + weights[1] + weights[2] || 1;
-    let r = 0;
-    let g = 0;
-    let b = 0;
-    const axes = [
-      [1, 0, 0],
-      [0, 1, 0],
-      [0, 0, 1],
-    ];
-    for (let index = 0; index < 3; index++) {
-      const uv = projectionUV(position, axes[index], tileSize, rotation);
-      const colour = patternAt(uv, preset === 'grid' ? 'grid' : 'checker', colors);
-      const weight = weights[index] / total;
-      r += colour[0] * weight;
-      g += colour[1] * weight;
-      b += colour[2] * weight;
-    }
-    return [r, g, b];
-  }
-  const uv = projectionUV(position, n, tileSize, rotation);
-  return patternAt(uv, preset, colors);
+  const out = [0, 0, 0];
+  evaluatePreparedInto(
+    options.prepared || prepareMaterial(material),
+    position[0], position[1], position[2],
+    normal[0], normal[1], normal[2],
+    out,
+  );
+  return out;
 }
 
 export function materialColorHex(material, position, normal) {

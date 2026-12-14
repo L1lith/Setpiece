@@ -5,7 +5,7 @@
 // measure the shader rather than two different pattern definitions. It is not
 // the general SVG rasterizer.
 import * as M4 from '../mat4.js';
-import { evaluateMaterial } from '../material.js';
+import { prepareMaterial, evaluatePreparedInto } from '../material.js';
 
 function clipTriangleNear(vertices, near) {
   const out = [];
@@ -61,6 +61,8 @@ export function renderMaterialMesh(mesh, {
     }
   }
   const depth = new Float32Array(w * h).fill(Infinity);
+  const prepared = material ? prepareMaterial(material) : null;
+  const scratch = [0, 0, 0];
   const modelView = M4.multiply(camera.view, world);
   const worldMatrix = world;
   const positions = mesh.positions;
@@ -109,39 +111,68 @@ export function renderMaterialMesh(mesh, {
       const maxX = Math.min(w - 1, Math.ceil(Math.max(a.x, b.x, c.x)));
       const minY = Math.max(0, Math.floor(Math.min(a.y, b.y, c.y)));
       const maxY = Math.min(h - 1, Math.ceil(Math.max(a.y, b.y, c.y)));
+      const ax = a.x, ay = a.y, az = a.z;
+      const bx = b.x, by = b.y, bz = b.z;
+      const cx = c.x, cy = c.y, cz = c.z;
+      const denominator = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+      if (Math.abs(denominator) < 1e-12) continue;
+      const invDen = 1 / denominator;
+      const dw0dx = (by - cy) * invDen;
+      const dw1dx = (cy - ay) * invDen;
+      const v0 = triangle[0], v1 = triangle[1], v2 = triangle[2];
+      const w0x = v0.world[0], w0y = v0.world[1], w0z = v0.world[2];
+      const w1x = v1.world[0], w1y = v1.world[1], w1z = v1.world[2];
+      const w2x = v2.world[0], w2y = v2.world[1], w2z = v2.world[2];
+      const n0x = v0.normal[0], n0y = v0.normal[1], n0z = v0.normal[2];
+      const n1x = v1.normal[0], n1y = v1.normal[1], n1z = v1.normal[2];
+      const n2x = v2.normal[0], n2y = v2.normal[1], n2z = v2.normal[2];
+      const c0 = v0.colour, c1 = v1.colour, c2 = v2.colour;
+      const hasColour = Boolean(mesh.colors && c0 && c1 && c2);
+      const useMaterial = Boolean(prepared);
       for (let y = minY; y <= maxY; y++) {
-        for (let x = minX; x <= maxX; x++) {
-          const bary = screenBarycentric(a, b, c, x + 0.5, y + 0.5);
-          if (!bary) continue;
-          const [w0, w1, w2] = bary;
-          const invZ = w0 / a.z + w1 / b.z + w2 / c.z;
+        const py = y + 0.5 - cy;
+        const px = minX + 0.5 - cx;
+        let w0 = ((by - cy) * px + (cx - bx) * py) * invDen;
+        let w1 = ((cy - ay) * px + (ax - cx) * py) * invDen;
+        for (let x = minX; x <= maxX; x++, w0 += dw0dx, w1 += dw1dx) {
+          const w2 = 1 - w0 - w1;
+          if (w0 < -1e-6 || w1 < -1e-6 || w2 < -1e-6) continue;
+          const iz0 = w0 / az;
+          const iz1 = w1 / bz;
+          const iz2 = w2 / cz;
+          const invZ = iz0 + iz1 + iz2;
           if (!(invZ > 1e-12)) continue;
           const pixelDepth = 1 / invZ;
           const pixelIndex = y * w + x;
-          if (pixelDepth >= depth[pixelIndex]) continue;
-          const perspective = [w0 / a.z, w1 / b.z, w2 / c.z];
-          const total = perspective[0] + perspective[1] + perspective[2];
-          const worldPoint = [0, 0, 0];
-          const normal = [0, 0, 0];
-          const vertexColour = [0, 0, 0];
-          for (let corner = 0; corner < 3; corner++) {
-            const weight = perspective[corner] / total;
-            for (let axis = 0; axis < 3; axis++) {
-              worldPoint[axis] += triangle[corner].world[axis] * weight;
-              normal[axis] += triangle[corner].normal[axis] * weight;
-              if (triangle[corner].colour) {
-                vertexColour[axis] += triangle[corner].colour[axis] * weight;
-              }
-            }
+          if (!(pixelDepth < depth[pixelIndex])) continue;
+          const invTotal = 1 / invZ;
+          const wa = iz0 * invTotal;
+          const wb = iz1 * invTotal;
+          const wc = iz2 * invTotal;
+          const wx = w0x * wa + w1x * wb + w2x * wc;
+          const wy = w0y * wa + w1y * wb + w2y * wc;
+          const wz = w0z * wa + w1z * wb + w2z * wc;
+          const nx = n0x * wa + n1x * wb + n2x * wc;
+          const ny = n0y * wa + n1y * wb + n2y * wc;
+          const nz = n0z * wa + n1z * wb + n2z * wc;
+          let r = 1;
+          let g = 1;
+          let bl = 1;
+          if (useMaterial) {
+            evaluatePreparedInto(prepared, wx, wy, wz, nx, ny, nz, scratch);
+            r = scratch[0];
+            g = scratch[1];
+            bl = scratch[2];
+          } else if (hasColour) {
+            r = c0[0] * wa + c1[0] * wb + c2[0] * wc;
+            g = c0[1] * wa + c1[1] * wb + c2[1] * wc;
+            bl = c0[2] * wa + c1[2] * wb + c2[2] * wc;
           }
-          const colour = material
-            ? evaluateMaterial(material, worldPoint, normal)
-            : (mesh.colors ? vertexColour : [1, 1, 1]);
           depth[pixelIndex] = pixelDepth;
           const offset = pixelIndex * 4;
-          data[offset] = colour[0] * 255;
-          data[offset + 1] = colour[1] * 255;
-          data[offset + 2] = colour[2] * 255;
+          data[offset] = r * 255;
+          data[offset + 1] = g * 255;
+          data[offset + 2] = bl * 255;
           data[offset + 3] = 255;
         }
       }

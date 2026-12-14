@@ -89,10 +89,11 @@ try {
     'window.__demoSceneReady === true || window.__demoSceneError || window.__viewerError',
     { timeout: 30_000 },
   );
-  await new Promise((resolve) => setTimeout(resolve, 500));
+  await new Promise((resolve) => setTimeout(resolve, 1800));
   const orbit = await page.evaluate(() => {
     const editor = window.__scene3d;
     const measured = editor.measure();
+    const fpsText = document.getElementById('fps-meter')?.textContent || '';
     const railing = measured.objects.find((object) => object.kind === 'voxel');
     const actor = measured.objects.find((object) => object.kind === 'svg');
     return {
@@ -103,6 +104,7 @@ try {
       railingDimensions: railing?.voxel?.dimensions || null,
       actorAsset: actor?.asset?.src || null,
       renderer: measured.renderer.effective,
+      fpsText,
     };
   });
   assert(!orbit.error, `demo scene error ${orbit.error}`);
@@ -137,10 +139,11 @@ try {
     'window.__demoPlayReady === true || window.__demoPlayError || window.__demoSceneError || window.__viewerError',
     { timeout: 30_000 },
   );
-  await new Promise((resolve) => setTimeout(resolve, 300));
+  await new Promise((resolve) => setTimeout(resolve, 1600));
   await playPage.screenshot({ path: join(OUT, 'demo-play-start.png'), timeout: 20_000 });
   const play = await playPage.evaluate(async () => {
     const editor = window.__scene3d;
+    const fpsText = document.getElementById('fps-meter')?.textContent || '';
     const ready = {
       demoPlayReady: Boolean(window.__demoPlayReady),
       error: window.__demoPlayError || window.__demoSceneError || window.__viewerError || null,
@@ -158,9 +161,10 @@ try {
     editor.playAdvance(45);
     const state = editor.playState();
     const status = document.getElementById('play-status')?.textContent || '';
-    return { ready, landed, blocked, level: state.level, player: state.player, status };
+    return { ready, fpsText, landed, blocked, level: state.level, player: state.player, status };
   });
   assert(play.ready.demoPlayReady && !play.ready.error, `auto-play ready (${JSON.stringify(play.ready)})`);
+  assert(parseFloat(play.fpsText) >= 30, `auto-play FPS meter reads ${play.fpsText}`);
   assert(near(play.landed.y, 22), `browser player settles (${play.landed.y})`);
   assert(play.blocked.x > 25 && play.blocked.x < 34, `browser railing blocks (${play.blocked.x})`);
   assert(play.level === 'second', `browser loading zone swaps level (${play.level})`);
