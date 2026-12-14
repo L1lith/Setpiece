@@ -54,6 +54,12 @@ import {
   supportsFsa,
   writeSceneFile,
 } from './project.js';
+import { zipSync, strToU8 } from './vendor/fflate.js';
+import {
+  SETPIECE_VENDOR_FILES,
+  setpieceVendorUrl,
+  liliProjectFiles,
+} from '../integrations/lilis/project-files.js';
 import {
   SCENE_FORMAT,
   SCENE_VERSION,
@@ -11339,6 +11345,69 @@ async function exportProjectBundle() {
   }
 }
 
+function bytesToBase64(bytes) {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunk));
+  }
+  return btoa(binary);
+}
+
+async function collectLiliProjectEntries() {
+  const { doc, files } = await serializeSceneDocument({ allAssets: true });
+  const entries = {};
+  entries['scene.json'] = strToU8(JSON.stringify(doc, null, 2));
+  for (const file of files) {
+    let path = null;
+    try {
+      path = normalizeProjectPath(file.src);
+    } catch {
+      // External/data assets stay referenced by scene.json; they are not
+      // copied into the project folder.
+      continue;
+    }
+    entries[path] = file.bytes instanceof Uint8Array ? file.bytes : new Uint8Array(file.bytes);
+  }
+  const generated = liliProjectFiles(state.sceneName || state.project?.name || 'Setpiece Game');
+  entries['game.js'] = strToU8(generated.gameSource);
+  entries['user-plugin.js'] = strToU8(generated.userPlugin);
+  entries['index.html'] = strToU8(generated.indexHtml);
+  entries['package.json'] = strToU8(generated.packageJson);
+  entries['build.mjs'] = strToU8(generated.buildSource);
+  entries['serve.mjs'] = strToU8(generated.serveSource);
+  entries['vendor/shim/fs.js'] = strToU8(generated.fsShim);
+  entries['vendor/shim/util.js'] = strToU8(generated.utilShim);
+  entries['README.md'] = strToU8(generated.readme);
+  for (const relative of SETPIECE_VENDOR_FILES) {
+    const response = await fetch(setpieceVendorUrl(relative));
+    if (!response.ok) throw new Error(`vendor file missing: ${relative} (${response.status})`);
+    entries[`vendor/setpiece/${relative}`] = new Uint8Array(await response.arrayBuffer());
+  }
+  const notice = entries['vendor/setpiece/integrations/lilis/LILIS-ENGINE-LICENSE.md'];
+  if (notice) entries['THIRD_PARTY_NOTICES.md'] = notice;
+  return entries;
+}
+
+async function exportLiliProject({ download = true } = {}) {
+  try {
+    const entries = await collectLiliProjectEntries();
+    const zipped = zipSync(entries, { level: 6 });
+    const safeName = String(state.sceneName || state.project?.name || 'scene')
+      .replace(/[^\w.-]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'scene';
+    const fileName = `${safeName}.setpiece-lili.zip`;
+    const blob = new Blob([zipped], { type: 'application/zip' });
+    if (download) downloadBlob(blob, fileName);
+    setProjectStatus(`exported Lili project (${Object.keys(entries).length} files)`);
+    return { entries, zipped, blob, fileName };
+  } catch (error) {
+    console.error(error);
+    setProjectStatus(`Lili export failed: ${error.message}`, { error: true });
+    throw error;
+  }
+}
+
 async function importProjectFile(file, { force = false } = {}) {
   if (!force && !confirmDiscardChanges()) return false;
   clearTimeout(state.autosaveTimer);
@@ -12609,6 +12678,16 @@ window.__scene3d = {
     return exportProjectBundle();
   },
   exportProjectDataUrl: async () => blobToDataUrl(await exportProjectBundle()),
+  async exportLiliProject({ download = false } = {}) {
+    const result = await exportLiliProject({ download });
+    return {
+      fileName: result.fileName,
+      files: Object.entries(result.entries).map(([path, bytes]) => ({
+        path,
+        base64: bytesToBase64(bytes),
+      })),
+    };
+  },
   importProject(file, options) {
     return importProjectFile(file, options);
   },
@@ -13012,6 +13091,7 @@ async function runProjectCommand(command) {
   else if (command === 'reconnect') await reconnectProject();
   else if (command === 'new-tab') window.open(window.location.href, '_blank', 'noopener');
   else if (command === 'export') await exportProjectBundle();
+  else if (command === 'export-lili') await exportLiliProject();
   else if (command === 'import') projectImportInput?.click();
 }
 

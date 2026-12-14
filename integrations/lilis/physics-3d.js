@@ -203,15 +203,15 @@ export function createSetpiecePhysicsPlugin(entities, options = {}) {
         if (!sourceEntity) continue;
         writePosition(sourceEntity, [entity.x, entity.y, entity.z]);
         if (sourceEntity.velocity && typeof sourceEntity.velocity === 'object') {
-          sourceEntity.velocity.x = entity.velocity.x;
-          sourceEntity.velocity.y = entity.velocity.y;
-          sourceEntity.velocity.z = entity.velocity.z;
+          if (sourceEntity.velocity.x !== entity.velocity.x) sourceEntity.velocity.x = entity.velocity.x;
+          if (sourceEntity.velocity.y !== entity.velocity.y) sourceEntity.velocity.y = entity.velocity.y;
+          if (sourceEntity.velocity.z !== entity.velocity.z) sourceEntity.velocity.z = entity.velocity.z;
         } else {
-          sourceEntity.velocityX = entity.velocity.x;
-          sourceEntity.velocityY = entity.velocity.y;
-          sourceEntity.velocityZ = entity.velocity.z;
+          if (sourceEntity.velocityX !== entity.velocity.x) sourceEntity.velocityX = entity.velocity.x;
+          if (sourceEntity.velocityY !== entity.velocity.y) sourceEntity.velocityY = entity.velocity.y;
+          if (sourceEntity.velocityZ !== entity.velocity.z) sourceEntity.velocityZ = entity.velocity.z;
         }
-        sourceEntity.grounded = entity.grounded;
+        if (sourceEntity.grounded !== entity.grounded) sourceEntity.grounded = entity.grounded;
       }
       for (const event of events) {
         eventQueue.push({ event, entity: byId.get(event.entityId) || null });

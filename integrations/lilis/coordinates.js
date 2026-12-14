@@ -54,9 +54,11 @@ export function entityScale(entity) {
 
 export function writePosition(entity, position) {
   if (!entity) return;
-  entity.x = position[0];
-  entity.y = position[1];
-  entity.z = position[2];
+  // Jabr stores warn on redundant writes; a grounded actor's y is unchanged
+  // for most ticks, so only write the components that actually changed.
+  if (entity.x !== position[0]) entity.x = position[0];
+  if (entity.y !== position[1]) entity.y = position[1];
+  if (entity.z !== position[2]) entity.z = position[2];
 }
 
 /**
