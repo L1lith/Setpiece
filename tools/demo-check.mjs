@@ -154,11 +154,13 @@ try {
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     const labels = [...document.querySelectorAll('#timeline-state-switch .timeline-state-btn')]
       .map((button) => button.textContent);
-    const buttons = [...document.querySelectorAll('#timeline-state-switch .timeline-state-btn')];
     const readState = () => ({
       timeline: editor.timelineState(),
       pose: editor.measure().objects.find((object) => object.id === 'actor').displayMatrix,
     });
+    const openedPlaying = editor.timelineState().playing;
+    editor.pauseTimelinePreview();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     const clickState = async (name) => {
       const button = [...document.querySelectorAll('#timeline-state-switch .timeline-state-btn')]
         .find((entry) => entry.textContent === name);
@@ -170,16 +172,68 @@ try {
     const walk = await clickState('walk');
     const jump = await clickState('jump');
     const layout = editor.timelineGraphLayout();
+
+    // Preview playback: clicking idle while jump is previewed cross-fades over
+    // the jump -> idle transition's adjustable blend duration.
+    editor.setTimelinePreviewPlaying(true);
+    const transitionClick = [...document.querySelectorAll('#timeline-state-switch .timeline-state-btn')]
+      .find((entry) => entry.textContent === 'idle');
+    transitionClick?.click();
+    const started = editor.timelineState();
+    const startPose = editor.measure().objects.find((object) => object.id === 'actor').displayMatrix;
+    const half = editor.advanceTimelinePreview(0.11);
+    const halfPose = editor.measure().objects.find((object) => object.id === 'actor').displayMatrix;
+    const finished = editor.advanceTimelinePreview(0.4);
+    const endPose = editor.measure().objects.find((object) => object.id === 'actor').displayMatrix;
+    editor.pauseTimelinePreview();
+
+    const transitionRows = [...document.querySelectorAll('#timeline-states .timeline-transition-row')];
+    const blendInput = transitionRows[0]?.querySelector('input[type="number"]');
+    const blendBefore = editor.timelineState().machine.transitions[0].blend;
+    blendInput.value = '0.35';
+    blendInput.dispatchEvent(new Event('change', { bubbles: true }));
+    const blendAfter = editor.timelineState().machine.transitions[0].blend;
+    const defaultInput = document.querySelector('#timeline-states .blend-default');
+    const defaultBefore = editor.timelineState().machine.defaultBlend;
+    defaultInput.value = '0.15';
+    defaultInput.dispatchEvent(new Event('change', { bubbles: true }));
+    const defaultAfter = editor.timelineState().machine.defaultBlend;
+    const restoredBlend = document.querySelector('#timeline-states .timeline-transition-row input[type="number"]');
+    restoredBlend.value = '0.18';
+    restoredBlend.dispatchEvent(new Event('change', { bubbles: true }));
+    const restoredDefault = document.querySelector('#timeline-states .blend-default');
+    restoredDefault.value = '0.2';
+    restoredDefault.dispatchEvent(new Event('change', { bubbles: true }));
+
     return {
       labels,
+      openedPlaying,
       idle: { clipId: idle.timeline.clipId, previewState: idle.timeline.previewState, time: idle.timeline.time, pose: idle.pose },
       walk: { clipId: walk.timeline.clipId, previewState: walk.timeline.previewState, time: walk.timeline.time, pose: walk.pose },
       jump: { clipId: jump.timeline.clipId, previewState: jump.timeline.previewState, time: jump.timeline.time, pose: jump.pose },
+      transition: {
+        fromClipId: started.transition?.fromClipId,
+        toClipId: started.transition?.toClipId,
+        duration: started.transition?.duration,
+        halfWeight: half.transition?.weight,
+        halfTransition: Boolean(half.transition),
+        endClipId: finished.clipId,
+        endTransition: finished.transition,
+        poses: [startPose, halfPose, endPose],
+      },
+      controls: {
+        rows: transitionRows.length,
+        blendBefore,
+        blendAfter,
+        defaultBefore,
+        defaultAfter,
+      },
       tracks: layout?.rows?.length || 0,
     };
   });
   assert(timeline.labels.includes('idle') && timeline.labels.includes('walk') && timeline.labels.includes('jump'),
     `demo state buttons ${timeline.labels.join(',')}`);
+  assert(timeline.openedPlaying === true, 'opening Timeline starts the preview playback');
   assert(timeline.idle.previewState === 'idle' && timeline.idle.clipId === 'idle',
     `demo idle state preview ${JSON.stringify(timeline.idle)}`);
   assert(timeline.walk.previewState === 'walk' && timeline.walk.clipId === 'walk',
@@ -193,6 +247,20 @@ try {
     && JSON.stringify(timeline.idle.pose) !== JSON.stringify(timeline.jump.pose),
   'switching demo state changes the previewed pose');
   assert(timeline.tracks >= 2, `demo timeline graph tracks ${timeline.tracks}`);
+  assert(timeline.transition.fromClipId === 'jump' && timeline.transition.toClipId === 'idle'
+    && Math.abs(timeline.transition.duration - 0.22) < 1e-6,
+  `state preview transitions use the transition blend (${JSON.stringify(timeline.transition)})`);
+  assert(timeline.transition.halfTransition && Math.abs(timeline.transition.halfWeight - 0.5) < 1e-6,
+    `transition midpoint is half blended (${JSON.stringify(timeline.transition)})`);
+  assert(timeline.transition.endTransition === null && timeline.transition.endClipId === 'idle',
+    `transition completes into the target clip (${JSON.stringify(timeline.transition)})`);
+  assert(JSON.stringify(timeline.transition.poses[0]) !== JSON.stringify(timeline.transition.poses[1])
+    && JSON.stringify(timeline.transition.poses[1]) !== JSON.stringify(timeline.transition.poses[2]),
+  'state transition interpolates intermediate world poses');
+  assert(timeline.controls.rows >= 3 && timeline.controls.blendBefore === 0.18
+    && timeline.controls.blendAfter === 0.35 && timeline.controls.defaultBefore === 0.2
+    && timeline.controls.defaultAfter === 0.15,
+  `adjustable transition controls ${JSON.stringify(timeline.controls)}`);
   await page.screenshot({ path: join(OUT, 'timeline.png'), timeout: 20_000 });
 
   const playPage = await browser.newPage();
@@ -354,6 +422,9 @@ try {
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     const opened = editor.measure().play;
     const status = document.getElementById('play-status')?.textContent || '';
+    const openedPlaying = editor.timelineState().playing;
+    editor.pauseTimelinePreview();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     const clickState = async (name) => {
       const button = [...document.querySelectorAll('#timeline-state-switch .timeline-state-btn')]
         .find((entry) => entry.textContent === name);
@@ -366,12 +437,34 @@ try {
     };
     const idle = await clickState('idle');
     const walk = await clickState('walk');
+    // Animated transition while Play stays paused with Timeline open.
+    editor.setTimelinePreviewPlaying(true);
+    const jumpButton = [...document.querySelectorAll('#timeline-state-switch .timeline-state-btn')]
+      .find((entry) => entry.textContent === 'jump');
+    jumpButton?.click();
+    const started = editor.timelineState();
+    const startPose = editor.measure().objects.find((object) => object.id === 'actor').displayMatrix;
+    const half = editor.advanceTimelinePreview(0.09);
+    const halfPose = editor.measure().objects.find((object) => object.id === 'actor').displayMatrix;
+    const finished = editor.advanceTimelinePreview(0.35);
+    const endPose = editor.measure().objects.find((object) => object.id === 'actor').displayMatrix;
+    editor.pauseTimelinePreview();
     return {
       running,
       opened,
       status,
+      openedPlaying,
       idle: { clipId: idle.timeline.clipId, previewState: idle.timeline.previewState, time: idle.timeline.time, pose: idle.pose },
       walk: { clipId: walk.timeline.clipId, previewState: walk.timeline.previewState, time: walk.timeline.time, pose: walk.pose },
+      transition: {
+        fromClipId: started.transition?.fromClipId,
+        toClipId: started.transition?.toClipId,
+        duration: started.transition?.duration,
+        halfWeight: half.transition?.weight,
+        endClipId: finished.clipId,
+        endTransition: finished.transition,
+        poses: [startPose, halfPose, endPose],
+      },
     };
   });
   assert(playTimeline.running.active && !playTimeline.running.paused,
@@ -383,6 +476,15 @@ try {
   `Play-paused state preview switches clips (${JSON.stringify({ idle: playTimeline.idle, walk: playTimeline.walk })})`);
   assert(JSON.stringify(playTimeline.idle.pose) !== JSON.stringify(playTimeline.walk.pose),
     'state preview changes the paused Play world pose');
+  assert(playTimeline.openedPlaying === true, 'opening Timeline during paused Play starts preview playback');
+  assert(playTimeline.transition.fromClipId === 'walk' && playTimeline.transition.toClipId === 'jump'
+    && Math.abs(playTimeline.transition.duration - 0.18) < 1e-6,
+  `paused Play transition uses the walk -> jump blend (${JSON.stringify(playTimeline.transition)})`);
+  assert(Math.abs(playTimeline.transition.halfWeight - 0.5) < 1e-6
+    && playTimeline.transition.endTransition === null && playTimeline.transition.endClipId === 'jump'
+    && JSON.stringify(playTimeline.transition.poses[0]) !== JSON.stringify(playTimeline.transition.poses[1])
+    && JSON.stringify(playTimeline.transition.poses[1]) !== JSON.stringify(playTimeline.transition.poses[2]),
+  `paused Play transition interpolates and completes (${JSON.stringify(playTimeline.transition)})`);
 
   browserReport = { orbit, selection: playSelection, orbitNav: { before: orbitBefore, after: orbitAfter }, playNav: { before: playNavBefore, after: playOrbitAfter }, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined }, jump: { ...timeline.jump, pose: undefined } }, playTimeline, play };
   if (errors.length) failures.push(...errors.map((error) => `page error: ${error}`));

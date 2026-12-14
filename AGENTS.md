@@ -1624,6 +1624,45 @@ Each of these was a real bug. Do not reintroduce them.
      and three different display poses, then resumes Play, opens Timeline, and
      verifies auto-pause plus a changed paused-Play pose when switching states.
 
+
+158. **State changes interpolate automatically, with an adjustable default and
+     per-transition blend times.** A state machine normalizes a `defaultBlend`
+     (default 0.2 s); a transition that omits `blend` inherits it, and runtime
+     `createStateMachine` uses `transition.blend ?? machine.defaultBlend` when
+     switching states. `blendSamples` now fades properties that exist in only
+     one clip toward their neutral value (position/rotation 0, scale 1, opacity
+     1) instead of sticking at the outgoing value and snapping when the blend
+     ends. The Timeline preview plays the selected clip continuously (opening
+     Timeline auto-pauses Play and starts playback; the Preview button toggles
+     it; graph key selection, scrubbing, value editing and Add/Delete key pause
+     it). Clicking a state while the preview is playing starts a smoothstep
+     blend from the current clip/time into the target state's clip over the
+     transition's blend time (pair transition, else `defaultBlend`), then loops
+     the target clip; a finished non-looping clip restarts from 0 when played
+     again. `advanceTimelinePreview(dt)` steps the same logic deterministically
+     for tests. While Play is paused with Timeline open the preview overrides
+     the frozen playback pose; starting Play removes the preview so the
+     simulation pose wins. The Timeline state area is two columns: states and
+     default settings on the left, transitions on the right with a numeric
+     blend field per transition plus the machine's default blend; both edit
+     with one history entry and survive `scene.json`.
+159. **The slice animations are deliberately distinguishable in world space.**
+     Idle/walk/jump used to differ by only 2-4 art units while the graph showed
+     larger relative curves, so switching states looked static. `hero.svg`
+     splits the legs into `leg-left`/`leg-right` parts; idle bobs 4 units with a
+     3 degree lean and arm wave, walk bounces 10 units, swings the arm through
+     16 units and alternates the legs with a +/-7 degree lean, and jump squashes
+     to 1.28 x 0.72 then stretches to 0.82 x 1.25 with the arm and legs tucked.
+     `previewTimelineState` without an explicit time advances a zero playhead to
+     `timelineRepresentativeTime` — the non-zero keyframe with the largest
+     numeric deviation from t=0 — so even a paused state pill shows a
+     characteristic pose (demo: idle 0.6 s, walk 0.15 s, jump 0.3 s). The demo
+     transitions use 0.18-0.25 s blends and a 0.2 s default.
+     `demo-check` asserts the three representative poses differ, that a live
+     jump->idle preview transition has the authored 0.22 s duration and
+     half-blend midpoint, that paused-Play transitions honour walk->jump 0.18 s,
+     and that the transition/default blend controls write back to the machine.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the

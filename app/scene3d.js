@@ -134,6 +134,7 @@ import { collectParts } from '../engine/src/parts.js';
 import {
   sampleClip,
   sampleTrack,
+  blendSamples,
   applyObjectTracks,
   objectPartPlaces,
   objectOpacity as animationOpacity,
@@ -307,6 +308,7 @@ const timelineScrub = document.getElementById('timeline-scrub');
 const timelineTimeEl = document.getElementById('timeline-time');
 const timelineClearPreview = document.getElementById('timeline-clear-preview');
 const timelineDeleteKeyButton = document.getElementById('timeline-delete-key');
+const timelinePreviewToggle = document.getElementById('timeline-preview-toggle');
 const timelineDurationInput = document.getElementById('timeline-duration');
 const timelineLoopInput = document.getElementById('timeline-loop');
 const timelineStateSwitch = document.getElementById('timeline-state-switch');
@@ -397,6 +399,8 @@ state.timelineTime = 0;
 state.timelineKey = null;
 state.timelineStateName = null;
 state.timelineDrag = null;
+state.timelinePreviewPlaying = false;
+state.timelineTransition = null;
 state.exportOverride = null;
 
 // History snapshots store logical state; object records keep their parsed
@@ -2283,6 +2287,148 @@ function ensureTimelineEditable() {
   return false;
 }
 
+let timelinePreviewRaf = 0;
+let timelinePreviewLast = 0;
+
+function timelineMachineFor(object) {
+  if (!object) return null;
+  return state.stateMachines.find((entry) => entry.objectId === object.id) || null;
+}
+
+function timelineStateForClip(machine, clipId) {
+  if (!machine || !clipId) return null;
+  return (machine.states || []).find((entry) => entry.clip === clipId) || null;
+}
+
+function timelineTransitionBlend(machine, fromState, toState) {
+  const fallback = Math.max(0, Number(machine?.defaultBlend ?? 0.2) || 0);
+  if (!machine) return fallback;
+  const transition = (machine.transitions || []).find((entry) => (
+    entry.from === fromState && entry.to === toState
+  ));
+  if (!transition) return fallback;
+  return Math.max(0, Number(transition.blend ?? fallback) || 0);
+}
+
+function syncTimelinePreviewButton() {
+  if (!timelinePreviewToggle) return;
+  timelinePreviewToggle.textContent = state.timelinePreviewPlaying ? 'Pause' : 'Play';
+  timelinePreviewToggle.setAttribute('aria-pressed', String(Boolean(state.timelinePreviewPlaying)));
+  timelinePreviewToggle.title = state.timelinePreviewPlaying
+    ? 'Pause the animation preview'
+    : 'Play the animation preview';
+}
+
+function stopTimelinePreviewLoop() {
+  if (timelinePreviewRaf) {
+    cancelAnimationFrame(timelinePreviewRaf);
+    timelinePreviewRaf = 0;
+  }
+}
+
+function pauseTimelinePreview() {
+  state.timelinePreviewPlaying = false;
+  state.timelineTransition = null;
+  stopTimelinePreviewLoop();
+  syncTimelinePreviewButton();
+}
+
+function suspendTimelinePreviewForPlay() {
+  state.animationPreview = null;
+  state.timelineTransition = null;
+  pauseTimelinePreview();
+}
+
+function startTimelinePreviewLoop() {
+  if (timelinePreviewRaf) return;
+  if (!state.timelinePreviewPlaying) {
+    syncTimelinePreviewButton();
+    return;
+  }
+  if (state.workbenchPanel !== 'timeline') return;
+  if (state.playback?.active && !state.playback.paused) return;
+  if (!selectedTimelineClip()) return;
+  timelinePreviewLast = performance.now();
+  const tick = (now) => {
+    timelinePreviewRaf = 0;
+    if (!state.timelinePreviewPlaying || state.workbenchPanel !== 'timeline') return;
+    if (state.playback?.active && !state.playback.paused) return;
+    const dt = Math.min(0.1, Math.max(0, (now - timelinePreviewLast) / 1000));
+    timelinePreviewLast = now;
+    advanceTimelinePreview(dt);
+    if (state.timelinePreviewPlaying) timelinePreviewRaf = requestAnimationFrame(tick);
+  };
+  timelinePreviewRaf = requestAnimationFrame(tick);
+}
+
+function setTimelinePreviewPlaying(playing, options = {}) {
+  if (playing) {
+    ensureTimelineEditable();
+    const clip = selectedTimelineClip();
+    if (clip) {
+      const duration = Math.max(0.05, Number(clip.duration) || 1);
+      const object = selectedObject();
+      const machine = timelineMachineFor(object);
+      const mapping = machine && state.timelineStateName
+        ? (machine.states || []).find((entry) => entry.name === state.timelineStateName)
+        : null;
+      const loop = mapping ? mapping.loop !== false : clip.loop !== false;
+      // Replaying a finished one-shot state (like Jump) restarts it from 0
+      // instead of appearing frozen at the final frame.
+      if (!loop && state.timelineTime >= duration - 1e-4) {
+        state.timelineTime = 0;
+        state.timelineTransition = null;
+      }
+    }
+    state.timelinePreviewPlaying = true;
+    syncTimelinePreviewButton();
+    if (options.apply !== false) applyTimelinePreview();
+    startTimelinePreviewLoop();
+  } else {
+    pauseTimelinePreview();
+  }
+  return state.timelinePreviewPlaying;
+}
+
+/**
+ * Advance the timeline preview by a deterministic dt (seconds). Used by the
+ * rAF loop and by tests; blends across an active state transition and wraps or
+ * holds the clip according to loop settings.
+ */
+function advanceTimelinePreview(dt) {
+  const clip = selectedTimelineClip();
+  if (!clip) return null;
+  const step = Math.max(0, Number(dt) || 0);
+  const duration = Math.max(0.05, Number(clip.duration) || 1);
+  if (state.timelineTransition) {
+    const transition = state.timelineTransition;
+    transition.elapsed = Math.min(transition.duration, transition.elapsed + step);
+    transition.fromTime += step;
+    if (transition.elapsed >= transition.duration - 1e-9) state.timelineTransition = null;
+  }
+  const object = selectedObject();
+  const machine = timelineMachineFor(object);
+  const mapping = machine && state.timelineStateName
+    ? (machine.states || []).find((entry) => entry.name === state.timelineStateName)
+    : null;
+  const speed = Number(mapping?.speed) || 1;
+  const loop = mapping ? mapping.loop !== false : clip.loop !== false;
+  let next = state.timelineTime + step * speed;
+  if (next >= duration) {
+    if (loop) next = next % duration;
+    else {
+      next = duration;
+      state.timelinePreviewPlaying = false;
+      stopTimelinePreviewLoop();
+      syncTimelinePreviewButton();
+    }
+  }
+  state.timelineTime = Math.max(0, Math.min(duration, next));
+  updateTimelineTimeInputs();
+  applyTimelinePreview();
+  return timelineStateSnapshot();
+}
+
 function timelineEditingActive() {
   return (!state.playback?.active || state.playback.paused === true)
     && state.workbenchPanel === 'timeline'
@@ -2370,8 +2516,10 @@ function applyModalKeyframes(modal) {
 
 function syncTimelineForSelection() {
   if (state.workbenchPanel !== 'timeline') return;
+  state.timelineTransition = null;
   syncTimelineUI();
-  if (state.animationPreview) applyTimelinePreview();
+  applyTimelinePreview();
+  if (state.timelinePreviewPlaying) startTimelinePreviewLoop();
 }
 
 function timelineStateNameFor(machine, clip) {
@@ -2486,6 +2634,7 @@ function addTimelineState(machine, object) {
       name: `${object.name || object.id} states`,
       objectId: object.id,
       defaultState: name,
+      defaultBlend: 0.2,
       parameters: [
         { name: 'speed', type: 'number', default: 0 },
         { name: 'grounded', type: 'bool', default: false },
@@ -2511,6 +2660,11 @@ function syncTimelineStateMachines() {
     timelineStatesEl.appendChild(placeholder);
     return;
   }
+  const leftCol = document.createElement('div');
+  leftCol.className = 'timeline-states-col';
+  const rightCol = document.createElement('div');
+  rightCol.className = 'timeline-states-col';
+  timelineStatesEl.append(leftCol, rightCol);
   let machine = state.stateMachines.find((entry) => entry.objectId === object.id) || null;
   const activeName = timelineStateNameFor(machine, selectedTimelineClip());
   const header = document.createElement('div');
@@ -2543,6 +2697,32 @@ function syncTimelineStateMachines() {
     markProjectDirty();
     previewTimelineState(defaultSelect.value);
   });
+  const blendLabel = document.createElement('label');
+  blendLabel.className = 'timeline-inline';
+  blendLabel.title = 'Default transition blend in seconds';
+  const blendSpan = document.createElement('span');
+  blendSpan.textContent = 'Blend';
+  const blendInput = document.createElement('input');
+  blendInput.type = 'number';
+  blendInput.min = '0';
+  blendInput.max = '5';
+  blendInput.step = '0.05';
+  blendInput.className = 'blend-default';
+  blendInput.value = String(Number((machine?.defaultBlend ?? 0.2).toFixed(3)));
+  blendInput.disabled = !machine;
+  blendInput.title = 'Default transition blend in seconds';
+  blendInput.addEventListener('click', (event) => event.stopPropagation());
+  blendInput.addEventListener('change', () => {
+    if (!machine) return;
+    const next = Math.max(0, Math.min(10, Number(blendInput.value) || 0));
+    if (Math.abs(next - Number(machine.defaultBlend ?? 0.2)) < 1e-6) return;
+    const historyBefore = captureHistorySnapshot();
+    machine.defaultBlend = next;
+    pushHistory(historyBefore);
+    markProjectDirty();
+    syncTimelineStateMachines();
+  });
+  blendLabel.append(blendSpan, blendInput);
   const addButton = document.createElement('button');
   addButton.type = 'button';
   addButton.textContent = 'Add state';
@@ -2554,13 +2734,7 @@ function syncTimelineStateMachines() {
     syncTimelineUI();
   });
   header.append(label, defaultSelect, addButton);
-  if (machine?.transitions?.length) {
-    const transitions = document.createElement('span');
-    transitions.className = 'timeline-time';
-    transitions.textContent = `${machine.transitions.length} transition${machine.transitions.length === 1 ? '' : 's'}`;
-    header.appendChild(transitions);
-  }
-  timelineStatesEl.appendChild(header);
+  leftCol.appendChild(header);
   if (!machine) return;
   for (const timelineState of machine.states) {
     const row = document.createElement('div');
@@ -2614,7 +2788,78 @@ function syncTimelineStateMachines() {
       if (event.target === clipSelect || event.target === remove || event.target === name) return;
       previewTimelineState(timelineState.name);
     });
-    timelineStatesEl.appendChild(row);
+    leftCol.appendChild(row);
+  }
+  if (machine) {
+    const section = document.createElement('div');
+    section.className = 'timeline-state-row';
+    const sectionLabel = document.createElement('span');
+    sectionLabel.className = 'state-name';
+    sectionLabel.textContent = 'Transitions';
+    sectionLabel.style.cursor = 'default';
+    sectionLabel.title = 'Blend duration between two states; 0 snaps';
+    section.append(sectionLabel, blendLabel);
+    rightCol.appendChild(section);
+  }
+  if (machine.transitions?.length) {
+    for (const transition of machine.transitions) {
+      const row = document.createElement('div');
+      row.className = 'timeline-state-row timeline-transition-row';
+      const pair = document.createElement('span');
+      pair.className = 'pair';
+      const from = document.createElement('b');
+      from.textContent = transition.from;
+      const to = document.createElement('b');
+      to.textContent = transition.to;
+      pair.append(from, ' → ', to);
+      const conditions = Array.isArray(transition.conditions) ? transition.conditions : [];
+      pair.title = conditions.length
+        ? conditions.map((condition) => `${condition.parameter} ${condition.op} ${String(condition.value)}`).join(' & ')
+        : 'Automatic transition (no conditions)';
+      const blend = document.createElement('input');
+      blend.type = 'number';
+      blend.min = '0';
+      blend.max = '10';
+      blend.step = '0.05';
+      blend.value = String(Number((transition.blend ?? machine.defaultBlend ?? 0.2).toFixed(3)));
+      blend.title = `Blend time from ${transition.from} to ${transition.to} in seconds`;
+      const unit = document.createElement('span');
+      unit.className = 'blend-unit';
+      unit.textContent = 's';
+      blend.addEventListener('click', (event) => event.stopPropagation());
+      blend.addEventListener('change', () => {
+        const next = Math.max(0, Math.min(10, Number(blend.value) || 0));
+        const historyBefore = captureHistorySnapshot();
+        transition.blend = next;
+        pushHistory(historyBefore);
+        markProjectDirty();
+        if (state.timelineTransition
+          && state.timelineTransition.fromState === transition.from
+          && state.timelineTransition.toState === transition.to) {
+          state.timelineTransition.duration = next;
+        }
+        requestFullRender();
+      });
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.textContent = '×';
+      remove.title = `Remove transition ${transition.from} → ${transition.to}`;
+      remove.addEventListener('click', (event) => {
+        event.stopPropagation();
+        const historyBefore = captureHistorySnapshot();
+        machine.transitions = machine.transitions.filter((entry) => entry !== transition);
+        pushHistory(historyBefore);
+        markProjectDirty();
+        syncTimelineStateMachines();
+      });
+      row.append(pair, blend, unit, remove);
+      rightCol.appendChild(row);
+    }
+  } else {
+    const none = document.createElement('div');
+    none.className = 'timeline-empty-text';
+    none.textContent = 'No transitions yet';
+    rightCol.appendChild(none);
   }
 }
 
@@ -2630,16 +2875,31 @@ function timelineStateSnapshot() {
   const clip = selectedTimelineClip();
   const object = selectedObject();
   const machine = object ? state.stateMachines.find((entry) => entry.objectId === object.id) || null : null;
+  const transition = state.timelineTransition;
+  const transitionWeight = transition && transition.duration > 1e-6
+    ? Math.max(0, Math.min(1, transition.elapsed / transition.duration))
+    : 0;
   return {
     clipId: clip?.id || null,
     time: state.timelineTime,
     previewState: state.timelineStateName,
+    playing: Boolean(state.timelinePreviewPlaying),
+    transition: transition ? {
+      fromClipId: transition.fromClipId,
+      toClipId: transition.toClipId,
+      fromState: transition.fromState || null,
+      toState: transition.toState || null,
+      elapsed: transition.elapsed,
+      duration: transition.duration,
+      weight: transitionWeight,
+    } : null,
     selection: state.timelineKey ? { ...state.timelineKey } : null,
     preview: state.animationPreview ? {
       objectId: state.animationPreview.objectId,
       clipId: state.animationPreview.clipId,
       time: state.animationPreview.time,
       opacity: state.animationPreview.opacity,
+      blend: state.animationPreview.blend || null,
       parts: Object.keys(state.animationPreview.parts || {}).length,
       entries: state.animationPreview.entries instanceof Map
         ? state.animationPreview.entries.size
@@ -2656,24 +2916,56 @@ function previewTimelineState(name, { time = null } = {}) {
   const machine = object ? state.stateMachines.find((entry) => entry.objectId === object.id) || null : null;
   const stateEntry = machine?.states?.find((entry) => entry.name === name);
   if (!stateEntry) return timelineStateSnapshot();
+  const previousStateName = state.timelineStateName
+    || timelineStateForClip(machine, state.animationClipId)?.name
+    || null;
+  const previousClip = selectedTimelineClip();
+  const previousTime = state.timelineTime;
+  const hadPreview = Boolean(state.animationPreview);
+  const animate = state.timelinePreviewPlaying && time == null;
   state.timelineStateName = stateEntry.name;
   if (stateEntry.clip && state.animations.some((clip) => clip.id === stateEntry.clip)) {
     state.animationClipId = stateEntry.clip;
     const clip = selectedTimelineClip();
     const duration = Math.max(0.05, Number(clip?.duration) || 1);
-    // State pills and state rows are explicit previews: jump to the clip's
-    // most expressive keyframe so idle/walk/jump — which often all start at a
-    // neutral pose — visibly differ. An explicit time argument keeps the old
-    // deterministic preview behaviour for callers/tests.
-    let at = time == null
-      ? timelineRepresentativeTime(clip)
-      : Math.max(0, Math.min(duration, Number(time) || 0));
-    state.timelineTime = at;
     state.timelineKey = null;
-    syncTimelineUI();
-    applyTimelinePreview();
-    requestFullRender();
+    if (animate) {
+      const fromClip = previousStateName && machine
+        ? state.animations.find((entry) => entry.id === (
+          (machine.states || []).find((candidate) => candidate.name === previousStateName)?.clip
+        ))
+        : previousClip;
+      const sameState = previousStateName === stateEntry.name && previousClip?.id === clip.id;
+      const blend = !sameState && hadPreview && fromClip && fromClip.id !== clip.id
+        ? timelineTransitionBlend(machine, previousStateName, stateEntry.name)
+        : 0;
+      state.timelineTransition = blend > 1e-4 ? {
+        fromClipId: fromClip.id,
+        fromTime: previousTime,
+        elapsed: 0,
+        duration: blend,
+        toClipId: clip.id,
+        fromState: previousStateName,
+        toState: stateEntry.name,
+      } : null;
+      state.timelineTime = 0;
+      syncTimelineUI();
+      applyTimelinePreview();
+      startTimelinePreviewLoop();
+    } else {
+      state.timelineTransition = null;
+      // Explicit previews jump to the clip's most expressive keyframe so
+      // idle/walk/jump — which often share a neutral t=0 pose — visibly differ.
+      const at = time == null
+        ? timelineRepresentativeTime(clip)
+        : Math.max(0, Math.min(duration, Number(time) || 0));
+      state.timelineTime = at;
+      syncTimelineUI();
+      applyTimelinePreview();
+      requestFullRender();
+    }
   } else {
+    state.timelineTransition = null;
     syncTimelineUI();
     clearTimelinePreview();
   }
@@ -2754,6 +3046,7 @@ function syncTimelineUI() {
     if (!active || (clip && active.clip !== clip.id)) state.timelineStateName = null;
   }
   if (timelineDeleteKeyButton) timelineDeleteKeyButton.disabled = !selection;
+  syncTimelinePreviewButton();
   syncTimelineTracks(clip);
   syncTimelineStateSwitch();
   syncTimelineStateMachines();
@@ -2762,6 +3055,7 @@ function syncTimelineUI() {
 
 function newTimelineClip() {
   ensureTimelineEditable();
+  pauseTimelinePreview();
   const historyBefore = captureHistorySnapshot();
   const clip = {
     id: nextAnimationId(),
@@ -2783,6 +3077,7 @@ function newTimelineClip() {
 
 function addTimelineKey() {
   ensureTimelineEditable();
+  pauseTimelinePreview();
   const object = selectedObject();
   const clip = selectedTimelineClip();
   if (!object || !clip || !timelinePropertySelect) return null;
@@ -2803,6 +3098,7 @@ function addTimelineKey() {
 
 function deleteTimelineKey() {
   ensureTimelineEditable();
+  pauseTimelinePreview();
   const selection = selectedTimelineKey();
   if (!selection) return false;
   const historyBefore = captureHistorySnapshot();
@@ -2843,10 +3139,39 @@ function applyTimelinePreview() {
     Math.max(0, state.timelineTime),
     Math.max(0, (Number(clip.duration) || 1) - 1e-6),
   );
-  const sample = sampleClip(clip, previewTime);
   const targetIds = new Set();
-  for (const track of clip.tracks || []) {
-    if (track.target) targetIds.add(track.target);
+  let sample = null;
+  let blendInfo = null;
+  const transition = state.timelineTransition;
+  if (transition && transition.duration > 1e-6) {
+    const fromClip = state.animations.find((entry) => entry.id === transition.fromClipId);
+    const toClip = state.animations.find((entry) => entry.id === transition.toClipId);
+    if (fromClip && toClip) {
+      const raw = Math.max(0, Math.min(1, transition.elapsed / transition.duration));
+      const weight = raw * raw * (3 - 2 * raw);
+      const fromDuration = Math.max(0.05, Number(fromClip.duration) || 1);
+      const fromTime = fromClip.loop === false
+        ? Math.min(Math.max(0, transition.fromTime), fromDuration - 1e-6)
+        : ((transition.fromTime % fromDuration) + fromDuration) % fromDuration;
+      const fromSample = sampleClip(fromClip, fromTime);
+      const toSample = sampleClip(toClip, previewTime);
+      sample = blendSamples(fromSample, toSample, weight);
+      for (const track of [...(fromClip.tracks || []), ...(toClip.tracks || [])]) {
+        if (track.target) targetIds.add(track.target);
+      }
+      blendInfo = {
+        fromClipId: fromClip.id,
+        toClipId: toClip.id,
+        weight,
+        duration: transition.duration,
+      };
+    }
+  }
+  if (!sample) {
+    sample = sampleClip(clip, previewTime);
+    for (const track of clip.tracks || []) {
+      if (track.target) targetIds.add(track.target);
+    }
   }
   const entries = new Map();
   for (const objectId of targetIds) {
@@ -2864,6 +3189,8 @@ function applyTimelinePreview() {
     parts: primary?.parts || null,
     opacity: primary?.opacity ?? selected?.opacity ?? 1,
     tracks: primary?.tracks || null,
+    blend: blendInfo,
+    playing: Boolean(state.timelinePreviewPlaying),
     entries,
   };
   state.animationPreview = preview;
@@ -2873,6 +3200,7 @@ function applyTimelinePreview() {
 }
 
 function clearTimelinePreview() {
+  pauseTimelinePreview();
   state.animationPreview = null;
   state.timelineDrag = null;
   scheduleTimelineGraph();
@@ -3206,6 +3534,7 @@ function applyTimelineScrubTime(time) {
 function onTimelineGraphPointerDown(event) {
   if (event.button !== 0) return;
   ensureTimelineEditable();
+  pauseTimelinePreview();
   const clip = selectedTimelineClip();
   if (!clip || !timelineGraphLayout) return;
   const { x, y } = timelineGraphPoint(event);
@@ -3365,18 +3694,30 @@ timelineClipSelect?.addEventListener('change', () => {
   state.timelineTime = 0;
   state.timelineKey = null;
   state.timelineStateName = null;
+  state.timelineTransition = null;
   syncTimelineUI();
   applyTimelinePreview();
+  if (state.timelinePreviewPlaying) startTimelinePreviewLoop();
 });
 timelineNewClipButton?.addEventListener('click', () => newTimelineClip());
 timelineAddKeyButton?.addEventListener('click', () => addTimelineKey());
 timelineDeleteKeyButton?.addEventListener('click', () => deleteTimelineKey());
 timelineScrub?.addEventListener('input', () => {
   ensureTimelineEditable();
+  pauseTimelinePreview();
   state.timelineTime = Number(timelineScrub.value) || 0;
   if (timelineTimeEl) timelineTimeEl.textContent = `${state.timelineTime.toFixed(2)} s`;
   applyTimelinePreview();
   scheduleTimelineGraph();
+});
+timelinePreviewToggle?.addEventListener('click', () => {
+  ensureTimelineEditable();
+  if (state.timelinePreviewPlaying) {
+    pauseTimelinePreview();
+    requestFullRender();
+  } else {
+    setTimelinePreviewPlaying(true);
+  }
 });
 timelineClearPreview?.addEventListener('click', () => {
   clearTimelinePreview();
@@ -3429,6 +3770,7 @@ timelineValueInputs.forEach((input) => {
   if (!input) return;
   input.addEventListener('focus', () => {
     ensureTimelineEditable();
+    pauseTimelinePreview();
     timelineValueEditBefore = captureHistorySnapshot();
   });
   const applyValue = () => {
@@ -6200,7 +6542,13 @@ function setWorkbenchPanel(panel) {
   }
   if (panel === 'timeline') {
     ensureTimelineEditable();
+    state.timelineTransition = null;
+    state.timelinePreviewPlaying = Boolean(selectedTimelineClip());
     syncTimelineUI();
+    applyTimelinePreview();
+    startTimelinePreviewLoop();
+  } else if (state.timelinePreviewPlaying || timelinePreviewRaf) {
+    pauseTimelinePreview();
   }
 }
 
@@ -13908,6 +14256,7 @@ addButton.addEventListener('click', async () => {
 
 playStartButton?.addEventListener('click', async () => {
   try {
+    suspendTimelinePreviewForPlay();
     if (state.playback?.paused) playController.resume();
     else await playController.start();
   } catch (error) {
@@ -14001,6 +14350,7 @@ window.__scene3d = {
     return object ? { id: object.id, name: object.name, kind: object.kind } : null;
   },
   async play() {
+    suspendTimelinePreviewForPlay();
     if (state.playback?.paused) playController.resume();
     else await playController.start();
     return playController.stateInfo();
@@ -14127,6 +14477,16 @@ window.__scene3d = {
   },
   clearAnimationPreview() {
     clearTimelinePreview();
+  },
+  setTimelinePreviewPlaying(playing = true) {
+    return setTimelinePreviewPlaying(Boolean(playing));
+  },
+  pauseTimelinePreview() {
+    pauseTimelinePreview();
+    return timelineStateSnapshot();
+  },
+  advanceTimelinePreview(dt = 0) {
+    return advanceTimelinePreview(Number(dt) || 0);
   },
   timelineState() {
     return timelineStateSnapshot();

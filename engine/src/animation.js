@@ -82,23 +82,50 @@ export function sampleClip(clip, time) {
   return { time: sampleTime, objects, parts };
 }
 
-/** Blend two samples so a state transition can cross-fade. */
+function neutralTrackValue(property, peer) {
+  switch (property) {
+    case 'position':
+    case 'rotation':
+      return [0, 0, 0];
+    case 'scale':
+      return [1, 1, 1];
+    case 'opacity':
+      return 1;
+    case 'visible':
+      return true;
+    case 'transform':
+      return { position: [0, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] };
+    default:
+      if (Array.isArray(peer)) return peer.map(() => 0);
+      return typeof peer === 'number' ? 0 : (peer ?? 0);
+  }
+}
+
+/**
+ * Blend two samples so a state transition can cross-fade. Properties present
+ * only in the outgoing clip fade toward the neutral transform instead of
+ * sticking at their last value and snapping when the transition ends; the
+ * same rule applies to the incoming clip's properties fading in from neutral.
+ */
 export function blendSamples(a, b, weight) {
   const t = Math.max(0, Math.min(1, weight));
   if (!a) return b;
   if (!b) return a;
   const merge = (mapA, mapB) => {
     const out = new Map();
-    for (const [key, value] of mapA) out.set(key, { ...value });
-    for (const [key, value] of mapB) {
-      const existing = out.get(key);
-      if (!existing) {
-        out.set(key, { ...value });
-        continue;
+    const keys = new Set([...mapA.keys(), ...mapB.keys()]);
+    for (const key of keys) {
+      const valueA = mapA.get(key) || {};
+      const valueB = mapB.get(key) || {};
+      const merged = {};
+      const properties = new Set([...Object.keys(valueA), ...Object.keys(valueB)]);
+      for (const property of properties) {
+        const peer = valueA[property] ?? valueB[property];
+        const start = valueA[property] ?? neutralTrackValue(property, peer);
+        const end = valueB[property] ?? neutralTrackValue(property, peer);
+        merged[property] = lerpValue(start, end, t);
       }
-      for (const [property, target] of Object.entries(value)) {
-        existing[property] = lerpValue(existing[property], target, t);
-      }
+      out.set(key, merged);
     }
     return out;
   };

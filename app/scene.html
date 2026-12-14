@@ -1610,9 +1610,9 @@
   .timeline-track .keys { color: var(--faint); font-variant-numeric: tabular-nums; }
   .timeline-graph-area { flex: 1 1 auto; min-width: 0; position: relative; background: #111317; }
   .timeline-graph-area canvas { display: block; }
-  .timeline-side { flex: 0 0 212px; display: grid; align-content: start; gap: 6px; }
+  .timeline-side { flex: 0 0 212px; min-height: 0; display: grid; align-content: start; gap: 4px; overflow: auto; }
   .timeline-side-actions { display: flex; gap: 4px; }
-  .timeline-side-actions button { flex: 1 1 0; }
+  .timeline-side-actions button { flex: 1 1 0; min-width: 0; padding: 3px 5px; font-size: 9.5px; white-space: nowrap; }
   .timeline-field { display: grid; grid-template-columns: 48px 1fr; gap: 6px; align-items: center; color: var(--muted); font-size: 10.5px; }
   .timeline-field input[type="range"] { width: 100%; accent-color: var(--accent); }
   .timeline-value { display: flex; gap: 4px; }
@@ -1621,11 +1621,34 @@
   .timeline-states {
     border-top: 1px solid var(--line);
     padding: 6px 10px 8px;
+    display: flex;
+    gap: 12px;
+    flex: 0 0 132px;
+    height: 132px;
+    overflow: hidden;
+  }
+  .timeline-states-col {
+    flex: 1 1 0;
+    min-width: 0;
     display: grid;
     gap: 3px;
-    max-height: 104px;
+    align-content: start;
     overflow: auto;
   }
+  .timeline-transition-row .pair { color: var(--muted); min-width: 72px; font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .timeline-transition-row .pair b { color: var(--text); font-weight: 500; }
+  .timeline-transition-row input[type="number"] {
+    width: 58px;
+    background: #16181d;
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 3px 5px;
+    font: inherit;
+    font-size: 10px;
+  }
+  .timeline-transition-row .blend-unit { color: var(--faint); font-size: 10px; }
+  .timeline-state-row .blend-default { width: 58px; background: #16181d; color: var(--text); border: 1px solid var(--line); border-radius: 5px; padding: 3px 5px; font: inherit; font-size: 10px; }
   .timeline-state-row {
     display: flex;
     align-items: center;
@@ -2182,8 +2205,9 @@
             <label class="timeline-field"><span>Scrub</span><input id="timeline-scrub" type="range" min="0" max="1" step="0.01" value="0"></label>
             <span class="timeline-time" id="timeline-time">0.00 s</span>
             <div class="timeline-side-actions">
+              <button id="timeline-preview-toggle" type="button" aria-pressed="false" title="Play or pause the animation preview">Play</button>
               <button id="timeline-delete-key" type="button" title="Delete the selected keyframe">Delete key</button>
-              <button id="timeline-clear-preview" type="button">Clear preview</button>
+              <button id="timeline-clear-preview" type="button" title="Clear the timeline preview">Clear</button>
             </div>
           </div>
         </div>

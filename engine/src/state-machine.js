@@ -39,6 +39,7 @@ export function createStateMachine(machine, options = {}) {
   let previousTime = 0;
   let blendRemaining = 0;
   let blendDuration = 0;
+  const defaultBlend = Math.max(0, Number(machine?.defaultBlend) || 0);
   const firedTriggers = new Set();
 
   const clipFor = (stateName) => {
@@ -52,7 +53,10 @@ export function createStateMachine(machine, options = {}) {
     previousTime = stateTime;
     state = next;
     stateTime = 0;
-    blendDuration = Math.max(0, Number(transition?.blend) || 0);
+    // An explicit transition blend wins; otherwise the machine's default blend
+    // interpolates automatically (AI-style state transitions without authoring
+    // a duration on every edge). A transition without either snaps.
+    blendDuration = Math.max(0, Number(transition?.blend ?? defaultBlend) || 0);
     blendRemaining = blendDuration;
     return true;
   };

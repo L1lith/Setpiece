@@ -80,6 +80,23 @@ const blended = blendSamples(sampled, wrapped, 0.5);
 assert(JSON.stringify(blended.objects.get('actor').position) === JSON.stringify([0, 5, 0]),
   'blendSamples interpolates arrays');
 
+// A property present in only the outgoing clip fades toward neutral instead of
+// sticking at its last value and snapping when the transition ends.
+const outgoing = sampleClip({
+  id: 'out', duration: 1,
+  tracks: [{ target: 'actor', part: null, property: 'position', keys: [{ time: 0, value: [0, 10, 0] }] }],
+}, 0);
+const incoming = sampleClip({
+  id: 'in', duration: 1,
+  tracks: [{ target: 'actor', part: null, property: 'scale', keys: [{ time: 0, value: [1, 1, 1] }] }],
+}, 0);
+const fading = blendSamples(outgoing, incoming, 0.5);
+assert(JSON.stringify(fading.objects.get('actor').position) === JSON.stringify([0, 5, 0]),
+  'blendSamples fades a property missing from the incoming clip');
+const fadedOut = blendSamples(outgoing, incoming, 1);
+assert(JSON.stringify(fadedOut.objects.get('actor').position) === JSON.stringify([0, 0, 0]),
+  'blendSamples reaches neutral for a property absent from the incoming clip');
+
 // Object offset tracks compose onto the simulated base matrix.
 const base = M4.translate(0, 20, 0);
 const animated = applyObjectTracks(base, { position: [10, -5, 3], scale: [2, 2, 2] });
@@ -116,6 +133,23 @@ assert(engineMachine.state === 'idle', 'state machine starts in the default stat
 engineMachine.update(1 / 60, { speed: 10 });
 assert(engineMachine.state === 'walk', `speed transition moved to ${engineMachine.state}`);
 assert(engineMachine.sample().blendRemaining > 0, 'transition records its blend window');
+
+// Default blend: a transition with no explicit blend interpolates automatically
+// using the machine's adjustable default.
+const defaultBlendMachine = createStateMachine({
+  id: 'default-blend',
+  defaultState: 'idle',
+  defaultBlend: 0.25,
+  parameters: [{ name: 'go', type: 'trigger', default: false }],
+  states: [{ name: 'idle', clip: 'idle' }, { name: 'walk', clip: 'walk' }],
+  transitions: [{ from: 'idle', to: 'walk', conditions: [{ parameter: 'go', op: 'trigger' }] }],
+}, { clips: [clip, walkClip] });
+defaultBlendMachine.update(1 / 60, { go: true });
+assert(defaultBlendMachine.state === 'walk', 'default blend machine switched state');
+const defaultBlendSample = defaultBlendMachine.sample();
+assert(near(defaultBlendSample.blend, 0.25) && near(defaultBlendSample.blendRemaining, 0.25),
+  `default blend applied (${defaultBlendSample.blendRemaining})`);
+
 engineMachine.update(0.1, { speed: 0 });
 assert(engineMachine.state === 'idle', 'speed < 1 returns to idle');
 engineMachine.trigger('jumpRequest');

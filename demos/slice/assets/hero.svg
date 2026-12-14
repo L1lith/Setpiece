@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="40" height="44" viewBox="0 0 40 44">
   <g id="legs">
-    <rect x="11" y="33" width="7" height="10" rx="2.5" fill="#375a8c"/>
-    <rect x="22" y="33" width="7" height="10" rx="2.5" fill="#375a8c"/>
+    <g id="leg-left"><rect x="11" y="33" width="7" height="10" rx="2.5" fill="#375a8c"/></g>
+    <g id="leg-right"><rect x="22" y="33" width="7" height="10" rx="2.5" fill="#375a8c"/></g>
   </g>
   <g id="body">
     <rect x="8" y="18" width="24" height="18" rx="7" fill="#ff9f43"/>
