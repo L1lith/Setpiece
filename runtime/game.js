@@ -181,6 +181,12 @@ export function createGame(options = {}) {
     clock += dt;
     stepCount += 1;
     const wasJumpHeld = readKey(input, 'Space');
+    // Remember the previous fixed pose for render interpolation. Only moving
+    // entities need it, but copying every active entity keeps the render map
+    // uniform and cheap (a handful of objects per scene).
+    for (const entity of activeEntities()) {
+      entity.prev = { x: entity.x, y: entity.y, z: entity.z };
+    }
     for (const entity of activeEntities()) {
       if (entity.controller !== 'character') continue;
       const move = axis(input);
@@ -225,34 +231,43 @@ export function createGame(options = {}) {
     return steps;
   };
 
-  const renderState = () => ({
-    time: clock,
-    fixedStep,
-    stepCount,
-    level: activeLevel,
-    camera: scene.camera,
-    entities: activeEntities().map((entity) => ({
-      id: entity.id,
-      name: entity.name,
-      sourceId: entity.sourceId,
-      kind: entity.kind,
-      x: entity.x,
-      y: entity.y,
-      z: entity.z,
-      width: entity.width,
-      height: entity.height,
-      depth: entity.depth,
-      rotation: { ...entity.rotation },
-      scale: { ...entity.scale },
-      matrix: matrixFromEntity(entity),
-      visible: entity.visible,
-      opacity: entity.opacity,
-      renderPriority: entity.renderPriority,
-    })),
-  });
+  const renderState = (alpha = 1) => {
+    const blend = Math.max(0, Math.min(1, Number.isFinite(Number(alpha)) ? Number(alpha) : 1));
+    return {
+      time: clock,
+      fixedStep,
+      stepCount,
+      level: activeLevel,
+      camera: scene.camera,
+      entities: activeEntities().map((entity) => {
+        const previous = entity.prev || entity;
+        const x = previous.x + (entity.x - previous.x) * blend;
+        const y = previous.y + (entity.y - previous.y) * blend;
+        const z = previous.z + (entity.z - previous.z) * blend;
+        return {
+          id: entity.id,
+          name: entity.name,
+          sourceId: entity.sourceId,
+          kind: entity.kind,
+          x,
+          y,
+          z,
+          width: entity.width,
+          height: entity.height,
+          depth: entity.depth,
+          rotation: { ...entity.rotation },
+          scale: { ...entity.scale },
+          matrix: matrixFromEntity({ ...entity, x, y, z }),
+          visible: entity.visible,
+          opacity: entity.opacity,
+          renderPriority: entity.renderPriority,
+        };
+      }),
+    };
+  };
 
-  const render = () => {
-    const state = renderState();
+  const render = (alpha = 1) => {
+    const state = renderState(alpha);
     if (typeof options.render === 'function') options.render(state);
     return state;
   };

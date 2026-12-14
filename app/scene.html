@@ -297,6 +297,41 @@
   .collapse-section > summary::after { content: '▸'; color: var(--faint); margin-left: 2px; font-size: 10px; }
   .collapse-section[open] > summary::after { content: '▾'; }
   .collapse-section .keys, .collapse-section .stats { border-top: 0; }
+  .play-panel { padding: 2px 12px 10px; display: grid; gap: 6px; }
+  .play-field {
+    display: grid;
+    grid-template-columns: 54px 1fr;
+    gap: 8px;
+    align-items: center;
+    color: var(--muted);
+    font-size: 11px;
+  }
+  .play-field select {
+    min-width: 0;
+    background: #1b1d21;
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 4px 6px;
+    font: inherit;
+    font-size: 11px;
+    outline: none;
+  }
+  .play-actions { display: flex; gap: 6px; }
+  .play-actions button {
+    flex: 1 1 0;
+    height: 24px;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    background: #191b1f;
+    color: var(--text);
+    font: inherit;
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .play-actions button:hover:not(:disabled) { background: #23262b; }
+  .play-actions button:disabled { opacity: .35; cursor: default; }
+  .play-panel .hint { margin: 0; color: var(--faint); font-size: 10px; }
 
 
   .axis-x { color: var(--x); }
@@ -1556,6 +1591,20 @@
   </div>
   </details>
 
+  <details class="collapse-section" id="play-section">
+    <summary class="section-head"><span>Play</span><span id="play-status">Stopped</span></summary>
+    <div class="play-panel">
+      <label class="play-field">
+        <span>Player</span>
+        <select id="play-player" title="Object controlled by WASD during Play"></select>
+      </label>
+      <div class="play-actions">
+        <button id="play-add-actor" type="button" title="Add a billboard test actor and make it the player">Add test actor</button>
+      </div>
+      <p class="hint" id="play-hint">WASD move · Space jump</p>
+    </div>
+  </details>
+
   <details class="collapse-section" id="help-section">
     <summary class="section-head"><span>Help</span><span>Shortcuts</span></summary>
     <div class="keys">
@@ -1636,6 +1685,18 @@
     <div class="tool-cluster" id="render-mode">
       <button data-render="editor" aria-pressed="true">Editor</button>
       <button data-render="rendered">Rendered</button>
+    </div>
+    <span class="sep"></span>
+    <div class="tool-cluster play-cluster" id="play-controls" role="group" aria-label="Playback">
+      <button id="play-start" class="tool-icon" title="Play simulation" aria-label="Play" aria-pressed="false">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.2 12.4 8 5 12.8Z" fill="currentColor"/></svg>
+      </button>
+      <button id="play-pause" class="tool-icon" title="Pause simulation" aria-label="Pause" disabled>
+        <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="3.5" width="2.8" height="9" rx=".6" fill="currentColor"/><rect x="9.2" y="3.5" width="2.8" height="9" rx=".6" fill="currentColor"/></svg>
+      </button>
+      <button id="play-stop" class="tool-icon" title="Stop and restore the scene" aria-label="Stop" disabled>
+        <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1" fill="currentColor"/></svg>
+      </button>
     </div>
     <span class="sep"></span>
     <div class="project-control">
