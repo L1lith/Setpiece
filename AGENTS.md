@@ -1318,7 +1318,8 @@ Each of these was a real bug. Do not reintroduce them.
      the ESMV license notice, `fs`/`util` shims for Jabr, and work around the
      1.1.6 getPlugins/removePlugin/level-loader quirks without editing Lili.
      Editor Play and the exported project render the same frame at the same
-     simulated time (SSIM 0.9867, MAE 0.78, residual 1 px antialiasing edges).
+     simulated time (SSIM 0.9989, MAE 0.12 after the V-flip fix in item 113;
+     residual 1 px antialiasing edges).
 
 136. **Animation sampling puts easing on the outgoing key and clamps scrub
      wrap.** `sampleTrack` uses `a.easing || b.easing`, so a `step` key holds
@@ -1440,10 +1441,45 @@ Each of these was a real bug. Do not reintroduce them.
      (loads `/demos/<name>/scene.json`) and `?scene=<url>`, skips last-project
      restore for an explicit demo, and `?play=1` starts Play after the backend
      settles; `tools/serve.mjs` exposes `/demo` and `/play` redirects for the
-     slice. `window.__demoSceneReady`, `__demoPlayReady` and `__demoSceneError`
-     report startup state; `tools/demo-check.mjs` verifies the Node fixed-step
-     path (settle, railing block, jump, level swap and return) and both browser
-     URLs.
+     slice. Demo URLs pin WebGL2/Editor and skip the deferred Auto benchmark so
+     startup cannot interrupt Play with benchmark frames.
+     `window.__demoSceneReady`, `__demoPlayReady` and `__demoSceneError` report
+     startup state; `tools/demo-check.mjs` verifies the Node fixed-step path
+     (settle, railing block, jump, level swap and return), both browser URLs,
+     and that Play's FPS meter reads at least 30 FPS (currently 59-60 FPS in
+     headless SwiftShader).
+
+148. **CPU material shading and Play compositing must not allocate or reparse
+     per pixel.** The Play demo originally measured 0-3 FPS: profiling 3 s
+     showed 2.98 s of script time, dominated by `hexChannels` (7260 samples)
+     and `renderMaterialMesh` (1146) because `evaluateMaterial` re-parsed three
+     hex colours, allocated vectors and recomputed sin/cos for every covered
+     pixel, and the map cube was re-rasterised every frame. Fixes:
+     (a) `prepareMaterial` parses colours/trig/tile once and
+     `evaluatePreparedInto` writes into a reusable scratch array with scalar
+     math; the CPU rasterizer inlines barycentric/perspective interpolation and
+     handles material or vertex colours without per-pixel arrays;
+     (b) mapped-cube entries are cached like other static entries with the
+     material properties in the cache key, so a static floor rasterises once
+     per camera/material instead of every Play frame;
+     (c) cached entry canvases are blitted only inside their projected object
+     rectangle (4 px margin) rather than copying the full viewport four times;
+     (d) a `opacity=".85"` rect in the demo hero created a full-canvas layer
+     composite every frame, so the asset uses a solid tint instead.
+     Measured after: Play rAF interval 16.67 ms, FPS meter 59-60, render
+     frameMs ~6 ms, 178 fixed steps in 3 s; `material-check`, `lilis-check`,
+     `video-check`, `voxel-check`, `anim-check`, `pick-check`,
+     `renderer-check` and `extrude-check` stay green.
+
+149. **The FPS meter says Idle when on-demand rendering is stopped.** The
+     meter counts actual renders in the last second; an idle orbit view with
+     Continuous rendering off produced 2-5 trailing renders from startup or
+     Auto measurement and displayed "2 FPS" while interaction was a full 60 Hz,
+     which read as a broken renderer. `updateFpsMeter` now shows `Idle` when
+     fewer than two frames were drawn, and `measureLiveFps` returns `null` for
+     that case so the status line omits a meaningless rate. During Play,
+     dragging, continuous rendering or water animation the real rate is shown
+     (59-60 FPS on the demo).
 
 ## Retained textured-plane runtime
 

@@ -2754,7 +2754,10 @@ function measureLiveFps(duration = 600) {
   // it instead of rendering extra frames.
   const now = performance.now();
   const recent = renderedFrameTimes.filter((time) => now - time <= duration);
-  return recent.length / (duration / 1000);
+  // On-demand rendering stops while the scene is still; do not report a
+  // meaningless 2-5 FPS from a couple of trailing requests. The meter says
+  // Idle in that state and only shows a rate while frames are actually drawn.
+  return recent.length < 2 ? null : recent.length / (duration / 1000);
 }
 
 function scheduleLiveFps(delay = 150) {
@@ -6821,7 +6824,9 @@ function updateFpsMeter() {
   if (!fpsMeter) return;
   const now = performance.now();
   renderedFrameTimes = renderedFrameTimes.filter((time) => now - time < 1000);
-  fpsMeter.textContent = `${renderedFrameTimes.length} FPS`;
+  fpsMeter.textContent = renderedFrameTimes.length < 2
+    ? 'Idle'
+    : `${renderedFrameTimes.length} FPS`;
 }
 function startContinuousFrameLoop() {
   if (state.continuousLoop || !state.continuousRender) return;
@@ -7149,6 +7154,18 @@ function rectsOverlap(a, b) {
 }
 
 
+function entryCropRect(entry, camera, width, height) {
+  const bounds = projectedObjectRect(entry.object, camera, width, height);
+  if (!bounds) return null;
+  const margin = 4;
+  const x = Math.max(0, Math.floor(bounds.minX) - margin);
+  const y = Math.max(0, Math.floor(bounds.minY) - margin);
+  const x1 = Math.min(width, Math.ceil(bounds.maxX) + margin);
+  const y1 = Math.min(height, Math.ceil(bounds.maxY) + margin);
+  if (x1 <= x || y1 <= y) return null;
+  return { x, y, width: x1 - x, height: y1 - y };
+}
+
 function drawEntriesDirectly(images, width, height) {
   if (images.length === 1) return images[0].off;
   const out = document.createElement('canvas');
@@ -7157,7 +7174,16 @@ function drawEntriesDirectly(images, width, height) {
   const context = out.getContext('2d');
   for (const image of images) {
     context.globalAlpha = clamp(Number(image.opacity ?? image.object.opacity ?? 1), 0, 1);
-    context.drawImage(image.off, 0, 0, width, height);
+    const rect = image.rect;
+    if (rect) {
+      // Entry rasters are full viewport canvases, but most objects cover a
+      // small part of it. Blitting only the projected rectangle removes four
+      // full-canvas copies per Play frame (~40 % of the demo frame budget).
+      context.drawImage(image.off, rect.x, rect.y, rect.width, rect.height,
+        rect.x, rect.y, rect.width, rect.height);
+    } else {
+      context.drawImage(image.off, 0, 0, width, height);
+    }
   }
   context.globalAlpha = 1;
   return out;
@@ -7497,10 +7523,15 @@ function renderLegacy(quality) {
       && !waterQuad && entry.object.materialTopMeshDisabled && entry.object.materialSideScene;
     const plainCacheable = !entry.object.materialScene && !entry.object.materialRaster
       && !entry.object.materialHeight && !entry.object.materialHeightExpression && entry.object.kind !== 'cube';
+    const meshMaterialCacheable = Boolean(entry.meshMaterial && entry.material);
     const animationEntry = displayAnimationEntry(entry.object);
     // The cache key carries the entry root but not part matrices or animated
     // opacity, so an animated/preview entry must rasterise again.
-    const cacheable = !topMesh && !waterQuad && (sideCacheable || flatTopCacheable || plainCacheable)
+    // Map-material cubes are static geometry sampled once per camera/material:
+    // re-running the CPU material raster every Play frame was the whole demo
+    // frame budget (~300 ms per frame with the unoptimised sampler).
+    const cacheable = !topMesh && !waterQuad
+      && (sideCacheable || flatTopCacheable || plainCacheable || meshMaterialCacheable)
       && !(animationEntry?.animation || animationEntry?.parts);
     // FOV, warp and orthographic scale do not appear in the view matrix, so a
     // cache keyed only by the matrix reuses rasters drawn at the previous lens
@@ -7509,8 +7540,11 @@ function renderLegacy(quality) {
     const lensKey = camera.type === 'orthographic'
       ? `ortho|${camera.fov}|${camera.scale}`
       : `${camera.type}|${camera.fov}|${camera.warp ?? ''}`;
+    const materialKey = meshMaterialCacheable
+      ? `|meshmat:${entry.material.preset || entry.material.kind || ''}|${entry.material.tileSize}|${entry.material.rotation}|${entry.material.colorA}|${entry.material.colorB}|${entry.material.accent}`
+      : '';
     const cacheKey = cacheable
-      ? `${state.renderMode}|${width}x${height}|${lensKey}|${camera.view.join(',')}|${entry.object.matrix.join(',')}|${entry.root.join(',')}|${entry.side || ''}|${entry.object.sideColorMode || 'exact'}|${entry.object.sideSolidColor || ''}|${entry.object.materialSideVersion || 0}`
+      ? `${state.renderMode}|${width}x${height}|${lensKey}|${camera.view.join(',')}|${entry.object.matrix.join(',')}|${entry.root.join(',')}|${entry.side || ''}|${entry.object.sideColorMode || 'exact'}|${entry.object.sideSolidColor || ''}|${entry.object.materialSideVersion || 0}${materialKey}`
       : '';
     const cacheStore = cacheable
       ? (entry.object.renderCacheMap || (entry.object.renderCacheMap = new Map()))
@@ -7526,6 +7560,7 @@ function renderLegacy(quality) {
         side: entry.side,
         sideFaces: entry.sideFaces,
         opacity: objectRenderOpacity(entry.object),
+        rect: entryCropRect(entry, camera, width, height),
       });
       draws += cached.draws;
       continue;
@@ -7757,6 +7792,7 @@ function renderLegacy(quality) {
       side: entry.side,
       sideFaces: entry.sideFaces,
       opacity: objectRenderOpacity(entry.object),
+      rect: entryCropRect(entry, camera, width, height),
     });
     compileMs += entryCompile;
     rasterMs += entryRaster;
@@ -13779,10 +13815,14 @@ addDocument(DOCUMENTS[0].path, { history: false })
     if (startupScene.url) {
       try {
         await loadSceneFromUrl(startupScene.url);
-        if (startupScene.renderer === 'cpu' || startupScene.renderer === 'webgl2') {
-          state.rendererMode = startupScene.renderer;
-          applyRendererEffective(startupScene.renderer);
-        }
+        // A demo URL should be deterministic and quiet at startup: skip the
+        // deferred Auto benchmark (it renders CPU/WebGL2/WebGPU warm-up frames,
+        // which made the FPS meter read 2-5 FPS on an otherwise idle scene).
+        const demoRenderer = startupScene.renderer === 'cpu' ? 'cpu' : 'webgl2';
+        state.rendererMode = demoRenderer;
+        state.autoRendererDefault = demoRenderer;
+        state.renderStyleMode = 'editor';
+        applyRendererEffective(demoRenderer);
         state.projectDirty = false;
         restored = true;
         window.__demoSceneReady = true;
