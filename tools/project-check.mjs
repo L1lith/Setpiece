@@ -16,6 +16,7 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, extname, join, normalize } from 'node:path';
 import { strFromU8, unzipSync } from '../app/vendor/fflate.js';
 import { normalizeProjectPath } from '../app/project.js';
+import { SCENE_VERSION } from '../engine/src/scene-schema.js';
 
 const OUT = 'out/project-check';
 const WEB = join(OUT, 'web');
@@ -297,7 +298,7 @@ async function main() {
     return { doc, state };
   });
   if (scene.doc.format !== 'setpiece.scene') fail('unexpected scene format');
-  if (scene.doc.version !== 1) fail(`unexpected scene version ${scene.doc.version}`);
+  if (scene.doc.version !== SCENE_VERSION) fail(`unexpected scene version ${scene.doc.version}`);
   if (!Array.isArray(scene.doc.objects) || scene.doc.objects.length < 3) fail('scene objects missing');
   const assetIds = Object.keys(scene.doc.assets || {});
   if (assetIds.length < 2) fail('scene has too few manifest assets');

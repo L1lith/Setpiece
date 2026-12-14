@@ -12,6 +12,7 @@ import { userSpaceOf, artworkPlacement } from '../engine/src/camera.js';
 import { viewPixelRatio, MAX_SOURCE_PIXELS, MAX_SOURCE_SIDE } from '../engine/src/resolution.js';
 import { createImageDecoder } from '../app/svg-images.js';
 import * as M4 from '../engine/src/mat4.js';
+import { migrateSceneDocument } from '../engine/src/scene-schema.js';
 import { createWebGL2Backend } from './backend-webgl2.js';
 import { createWebGPUBackend } from '../backends/webgpu/backend.js';
 
@@ -468,7 +469,7 @@ async function boot() {
   const url = documentUrl();
   const response = await fetch(url);
   if (!response.ok) throw new Error(`scene ${url} failed: HTTP ${response.status}`);
-  scene = await response.json();
+  scene = migrateSceneDocument(await response.json());
   resources = await createSceneResources(scene, url.href, backend);
   camera = createCameraState(scene, resources.objects);
   resizeIfNeeded();

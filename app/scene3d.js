@@ -54,6 +54,75 @@ import {
   supportsFsa,
   writeSceneFile,
 } from './project.js';
+import {
+  SCENE_FORMAT,
+  SCENE_VERSION,
+  cameraToDocument,
+  cameraFromDocument,
+  faceCameraFromDocument,
+  objectToDocument,
+  normalizeOptionalSections,
+  migrateSceneDocument,
+} from '../engine/src/scene-schema.js';
+import {
+  createEditorState,
+  captureHistorySnapshot as captureSnapshot,
+  historySnapshotKey,
+  cloneCameraStateFrom,
+} from './editor/store.js';
+import {
+  selectObjectInState,
+  selectCameraInState,
+  clearSelectionInState,
+  selectObjectSetInState,
+  selectObjectIdsExact,
+} from './editor/selection.js';
+import {
+  SNAP_STEP,
+  clamp,
+  rad,
+  deg,
+  snapToStep,
+  normalize3,
+  dot3,
+  axisVector,
+  axisAngle,
+  positionOf,
+  decompose,
+  composeMatrix,
+  cameraBasis,
+  worldPerPixelAt,
+  grabDelta,
+  modalTransform,
+} from './editor/transform-tools.js';
+import {
+  groupById as outlinerGroupById,
+  groupIsDescendantOf as outlinerGroupIsDescendantOf,
+  canDropListPayload as outlinerCanDropListPayload,
+  nodeParentId as outlinerNodeParentId,
+  ensureNodeOrders as outlinerEnsureNodeOrders,
+  childrenOf as outlinerChildrenOf,
+  nextOrder as outlinerNextOrder,
+  orderedEntryIndex as outlinerOrderedEntryIndex,
+  groupMembers as outlinerGroupMembers,
+  groupChain as outlinerGroupChain,
+  pruneEmptyGroups as outlinerPruneEmptyGroups,
+} from './editor/outliner.js';
+import {
+  roundText,
+  closeNumbers,
+  parseTransformInputs,
+} from './editor/inspector.js';
+import {
+  requestFrameRender,
+  fullRenderRequest,
+} from './editor/render-loop.js';
+import {
+  assetBaseName,
+  sanitizeAssetFileName,
+  readAssetBytes,
+} from './editor/project-bridge.js';
+import { emptyGraphDoc } from './editor/graph-bridge.js';
 
 // Headless screenshot/export runs must render on demand, never animate.
 //
@@ -103,13 +172,7 @@ const LENS_FOV = { orthographic: 45, perspective: 42, fisheye: 60 };
 // the handle would snap back to 20 without changing the view.
 const FOV_MIN = 5;
 const FOV_MAX = 170;
-const SNAP_STEP = { grab: 1, rotate: 5, scale: 0.1 };
 // Stagger overlapping guides in screen space: X −2 px, Y 0, Z +2 px.
-
-function snapToStep(value, step) {
-  const snapped = Math.round(value / step) * step;
-  return Object.is(snapped, -0) ? 0 : snapped;
-}
 
 
 const canvas = document.getElementById('view');
@@ -252,187 +315,11 @@ const faceModeButtons = ['active', 'camera'].map((mode) =>
 
 const PROJECT_MODE_KEY = 'setpiece-project-mode';
 
-const state = {
-  objects: [],
-  groups: [],
-  objectSeq: 0,
-  groupSeq: 0,
-  assetSeq: 0,
-  sceneName: 'Untitled',
-  pickThroughTransparent: true,
-  project: null,
-  projectRecord: null,
-  projectMode: 'folder',
-  projectDirty: false,
-  projectBusy: false,
-  autosaveTimer: null,
-  autosavePending: false,
-  editRevision: 0,
-  selected: null, // { kind: 'object', id } | { kind: 'camera' } | null
-  selectedIds: [], // object ids; state.selected is the last/primary object
-  cameraInSelection: false,
-  selectionAnchor: null, // { kind:'camera'|'object'|'group', id?/groupId? } for shift-range
-  listRows: [],
-  sidebarCollapsed: false,
-  mouseMode: 'select',
-  inspectorDismissed: false,
-  workbenchPanel: null,
-  graphEditorMounted: false,
-  graphEditor: null,
-  renderMode: 'editor',
-  rendererMode: 'auto',
-  rendererEffective: 'webgl2',
-  cpuRenderer: false,
-  rendererInfo: null,
-  liveFps: null,
-  liveFpsPending: false,
-  gpuReason: null,
-  gpuSupported: null,
-  gpuPreparing: null,
-  sceneGPU: null,
-  renderStyleMode: 'auto',
-  styleInfo: null,
-  autoBackendBenchmarking: false,
-  autoStyleBenchmarking: false,
-  materialPreviewRaster: null,
-  lastGraphPreview: null,
-  materialPreviewScheduled: false,
-  materialPreviewTargetId: null,
-  materialResolutionTimer: null,
-  lastRenderQuality: 1,
-  materialGraphActive: false,
-  graphTargetId: null,
-  graphLoading: false,
-  camera: {
-    matrix: M4.invert(M4.lookAt([-205.1, 125.8, -460.9], [0, 0, 0], [0, 1, 0])),
-    fov: 48,
-    warp: 0.5,
-    lens: 'perspective',
-    resolution: [1280, 960],
-    orthoHeight: 360,
-    cropAspect: true,
-    aimFit: false,
-  },
-  view: {
-    mode: 'orbit',
-    target: [0, 0, 0],
-    yaw: -24,
-    pitch: 14,
-    distance: 520,
-    zoom: 1,
-    lens: 'perspective',
-    fov: 42,
-    warp: 0.5,
-    orthoHeight: 360,
-  },
-  sceneRadius: 120,
-  cameraFitInfo: null,
-  alignAsGroup: false,
-  alignPreserveGroups: false,
-  axisMarkers: [],
-  // Y is up in this scene, so the horizontal floor is XZ at y=0. The XY plane
-  // at z=0 is the artwork backdrop, not the floor; keep both vertical planes
-  // off by default. All three remain separate switches for a future View menu.
-  gridFloor: true,
-  gridBackdrop: false,
-  gridSide: false,
-  last: null,
-  backgroundCache: null,
-  lastCamera: null,
-  lastRegion: null,
-  raf: null,
-  dragLoop: null,
-  dragQuality: 1,
-  dragFrameEma: 0,
-  dragLastAt: 0,
-  dragDprCap: null,
-  waterQuadFallback: false,
-  waterSlowFrames: 0,
-  autoRendererDefault: null,
-  autoStyleDefault: null,
-  autoBenchmarkTimer: null,
-  pendingQuality: null,
-  renderMs: 0,
-  lastExtrudeCost: null,
-  lastAddCost: null,
-  pointer: { x: 0, y: 0 },
-  dragging: null,
-  orbit: false,
-  panning: false,
-  moved: 0,
-  modal: null,
-  syncingInspector: false,
-  history: {
-    undo: [],
-    redo: [],
-    limit: 100,
-    restoring: false,
-  },
-};
-state.projectMode = initialProjectMode();
+const state = createEditorState({ initialProjectMode });
 
-const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
-const rad = (deg) => (deg * Math.PI) / 180;
-const deg = (value) => (value * 180) / Math.PI;
-function cloneCameraState() {
-  return {
-    ...state.camera,
-    matrix: state.camera.matrix.slice(),
-    resolution: [...state.camera.resolution],
-  };
-}
-
-// History stores logical scene state, not serialized documents. Object records
-// keep their parsed scene/renderScene/texture references, so undoing a delete
-// is cheap; only matrices and camera fields need defensive copies.
-function cloneViewState() {
-  return { ...state.view, target: [...state.view.target] };
-}
-
-function captureHistorySnapshot(includeView = false) {
-  return {
-    objects: state.objects.map((object) => ({
-      ...object,
-      matrix: object.matrix.slice(),
-      faceCamera: { ...(object.faceCamera || { x: false, y: false, z: false, mode: 'active' }) },
-    })),
-    camera: cloneCameraState(),
-    groups: state.groups.map((group) => ({ ...group })),
-    cameraInSelection: state.cameraInSelection,
-    selected: state.selected ? { ...state.selected } : null,
-    selectedIds: [...state.selectedIds],
-    objectSeq: state.objectSeq,
-    groupSeq: state.groupSeq,
-    sceneRadius: state.sceneRadius,
-    ...(includeView ? { view: cloneViewState() } : {}),
-  };
-}
-
-function historySnapshotKey(snapshot) {
-  const clean = (value) => Number(value.toFixed(5));
-  return JSON.stringify({
-    objects: snapshot.objects.map((object) => {
-      const face = object.faceCamera || {};
-      return [object.id, object.name, object.kind || 'svg', object.matrix.map(clean),
-        Array.isArray(object.size) ? object.size.map(clean) : null,
-        Number(object.depth) || 0,
-        object.sideColorMode || 'exact',
-        object.sideSolidColor || '',
-        object.renderPriority || 0, object.opacity ?? 1,
-        face.x ? 1 : 0, face.y ? 1 : 0, face.z ? 1 : 0, face.mode || 'active',
-        object.visible === false ? 0 : 1, object.groupId || '', object.order ?? 0];
-    }),
-    groups: (snapshot.groups || []).map((group) => [group.id, group.name, group.visible !== false ? 1 : 0, group.collapsed ? 1 : 0, group.parentId || '', group.order ?? 0]),
-    camera: {
-      matrix: snapshot.camera.matrix.map(clean),
-      fov: snapshot.camera.fov,
-      warp: snapshot.camera.warp,
-      lens: snapshot.camera.lens,
-      resolution: snapshot.camera.resolution,
-      orthoHeight: snapshot.camera.orthoHeight,
-    },
-  });
-}
+// History snapshots store logical state; object records keep their parsed
+// scene/texture references so undoing a delete stays cheap.
+const captureHistorySnapshot = (includeView = false) => captureSnapshot(state, includeView);
 
 function syncHistoryButtons() {
   if (undoButton) undoButton.disabled = state.history.undo.length === 0;
@@ -460,6 +347,14 @@ function restoreHistorySnapshot(snapshot) {
   }));
   state.camera = cloneCameraStateFrom(snapshot.camera);
   state.groups = (snapshot.groups || []).map((group) => ({ ...group }));
+  if (snapshot.materials) state.materials = JSON.parse(JSON.stringify(snapshot.materials));
+  if (snapshot.colliders) state.colliders = JSON.parse(JSON.stringify(snapshot.colliders));
+  if (snapshot.triggers) state.triggers = JSON.parse(JSON.stringify(snapshot.triggers));
+  if (snapshot.animations) state.animations = JSON.parse(JSON.stringify(snapshot.animations));
+  if (snapshot.stateMachines) state.stateMachines = JSON.parse(JSON.stringify(snapshot.stateMachines));
+  if (snapshot.rig) state.rig = JSON.parse(JSON.stringify(snapshot.rig));
+  if (snapshot.voxel) state.voxel = JSON.parse(JSON.stringify(snapshot.voxel));
+  if (snapshot.play) state.play = JSON.parse(JSON.stringify(snapshot.play));
   state.cameraInSelection = Boolean(snapshot.cameraInSelection);
   state.objectSeq = snapshot.objectSeq;
   state.groupSeq = snapshot.groupSeq || state.groupSeq;
@@ -486,14 +381,6 @@ function restoreHistorySnapshot(snapshot) {
   state.history.restoring = false;
   syncHistoryButtons();
   requestFullRender();
-}
-
-function cloneCameraStateFrom(camera) {
-  return {
-    ...camera,
-    matrix: camera.matrix.slice(),
-    resolution: [...camera.resolution],
-  };
 }
 
 function undoHistory() {
@@ -532,82 +419,6 @@ cubeOption.value = 'primitive:cube';
 cubeOption.textContent = 'Cube';
 primitiveGroup.appendChild(cubeOption);
 sourceSelect.appendChild(primitiveGroup);
-
-// --- small vector / matrix helpers -----------------------------------------
-
-function normalize3(v) {
-  const len = Math.hypot(v[0], v[1], v[2]) || 1;
-  return [v[0] / len, v[1] / len, v[2] / len];
-}
-
-function dot3(a, b) {
-  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
-
-function axisVector(axis) {
-  return axis === 'x' ? [1, 0, 0] : axis === 'y' ? [0, 1, 0] : [0, 0, 1];
-}
-
-/** Rodrigues rotation about an arbitrary world axis, as a column-major 4x4. */
-function axisAngle(axis, degrees) {
-  const [x, y, z] = normalize3(axis);
-  const angle = rad(degrees);
-  const c = Math.cos(angle);
-  const s = Math.sin(angle);
-  const t = 1 - c;
-  return [
-    t * x * x + c, t * x * y + s * z, t * x * z - s * y, 0,
-    t * x * y - s * z, t * y * y + c, t * y * z + s * x, 0,
-    t * x * z + s * y, t * y * z - s * x, t * z * z + c, 0,
-    0, 0, 0, 1,
-  ];
-}
-
-function positionOf(matrix) {
-  return [matrix[12], matrix[13], matrix[14]];
-}
-
-/** Decompose T * Rz * Ry * Rx * S into position / Euler degrees / scale. */
-function decompose(matrix) {
-  const sx = Math.hypot(matrix[0], matrix[1], matrix[2]) || 1e-9;
-  const sy = Math.hypot(matrix[4], matrix[5], matrix[6]) || 1e-9;
-  const sz = Math.hypot(matrix[8], matrix[9], matrix[10]) || 1e-9;
-  const r00 = matrix[0] / sx;
-  const r10 = matrix[1] / sx;
-  const r20 = matrix[2] / sx;
-  const r01 = matrix[4] / sy;
-  const r11 = matrix[5] / sy;
-  const r21 = matrix[6] / sy;
-  const r02 = matrix[8] / sz;
-  const r12 = matrix[9] / sz;
-  const r22 = matrix[10] / sz;
-  const ry = Math.asin(clamp(-r20, -1, 1));
-  let rx;
-  let rz;
-  if (Math.abs(r20) < 0.9999) {
-    rx = Math.atan2(r21, r22);
-    rz = Math.atan2(r10, r00);
-  } else {
-    rx = Math.atan2(-r12, r11);
-    rz = 0;
-  }
-  return {
-    position: [matrix[12], matrix[13], matrix[14]],
-    rotation: [deg(rx), deg(ry), deg(rz)],
-    scale: [sx, sy, sz],
-  };
-}
-
-function composeMatrix(position, rotation, scale) {
-  const r = M4.multiply(
-    M4.rotateZ(rotation[2]),
-    M4.multiply(M4.rotateY(rotation[1]), M4.rotateX(rotation[0])),
-  );
-  return M4.multiply(
-    M4.multiply(M4.translate(position[0], position[1], position[2]), r),
-    M4.scale(scale[0], scale[1], scale[2]),
-  );
-}
 
 // --- objects ---------------------------------------------------------------
 
@@ -788,7 +599,7 @@ function selectedObjects() {
 }
 
 function groupById(id) {
-  return state.groups.find((group) => group.id === id) || null;
+  return outlinerGroupById(state, id);
 }
 
 function objectGroup(object) {
@@ -1528,11 +1339,6 @@ async function decodeRasterFile(file) {
 
 function nextAssetId() {
   return `asset${++state.assetSeq}`;
-}
-
-function assetBaseName(path, fallback = 'asset') {
-  const name = String(path || '').split(/[\\/]/).pop();
-  return name || fallback;
 }
 
 function textAsset(text, name, mime = 'image/svg+xml', path = null) {
@@ -4350,21 +4156,6 @@ function updateGraphTitle() {
   graphTitle.textContent = object ? `Material · ${object.name}` : 'Material graph';
 }
 
-function emptyGraphDoc() {
-  return {
-    version: 1,
-    touched: false,
-    nodes: [{
-      id: 'output',
-      kind: 'output',
-      label: 'Material output',
-      position: { x: 330, y: 84 },
-      controls: {},
-    }],
-    connections: [],
-  };
-}
-
 function saveGraphForTarget(id = state.graphTargetId) {
   if (!id || !state.graphEditor) return;
   const object = state.objects.find((entry) => entry.id === id);
@@ -4684,43 +4475,27 @@ function selectObject(id, { additive = false } = {}) {
     clearSelection();
     return;
   }
-  state.inspectorDismissed = Boolean(pinnedCardFor({ kind: 'object', id }));
-  state.selectionAnchor = { kind: 'object', id };
-  if (!additive) {
-    state.cameraInSelection = false;
-    state.selectedIds = [id];
-    state.selected = { kind: 'object', id };
-  } else if (state.selectedIds.includes(id)) {
-    state.selectedIds = state.selectedIds.filter((entry) => entry !== id);
-    if (state.selected?.kind === 'object' && state.selected.id === id) {
-      const last = state.selectedIds[state.selectedIds.length - 1];
-      state.selected = last ? { kind: 'object', id: last } : null;
-    }
-  } else {
-    state.selectedIds = [...state.selectedIds, id];
-    state.selected = { kind: 'object', id };
-  }
+  selectObjectInState(state, id, {
+    additive,
+    pinned: Boolean(pinnedCardFor({ kind: 'object', id })),
+  });
   updateObjectList();
   updateInspector();
   requestRender(1);
 }
 
 function selectCamera({ additive = false } = {}) {
-  state.inspectorDismissed = Boolean(pinnedCardFor({ kind: 'camera' }));
-  state.selectionAnchor = { kind: 'camera' };
-  state.cameraInSelection = true;
-  if (!additive) state.selectedIds = [];
-  state.selected = { kind: 'camera' };
+  selectCameraInState(state, {
+    additive,
+    pinned: Boolean(pinnedCardFor({ kind: 'camera' })),
+  });
   updateObjectList();
   updateInspector();
   requestRender(1);
 }
 
 function clearSelection() {
-  state.selected = null;
-  state.selectedIds = [];
-  state.cameraInSelection = false;
-  state.selectionAnchor = null;
+  clearSelectionInState(state);
   updateObjectList();
   updateInspector();
   requestRender(1);
@@ -4749,27 +4524,16 @@ function makeEyeButton(visible, label, onToggle) {
   return button;
 }
 
-function selectionContainsAll(ids) {
-  return ids.length > 0 && ids.every((id) => state.selectedIds.includes(id));
-}
-
 function selectObjectSet(ids, { additive = false, primary = null } = {}) {
-  const valid = ids.filter((id) => state.objects.some((object) => object.id === id));
-  if (!valid.length) return;
-  if (additive && selectionContainsAll(valid)) {
-    state.selectedIds = state.selectedIds.filter((id) => !valid.includes(id));
-  } else if (additive) {
-    state.selectedIds = [...state.selectedIds, ...valid.filter((id) => !state.selectedIds.includes(id))];
-  } else {
-    state.selectedIds = [...new Set(valid)];
-  }
-  const last = primary && state.selectedIds.includes(primary)
-    ? primary
-    : state.selectedIds[state.selectedIds.length - 1];
-  state.selected = last ? { kind: 'object', id: last } : null;
+  const validIds = state.objects.map((object) => object.id);
+  if (!selectObjectSetInState(state, ids, { additive, primary, validIds })) return;
   updateObjectList();
   updateInspector();
   requestRender(1);
+}
+
+function selectionContainsAll(ids) {
+  return ids.length > 0 && ids.every((id) => state.selectedIds.includes(id));
 }
 
 let lastListClick = null;
@@ -4840,26 +4604,11 @@ function beginRowRename(kind, id) {
 
 let listDragPayload = null;
 
-function groupIsDescendantOf(groupId, ancestorId) {
-  let group = groupById(groupId);
-  const seen = new Set();
-  while (group && !seen.has(group.id)) {
-    if (group.id === ancestorId) return true;
-    seen.add(group.id);
-    group = group.parentId ? groupById(group.parentId) : null;
-  }
-  return false;
-}
+const groupIsDescendantOf = (groupId, ancestorId) =>
+  outlinerGroupIsDescendantOf(state, groupId, ancestorId);
 
-function canDropListPayload(payload, targetGroupId) {
-  if (!payload) return false;
-  if (targetGroupId && !groupById(targetGroupId)) return false;
-  if (payload.kind === 'group') {
-    if (payload.id === targetGroupId) return false;
-    if (targetGroupId && groupIsDescendantOf(targetGroupId, payload.id)) return false;
-  }
-  return true;
-}
+const canDropListPayload = (payload, targetGroupId) =>
+  outlinerCanDropListPayload(state, payload, targetGroupId);
 
 function clearDragState() {
   objectsEl.classList.remove('drop-target');
@@ -4982,32 +4731,10 @@ function selectListEntry(entry, event) {
   state.selectionAnchor = entry;
 }
 
-function groupMembers(groupId, { onlyVisible = false } = {}) {
-  const members = [];
-  const seen = new Set();
-  const walk = (parentId) => {
-    if (seen.has(parentId)) return;
-    seen.add(parentId);
-    for (const entry of childrenOf(parentId)) {
-      if (entry.kind === 'group') walk(entry.node.id);
-      else if (!onlyVisible || objectVisible(entry.node)) members.push(entry.node);
-    }
-  };
-  walk(groupId);
-  return members;
-}
+const groupMembers = (groupId, options = {}) =>
+  outlinerGroupMembers(state, groupId, { ...options, isVisible: objectVisible });
 
-function groupChain(object) {
-  const chain = [];
-  const seen = new Set();
-  let group = objectGroup(object);
-  while (group && !seen.has(group.id)) {
-    chain.push(group);
-    seen.add(group.id);
-    group = group.parentId ? groupById(group.parentId) : null;
-  }
-  return chain;
-}
+const groupChain = (object) => outlinerGroupChain(state, object);
 
 function uniqueGroupName(base = 'Group') {
   const names = new Set(state.groups.map((group) => group.name));
@@ -5017,17 +4744,7 @@ function uniqueGroupName(base = 'Group') {
   return `${base} ${index}`;
 }
 
-function groupHasContent(groupId, seen = new Set()) {
-  if (seen.has(groupId)) return false;
-  seen.add(groupId);
-  if (state.objects.some((object) => object.groupId === groupId)) return true;
-  return state.groups.some((group) => group.parentId === groupId
-    && groupHasContent(group.id, seen));
-}
-
-function pruneEmptyGroups() {
-  state.groups = state.groups.filter((group) => groupHasContent(group.id));
-}
+const pruneEmptyGroups = () => outlinerPruneEmptyGroups(state);
 
 function commonGroupAncestor(objects) {
   if (!objects.length) return null;
@@ -5177,63 +4894,13 @@ function updateGroupButtons() {
   ungroupSelectedButton.disabled = !selectedObjects().some((object) => object.groupId);
 }
 
-function nodeParentId(kind, node) {
-  return (kind === 'group' ? node.parentId : node.groupId) || null;
-}
+const nodeParentId = (kind, node) => outlinerNodeParentId(kind, node);
 
-function ensureNodeOrders() {
-  const parents = new Set([null, ...state.groups.map((group) => group.id)]);
-  for (const parentId of parents) {
-    const key = parentId || null;
-    const entries = [
-      ...state.groups
-        .filter((group) => (group.parentId || null) === key)
-        .map((group) => ({ kind: 'group', node: group })),
-      ...state.objects
-        .filter((object) => (object.groupId || null) === key)
-        .map((object) => ({ kind: 'object', node: object })),
-    ];
-    const seen = new Set();
-    let valid = entries.length > 0;
-    for (const entry of entries) {
-      if (!Number.isFinite(entry.node.order) || seen.has(entry.node.order)) {
-        valid = false;
-        break;
-      }
-      seen.add(entry.node.order);
-    }
-    if (valid) continue;
-    const ordered = entries
-      .map((entry, index) => ({ entry, index }))
-      .sort((a, b) => {
-        const ao = Number.isFinite(a.entry.node.order) ? a.entry.node.order : Infinity;
-        const bo = Number.isFinite(b.entry.node.order) ? b.entry.node.order : Infinity;
-        return ao === bo ? a.index - b.index : ao - bo;
-      });
-    ordered.forEach((item, index) => {
-      item.entry.node.order = index;
-    });
-  }
-}
+const ensureNodeOrders = () => outlinerEnsureNodeOrders(state);
 
-function childrenOf(parentId, { skipEnsure = false } = {}) {
-  if (!skipEnsure) ensureNodeOrders();
-  const key = parentId || null;
-  return [
-    ...state.groups
-      .filter((group) => (group.parentId || null) === key)
-      .map((group) => ({ kind: 'group', node: group })),
-    ...state.objects
-      .filter((object) => (object.groupId || null) === key)
-      .map((object) => ({ kind: 'object', node: object })),
-  ].sort((a, b) => a.node.order - b.node.order);
-}
+const childrenOf = (parentId, options = {}) => outlinerChildrenOf(state, parentId, options);
 
-function nextOrder(parentId) {
-  ensureNodeOrders();
-  const children = childrenOf(parentId, { skipEnsure: true });
-  return children.length ? children[children.length - 1].node.order + 1 : 0;
-}
+const nextOrder = (parentId) => outlinerNextOrder(state, parentId);
 
 let dropIndicatorEl = null;
 let listDropPosition = null;
@@ -5242,9 +4909,8 @@ function entryKey(entry) {
   return `${entry.kind}:${entry.node.id}`;
 }
 
-function orderedEntryIndex(parentId, kind, id) {
-  return childrenOf(parentId).findIndex((entry) => entry.kind === kind && entry.node.id === id);
-}
+const orderedEntryIndex = (parentId, kind, id) =>
+  outlinerOrderedEntryIndex(state, parentId, kind, id);
 
 function rowDropPosition(event, row, entry) {
   const depth = Number(row.dataset.depth) || 0;
@@ -5706,14 +5372,6 @@ function updateInspector() {
   state.syncingInspector = false;
   updateMaterialProperties(object);
   setInspectorOpen(true);
-}
-
-function roundText(value) {
-  return String(Math.round(value * 100) / 100);
-}
-
-function closeNumbers(a, b, epsilon = 0.006) {
-  return a.every((value, index) => Math.abs(value - b[index]) <= epsilon);
 }
 
 function applyInspector() {
@@ -6216,20 +5874,7 @@ function requestRender(quality = 1) {
   // A full-quality request from a material tick, selection or toolbar update
   // must not leapfrog the drag budget and reintroduce a 30 fps spike while the
   // camera is moving.
-  if (state.dragging && quality > state.dragQuality) quality = state.dragQuality;
-  if (!state.objects.length && !state.last) {
-    // The empty scene still needs a first paint for the grid and camera icon.
-  }
-  state.pendingQuality = state.pendingQuality == null
-    ? quality
-    : Math.min(state.pendingQuality, quality);
-  if (state.raf) return;
-  state.raf = requestAnimationFrame(() => {
-    state.raf = null;
-    const next = state.pendingQuality == null ? 1 : state.pendingQuality;
-    state.pendingQuality = null;
-    render(next);
-  });
+  requestFrameRender(state, quality, render);
 }
 
 function sceneEntriesForCamera(camera) {
@@ -7701,13 +7346,8 @@ function cancelViewSnap() {
 function requestFullRender() {
   // A low-quality animation frame may already be queued; upgrade that queue
   // instead of letting the minimum-quality rule leave the final snap soft.
-  if (state.raf) {
-    cancelAnimationFrame(state.raf);
-    state.raf = null;
-  }
-  state.pendingQuality = null;
   scheduleMaterialResolutionSync();
-  requestRender(1);
+  fullRenderRequest(state, render);
 }
 
 function easeInOutCubic(t) {
@@ -9035,58 +8675,6 @@ async function pickAt(event) {
 
 // --- modal transforms ------------------------------------------------------
 
-function cameraBasis(camera) {
-  const inv = M4.invert(camera.view);
-  if (!inv) return { right: [1, 0, 0], up: [0, 1, 0], forward: [0, 0, 1] };
-  return {
-    right: [inv[0], inv[1], inv[2]],
-    up: [inv[4], inv[5], inv[6]],
-    forward: [inv[8], inv[9], inv[10]],
-  };
-}
-
-function worldPerPixelAt(camera, point, region) {
-  const viewZ = Math.max(viewZOf(camera, point), 1e-3);
-  if (camera.type === 'orthographic') {
-    return 1 / Math.max((camera.scale * region.w) / camera.width, 1e-9);
-  }
-  if (camera.type === 'fisheye') {
-    const radius = Math.min(region.w, region.h) / 2;
-    return (viewZ * (rad(camera.fov) / 2)) / Math.max(radius, 1e-9);
-  }
-  return (2 * Math.tan(rad(camera.fov) / 2) * viewZ) / Math.max(region.w, 1);
-}
-
-function grabDelta(camera, pivot, axis, dx, dy, region) {
-  if (axis) {
-    const direction = axisVector(axis);
-    const p0 = projectWorld(pivot, M4.identity(), camera);
-    const p1 = projectWorld([
-      pivot[0] + direction[0],
-      pivot[1] + direction[1],
-      pivot[2] + direction[2],
-    ], M4.identity(), camera);
-    if (p0 && p1) {
-      const sx = ((p1[0] - p0[0]) * region.w) / camera.width;
-      const sy = ((p1[1] - p0[1]) * region.h) / camera.height;
-      const denominator = sx * sx + sy * sy;
-      if (denominator > 1e-6) {
-        const amount = (dx * sx + dy * sy) / denominator;
-        return [direction[0] * amount, direction[1] * amount, direction[2] * amount];
-      }
-    }
-    const amount = -dy * worldPerPixelAt(camera, pivot, region);
-    return [direction[0] * amount, direction[1] * amount, direction[2] * amount];
-  }
-  const basis = cameraBasis(camera);
-  const wpp = worldPerPixelAt(camera, pivot, region);
-  return [
-    basis.right[0] * dx * wpp - basis.up[0] * dy * wpp,
-    basis.right[1] * dx * wpp - basis.up[1] * dy * wpp,
-    basis.right[2] * dx * wpp - basis.up[2] * dy * wpp,
-  ];
-}
-
 function startModal(action) {
   cancelViewSnap();
   const cameraMode = cameraSelected();
@@ -9119,62 +8707,27 @@ function updateModal(event) {
   const cssScale = canvasCssScale();
   const dx = (event.clientX - modal.startPointer.x) * cssScale.x;
   const dy = (event.clientY - modal.startPointer.y) * cssScale.y;
-  const camera = state.lastCamera;
-  const region = state.lastRegion;
-  const object = modal.kind === 'object'
-    ? state.objects.find((entry) => entry.id === state.selected?.id)
-    : null;
-  let nextMatrix = object ? object.matrix : state.camera.matrix;
   const snapping = Boolean(event.ctrlKey || event.metaKey);
   modal.snapping = snapping;
-  let groupTransform = null;
-
-  if (modal.action === 'grab') {
-    let delta = grabDelta(camera, modal.pivot, modal.axis, dx, dy, region);
-    if (snapping) delta = delta.map((value) => snapToStep(value, SNAP_STEP.grab));
-    groupTransform = M4.translate(delta[0], delta[1], delta[2]);
-  } else if (modal.action === 'rotate') {
-    const axis = modal.axis
-      ? axisVector(modal.axis)
-      : cameraBasis(camera).forward;
-    let angle = -dx * 0.5;
-    if (snapping) angle = snapToStep(angle, SNAP_STEP.rotate);
-    groupTransform = M4.multiply(
-      M4.multiply(M4.translate(modal.pivot[0], modal.pivot[1], modal.pivot[2]),
-        axisAngle(axis, angle)),
-      M4.translate(-modal.pivot[0], -modal.pivot[1], -modal.pivot[2]),
-    );
-  } else if (modal.action === 'scale') {
-    if (modal.kind === 'camera') {
-      let factor = Math.max(0.1, 1 + (dx - dy) * 0.007);
-      if (snapping) factor = Math.max(SNAP_STEP.scale, snapToStep(factor, SNAP_STEP.scale));
-      state.camera.fov = clamp(modal.startFov / factor, FOV_MIN, FOV_MAX);
-    } else {
-      let factor = Math.max(0.02, 1 + (dx - dy) * 0.007);
-      if (snapping) factor = Math.max(SNAP_STEP.scale, snapToStep(factor, SNAP_STEP.scale));
-      let scaleMatrix;
-      if (modal.axis) {
-        scaleMatrix = modal.axis === 'x'
-          ? M4.scale(factor, 1, 1)
-          : modal.axis === 'y' ? M4.scale(1, factor, 1) : M4.scale(1, 1, factor);
-      } else {
-        scaleMatrix = M4.scale(factor, factor, factor);
-      }
-      groupTransform = M4.multiply(
-        M4.multiply(M4.translate(modal.pivot[0], modal.pivot[1], modal.pivot[2]), scaleMatrix),
-        M4.translate(-modal.pivot[0], -modal.pivot[1], -modal.pivot[2]),
-      );
-    }
-  }
-
-  if (modal.kind === 'object' && groupTransform) {
+  const result = modalTransform({
+    modal,
+    dx,
+    dy,
+    camera: state.lastCamera,
+    region: state.lastRegion,
+    snapping,
+    fovMin: FOV_MIN,
+    fovMax: FOV_MAX,
+  });
+  if (!result) return;
+  if (result.fov != null) state.camera.fov = result.fov;
+  if (modal.kind === 'object' && result.groupTransform) {
     for (const id of modal.objectIds) {
       const entry = state.objects.find((candidate) => candidate.id === id);
-      if (entry) entry.matrix = M4.multiply(groupTransform, modal.startMatrices[id]);
+      if (entry) entry.matrix = M4.multiply(result.groupTransform, modal.startMatrices[id]);
     }
-    if (object) nextMatrix = object.matrix;
-  } else if (modal.kind === 'camera' && groupTransform) {
-    state.camera.matrix = M4.multiply(groupTransform, modal.startMatrix);
+  } else if (modal.kind === 'camera' && result.groupTransform) {
+    state.camera.matrix = M4.multiply(result.groupTransform, modal.startMatrix);
   }
   updateInspector();
   updateModalHud();
@@ -9913,108 +9466,9 @@ function updateCameraFitControls() {
 
 // --- project scene document -------------------------------------------------
 
-const SCENE_FORMAT = 'setpiece.scene';
-const SCENE_VERSION = 1;
-
 function sequenceFromId(id) {
   const match = /(\d+)$/.exec(String(id || ''));
   return match ? Number(match[1]) : 0;
-}
-
-function cameraToDocument(camera) {
-  return {
-    matrix: [...camera.matrix],
-    lens: camera.lens,
-    fov: camera.fov,
-    warp: camera.warp,
-    resolution: [...camera.resolution],
-    orthoHeight: camera.orthoHeight,
-    cropAspect: camera.cropAspect !== false,
-    aimFit: camera.aimFit === true,
-  };
-}
-
-function cameraFromDocument(camera) {
-  const matrix = Array.isArray(camera?.matrix) && camera.matrix.length === 16
-    ? camera.matrix.slice()
-    : state.camera.matrix.slice();
-  return {
-    matrix,
-    lens: camera?.lens || 'perspective',
-    fov: Number(camera?.fov) || 48,
-    warp: camera?.warp == null ? 0.5 : clamp(Number(camera.warp), 0, 1),
-    resolution: Array.isArray(camera?.resolution) && camera.resolution.length >= 2
-      ? camera.resolution.slice(0, 2).map((value) => Math.max(16, Math.round(Number(value) || 16)))
-      : [1280, 960],
-    orthoHeight: Number(camera?.orthoHeight) || 360,
-    cropAspect: camera?.cropAspect !== false,
-    aimFit: camera?.aimFit === true,
-  };
-}
-
-function faceCameraFromDocument(value) {
-  return {
-    x: Boolean(value?.x),
-    y: Boolean(value?.y),
-    z: Boolean(value?.z),
-    mode: value?.mode === 'camera' ? 'camera' : 'active',
-  };
-}
-
-function sanitizeAssetFileName(name, fallback = 'asset') {
-  const raw = assetBaseName(name, fallback);
-  const dot = raw.lastIndexOf('.');
-  const stem = (dot > 0 ? raw.slice(0, dot) : raw)
-    .replace(/[^\w.-]+/g, '-')
-    .replace(/^-+|-+$/g, '') || fallback;
-  const extension = dot > 0 ? raw.slice(dot).replace(/[^\w.]+/g, '') : '';
-  return `${stem}${extension}`;
-}
-
-function objectToDocument(object) {
-  const kind = object.kind || 'svg';
-  const entry = {
-    id: object.id,
-    name: object.name,
-    kind,
-    matrix: [...object.matrix],
-    opacity: object.opacity ?? 1,
-    renderPriority: object.renderPriority || 0,
-    faceCamera: { ...(object.faceCamera || faceCameraFromDocument(null)) },
-    visible: object.visible !== false,
-    group: object.groupId || null,
-    order: Number.isFinite(object.order) ? object.order : 0,
-  };
-  if (object.asset) entry.asset = object.asset.id;
-  if (kind === 'raster' && Array.isArray(object.size)) entry.size = object.size.slice(0, 2);
-  if (kind === 'cube') {
-    entry.faces = Object.fromEntries(
-      Object.entries(object.faces || {}).map(([side, face]) => [side, { fill: face.fill || '#4e8caa' }]),
-    );
-    entry.size = Array.isArray(object.size) ? object.size.slice(0, 3) : [100, 100, 100];
-  }
-  if (kind === 'extrusion') {
-    entry.depth = Number(object.depth) || 1;
-    entry.size = Array.isArray(object.size) ? object.size.slice(0, 2) : [100, 100];
-    entry.extrusionContours = (object.extrusionContours || []).map((contour) => (
-      contour.map(([x, y]) => [x, y])
-    ));
-    entry.extrusionSideColors = (object.extrusionSideColors || []).map((colors) => (
-      Array.isArray(colors) ? colors.slice(0, 2) : [colors, colors]
-    ));
-    entry.sideColorMode = object.sideColorMode === 'smooth' || object.sideColorMode === 'solid'
-      ? object.sideColorMode
-      : 'exact';
-    entry.sideSolidColor = normalizeHexColour(object.sideSolidColor) || null;
-  }
-  if (kind === 'shape') {
-    entry.plane = {
-      size: Array.isArray(object.size) ? object.size.slice(0, 2) : [100, 100],
-      fill: object.planeFill || '#7894b8',
-    };
-  }
-  if (object.graph) entry.material = object.graph;
-  return entry;
 }
 
 async function assetBytes(asset) {
@@ -10073,7 +9527,8 @@ async function collectSceneAssets({ all = false } = {}) {
 async function serializeSceneDocument({ allAssets = false } = {}) {
   if (state.graphEditor && state.graphTargetId) saveGraphForTarget(state.graphTargetId);
   const { manifest, files } = await collectSceneAssets({ all: allAssets });
-  const doc = {
+  const sections = normalizeOptionalSections(state);
+  const doc = migrateSceneDocument({
     format: SCENE_FORMAT,
     version: SCENE_VERSION,
     name: state.sceneName,
@@ -10091,36 +9546,9 @@ async function serializeSceneDocument({ allAssets = false } = {}) {
         side: state.gridSide,
       },
     },
-  };
+    ...sections,
+  });
   return { doc, files };
-}
-
-async function readAssetBytes(meta, sources = {}) {
-  if (!meta?.src) throw new Error('manifest asset has no src');
-  const src = String(meta.src);
-  let normalized = src;
-  try {
-    normalized = normalizeProjectPath(src);
-  } catch {
-    // External URLs and invalid paths are handled below.
-  }
-  if (sources.files?.has(normalized)) return sources.files.get(normalized);
-  if (sources.files?.has(src)) return sources.files.get(src);
-  if (/^data:/i.test(src)) {
-    const response = await fetch(src);
-    if (!response.ok) throw new Error(`could not decode data asset`);
-    return new Uint8Array(await response.arrayBuffer());
-  }
-  if (sources.project && !/^[a-z][a-z0-9+.-]*:/i.test(src)) {
-    return sources.project.readBytes(normalizeProjectPath(src));
-  }
-  if (/^[a-z][a-z0-9+.-]*:/i.test(src) || sources.baseUrl) {
-    const url = new URL(src, sources.baseUrl || undefined);
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(`asset ${src}: ${response.status}`);
-    return new Uint8Array(await response.arrayBuffer());
-  }
-  throw new Error(`asset not found: ${src}`);
 }
 
 async function objectFromDocument(entry, manifest, sources, assetCache) {
@@ -10145,6 +9573,9 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
     texture: null,
   };
   if (entry.material) base.graph = entry.material;
+  if (entry.materialId) base.materialId = entry.materialId;
+  if (entry.level) base.level = entry.level;
+  if (kind === 'voxel' && entry.voxel) base.voxel = entry.voxel;
 
   let asset = null;
   if (entry.asset) {
@@ -10152,7 +9583,7 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
     if (!meta?.src) throw new Error(`missing manifest entry for ${entry.asset}`);
     let cached = assetCache.get(entry.asset);
     if (!cached) {
-      cached = { meta, bytes: await readAssetBytes(meta, sources) };
+      cached = { meta, bytes: await readAssetBytes(meta, sources, normalizeProjectPath) };
       assetCache.set(entry.asset, cached);
     }
     const name = cached.meta.name || assetBaseName(cached.meta.src);
@@ -10328,14 +9759,12 @@ async function refreshLoadedMaterials() {
   }
 }
 
-async function applySceneDocument(doc, sources = {}) {
-  if (!doc || doc.format !== SCENE_FORMAT) throw new Error('not a Setpiece scene');
+async function applySceneDocument(input, sources = {}) {
+  if (!input || input.format !== SCENE_FORMAT) throw new Error('not a Setpiece scene');
   // A project load starts a fresh scene; do not carry a previous project's
   // performance fallback into it.
   state.waterQuadFallback = false;
-  if (Number(doc.version || 1) > SCENE_VERSION) {
-    throw new Error(`scene version ${doc.version} is newer than this editor supports`);
-  }
+  const doc = migrateSceneDocument(input);
   if (state.graphEditor && state.graphTargetId) saveGraphForTarget(state.graphTargetId);
 
   // Build every object before touching the live scene. A missing asset or a
@@ -10381,6 +9810,15 @@ async function applySceneDocument(doc, sources = {}) {
     }
   }
   state.objects = builtObjects;
+  const sections = normalizeOptionalSections(doc);
+  state.materials = sections.materials;
+  state.colliders = sections.colliders;
+  state.triggers = sections.triggers;
+  state.animations = sections.animations;
+  state.stateMachines = sections.stateMachines;
+  state.rig = sections.rig;
+  state.voxel = sections.voxel;
+  state.play = sections.play;
   state.objectSeq = 0;
   state.groupSeq = 0;
   state.assetSeq = 0;
@@ -11662,16 +11100,7 @@ window.__scene3d = {
   selectMany(ids) {
     const list = Array.isArray(ids) ? ids : String(ids || '').split(',');
     const names = list.map((id) => String(id).trim()).filter(Boolean);
-    const valid = names.filter((id) => state.objects.some((object) => object.id === id));
-    const withCamera = names.includes('camera');
-    state.selectedIds = valid;
-    state.cameraInSelection = withCamera;
-    state.selected = withCamera
-      ? { kind: 'camera' }
-      : valid.length ? { kind: 'object', id: valid[valid.length - 1] } : null;
-    state.selectionAnchor = withCamera
-      ? { kind: 'camera' }
-      : valid.length ? { kind: 'object', id: valid[valid.length - 1] } : null;
+    selectObjectIdsExact(state, names, names.includes('camera'));
     updateObjectList();
     updateInspector();
     requestRender(1);

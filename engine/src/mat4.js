@@ -170,3 +170,50 @@ export function maxScale(m) {
 export function to2D(m) {
   return [m[0], m[1], m[4], m[5], m[12], m[13]];
 }
+
+/** Decompose T * Rz * Ry * Rx * S into position / Euler degrees / scale. */
+export function decompose(matrix) {
+  const clamp1 = (value) => (value < -1 ? -1 : value > 1 ? 1 : value);
+  const toDeg = (value) => (value * 180) / Math.PI;
+  const sx = Math.hypot(matrix[0], matrix[1], matrix[2]) || 1e-9;
+  const sy = Math.hypot(matrix[4], matrix[5], matrix[6]) || 1e-9;
+  const sz = Math.hypot(matrix[8], matrix[9], matrix[10]) || 1e-9;
+  const r00 = matrix[0] / sx;
+  const r10 = matrix[1] / sx;
+  const r20 = matrix[2] / sx;
+  const r11 = matrix[5] / sy;
+  const r12 = matrix[9] / sz;
+  const r21 = matrix[6] / sy;
+  const r22 = matrix[10] / sz;
+  const ry = Math.asin(clamp1(-r20));
+  let rx;
+  let rz;
+  if (Math.abs(r20) < 0.9999) {
+    rx = Math.atan2(r21, r22);
+    rz = Math.atan2(r10, r00);
+  } else {
+    rx = Math.atan2(-r12, r11);
+    rz = 0;
+  }
+  return {
+    position: [matrix[12], matrix[13], matrix[14]],
+    rotation: [toDeg(rx), toDeg(ry), toDeg(rz)],
+    scale: [sx, sy, sz],
+  };
+}
+
+export function composeMatrix(position, rotation, scale) {
+  const r = multiply(
+    rotateZ(rotation[2]),
+    multiply(rotateY(rotation[1]), rotateX(rotation[0])),
+  );
+  return multiply(
+    multiply(translate(position[0], position[1], position[2]), r),
+    scale4(scale[0], scale[1], scale[2]),
+  );
+}
+
+// Internal alias avoids shadowing by the exported scale argument.
+function scale4(x, y, z) {
+  return [x, 0, 0, 0, 0, y, 0, 0, 0, 0, z, 0, 0, 0, 0, 1];
+}
