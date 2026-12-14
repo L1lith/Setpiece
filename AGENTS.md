@@ -1482,15 +1482,16 @@ Each of these was a real bug. Do not reintroduce them.
      (59-60 FPS on the demo).
 
 
-150. **Grid and world axes are editor navigation overlays in every view.**
-     Play switches to camera view, and camera view previously only drew the
-     letterbox mask, so the grid and axes disappeared in editor Play and in
-     Camera mode. `paint()` now draws the world grid, three axis guides and
-     guide markers clipped to the camera rectangle in camera view too, below
-     the artwork; Play also paints the origin crosshair above the frame. The
-     grid/axes are still editor overlays only: `paint()` is not used by image
-     or video export, so exported frames stay clean. The demo Play camera view
-     reports three finite `axisDebug` entries and a `gridDebug` patch.
+150. **Grid and world axes are editor navigation overlays in every view and
+     Play state.** Camera view previously only drew the letterbox mask, and
+     Orbit view hid its overlays whenever Play was active, so the grid and axes
+     vanished in editor Play and in Camera mode. `paint()` now draws the world
+     grid, three axis guides and guide markers clipped to the camera rectangle
+     in camera view, and always draws them in Orbit view (page outlines remain
+     authoring-only). Play paints the origin crosshair above the frame. The
+     overlays are editor-only: `paint()` is not used by image or video export,
+     so exported frames stay clean. Orbit, Camera and Play frames all report a
+     `gridDebug` patch and three finite `axisDebug` entries.
 
 151. **The timeline is a graph over time and previews every clip target.**
      The Timeline workbench renders a canvas with a time ruler, adaptive tick
@@ -1540,6 +1541,22 @@ Each of these was a real bug. Do not reintroduce them.
      Pip pills idle/walk/jump switch clips and produce different previewed
      poses. A state with no clip clears the preview rather than showing a stale
      one.
+
+
+154. **Camera navigation is navigation, not authoring, and stays available
+     during Play.** `/play` auto-starts Play, and the pointerdown handler
+     returned immediately while `state.playback.active` was true. Wheel zoom
+     had no such guard, so a live demo appeared frozen: zoom worked, but
+     dragging did nothing in either view, and Orbit view lost its grid/axes
+     because of the Play gate. Camera navigation is now allowed while Play is
+     active or paused: left-drag orbits in Orbit mode and moves the scene camera
+     in Camera mode, Shift/middle-drag pans, wheel zooms/dollies, and Shift-wheel
+     translates. Play still blocks authoring gestures (extrude, modal
+     transforms, object picking on click, undo history); a camera-view drag
+     during Play records no undo entry and clicking does not change selection.
+     `demo-check` drags the real canvas in Orbit edit view, Camera Play view and
+     Orbit Play view and asserts both the camera/view changes and the grid/axis
+     overlays.
 
 ## Retained textured-plane runtime
 

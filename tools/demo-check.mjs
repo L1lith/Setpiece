@@ -53,6 +53,18 @@ const TYPES = {
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
 };
+async function dragCanvas(targetPage, dx, dy) {
+  const point = await targetPage.evaluate(() => {
+    const rect = document.getElementById('view').getBoundingClientRect();
+    return { x: rect.left + rect.width * 0.34, y: rect.top + rect.height * 0.28 };
+  });
+  await targetPage.mouse.move(point.x, point.y);
+  await targetPage.mouse.down();
+  await targetPage.mouse.move(point.x + dx, point.y + dy, { steps: 3 });
+  await targetPage.mouse.up();
+  await new Promise((resolve) => setTimeout(resolve, 150));
+}
+
 const browser = await puppeteer.launch({
   headless: true,
   protocolTimeout: 60_000,
@@ -113,6 +125,25 @@ try {
   assert(orbit.railingFaces === 672, `demo voxel railing faces ${orbit.railingFaces}`);
   assert(orbit.actorAsset === 'assets/hero.svg', `demo SVG asset ${orbit.actorAsset}`);
   await page.screenshot({ path: join(OUT, 'demo-orbit.png'), timeout: 20_000 });
+
+  const orbitBefore = await page.evaluate(() => {
+    const measured = window.__scene3d.measure();
+    return {
+      yaw: measured.view.yaw,
+      pitch: measured.view.pitch,
+      grid: Boolean(measured.gridDebug),
+      axis: measured.axisDebug?.length || 0,
+    };
+  });
+  await dragCanvas(page, 80, 24);
+  const orbitAfter = await page.evaluate(() => {
+    const measured = window.__scene3d.measure();
+    return { yaw: measured.view.yaw, pitch: measured.view.pitch };
+  });
+  assert(orbitBefore.grid && orbitBefore.axis === 3,
+    `orbit editor draws grid and axes (${JSON.stringify(orbitBefore)})`);
+  assert(Math.abs(orbitAfter.yaw - orbitBefore.yaw) > 1 && Math.abs(orbitAfter.pitch - orbitBefore.pitch) > 0.5,
+    `orbit drag moves camera (${JSON.stringify({ orbitBefore, orbitAfter })})`);
 
   // Pip's timeline state buttons switch the previewed clip/pose, and the graph
   // over time renders the selected clip's tracks.
@@ -184,6 +215,50 @@ try {
   );
   await new Promise((resolve) => setTimeout(resolve, 1600));
   await playPage.screenshot({ path: join(OUT, 'demo-play-start.png'), timeout: 20_000 });
+  const playNavBefore = await playPage.evaluate(() => {
+    const measured = window.__scene3d.measure();
+    return {
+      mode: measured.mode,
+      active: measured.play?.active === true,
+      camera: measured.camera.matrix,
+      grid: Boolean(measured.gridDebug),
+      axis: measured.axisDebug?.length || 0,
+    };
+  });
+  await dragCanvas(playPage, 70, 18);
+  const playNavCamera = await playPage.evaluate(() => {
+    const measured = window.__scene3d.measure();
+    return { camera: measured.camera.matrix };
+  });
+  assert(playNavBefore.active && playNavBefore.mode === 'camera',
+    `Play starts in camera view (${JSON.stringify(playNavBefore)})`);
+  assert(playNavBefore.grid && playNavBefore.axis === 3,
+    `camera view draws grid and axes (${JSON.stringify(playNavBefore)})`);
+  assert(playNavBefore.camera.some((value, index) => Math.abs(value - playNavCamera.camera[index]) > 1e-5),
+    'camera drag moves the scene camera during Play');
+  await playPage.click('#view-mode button[data-view="orbit"]');
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const playOrbitBefore = await playPage.evaluate(() => {
+    const measured = window.__scene3d.measure();
+    return {
+      yaw: measured.view.yaw,
+      pitch: measured.view.pitch,
+      grid: Boolean(measured.gridDebug),
+      axis: measured.axisDebug?.length || 0,
+    };
+  });
+  await dragCanvas(playPage, -65, 22);
+  const playOrbitAfter = await playPage.evaluate(() => {
+    const measured = window.__scene3d.measure();
+    return { yaw: measured.view.yaw, pitch: measured.view.pitch };
+  });
+  assert(playOrbitBefore.grid && playOrbitBefore.axis === 3,
+    `orbit view draws grid and axes during Play (${JSON.stringify(playOrbitBefore)})`);
+  assert(Math.abs(playOrbitAfter.yaw - playOrbitBefore.yaw) > 1
+    && Math.abs(playOrbitAfter.pitch - playOrbitBefore.pitch) > 0.5,
+  `orbit drag moves camera during Play (${JSON.stringify({ playOrbitBefore, playOrbitAfter })})`);
+  await playPage.click('#view-mode button[data-view="camera"]');
+  await new Promise((resolve) => setTimeout(resolve, 100));
   const play = await playPage.evaluate(async () => {
     const editor = window.__scene3d;
     const fpsText = document.getElementById('fps-meter')?.textContent || '';
@@ -219,7 +294,7 @@ try {
   assert(play.level === 'second', `browser loading zone swaps level (${play.level})`);
   assert(/second/.test(play.status), `play status shows level (${play.status})`);
   await playPage.screenshot({ path: join(OUT, 'demo-play.png'), timeout: 20_000 });
-  browserReport = { orbit, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined } }, play };
+  browserReport = { orbit, orbitNav: { before: orbitBefore, after: orbitAfter }, playNav: { before: playNavBefore, after: playOrbitAfter }, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined } }, play };
   if (errors.length) failures.push(...errors.map((error) => `page error: ${error}`));
 } finally {
   await browser.close();
