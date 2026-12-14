@@ -3,15 +3,24 @@
 // Vector documents are CPU-baked once into textures, then drawn as one quad per
 // object. Camera moves only change uniforms, so vectors stay sharp while
 // dragging and do not pay per-frame path rasterisation.
+//
+// An extrusion adds one mesh record per object: its end caps are still the same
+// two textured quads, and its side band is one coloured triangle mesh for every
+// contour edge. Nothing in that record depends on the camera, so a camera move
+// only updates uniforms; the mesh is rebuilt when the depth drag replaces
+// `object.faces`, which is also when its contour or side colours can change.
 
 import { buildScene } from '../engine/src/document.js';
 import { compileScene } from '../engine/src/compile.js';
-import { userSpaceOf } from '../engine/src/camera.js';
+import { userSpaceOf, artworkPlacement } from '../engine/src/camera.js';
 import { MAX_SOURCE_PIXELS, MAX_SOURCE_SIDE } from '../engine/src/resolution.js';
 import * as M4 from '../engine/src/mat4.js';
 import { createWebGL2Backend } from '../runtime/backend-webgl2.js';
 
 const BAKE_TARGET = 1024;
+// Same neutral as scene3d.js EXTRUSION_SIDE_FILL: an unreadable side sample
+// must not turn into transparent black, which would punch a hole in the band.
+const DEFAULT_SIDE = [78, 140, 170];
 
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
@@ -19,7 +28,9 @@ function clamp(value, min, max) {
 
 function unsupportedReason(object, style) {
   if (!object?.doc) return 'no-document';
-  if (object.kind === 'cube' || object.faces) return 'cube';
+  // Cubes are six independent plane entries with no band mesh; they still need
+  // the legacy compositor. Extrusions are caps + one band mesh and render here.
+  if (object.kind === 'cube' || (object.faces && object.kind !== 'extrusion')) return 'cube';
   if (style === 'rendered' && (
     object.materialScene
     || object.materialFlatScene
@@ -39,6 +50,148 @@ export function unsupportedSceneObjectsGL2(objects, style = 'editor') {
   return null;
 }
 
+/** '#rrggbb' -> [r, g, b] in 0..1, or the supplied fallback. */
+function hexChannels(value, fallback = DEFAULT_SIDE) {
+  const text = String(value || '').trim().toLowerCase();
+  if (!/^#[0-9a-f]{6}$/.test(text)) return fallback.map((channel) => channel / 255);
+  return [
+    parseInt(text.slice(1, 3), 16) / 255,
+    parseInt(text.slice(3, 5), 16) / 255,
+    parseInt(text.slice(5, 7), 16) / 255,
+  ];
+}
+
+function cross(a, b) {
+  return [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
+}
+
+function dot(a, b) {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+/**
+ * Band geometry in the band entry's own space.
+ *
+ * The band entry root is `display * frontFace.matrix * artworkPlacement(doc)`,
+ * so moving each contour point through the inverse of that placement expresses
+ * every wall in the same frame. Both end faces keep the document's own
+ * orientation (only their outward normal flips), which is why the front face
+ * matrix is the right reference for both caps and band.
+ *
+ * Corners are computed from the contour points, not by reading back each side
+ * quad's matrix, so two adjacent walls share the exact same two vertices. One
+ * draw call then tiles without antialiasing hairlines between quads.
+ */
+function sideMeshGeometry(object) {
+  const faces = object.faces;
+  const contours = object.extrusionContours;
+  const front = faces?.front;
+  if (!front?.matrix || !Array.isArray(contours) || !contours.length) return null;
+  const sideKeys = Object.keys(faces).filter((key) => key.startsWith('side') && faces[key]?.matrix);
+  if (!sideKeys.length) return null;
+  const frontLocal = M4.multiply(front.matrix, artworkPlacement(front.doc));
+  const toBand = M4.invert(frontLocal);
+  if (!toBand) return null;
+
+  // A side quad's matrix is [ex, -ey, normal, t] with t at the quad centre, so
+  // its front-left corner is t - ex/2 + c1/2 and its back-left corner is
+  // t - ex/2 - c1/2. Both caps and every wall use this same convention.
+  const sample = faces[sideKeys[0]].matrix;
+  const frontZ = sample[14] - sample[2] / 2 + sample[6] / 2;
+  const backZ = sample[14] - sample[2] / 2 - sample[6] / 2;
+
+  const mode = object.sideColorMode === 'smooth'
+    ? 'smooth'
+    : (object.sideColorMode === 'solid' ? 'solid' : 'exact');
+  const positions = [];
+  const colors = [];
+  const push = (point, colour) => {
+    positions.push(point[0], point[1], point[2]);
+    colors.push(colour[0], colour[1], colour[2], 1);
+  };
+  let edge = 0;
+  for (const contour of contours) {
+    const count = contour.length;
+    for (let i = 0; i < count; i++) {
+      const face = faces[sideKeys[edge]];
+      edge += 1;
+      if (!face) continue;
+      const p0 = contour[i];
+      const p1 = contour[(i + 1) % count];
+      const corners = [
+        M4.transformPoint(toBand, p0[0], p0[1], frontZ),
+        M4.transformPoint(toBand, p1[0], p1[1], frontZ),
+        M4.transformPoint(toBand, p1[0], p1[1], backZ),
+        M4.transformPoint(toBand, p0[0], p0[1], backZ),
+      ];
+      let first;
+      let second;
+      if (mode === 'smooth') {
+        // Two stops per quad, sampled at its own contour vertices, so a band
+        // edge fades into its neighbour instead of cutting. Exact and Solid both
+        // use one flat colour (Exact's fill is the raw sample at the first
+        // vertex, Solid's is the authored wall colour).
+        const stops = face.smoothColors || face.vertexColors || [];
+        first = hexChannels(stops[0] || face.fill);
+        second = hexChannels(stops[1] ?? stops[0] ?? face.fill);
+      } else {
+        first = hexChannels(face.fill);
+        second = first;
+      }
+      const cornerColours = [first, second, second, first];
+      for (const [a, b, c] of [[0, 1, 2], [0, 2, 3]]) {
+        push(corners[a], cornerColours[a]);
+        push(corners[b], cornerColours[b]);
+        push(corners[c], cornerColours[c]);
+      }
+    }
+  }
+  return positions.length ? {
+    positions: new Float32Array(positions),
+    colors: new Float32Array(colors),
+    triangles: positions.length / 9,
+  } : null;
+}
+
+/**
+ * Double-sided ray/triangle test in view space.
+ *
+ * The band is a closed wall of flat quads, so a click on the far side of the
+ * solid must still hit it; rejecting back faces would make one wall per pair
+ * unselectable, which is the regression the CPU picker had when its band quads
+ * were culled. `t` is the parameter along the camera's view-space ray, the same
+ * space and the same units as the cap plane test, so the two can be compared.
+ */
+function rayMeshHit(positions, modelView, ray) {
+  const origin = ray.origin;
+  const direction = ray.direction;
+  let best = null;
+  for (let i = 0; i + 8 < positions.length; i += 9) {
+    const a = M4.transformPoint(modelView, positions[i], positions[i + 1], positions[i + 2]);
+    const b = M4.transformPoint(modelView, positions[i + 3], positions[i + 4], positions[i + 5]);
+    const c = M4.transformPoint(modelView, positions[i + 6], positions[i + 7], positions[i + 8]);
+    const e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    const e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    const p = cross(direction, e2);
+    const det = dot(e1, p);
+    if (Math.abs(det) < 1e-12) continue;
+    const inverse = 1 / det;
+    const tv = [origin[0] - a[0], origin[1] - a[1], origin[2] - a[2]];
+    const u = dot(tv, p) * inverse;
+    if (u < -1e-6 || u > 1 + 1e-6) continue;
+    const q = cross(tv, e1);
+    const v = dot(direction, q) * inverse;
+    if (v < -1e-6 || u + v > 1 + 1e-6) continue;
+    const t = dot(e2, q) * inverse;
+    if (t > 1e-6 && (best == null || t < best)) best = t;
+  }
+  return best;
+}
+
 export function createSceneGL2Renderer(canvas) {
   const backend = createWebGL2Backend(canvas, {
     alpha: true,
@@ -47,6 +200,10 @@ export function createSceneGL2Renderer(canvas) {
   const resources = new Map();
   const pending = new Map();
   const reasons = new Map();
+  // object.id -> { faces, key, resource, record }. `faces` identity is the
+  // cache key for geometry because every command that can change the band
+  // (depth, contour, sideColorMode, sideSolidColor) replaces `object.faces`.
+  const meshes = new Map();
   let prepareCount = 0;
 
   function supportsObjects(objects, style = 'editor') {
@@ -109,11 +266,53 @@ export function createSceneGL2Renderer(canvas) {
     };
   }
 
+  /**
+   * The band mesh for an extrusion, rebuilt only when the object changes.
+   *
+   * A camera move must not touch this record: that is the retained-path
+   * contract, and rebuilding 566 quads per orbit step is exactly the CPU cost
+   * the backend exists to avoid.
+   */
+  function sideMesh(object) {
+    const key = `${object.sideColorMode || 'exact'}|${object.sideSolidColor || ''}`;
+    const cached = meshes.get(object.id);
+    if (cached && cached.faces === object.faces && cached.key === key) return cached;
+    const geometry = sideMeshGeometry(object);
+    if (!geometry) return null;
+    // Reuse the buffer across depth-drag rebuilds; the vertex data is uploaded
+    // again but the VAO/VBO pair is not recreated on every pointer move.
+    const resource = cached?.resource || backend.createMesh();
+    backend.uploadMesh(resource, geometry.positions, geometry.colors);
+    const record = {
+      faces: object.faces,
+      key,
+      resource,
+      positions: geometry.positions,
+      colors: geometry.colors,
+      triangles: geometry.triangles,
+    };
+    meshes.set(object.id, record);
+    return record;
+  }
+
   function buildObjects(entries, style) {
     const objects = [];
     for (const entry of entries) {
       const reason = unsupportedReason(entry.object, style);
       if (reason) return { ok: false, reason };
+      if (entry.side === 'sides' && entry.object.kind === 'extrusion') {
+        const mesh = sideMesh(entry.object);
+        if (!mesh) return { ok: false, reason: 'mesh' };
+        objects.push({
+          objectId: entry.object.id,
+          model: entry.root,
+          opacity: clamp(Number(entry.object.opacity ?? 1), 0, 1),
+          mesh: mesh.resource,
+          record: mesh,
+          entry,
+        });
+        continue;
+      }
       const prepared = resources.get(entry.object.id);
       if (!prepared) return { ok: false, reason: reasons.get(entry.object.id) || 'pending' };
       const model = M4.multiply(entry.root, M4.scale(entry.object.size[0], entry.object.size[1], 1));
@@ -131,6 +330,16 @@ export function createSceneGL2Renderer(canvas) {
   function render({ entries, camera, width, height, viewport = null, style = 'editor' }) {
     if (camera.type === 'fisheye' || camera.nearClip === false) {
       return { ok: false, reason: 'fisheye' };
+    }
+    // Drop bands whose object left the scene: the mesh cache is keyed by id and
+    // would otherwise keep every extrusion ever rendered until reload.
+    if (meshes.size) {
+      const live = new Set((entries || []).map((entry) => entry.object.id));
+      for (const [id, record] of meshes) {
+        if (live.has(id)) continue;
+        backend.deleteMesh(record.resource);
+        meshes.delete(id);
+      }
     }
     const built = buildObjects(entries || [], style);
     if (!built.ok) return built;
@@ -150,29 +359,42 @@ export function createSceneGL2Renderer(canvas) {
     const built = buildObjects(entries || [], style);
     if (!built.ok) return null;
     const ray = camera.rayFromScreen(x, y);
+    // rayFromScreen returns a view-space ray; model and mesh points have to be
+    // brought into the same space before their plane/triangle tests mean
+    // anything. Mixing world models with a view ray made every retained pick
+    // miss and let the rectangular bounds fallback answer instead.
     let best = null;
+    const consider = (object, t) => {
+      const priority = Number(object.entry.priority) || 0;
+      if (!best || priority > best.priority || (priority === best.priority && t < best.t)) {
+        best = { objectId: object.objectId, priority, t };
+      }
+    };
     for (const object of built.objects) {
+      const modelView = M4.multiply(camera.view, object.model);
+      if (object.mesh) {
+        const t = rayMeshHit(object.record.positions, modelView, ray);
+        if (t != null) consider(object, t);
+        continue;
+      }
       const resource = object.resource;
-      if (!resource?.image?.data) continue;
-      const model = object.model;
-      const origin = M4.transformPoint(model, 0, 0, 0);
-      const up = M4.transformPoint(model, 0, 0, 1);
-      const normal = [up[0] - origin[0], up[1] - origin[1], up[2] - origin[2]];
+      const normal = [modelView[8], modelView[9], modelView[10]];
       const denom = normal[0] * ray.direction[0]
         + normal[1] * ray.direction[1]
         + normal[2] * ray.direction[2];
       if (Math.abs(denom) < 1e-9) continue;
-      const t = ((origin[0] - ray.origin[0]) * normal[0]
-        + (origin[1] - ray.origin[1]) * normal[1]
-        + (origin[2] - ray.origin[2]) * normal[2]) / denom;
+      const t = ((modelView[12] - ray.origin[0]) * normal[0]
+        + (modelView[13] - ray.origin[1]) * normal[1]
+        + (modelView[14] - ray.origin[2]) * normal[2]) / denom;
       if (!(t > 0)) continue;
-      const world = [
+      const inverseModelView = M4.invert(modelView);
+      if (!inverseModelView) continue;
+      const local = M4.transformPoint(
+        inverseModelView,
         ray.origin[0] + ray.direction[0] * t,
         ray.origin[1] + ray.direction[1] * t,
         ray.origin[2] + ray.direction[2] * t,
-      ];
-      const inverse = M4.invert(model);
-      const local = M4.transformPoint(inverse, world[0], world[1], world[2]);
+      );
       const inUnit = local[0] >= 0 && local[0] <= 1 && local[1] >= 0 && local[1] <= 1;
       const isShape = object.entry.object.kind === 'shape';
       if (inUnit && !isShape && resource.image?.data) {
@@ -188,8 +410,7 @@ export function createSceneGL2Renderer(canvas) {
         const corners = [[0, 0], [1, 0], [1, 1], [0, 1]];
         const points = [];
         for (const [u, v] of corners) {
-          const p = M4.transformPoint(model, u, v, 0);
-          const view = M4.transform(camera.view, p[0], p[1], p[2]);
+          const view = M4.transformPoint(modelView, u, v, 0);
           const projected = camera.projectView(view[0], view[1], view[2]);
           if (!projected) { points.length = 0; break; }
           points.push(projected);
@@ -199,14 +420,11 @@ export function createSceneGL2Renderer(canvas) {
         for (let i = 0, j = 3; i < 4; j = i++) {
           const a = points[i];
           const b = points[j];
-          if ((a.y > y) !== (b.y > y) && x < ((b.x - a.x) * (y - a.y)) / (b.y - a.y) + a.x) inside = !inside;
+          if ((a[1] > y) !== (b[1] > y) && x < ((b[0] - a[0]) * (y - a[1])) / (b[1] - a[1]) + a[0]) inside = !inside;
         }
         if (!inside) continue;
       }
-      const priority = Number(object.entry.priority) || 0;
-      if (!best || priority > best.priority || (priority === best.priority && t < best.t)) {
-        best = { objectId: object.objectId, priority, t };
-      }
+      consider(object, t);
     }
     return best?.objectId || null;
   }
@@ -215,6 +433,7 @@ export function createSceneGL2Renderer(canvas) {
     return {
       ...backend.measure(),
       resources: resources.size,
+      meshes: meshes.size,
       reasons: [...new Set(reasons.values())],
       prepared: prepareCount,
     };

@@ -15,3 +15,7 @@
 # OS/editor noise
 .DS_Store
 *.log
+
+# Session exports
+/resume-context-*/
+

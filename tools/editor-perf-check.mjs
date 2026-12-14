@@ -133,12 +133,36 @@ if (continuousOn.count - idleBefore < 2) failures.push('continuous rendering did
 if (continuousOffB - continuousOffA > 1) failures.push('scene kept rendering after continuous mode was disabled');
 
 if (before.backing <= before.css * 1.5) failures.push('test viewport is not DPR 2');
-if (held.backing > held.css * 1.1) failures.push('drag did not lower the backing store to DPR 1');
+// A retained backend draws a few textured quads per frame, so it keeps the
+// authored backing store while the camera moves: halving it made the vectors
+// soft during a drag, which is exactly what must not happen.
+if (held.backing < before.backing * 0.9) {
+  failures.push(`retained drag lowered the backing store: ${held.backing} vs ${before.backing}`);
+}
 if (held.render?.quality > 1 || held.render?.quality < 0.15) {
   failures.push(`drag quality outside range: ${held.render?.quality}`);
 }
 if (heldStill.count - held.count < 1) failures.push('drag stopped rendering while the pointer was still');
 if (after.backing < before.backing * 0.9) failures.push('release did not restore the DPR-2 backing store');
+// The legacy compositor still pays for a full-canvas composite, so it keeps the
+// DPR-1 preview; assert that this path still halves rather than silently
+// rendering nothing.
+await page.evaluate(() => window.__scene3d.setRendererMode('cpu'));
+await page.evaluate(() => window.__scene3d.setRenderStyleMode('editor'));
+await new Promise((resolve) => setTimeout(resolve, 250));
+await page.mouse.move(box.x, box.y);
+await page.mouse.down();
+for (let i = 0; i < 10; i++) {
+  await page.mouse.move(box.x + 18 + i * 3, box.y + 8);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+}
+const legacyHeld = await page.evaluate(() => ({
+  backing: document.getElementById('view').width,
+  css: document.getElementById('view').getBoundingClientRect().width,
+}));
+await page.mouse.up();
+await new Promise((resolve) => setTimeout(resolve, 350));
+if (legacyHeld.backing > legacyHeld.css * 1.1) failures.push('legacy drag did not lower the backing store to DPR 1');
 if (!(after.render?.quality >= 0.99)) failures.push('release did not render at full quality');
 
 for (const error of errors) {
