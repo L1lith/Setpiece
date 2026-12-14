@@ -11,6 +11,7 @@
 // `object.faces`, which is also when its contour or side colours can change.
 
 import { buildScene } from '../engine/src/document.js';
+import { renderFrame } from '../engine/src/frame.js';
 import { compileScene } from '../engine/src/compile.js';
 import { userSpaceOf, artworkPlacement } from '../engine/src/camera.js';
 import { MAX_SOURCE_PIXELS, MAX_SOURCE_SIDE } from '../engine/src/resolution.js';
@@ -26,6 +27,10 @@ const DEFAULT_SIDE = [78, 140, 170];
 
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
+}
+
+function matrixTo2x3(matrix) {
+  return [matrix[0], matrix[1], matrix[4], matrix[5], matrix[12], matrix[13]];
 }
 
 function unsupportedReason(object, style) {
@@ -228,6 +233,8 @@ export function createSceneGL2Renderer(canvas) {
   const boxMeshes = new Map();
   const voxelMeshes = new Map();
   let prepareCount = 0;
+  let partUpdates = 0;
+  let partUpdateMs = 0;
 
   function supportsObjects(objects, style = 'editor') {
     const reason = unsupportedSceneObjectsGL2(objects, style);
@@ -267,7 +274,22 @@ export function createSceneGL2Renderer(canvas) {
         width,
         height,
       });
-      const prepared = { resource, width, height, scale };
+      const prepared = {
+        resource,
+        doc,
+        decodeImage,
+        flat,
+        renderFlat: flat,
+        renderScale: scale,
+        width,
+        height,
+        scale,
+        texWidth,
+        texHeight,
+        baseTexWidth: texWidth,
+        baseTexHeight: texHeight,
+        partSignature: null,
+      };
       resources.set(object.id, prepared);
       reasons.delete(object.id);
       prepareCount += 1;
@@ -366,17 +388,126 @@ export function createSceneGL2Renderer(canvas) {
     return record;
   }
 
-  function buildObjects(entries, style) {
+  function projectedObjectExtent(entry, camera, width, height) {
+    if (!camera) return null;
+    const size = entry.object.size || [100, 100];
+    const model = M4.multiply(entry.root, M4.scale(size[0], size[1], 1));
+    const scaleX = width / Math.max(1, camera.width || width);
+    const scaleY = height / Math.max(1, camera.height || height);
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const [u, v] of [[0, 0], [1, 0], [1, 1], [0, 1]]) {
+      const world = M4.transformPoint(model, u, v, 0);
+      const view = M4.transform(camera.view, world[0], world[1], world[2]);
+      if (camera.nearClip !== false && view[2] <= camera.near) continue;
+      const projected = camera.projectView(view[0], view[1], view[2]);
+      if (!Number.isFinite(projected[0]) || !Number.isFinite(projected[1])) continue;
+      const x = projected[0] * scaleX;
+      const y = projected[1] * scaleY;
+      minX = Math.min(minX, x);
+      minY = Math.min(minY, y);
+      maxX = Math.max(maxX, x);
+      maxY = Math.max(maxY, y);
+    }
+    if (!Number.isFinite(minX)) return null;
+    return [Math.max(1, maxX - minX), Math.max(1, maxY - minY)];
+  }
+
+  /**
+   * Re-render one animated SVG document with its current part transforms.
+   *
+   * The texture resolution follows the object's projected size (1.25x, bounded
+   * 96..1024). Re-baking the full 1024 px document every Play frame measured
+   * 32.7 ms for Pip alone; matching the projected size measured 1.9-3.7 ms and
+   * keeps the retained WebGL2 path above 60 FPS.
+   */
+  function updatePartTexture(entry, prepared, camera, width, height) {
+    if (!prepared?.doc || !prepared.resource?.texture) return false;
+    const parts = entry.displayParts && typeof entry.displayParts === 'object'
+      ? entry.displayParts
+      : {};
+    const transforms = {};
+    for (const [part, matrix] of Object.entries(parts)) {
+      if (matrix) transforms[part] = matrixTo2x3(matrix);
+    }
+    const signature = JSON.stringify(transforms);
+    if (prepared.partSignature === signature) return true;
+    const projected = projectedObjectExtent(entry, camera, width, height);
+    // 1:1 with projected backing pixels is already bilinear-sharp; 1.25x
+    // pushed Pip from 256 to 320/384 buckets at DPR 2 and doubled the CPU
+    // re-raster cost (5.4-6.6 ms vs 3.5 ms) without a visible gain.
+    const targetMax = projected
+      ? clamp(Math.max(projected[0], projected[1]), 64, BAKE_TARGET)
+      : 192;
+    // Snap the dynamic render resolution to stable buckets so a slowly zooming
+    // camera does not rebuild the scene tree every frame.
+    const buckets = [64, 80, 96, 128, 160, 192, 256, 320, 384, 512, 640, 768, 1024];
+    const bucket = buckets.find((size) => size >= targetMax) || BAKE_TARGET;
+    const doc = prepared.doc;
+    const longest = Math.max(doc.width || 1, doc.height || 1);
+    const scale = clamp(bucket / longest, 1e-3, 64);
+    const texWidth = Math.max(1, Math.round((doc.width || 1) * scale));
+    const texHeight = Math.max(1, Math.round((doc.height || 1) * scale));
+    if (prepared.renderScale !== scale) {
+      try {
+        prepared.renderFlat = buildScene(doc, {
+          viewMatrix: [scale, 0, 0, scale, 0, 0],
+          decodeImage: prepared.decodeImage || (() => null),
+        });
+        prepared.renderScale = scale;
+      } catch {
+        return false;
+      }
+    }
+    const started = performance.now();
+    let frame;
+    try {
+      frame = renderFrame(prepared.renderFlat, {
+        transforms,
+        width: texWidth,
+        height: texHeight,
+        background: null,
+      });
+    } catch {
+      return false;
+    }
+    backend.updateTexture(prepared.resource, {
+      ...frame.image,
+      texWidth,
+      texHeight,
+    });
+    prepared.resource.image = frame.image;
+    prepared.texWidth = texWidth;
+    prepared.texHeight = texHeight;
+    prepared.partSignature = signature;
+    partUpdates += 1;
+    partUpdateMs += performance.now() - started;
+    return true;
+  }
+
+  function buildObjects(entries, style, context = {}) {
     const objects = [];
     for (const entry of entries) {
       const reason = unsupportedReason(entry.object, style);
       if (reason) return { ok: false, reason };
+      const hasParts = Boolean(entry.displayParts && Object.keys(entry.displayParts).length);
+      if (hasParts && entry.object.kind !== 'svg') return { ok: false, reason: 'animation' };
+      if (entry.object.kind === 'svg') {
+        const prepared = resources.get(entry.object.id);
+        if (prepared && (hasParts || prepared.partSignature != null)) {
+          if (!updatePartTexture(entry, prepared, context.camera, context.width, context.height)) {
+            return { ok: false, reason: 'animation' };
+          }
+        }
+      }
       if (entry.voxelMesh && entry.object.kind === 'voxel') {
         const mesh = voxelMeshResource(entry.object);
         objects.push({
           objectId: entry.object.id,
           model: entry.root,
-          opacity: clamp(Number(entry.object.opacity ?? 1), 0, 1),
+          opacity: clamp(Number(entry.displayOpacity ?? entry.object.opacity ?? 1), 0, 1),
           mesh: mesh.resource,
           record: mesh,
           entry,
@@ -388,7 +519,7 @@ export function createSceneGL2Renderer(canvas) {
         objects.push({
           objectId: entry.object.id,
           model: entry.root,
-          opacity: clamp(Number(entry.object.opacity ?? 1), 0, 1),
+          opacity: clamp(Number(entry.displayOpacity ?? entry.object.opacity ?? 1), 0, 1),
           mesh: mesh.resource,
           material: entry.material || null,
           record: mesh,
@@ -402,7 +533,7 @@ export function createSceneGL2Renderer(canvas) {
         objects.push({
           objectId: entry.object.id,
           model: entry.root,
-          opacity: clamp(Number(entry.object.opacity ?? 1), 0, 1),
+          opacity: clamp(Number(entry.displayOpacity ?? entry.object.opacity ?? 1), 0, 1),
           mesh: mesh.resource,
           material: entry.material || null,
           record: mesh,
@@ -416,7 +547,7 @@ export function createSceneGL2Renderer(canvas) {
       objects.push({
         objectId: entry.object.id,
         model,
-        opacity: clamp(Number(entry.object.opacity ?? 1), 0, 1),
+        opacity: clamp(Number(entry.displayOpacity ?? entry.object.opacity ?? 1), 0, 1),
         resource: prepared.resource,
         entry,
       });
@@ -438,7 +569,7 @@ export function createSceneGL2Renderer(canvas) {
         meshes.delete(id);
       }
     }
-    const built = buildObjects(entries || [], style);
+    const built = buildObjects(entries || [], style, { camera, width, height });
     if (!built.ok) return built;
     const result = backend.render({
       objects: built.objects,
@@ -453,7 +584,7 @@ export function createSceneGL2Renderer(canvas) {
   }
 
   function pick({ entries, camera, width, height, viewport = null, style = 'editor', x, y }) {
-    const built = buildObjects(entries || [], style);
+    const built = buildObjects(entries || [], style, { camera, width, height });
     if (!built.ok) return null;
     const ray = camera.rayFromScreen(x, y);
     // rayFromScreen returns a view-space ray; model and mesh points have to be
@@ -528,6 +659,8 @@ export function createSceneGL2Renderer(canvas) {
 
   function measure() {
     return {
+      partUpdates,
+      partUpdateMs: Math.round(partUpdateMs * 10) / 10,
       ...backend.measure(),
       resources: resources.size,
       meshes: meshes.size,

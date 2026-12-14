@@ -262,9 +262,13 @@ try {
   const play = await playPage.evaluate(async () => {
     const editor = window.__scene3d;
     const fpsText = document.getElementById('fps-meter')?.textContent || '';
+    const measured = editor.measure();
     const ready = {
       demoPlayReady: Boolean(window.__demoPlayReady),
       error: window.__demoPlayError || window.__demoSceneError || window.__viewerError || null,
+      retained: measured.render?.retained === true,
+      glReason: measured.renderer.glReason || null,
+      partUpdates: measured.renderer.gl?.partUpdates || 0,
     };
     const overlays = {
       axis: editor.measure().axisDebug?.length || 0,
@@ -286,6 +290,8 @@ try {
     return { ready, overlays, fpsText, landed, blocked, level: state.level, player: state.player, status };
   });
   assert(play.ready.demoPlayReady && !play.ready.error, `auto-play ready (${JSON.stringify(play.ready)})`);
+  assert(play.ready.retained && !play.ready.glReason, `Play uses retained WebGL2 (${JSON.stringify(play.ready)})`);
+  assert(play.ready.partUpdates > 0, `Play animates Pip on the retained path (${play.ready.partUpdates})`);
   assert(parseFloat(play.fpsText) >= 30, `auto-play FPS meter reads ${play.fpsText}`);
   assert(play.overlays.axis === 3 && play.overlays.grid,
     `Play camera view draws grid and three axes (${JSON.stringify(play.overlays)})`);
