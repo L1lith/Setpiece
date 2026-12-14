@@ -133,6 +133,7 @@ import { createPlayController } from './editor/play-controller.js';
 import { collectParts } from '../engine/src/parts.js';
 import {
   sampleClip,
+  sampleTrack,
   applyObjectTracks,
   objectPartPlaces,
   objectOpacity as animationOpacity,
@@ -305,6 +306,12 @@ const timelineValueInputs = ['timeline-value-x', 'timeline-value-y', 'timeline-v
 const timelineScrub = document.getElementById('timeline-scrub');
 const timelineTimeEl = document.getElementById('timeline-time');
 const timelineClearPreview = document.getElementById('timeline-clear-preview');
+const timelineDeleteKeyButton = document.getElementById('timeline-delete-key');
+const timelineDurationInput = document.getElementById('timeline-duration');
+const timelineLoopInput = document.getElementById('timeline-loop');
+const timelineStateSwitch = document.getElementById('timeline-state-switch');
+const timelineGraphArea = document.getElementById('timeline-graph-area');
+const timelineGraphCanvas = document.getElementById('timeline-canvas');
 const timelineStatesEl = document.getElementById('timeline-states');
 const renderModeGroup = document.getElementById('render-mode');
 const playStartButton = document.getElementById('play-start');
@@ -387,6 +394,9 @@ state.playback = null;
 state.animationPreview = null;
 state.animationClipId = null;
 state.timelineTime = 0;
+state.timelineKey = null;
+state.timelineStateName = null;
+state.timelineDrag = null;
 state.exportOverride = null;
 
 // History snapshots store logical state; object records keep their parsed
@@ -452,6 +462,10 @@ function restoreHistorySnapshot(snapshot) {
   updateInspector();
   state.history.restoring = false;
   syncHistoryButtons();
+  if (state.workbenchPanel === 'timeline') {
+    syncTimelineUI();
+    if (state.animationPreview) applyTimelinePreview();
+  }
   requestFullRender();
 }
 
@@ -547,7 +561,9 @@ function exportOverrideEntry(object) {
 function previewEntry(object) {
   if (state.playback?.active) return null;
   const preview = state.animationPreview;
-  return preview && preview.objectId === object.id ? preview : null;
+  if (!preview) return null;
+  if (preview.entries instanceof Map) return preview.entries.get(object.id) || null;
+  return preview.objectId === object.id ? preview : null;
 }
 
 function displayAnimationEntry(object) {
@@ -739,6 +755,8 @@ function objectVisible(object) {
   if (!object || object.visible === false) return false;
   const exported = exportOverrideEntry(object);
   if (exported && exported.visible === false) return false;
+  const preview = previewEntry(object);
+  if (preview && preview.visible === false) return false;
   // A full Play export renders only the active level's simulation entities.
   if (state.exportOverride?.exclusive && !exported) return false;
   // Play renders only the active level's simulation entities. An object on
@@ -2128,6 +2146,10 @@ function setTimelineValueInputs(property, value) {
     timelineValueInputs.forEach((input, index) => {
       if (input) input.value = String(Number(value[index]) || 0);
     });
+  } else if (property === 'visible') {
+    timelineValueInputs[0].value = value ? '1' : '0';
+    if (timelineValueInputs[1]) timelineValueInputs[1].value = '0';
+    if (timelineValueInputs[2]) timelineValueInputs[2].value = '0';
   } else {
     timelineValueInputs[0].value = String(Number(value) || 0);
     if (timelineValueInputs[1]) timelineValueInputs[1].value = '0';
@@ -2135,8 +2157,180 @@ function setTimelineValueInputs(property, value) {
   }
 }
 
+function cloneTimelineValue(value) {
+  return Array.isArray(value) ? value.slice() : value;
+}
+
+function timelineChannelsFor(property) {
+  return property === 'position' || property === 'rotation' || property === 'scale' ? 3 : 1;
+}
+
+function ensureTimelineTrack(clip, targetId, part, property) {
+  let track = clip.tracks.find((entry) => entry.target === targetId
+    && (entry.part || null) === (part || null) && entry.property === property);
+  if (!track) {
+    track = { target: targetId, part: part || null, property, keys: [] };
+    clip.tracks.push(track);
+  }
+  return track;
+}
+
+function setTimelineKeyValue(clip, targetId, part, property, time, value, easing = null) {
+  if (!clip) return null;
+  const track = ensureTimelineTrack(clip, targetId, part, property);
+  const at = Math.max(0, Number(time) || 0);
+  let key = track.keys.find((entry) => Math.abs(entry.time - at) < 1e-5);
+  if (key) {
+    key.value = cloneTimelineValue(value);
+    if (easing) key.easing = easing;
+  } else {
+    key = { time: at, value: cloneTimelineValue(value), easing: easing || 'linear' };
+    track.keys.push(key);
+  }
+  track.keys.sort((a, b) => a.time - b.time);
+  return { track, key };
+}
+
+function selectedTimelineKey() {
+  const selection = state.timelineKey;
+  if (!selection) return null;
+  const clip = selectedTimelineClip();
+  if (!clip) return null;
+  const track = clip.tracks.find((entry) => entry.target === selection.target
+    && (entry.part || null) === (selection.part || null)
+    && entry.property === selection.property);
+  if (!track) return null;
+  const key = track.keys.find((entry) => Math.abs(entry.time - selection.time) < 1e-4);
+  if (!key) return null;
+  return { clip, track, key, keyIndex: track.keys.indexOf(key) };
+}
+
+function timelineEditingActive() {
+  return !state.playback?.active
+    && state.workbenchPanel === 'timeline'
+    && Boolean(selectedTimelineClip())
+    && Boolean(state.animationPreview);
+}
+
+function ensureTimelinePreviewEntry(object) {
+  if (!state.animationPreview) return null;
+  if (!(state.animationPreview.entries instanceof Map)) {
+    const legacy = state.animationPreview;
+    state.animationPreview = {
+      ...legacy,
+      entries: new Map(legacy.objectId ? [[legacy.objectId, legacy]] : []),
+    };
+  }
+  let entry = state.animationPreview.entries.get(object.id);
+  if (!entry) {
+    entry = {
+      objectId: object.id,
+      matrix: object.matrix.slice(),
+      parts: null,
+      opacity: object.opacity ?? 1,
+      visible: object.visible !== false,
+      tracks: null,
+      animated: false,
+    };
+    state.animationPreview.entries.set(object.id, entry);
+  }
+  return entry;
+}
+
+function setTimelinePreviewMatrix(objectId, matrix) {
+  const preview = state.animationPreview;
+  if (!preview) return;
+  const entries = preview.entries instanceof Map ? preview.entries : null;
+  const entry = entries?.get(objectId);
+  if (entry) entry.matrix = matrix.slice();
+  if (preview.objectId === objectId) preview.matrix = matrix.slice();
+}
+
+function timelineKeyValueFromPose(object, property, poseMatrix) {
+  const authored = decompose(object.matrix);
+  const pose = decompose(poseMatrix);
+  if (property === 'position') {
+    return [
+      pose.position[0] - authored.position[0],
+      pose.position[1] - authored.position[1],
+      pose.position[2] - authored.position[2],
+    ];
+  }
+  if (property === 'rotation') {
+    return [
+      pose.rotation[0] - authored.rotation[0],
+      pose.rotation[1] - authored.rotation[1],
+      pose.rotation[2] - authored.rotation[2],
+    ];
+  }
+  const factor = (value, base) => (Math.abs(base) < 1e-6 ? 1 : value / base);
+  return [
+    factor(pose.scale[0], authored.scale[0]),
+    factor(pose.scale[1], authored.scale[1]),
+    factor(pose.scale[2], authored.scale[2]),
+  ];
+}
+
+function applyModalKeyframes(modal) {
+  const clip = selectedTimelineClip();
+  if (!clip) return false;
+  const property = modal.action === 'grab'
+    ? 'position'
+    : (modal.action === 'rotate' ? 'rotation' : 'scale');
+  let changed = false;
+  for (const id of modal.objectIds || []) {
+    const object = state.objects.find((entry) => entry.id === id);
+    if (!object) continue;
+    const entry = previewEntry(object);
+    const pose = entry?.matrix || object.matrix;
+    const value = timelineKeyValueFromPose(object, property, pose);
+    setTimelineKeyValue(clip, object.id, null, property, state.timelineTime, value);
+    changed = true;
+  }
+  return changed;
+}
+
+function syncTimelineForSelection() {
+  if (state.workbenchPanel !== 'timeline') return;
+  syncTimelineUI();
+  if (state.animationPreview) applyTimelinePreview();
+}
+
+function timelineStateNameFor(machine, clip) {
+  if (!machine) return null;
+  if (state.timelineStateName && (machine.states || []).some((entry) => entry.name === state.timelineStateName)) {
+    return state.timelineStateName;
+  }
+  const match = (machine.states || []).find((entry) => entry.clip && entry.clip === clip?.id);
+  return match?.name || null;
+}
+
+function syncTimelineStateSwitch() {
+  if (!timelineStateSwitch) return;
+  const object = selectedObject();
+  const machine = object ? state.stateMachines.find((entry) => entry.objectId === object.id) || null : null;
+  timelineStateSwitch.replaceChildren();
+  if (!machine || !(machine.states || []).length) {
+    timelineStateSwitch.hidden = true;
+    return;
+  }
+  timelineStateSwitch.hidden = false;
+  const activeName = timelineStateNameFor(machine, selectedTimelineClip());
+  for (const stateEntry of machine.states) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'timeline-state-btn';
+    button.textContent = stateEntry.name;
+    button.title = `Preview state ${stateEntry.name}`;
+    button.setAttribute('aria-pressed', String(activeName === stateEntry.name));
+    button.addEventListener('click', () => previewTimelineState(stateEntry.name));
+    timelineStateSwitch.appendChild(button);
+  }
+}
+
 function syncTimelineTracks(clip) {
   if (!timelineTracksEl) return;
+  const selection = selectedTimelineKey();
   timelineTracksEl.replaceChildren();
   if (!clip) {
     const empty = document.createElement('div');
@@ -2155,28 +2349,47 @@ function syncTimelineTracks(clip) {
   for (const track of clip.tracks) {
     const row = document.createElement('div');
     row.className = 'timeline-track';
+    row.classList.toggle('selected', Boolean(selection && selection.track === track));
     row.dataset.target = track.target || '';
     row.dataset.part = track.part || '';
     row.dataset.property = track.property || 'position';
     const target = document.createElement('span');
     target.className = 'target';
-    target.textContent = track.part ? `${track.target} · ${track.part}` : track.target;
+    const object = state.objects.find((entry) => entry.id === track.target);
+    const objectName = object?.name || track.target;
+    target.textContent = track.part ? `${objectName} · ${track.part}` : objectName;
+    target.title = track.part ? `${track.target} · ${track.part}` : String(track.target || '');
+    const meta = document.createElement('span');
+    meta.className = 'meta';
     const property = document.createElement('span');
     property.textContent = track.property;
     const keys = document.createElement('span');
     keys.className = 'keys';
     keys.textContent = `${track.keys.length} key${track.keys.length === 1 ? '' : 's'}`;
-    row.append(target, property, keys);
+    meta.append(property, keys);
+    row.append(target, meta);
     row.addEventListener('click', () => {
       if (timelinePartSelect) timelinePartSelect.value = track.part || '';
       if (timelinePropertySelect) timelinePropertySelect.value = track.property;
-      const first = track.keys[0];
-      if (first) {
-        setTimelineValueInputs(track.property, first.value);
-        state.timelineTime = first.time;
-        if (timelineScrub) timelineScrub.value = String(first.time);
-        if (timelineTimeEl) timelineTimeEl.textContent = `${first.time.toFixed(2)} s`;
+      const nearest = track.keys.reduce((best, key) => (
+        !best || Math.abs(key.time - state.timelineTime) < Math.abs(best.time - state.timelineTime)
+          ? key : best
+      ), null);
+      if (nearest) {
+        state.timelineKey = {
+          target: track.target,
+          part: track.part || null,
+          property: track.property,
+          time: nearest.time,
+        };
+        state.timelineTime = nearest.time;
+        state.timelineStateName = null;
+        setTimelineValueInputs(track.property, nearest.value);
+        if (timelineScrub) timelineScrub.value = String(nearest.time);
+        if (timelineTimeEl) timelineTimeEl.textContent = `${nearest.time.toFixed(2)} s`;
+        syncTimelineTracks(clip);
         applyTimelinePreview();
+        scheduleTimelineGraph();
       }
     });
     timelineTracksEl.appendChild(row);
@@ -2220,6 +2433,7 @@ function syncTimelineStateMachines() {
     return;
   }
   let machine = state.stateMachines.find((entry) => entry.objectId === object.id) || null;
+  const activeName = timelineStateNameFor(machine, selectedTimelineClip());
   const header = document.createElement('div');
   header.className = 'timeline-state-row';
   const label = document.createElement('span');
@@ -2233,20 +2447,22 @@ function syncTimelineStateMachines() {
     option.textContent = 'No state machine';
     defaultSelect.appendChild(option);
   } else {
-    for (const state of machine.states) {
+    for (const stateEntry of machine.states) {
       const option = document.createElement('option');
-      option.value = state.name;
-      option.textContent = state.name;
+      option.value = stateEntry.name;
+      option.textContent = stateEntry.name;
       defaultSelect.appendChild(option);
     }
     defaultSelect.value = machine.defaultState || machine.states[0]?.name || '';
   }
   defaultSelect.disabled = !machine;
   defaultSelect.addEventListener('change', () => {
+    if (!machine) return;
     const historyBefore = captureHistorySnapshot();
     machine.defaultState = defaultSelect.value;
     pushHistory(historyBefore);
     markProjectDirty();
+    previewTimelineState(defaultSelect.value, { time: state.timelineTime });
   });
   const addButton = document.createElement('button');
   addButton.type = 'button';
@@ -2270,9 +2486,12 @@ function syncTimelineStateMachines() {
   for (const timelineState of machine.states) {
     const row = document.createElement('div');
     row.className = 'timeline-state-row';
+    row.classList.toggle('active', activeName === timelineState.name);
     const name = document.createElement('span');
     name.className = 'state-name';
     name.textContent = timelineState.name;
+    name.title = `Preview state ${timelineState.name}`;
+    name.addEventListener('click', () => previewTimelineState(timelineState.name));
     const clipSelect = document.createElement('select');
     const none = document.createElement('option');
     none.value = '';
@@ -2290,6 +2509,7 @@ function syncTimelineStateMachines() {
       timelineState.clip = clipSelect.value || null;
       pushHistory(historyBefore);
       markProjectDirty();
+      previewTimelineState(timelineState.name, { time: state.timelineTime });
     });
     const remove = document.createElement('button');
     remove.type = 'button';
@@ -2301,6 +2521,7 @@ function syncTimelineStateMachines() {
       if (machine.defaultState === timelineState.name) {
         machine.defaultState = machine.states[0]?.name || '';
       }
+      if (state.timelineStateName === timelineState.name) state.timelineStateName = null;
       for (const transition of machine.transitions || []) {
         if (transition.from === timelineState.name) transition.from = machine.states[0]?.name || transition.from;
         if (transition.to === timelineState.name) transition.to = machine.states[0]?.name || transition.to;
@@ -2310,8 +2531,66 @@ function syncTimelineStateMachines() {
       syncTimelineUI();
     });
     row.append(name, clipSelect, remove);
+    row.addEventListener('click', (event) => {
+      if (event.target === clipSelect || event.target === remove || event.target === name) return;
+      previewTimelineState(timelineState.name);
+    });
     timelineStatesEl.appendChild(row);
   }
+}
+
+function updateTimelineTimeInputs() {
+  const clip = selectedTimelineClip();
+  const duration = Math.max(0.01, Number(clip?.duration) || 1);
+  state.timelineTime = Math.max(0, Math.min(duration, Number(state.timelineTime) || 0));
+  if (timelineScrub) timelineScrub.value = String(state.timelineTime);
+  if (timelineTimeEl) timelineTimeEl.textContent = `${state.timelineTime.toFixed(2)} s`;
+}
+
+function timelineStateSnapshot() {
+  const clip = selectedTimelineClip();
+  const object = selectedObject();
+  const machine = object ? state.stateMachines.find((entry) => entry.objectId === object.id) || null : null;
+  return {
+    clipId: clip?.id || null,
+    time: state.timelineTime,
+    previewState: state.timelineStateName,
+    selection: state.timelineKey ? { ...state.timelineKey } : null,
+    preview: state.animationPreview ? {
+      objectId: state.animationPreview.objectId,
+      clipId: state.animationPreview.clipId,
+      time: state.animationPreview.time,
+      opacity: state.animationPreview.opacity,
+      parts: Object.keys(state.animationPreview.parts || {}).length,
+      entries: state.animationPreview.entries instanceof Map
+        ? state.animationPreview.entries.size
+        : (state.animationPreview.objectId ? 1 : 0),
+    } : null,
+    objectId: object?.id || null,
+    machine: machine ? JSON.parse(JSON.stringify(machine)) : null,
+  };
+}
+
+function previewTimelineState(name, { time = 0 } = {}) {
+  const object = selectedObject();
+  const machine = object ? state.stateMachines.find((entry) => entry.objectId === object.id) || null : null;
+  const stateEntry = machine?.states?.find((entry) => entry.name === name);
+  if (!stateEntry) return timelineStateSnapshot();
+  state.timelineStateName = stateEntry.name;
+  if (stateEntry.clip && state.animations.some((clip) => clip.id === stateEntry.clip)) {
+    state.animationClipId = stateEntry.clip;
+    const clip = selectedTimelineClip();
+    const duration = Math.max(0.01, Number(clip?.duration) || 1);
+    state.timelineTime = Math.max(0, Math.min(duration, Number(time) || 0));
+    state.timelineKey = null;
+    syncTimelineUI();
+    applyTimelinePreview();
+    requestFullRender();
+  } else {
+    syncTimelineUI();
+    clearTimelinePreview();
+  }
+  return timelineStateSnapshot();
 }
 
 function syncTimelineUI() {
@@ -2357,6 +2636,14 @@ function syncTimelineUI() {
     timelinePartSelect.disabled = !object;
   }
   const duration = Math.max(0.01, Number(clip?.duration) || 1);
+  if (timelineDurationInput) {
+    timelineDurationInput.value = String(Number(duration.toFixed(3)));
+    timelineDurationInput.disabled = !clip;
+  }
+  if (timelineLoopInput) {
+    timelineLoopInput.checked = clip ? clip.loop !== false : true;
+    timelineLoopInput.disabled = !clip;
+  }
   state.timelineTime = Math.max(0, Math.min(duration, Number(state.timelineTime) || 0));
   if (timelineScrub) {
     timelineScrub.max = String(duration);
@@ -2365,8 +2652,25 @@ function syncTimelineUI() {
     timelineScrub.disabled = !clip;
   }
   if (timelineTimeEl) timelineTimeEl.textContent = `${state.timelineTime.toFixed(2)} s`;
+  const selection = selectedTimelineKey();
+  if (!selection) state.timelineKey = null;
+  if (selection) {
+    if (timelinePartSelect) timelinePartSelect.value = selection.track.part || '';
+    if (timelinePropertySelect) timelinePropertySelect.value = selection.track.property;
+    setTimelineValueInputs(selection.track.property, selection.key.value);
+  }
+  if (state.timelineStateName) {
+    const machine = selectedObject()
+      ? state.stateMachines.find((entry) => entry.objectId === selectedObject().id) || null
+      : null;
+    const active = machine?.states?.find((entry) => entry.name === state.timelineStateName);
+    if (!active || (clip && active.clip !== clip.id)) state.timelineStateName = null;
+  }
+  if (timelineDeleteKeyButton) timelineDeleteKeyButton.disabled = !selection;
   syncTimelineTracks(clip);
+  syncTimelineStateSwitch();
   syncTimelineStateMachines();
+  scheduleTimelineGraph();
 }
 
 function newTimelineClip() {
@@ -2381,6 +2685,8 @@ function newTimelineClip() {
   state.animations.push(clip);
   state.animationClipId = clip.id;
   state.timelineTime = 0;
+  state.timelineKey = null;
+  state.timelineStateName = null;
   pushHistory(historyBefore);
   syncTimelineUI();
   requestFullRender();
@@ -2396,27 +2702,48 @@ function addTimelineKey() {
   const time = Math.max(0, Number(state.timelineTime) || 0);
   const value = timelineValueFromInputs(property);
   const historyBefore = captureHistorySnapshot();
-  let track = clip.tracks.find((entry) => entry.target === object.id
-    && (entry.part || null) === part && entry.property === property);
-  if (!track) {
-    track = { target: object.id, part, property, keys: [] };
-    clip.tracks.push(track);
-  }
-  const existing = track.keys.find((key) => Math.abs(key.time - time) < 1e-6);
-  if (existing) existing.value = value;
-  else track.keys.push({ time, value, easing: 'linear' });
-  track.keys.sort((a, b) => a.time - b.time);
+  const result = setTimelineKeyValue(clip, object.id, part, property, time, value, 'linear');
+  if (!result) return null;
+  state.timelineKey = { target: object.id, part: part || null, property, time };
   pushHistory(historyBefore);
   markProjectDirty();
   syncTimelineUI();
   applyTimelinePreview();
-  return track;
+  return result.track;
+}
+
+function deleteTimelineKey() {
+  const selection = selectedTimelineKey();
+  if (!selection) return false;
+  const historyBefore = captureHistorySnapshot();
+  const { clip, track, keyIndex } = selection;
+  track.keys.splice(keyIndex, 1);
+  if (!track.keys.length) clip.tracks = clip.tracks.filter((entry) => entry !== track);
+  state.timelineKey = null;
+  pushHistory(historyBefore);
+  markProjectDirty();
+  syncTimelineUI();
+  applyTimelinePreview();
+  return true;
+}
+
+function buildTimelinePreviewEntry(object, sample) {
+  const tracks = sample.objects.get(object.id) || null;
+  const parts = objectPartPlaces(sample, object.id);
+  const matrix = applyObjectTracks(object.matrix, tracks);
+  const opacity = animationOpacity(tracks, object.opacity ?? 1);
+  const visible = animationVisible(tracks, object.visible !== false);
+  const entry = { objectId: object.id, matrix, parts, opacity, visible, tracks };
+  sample.parts.forEach((_tracks, key) => {
+    if (key.startsWith(`${object.id}|`)) entry.animated = true;
+  });
+  if (tracks) entry.animated = true;
+  return entry;
 }
 
 function applyTimelinePreview() {
-  const object = selectedObject();
   const clip = selectedTimelineClip();
-  if (!object || !clip) {
+  if (!clip) {
     clearTimelinePreview();
     return null;
   }
@@ -2427,45 +2754,614 @@ function applyTimelinePreview() {
     Math.max(0, (Number(clip.duration) || 1) - 1e-6),
   );
   const sample = sampleClip(clip, previewTime);
-  const tracks = sample.objects.get(object.id) || null;
-  const parts = objectPartPlaces(sample, object.id);
-  const matrix = applyObjectTracks(object.matrix, tracks);
-  const opacity = animationOpacity(tracks, object.opacity ?? 1);
-  state.animationPreview = {
-    objectId: object.id,
+  const targetIds = new Set();
+  for (const track of clip.tracks || []) {
+    if (track.target) targetIds.add(track.target);
+  }
+  const entries = new Map();
+  for (const objectId of targetIds) {
+    const object = state.objects.find((candidate) => candidate.id === objectId);
+    if (!object) continue;
+    entries.set(objectId, buildTimelinePreviewEntry(object, sample));
+  }
+  const selected = selectedObject();
+  const primary = (selected && entries.get(selected.id)) || entries.values().next().value || null;
+  const preview = {
     clipId: clip.id,
     time: state.timelineTime,
-    matrix,
-    parts,
-    opacity,
-    tracks,
+    objectId: primary?.objectId || selected?.id || null,
+    matrix: primary?.matrix || selected?.matrix || null,
+    parts: primary?.parts || null,
+    opacity: primary?.opacity ?? selected?.opacity ?? 1,
+    tracks: primary?.tracks || null,
+    entries,
   };
+  state.animationPreview = preview;
+  scheduleTimelineGraph();
   requestFullRender();
-  return state.animationPreview;
+  return preview;
 }
 
 function clearTimelinePreview() {
   state.animationPreview = null;
+  state.timelineDrag = null;
+  scheduleTimelineGraph();
   requestRender(1);
+}
+
+// --- timeline graph over time ----------------------------------------------
+
+const TIMELINE_GRAPH_RULER = 24;
+const TIMELINE_GRAPH_ROW = 38;
+let timelineGraphLayout = null;
+let timelineGraphRaf = 0;
+
+function scheduleTimelineGraph() {
+  if (!timelineGraphCanvas) return;
+  if (timelineGraphRaf) return;
+  timelineGraphRaf = requestAnimationFrame(() => {
+    timelineGraphRaf = 0;
+    drawTimelineGraph();
+  });
+}
+
+function timelineTickStep(duration, plotWidth) {
+  const maxTicks = Math.max(2, Math.min(14, Math.floor(plotWidth / 58)));
+  const candidates = [0.01, 0.02, 0.05, 0.1, 0.2, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300];
+  for (const step of candidates) {
+    if (duration / step <= maxTicks) return step;
+  }
+  return candidates[candidates.length - 1];
+}
+
+function timelineChannelCount(track) {
+  return timelineChannelsFor(track.property);
+}
+
+function timelineChannelValue(track, value, channel) {
+  if (timelineChannelCount(track) === 3) {
+    return Array.isArray(value) ? Number(value[channel]) || 0 : 0;
+  }
+  if (track.property === 'visible') return value ? 1 : 0;
+  return Number(value) || 0;
+}
+
+function timelineTrackDomain(track) {
+  const channelCount = timelineChannelCount(track);
+  const values = [];
+  for (const key of track.keys) {
+    for (let channel = 0; channel < channelCount; channel++) {
+      values.push(timelineChannelValue(track, key.value, channel));
+    }
+  }
+  if (track.property === 'opacity' || track.property === 'visible') {
+    return { min: 0, max: 1, channels: 1 };
+  }
+  let min = values.length ? Math.min(...values) : 0;
+  let max = values.length ? Math.max(...values) : 1;
+  const baseline = track.property === 'scale' ? 1 : 0;
+  min = Math.min(min, baseline);
+  max = Math.max(max, baseline);
+  if (max - min < 1e-3) {
+    const pad = Math.max(0.5, Math.abs(min) * 0.1);
+    min -= pad;
+    max += pad;
+  } else {
+    const pad = (max - min) * 0.14;
+    min -= pad;
+    max += pad;
+  }
+  return { min, max, channels: channelCount };
+}
+
+function timelineChannelColors(track, channel) {
+  if (timelineChannelCount(track) === 3) {
+    return ['#ff6464', '#6ee27a', '#6aa8ff'][channel] || '#8fb4ff';
+  }
+  return track.property === 'visible' ? '#ffd08a' : '#6aa8ff';
+}
+
+function drawTimelineDiamond(context, x, y, radius) {
+  context.beginPath();
+  context.moveTo(x, y - radius);
+  context.lineTo(x + radius, y);
+  context.lineTo(x, y + radius);
+  context.lineTo(x - radius, y);
+  context.closePath();
+}
+
+function drawTimelineGraph() {
+  if (!timelineGraphCanvas || !timelineGraphArea) return;
+  if (state.workbenchPanel !== 'timeline') return;
+  const cssWidth = timelineGraphArea.clientWidth;
+  if (!(cssWidth > 20)) return;
+  const clip = selectedTimelineClip();
+  const tracks = clip?.tracks || [];
+  const cssHeight = Math.max(220, TIMELINE_GRAPH_RULER + Math.max(1, tracks.length) * TIMELINE_GRAPH_ROW + 8);
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const pixelWidth = Math.max(1, Math.round(cssWidth * dpr));
+  const pixelHeight = Math.max(1, Math.round(cssHeight * dpr));
+  if (timelineGraphCanvas.width !== pixelWidth || timelineGraphCanvas.height !== pixelHeight) {
+    timelineGraphCanvas.width = pixelWidth;
+    timelineGraphCanvas.height = pixelHeight;
+  }
+  timelineGraphCanvas.style.width = '100%';
+  timelineGraphCanvas.style.height = `${cssHeight}px`;
+  const ctx = timelineGraphCanvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssWidth, cssHeight);
+  ctx.fillStyle = '#111317';
+  ctx.fillRect(0, 0, cssWidth, cssHeight);
+  const duration = Math.max(0.01, Number(clip?.duration) || 1);
+  const plotLeft = 12;
+  const plotRight = Math.max(plotLeft + 10, cssWidth - 12);
+  const plotWidth = plotRight - plotLeft;
+  const timeToX = (time) => plotLeft + (Math.max(0, Math.min(duration, Number(time) || 0)) / duration) * plotWidth;
+  const selection = selectedTimelineKey();
+  const selectedTrack = selection?.track || null;
+  const rowTop = (index) => TIMELINE_GRAPH_RULER + index * TIMELINE_GRAPH_ROW;
+  const layout = {
+    width: cssWidth,
+    height: cssHeight,
+    duration,
+    plotLeft,
+    plotWidth,
+    ruler: TIMELINE_GRAPH_RULER,
+    rowHeight: TIMELINE_GRAPH_ROW,
+    rows: [],
+  };
+  if (!clip) {
+    ctx.fillStyle = '#5f626b';
+    ctx.font = '11px ui-sans-serif, system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('No clip selected', cssWidth / 2, cssHeight / 2);
+    timelineGraphLayout = layout;
+    return;
+  }
+  const step = timelineTickStep(duration, plotWidth);
+  // Row bands and separators.
+  for (let index = 0; index < Math.max(1, tracks.length); index++) {
+    const y0 = rowTop(index);
+    if (tracks[index] && tracks[index] === selectedTrack) {
+      ctx.fillStyle = 'rgba(91,140,255,0.09)';
+      ctx.fillRect(0, y0, cssWidth, TIMELINE_GRAPH_ROW);
+    } else if (index % 2 === 1) {
+      ctx.fillStyle = 'rgba(255,255,255,0.012)';
+      ctx.fillRect(0, y0, cssWidth, TIMELINE_GRAPH_ROW);
+    }
+    ctx.strokeStyle = 'rgba(255,255,255,0.055)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, y0 + TIMELINE_GRAPH_ROW + 0.5);
+    ctx.lineTo(cssWidth, y0 + TIMELINE_GRAPH_ROW + 0.5);
+    ctx.stroke();
+  }
+  // Time grid.
+  for (let tick = 0; tick <= duration + 1e-9; tick += step) {
+    const t = Math.min(duration, Number(tick.toFixed(6)));
+    const x = Math.round(timeToX(t)) + 0.5;
+    ctx.strokeStyle = t === 0 || Math.abs(t - duration) < 1e-6
+      ? 'rgba(255,255,255,0.11)'
+      : 'rgba(255,255,255,0.05)';
+    ctx.beginPath();
+    ctx.moveTo(x, TIMELINE_GRAPH_RULER);
+    ctx.lineTo(x, cssHeight);
+    ctx.stroke();
+    ctx.fillStyle = '#737987';
+    ctx.font = '9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+    const label = `${step < 0.1 ? t.toFixed(2) : step < 1 ? t.toFixed(1) : t.toFixed(0)}s`;
+    if (x > cssWidth - 34) {
+      ctx.textAlign = 'right';
+      ctx.fillText(label, x - 3, 15);
+    } else {
+      ctx.textAlign = 'left';
+      ctx.fillText(label, x + 3, 15);
+    }
+  }
+  // Ruler bar.
+  ctx.fillStyle = '#181b20';
+  ctx.fillRect(0, 0, cssWidth, TIMELINE_GRAPH_RULER - 1);
+  ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+  ctx.beginPath();
+  ctx.moveTo(0, TIMELINE_GRAPH_RULER - 0.5);
+  ctx.lineTo(cssWidth, TIMELINE_GRAPH_RULER - 0.5);
+  ctx.stroke();
+  for (let tick = 0; tick <= duration + 1e-9; tick += step) {
+    const t = Math.min(duration, Number(tick.toFixed(6)));
+    const x = Math.round(timeToX(t)) + 0.5;
+    const label = `${step < 0.1 ? t.toFixed(2) : step < 1 ? t.toFixed(1) : t.toFixed(0)}s`;
+    ctx.fillStyle = '#7d8491';
+    ctx.font = '9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+    if (x > cssWidth - 34) {
+      ctx.textAlign = 'right';
+      ctx.fillText(label, x - 3, 15);
+    } else {
+      ctx.textAlign = 'left';
+      ctx.fillText(label, x + 3, 15);
+    }
+  }
+  if (!tracks.length) {
+    ctx.fillStyle = '#5f626b';
+    ctx.font = '11px ui-sans-serif, system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('No keyframes', cssWidth / 2, TIMELINE_GRAPH_RULER + 54);
+    drawTimelinePlayhead(ctx, timeToX(state.timelineTime), cssHeight);
+    timelineGraphLayout = layout;
+    return;
+  }
+  // Curves and key diamonds.
+  tracks.forEach((track, trackIndex) => {
+    const domain = timelineTrackDomain(track);
+    const y0 = rowTop(trackIndex);
+    const top = y0 + 7;
+    const bottom = y0 + TIMELINE_GRAPH_ROW - 7;
+    const valueToY = (value) => bottom - ((value - domain.min) / Math.max(1e-9, domain.max - domain.min)) * (bottom - top);
+    const rowLayout = {
+      trackIndex,
+      top,
+      bottom,
+      min: domain.min,
+      max: domain.max,
+      channels: domain.channels,
+      keyPoints: [],
+    };
+    layout.rows[trackIndex] = rowLayout;
+    for (let channel = 0; channel < domain.channels; channel++) {
+      const colour = timelineChannelColors(track, channel);
+      ctx.strokeStyle = colour;
+      ctx.lineWidth = 1.35;
+      ctx.globalAlpha = 0.9;
+      ctx.beginPath();
+      let started = false;
+      const stride = 2;
+      for (let px = plotLeft; px <= plotRight; px += stride) {
+        const time = ((px - plotLeft) / plotWidth) * duration;
+        const sampled = sampleTrack(track, Math.min(duration, Math.max(0, time)));
+        if (sampled === undefined) continue;
+        const value = timelineChannelValue(track, sampled, channel);
+        const y = valueToY(value);
+        if (!started) {
+          ctx.moveTo(px, y);
+          started = true;
+        } else {
+          ctx.lineTo(px, y);
+        }
+      }
+      if (started) ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+    track.keys.forEach((key, keyIndex) => {
+      for (let channel = 0; channel < domain.channels; channel++) {
+        const x = timeToX(key.time);
+        const y = valueToY(timelineChannelValue(track, key.value, channel));
+        const colour = timelineChannelColors(track, channel);
+        const selected = Boolean(selection && selection.track === track && selection.key === key);
+        drawTimelineDiamond(ctx, x, y, selected ? 5 : 4.2);
+        ctx.fillStyle = colour;
+        ctx.fill();
+        ctx.lineWidth = selected ? 1.7 : 1;
+        ctx.strokeStyle = selected ? '#ffffff' : '#0c0e12';
+        ctx.stroke();
+        rowLayout.keyPoints.push({
+          x,
+          y,
+          keyIndex,
+          key,
+          channel,
+          channels: domain.channels,
+          time: Number(key.time) || 0,
+        });
+      }
+    });
+  });
+  drawTimelinePlayhead(ctx, timeToX(state.timelineTime), cssHeight);
+  timelineGraphLayout = layout;
+}
+
+function drawTimelinePlayhead(ctx, x, height) {
+  const px = Math.round(x) + 0.5;
+  ctx.strokeStyle = '#5b8cff';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.moveTo(px, 0);
+  ctx.lineTo(px, height);
+  ctx.stroke();
+  ctx.fillStyle = '#5b8cff';
+  ctx.beginPath();
+  ctx.moveTo(px - 5, 0);
+  ctx.lineTo(px + 5, 0);
+  ctx.lineTo(px + 5, 7);
+  ctx.lineTo(px, 12);
+  ctx.lineTo(px - 5, 7);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function timelineGraphPoint(event) {
+  const rect = timelineGraphCanvas.getBoundingClientRect();
+  return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+}
+
+function timelineGraphHitKey(x, y) {
+  if (!timelineGraphLayout) return null;
+  let best = null;
+  timelineGraphLayout.rows.forEach((row, trackIndex) => {
+    if (!row) return;
+    for (const point of row.keyPoints) {
+      const distance = Math.hypot(point.x - x, point.y - y);
+      if (distance <= 8 && (!best || distance < best.distance)) {
+        best = { distance, row, point, trackIndex };
+      }
+    }
+  });
+  return best;
+}
+
+function timelineGraphTimeAt(x) {
+  const layout = timelineGraphLayout;
+  if (!layout) return state.timelineTime;
+  return Math.max(0, Math.min(layout.duration,
+    ((x - layout.plotLeft) / Math.max(1, layout.plotWidth)) * layout.duration));
+}
+
+function applyTimelineScrubTime(time) {
+  const clip = selectedTimelineClip();
+  const duration = Math.max(0.01, Number(clip?.duration) || 1);
+  state.timelineTime = Math.max(0, Math.min(duration, Number(time) || 0));
+  if (timelineScrub) timelineScrub.value = String(state.timelineTime);
+  if (timelineTimeEl) timelineTimeEl.textContent = `${state.timelineTime.toFixed(2)} s`;
+  applyTimelinePreview();
+}
+
+function onTimelineGraphPointerDown(event) {
+  if (event.button !== 0 || state.playback?.active) return;
+  const clip = selectedTimelineClip();
+  if (!clip || !timelineGraphLayout) return;
+  const { x, y } = timelineGraphPoint(event);
+  const hit = timelineGraphHitKey(x, y);
+  if (hit) {
+    event.preventDefault();
+    const track = clip.tracks[hit.trackIndex];
+    const key = hit.point.key;
+    if (!track || !key) return;
+    state.timelineKey = {
+      target: track.target,
+      part: track.part || null,
+      property: track.property,
+      time: key.time,
+    };
+    state.timelineTime = key.time;
+    state.timelineStateName = null;
+    if (timelinePartSelect) timelinePartSelect.value = track.part || '';
+    if (timelinePropertySelect) timelinePropertySelect.value = track.property;
+    setTimelineValueInputs(track.property, key.value);
+    if (timelineScrub) timelineScrub.value = String(state.timelineTime);
+    if (timelineTimeEl) timelineTimeEl.textContent = `${state.timelineTime.toFixed(2)} s`;
+    syncTimelineTracks(clip);
+    applyTimelinePreview();
+    scheduleTimelineGraph();
+    state.timelineDrag = {
+      kind: 'key',
+      pointerId: event.pointerId,
+      startX: x,
+      startY: y,
+      trackRef: track,
+      keyRef: key,
+      channel: hit.point.channel,
+      channels: hit.point.channels,
+      startValue: cloneTimelineValue(key.value),
+      startTime: key.time,
+      row: { top: hit.row.top, bottom: hit.row.bottom, min: hit.row.min, max: hit.row.max },
+      historyBefore: null,
+      moved: false,
+    };
+    try { timelineGraphCanvas.setPointerCapture(event.pointerId); } catch {}
+    return;
+  }
+  event.preventDefault();
+  state.timelineDrag = { kind: 'scrub', pointerId: event.pointerId };
+  applyTimelineScrubTime(timelineGraphTimeAt(x));
+  scheduleTimelineGraph();
+  try { timelineGraphCanvas.setPointerCapture(event.pointerId); } catch {}
+}
+
+function onTimelineGraphPointerMove(event) {
+  const drag = state.timelineDrag;
+  if (!drag || drag.pointerId !== event.pointerId) {
+    if (timelineGraphLayout && timelineGraphHitKey(...Object.values(timelineGraphPoint(event)))) {
+      timelineGraphCanvas.style.cursor = 'grab';
+    } else if (timelineGraphCanvas) {
+      timelineGraphCanvas.style.cursor = 'crosshair';
+    }
+    return;
+  }
+  const layout = timelineGraphLayout;
+  if (!layout) return;
+  const { x, y } = timelineGraphPoint(event);
+  if (drag.kind === 'scrub') {
+    applyTimelineScrubTime(timelineGraphTimeAt(x));
+    scheduleTimelineGraph();
+    return;
+  }
+  const dx = x - drag.startX;
+  const dy = y - drag.startY;
+  if (!drag.moved && Math.hypot(dx, dy) < 2) return;
+  if (!drag.moved) {
+    drag.moved = true;
+    drag.historyBefore = captureHistorySnapshot();
+  }
+  const track = drag.trackRef;
+  const key = drag.keyRef;
+  let nextTime = drag.startTime + (dx / Math.max(1, layout.plotWidth)) * layout.duration;
+  nextTime = Math.round(nextTime / 0.01) * 0.01;
+  key.time = Math.max(0, Math.min(layout.duration, Number(nextTime.toFixed(4))));
+  if (Math.abs(dy) >= 2) {
+    const fraction = Math.max(0, Math.min(1,
+      (y - drag.row.top) / Math.max(1, drag.row.bottom - drag.row.top)));
+    let value = drag.row.max - fraction * (drag.row.max - drag.row.min);
+    if (track.property === 'opacity') value = Math.max(0, Math.min(1, value));
+    else if (track.property === 'visible') value = value >= 0.5;
+    else if (track.property === 'scale') value = Math.max(0.001, value);
+    if (drag.channels === 3) {
+      const values = Array.isArray(drag.startValue) ? drag.startValue.slice() : [0, 0, 0];
+      values[drag.channel] = Number(value) || 0;
+      key.value = values;
+    } else if (track.property === 'visible') {
+      key.value = Boolean(value);
+    } else {
+      key.value = Number(value) || 0;
+    }
+  }
+  const ordered = track.keys.slice().sort((a, b) => a.time - b.time);
+  track.keys.splice(0, track.keys.length, ...ordered);
+  state.timelineKey = {
+    target: track.target,
+    part: track.part || null,
+    property: track.property,
+    time: key.time,
+  };
+  state.timelineTime = key.time;
+  if (timelineScrub) timelineScrub.value = String(key.time);
+  if (timelineTimeEl) timelineTimeEl.textContent = `${key.time.toFixed(2)} s`;
+  setTimelineValueInputs(track.property, key.value);
+  applyTimelinePreview();
+  scheduleTimelineGraph();
+}
+
+function onTimelineGraphPointerUp(event) {
+  const drag = state.timelineDrag;
+  if (!drag || drag.pointerId !== event.pointerId) return;
+  state.timelineDrag = null;
+  try { timelineGraphCanvas.releasePointerCapture(event.pointerId); } catch {}
+  if (drag.kind === 'key' && drag.moved) {
+    state.timelineKey = {
+      target: drag.trackRef.target,
+      part: drag.trackRef.part || null,
+      property: drag.trackRef.property,
+      time: drag.keyRef.time,
+    };
+    pushHistory(drag.historyBefore);
+    markProjectDirty();
+    syncTimelineUI();
+    applyTimelinePreview();
+  }
+}
+
+function onTimelineGraphPointerCancel(event) {
+  const drag = state.timelineDrag;
+  if (!drag || drag.pointerId !== event.pointerId) return;
+  state.timelineDrag = null;
+  try { timelineGraphCanvas.releasePointerCapture(event.pointerId); } catch {}
+  if (drag.kind === 'key' && drag.moved) {
+    drag.keyRef.time = drag.startTime;
+    drag.keyRef.value = cloneTimelineValue(drag.startValue);
+    drag.trackRef.keys.sort((a, b) => a.time - b.time);
+    state.timelineKey = {
+      target: drag.trackRef.target,
+      part: drag.trackRef.part || null,
+      property: drag.trackRef.property,
+      time: drag.startTime,
+    };
+    syncTimelineUI();
+    applyTimelinePreview();
+  }
 }
 
 timelineClipSelect?.addEventListener('change', () => {
   state.animationClipId = timelineClipSelect.value || null;
   state.timelineTime = 0;
+  state.timelineKey = null;
+  state.timelineStateName = null;
   syncTimelineUI();
   applyTimelinePreview();
 });
 timelineNewClipButton?.addEventListener('click', () => newTimelineClip());
 timelineAddKeyButton?.addEventListener('click', () => addTimelineKey());
+timelineDeleteKeyButton?.addEventListener('click', () => deleteTimelineKey());
 timelineScrub?.addEventListener('input', () => {
   state.timelineTime = Number(timelineScrub.value) || 0;
   if (timelineTimeEl) timelineTimeEl.textContent = `${state.timelineTime.toFixed(2)} s`;
   applyTimelinePreview();
+  scheduleTimelineGraph();
 });
 timelineClearPreview?.addEventListener('click', () => {
   clearTimelinePreview();
   requestRender(1);
 });
+timelineDurationInput?.addEventListener('change', () => {
+  const clip = selectedTimelineClip();
+  if (!clip) return;
+  const next = Math.max(0.05, Number(timelineDurationInput.value) || Number(clip.duration) || 1);
+  if (Math.abs(next - (Number(clip.duration) || 1)) < 1e-6) return;
+  const historyBefore = captureHistorySnapshot();
+  clip.duration = next;
+  state.timelineTime = Math.min(state.timelineTime, next);
+  pushHistory(historyBefore);
+  markProjectDirty();
+  syncTimelineUI();
+  applyTimelinePreview();
+});
+timelineLoopInput?.addEventListener('change', () => {
+  const clip = selectedTimelineClip();
+  if (!clip) return;
+  const next = Boolean(timelineLoopInput.checked);
+  if ((clip.loop !== false) === next) return;
+  const historyBefore = captureHistorySnapshot();
+  clip.loop = next;
+  pushHistory(historyBefore);
+  markProjectDirty();
+  applyTimelinePreview();
+});
+timelinePropertySelect?.addEventListener('change', () => {
+  if (selectedTimelineKey()) {
+    state.timelineKey = null;
+    syncTimelineTracks(selectedTimelineClip());
+    if (timelineDeleteKeyButton) timelineDeleteKeyButton.disabled = true;
+    scheduleTimelineGraph();
+  }
+});
+timelinePartSelect?.addEventListener('change', () => {
+  if (selectedTimelineKey()) {
+    state.timelineKey = null;
+    syncTimelineTracks(selectedTimelineClip());
+    if (timelineDeleteKeyButton) timelineDeleteKeyButton.disabled = true;
+    scheduleTimelineGraph();
+  }
+});
+let timelineValueEditBefore = null;
+timelineValueInputs.forEach((input) => {
+  if (!input) return;
+  input.addEventListener('focus', () => { timelineValueEditBefore = captureHistorySnapshot(); });
+  const applyValue = () => {
+    const selection = selectedTimelineKey();
+    if (!selection) return;
+    if ((timelinePropertySelect?.value || 'position') !== selection.track.property) return;
+    if ((timelinePartSelect?.value || null) !== (selection.track.part || null)) return;
+    selection.key.value = timelineValueFromInputs(selection.track.property);
+    markProjectDirty();
+    applyTimelinePreview();
+    scheduleTimelineGraph();
+  };
+  input.addEventListener('input', applyValue);
+  input.addEventListener('change', () => {
+    applyValue();
+    if (timelineValueEditBefore) {
+      pushHistory(timelineValueEditBefore);
+      timelineValueEditBefore = null;
+    }
+  });
+});
+if (timelineGraphCanvas) {
+  timelineGraphCanvas.addEventListener('pointerdown', onTimelineGraphPointerDown);
+  timelineGraphCanvas.addEventListener('pointermove', onTimelineGraphPointerMove);
+  timelineGraphCanvas.addEventListener('pointerup', onTimelineGraphPointerUp);
+  timelineGraphCanvas.addEventListener('pointercancel', onTimelineGraphPointerCancel);
+}
+if (typeof ResizeObserver !== 'undefined' && timelineGraphArea) {
+  new ResizeObserver(() => {
+    if (state.workbenchPanel === 'timeline') scheduleTimelineGraph();
+  }).observe(timelineGraphArea);
+}
 
 function addPlanePrimitive() {
   const historyBefore = captureHistorySnapshot(true);
@@ -5460,6 +6356,7 @@ function selectObject(id, { additive = false } = {}) {
   });
   updateObjectList();
   updateInspector();
+  syncTimelineForSelection();
   requestRender(1);
 }
 
@@ -5470,6 +6367,7 @@ function selectCamera({ additive = false } = {}) {
   });
   updateObjectList();
   updateInspector();
+  syncTimelineForSelection();
   requestRender(1);
 }
 
@@ -5477,6 +6375,7 @@ function clearSelection() {
   clearSelectionInState(state);
   updateObjectList();
   updateInspector();
+  syncTimelineForSelection();
   requestRender(1);
 }
 
@@ -5508,6 +6407,7 @@ function selectObjectSet(ids, { additive = false, primary = null } = {}) {
   if (!selectObjectSetInState(state, ids, { additive, primary, validIds })) return;
   updateObjectList();
   updateInspector();
+  syncTimelineForSelection();
   requestRender(1);
 }
 
@@ -6378,7 +7278,8 @@ function updateInspector() {
   }
   const object = selectedObject();
   const camera = cameraSelected();
-  const matrix = object ? object.matrix : state.camera.matrix;
+  const preview = object ? previewEntry(object) : null;
+  const matrix = object ? (preview?.matrix || object.matrix) : state.camera.matrix;
   const parts = decompose(matrix);
   state.syncingInspector = true;
   selName.textContent = object ? object.name : 'Camera';
@@ -6388,7 +7289,7 @@ function updateInspector() {
   scaleInputs.forEach((input, index) => { input.value = roundText(parts.scale[index]); });
   scaleRow.hidden = camera;
   opacityRow.hidden = camera;
-  const opacityPercent = Math.round(clamp(Number(object?.opacity ?? 1), 0, 1) * 100);
+  const opacityPercent = Math.round(clamp(Number(object ? objectRenderOpacity(object) : 1), 0, 1) * 100);
   opacityRange.value = String(opacityPercent);
   opacityInput.value = String(opacityPercent);
   priorityRow.hidden = camera;
@@ -6425,7 +7326,9 @@ function updateInspector() {
   document.getElementById('delete-target').disabled = !object;
   document.getElementById('frame-camera-row').hidden = !camera;
   selectionHint.textContent = object
-    ? 'G move · R rotate · S scale · X/Y/Z axis'
+    ? (timelineEditingActive() && preview
+      ? `Key ${state.timelineTime.toFixed(2)}s · G move · R rotate · S scale`
+      : 'G move · R rotate · S scale · X/Y/Z axis')
     : 'Numpad 0 to view · G/R move and turn';
   state.syncingInspector = false;
   updateMaterialProperties(object);
@@ -6435,19 +7338,58 @@ function updateInspector() {
 function applyInspector() {
   if (state.syncingInspector || !state.selected) return;
   cancelViewSnap();
-  const historyBefore = captureHistorySnapshot();
   const object = selectedObject();
   const camera = cameraSelected();
   const position = posInputs.map((input) => Number(input.value) || 0);
   const rotation = rotInputs.map((input) => Number(input.value) || 0);
   if (object) {
-    const current = decompose(object.matrix);
+    const preview = previewEntry(object);
+    const keyEditing = Boolean(timelineEditingActive() && preview);
+    const current = decompose(keyEditing ? preview.matrix : object.matrix);
     const scale = scaleInputs.map((input) => Math.max(0.001, Math.abs(Number(input.value) || 0)));
     const nextPriority = Math.trunc(Number(priorityInput.value) || 0);
     if (closeNumbers(position, current.position) &&
         closeNumbers(rotation, current.rotation) &&
         closeNumbers(scale, current.scale) &&
         nextPriority === (object.renderPriority || 0)) return;
+    if (keyEditing) {
+      // Editing the object in the inspector while a timeline key is previewed
+      // writes that property's key at the playhead instead of moving the base.
+      const historyBefore = captureHistorySnapshot();
+      const clip = selectedTimelineClip();
+      const authored = decompose(object.matrix);
+      if (!closeNumbers(position, current.position)) {
+        setTimelineKeyValue(clip, object.id, null, 'position', state.timelineTime, [
+          position[0] - authored.position[0],
+          position[1] - authored.position[1],
+          position[2] - authored.position[2],
+        ]);
+      }
+      if (!closeNumbers(rotation, current.rotation)) {
+        setTimelineKeyValue(clip, object.id, null, 'rotation', state.timelineTime, [
+          rotation[0] - authored.rotation[0],
+          rotation[1] - authored.rotation[1],
+          rotation[2] - authored.rotation[2],
+        ]);
+      }
+      if (!closeNumbers(scale, current.scale)) {
+        const factor = (value, base) => (Math.abs(base) < 1e-6 ? 1 : value / base);
+        setTimelineKeyValue(clip, object.id, null, 'scale', state.timelineTime, [
+          factor(scale[0], authored.scale[0]),
+          factor(scale[1], authored.scale[1]),
+          factor(scale[2], authored.scale[2]),
+        ]);
+      }
+      object.renderPriority = nextPriority;
+      pushHistory(historyBefore);
+      markProjectDirty();
+      syncTimelineUI();
+      applyTimelinePreview();
+      updateObjectList();
+      updateInspector();
+      requestRender(1);
+      return;
+    }
   } else if (camera) {
     const current = decompose(state.camera.matrix);
     const nextFov = state.camera.lens === 'fisheye'
@@ -6464,6 +7406,7 @@ function applyInspector() {
         nextResolution[1] === state.camera.resolution[1] &&
         cameraLensSelect.value === state.camera.lens) return;
   }
+  const historyBefore = captureHistorySnapshot();
   if (object) {
     const scale = scaleInputs.map((input) => Math.max(0.001, Math.abs(Number(input.value) || 0)));
     object.matrix = composeMatrix(position, rotation, scale);
@@ -6736,13 +7679,21 @@ function applyObjectOpacity(value, { commit = false } = {}) {
   const object = selectedObject();
   if (!object) return;
   if (!opacityHistoryBefore) opacityHistoryBefore = captureHistorySnapshot();
-  const current = clamp(Number(object.opacity ?? 1), 0, 1) * 100;
+  const preview = previewEntry(object);
+  const keyEditing = Boolean(timelineEditingActive() && preview);
+  const current = clamp(Number(keyEditing ? objectRenderOpacity(object) : (object.opacity ?? 1)), 0, 1) * 100;
   const numeric = Number(value);
   const percent = Number.isFinite(numeric) ? clamp(numeric, 0, 100) : current;
-  object.opacity = percent / 100;
+  if (keyEditing) {
+    setTimelineKeyValue(selectedTimelineClip(), object.id, null, 'opacity', state.timelineTime, percent / 100);
+    markProjectDirty();
+    applyTimelinePreview();
+  } else {
+    object.opacity = percent / 100;
+    requestRender(1);
+  }
   opacityRange.value = String(Math.round(percent));
   opacityInput.value = String(Math.round(percent));
-  requestRender(1);
   if (commit) {
     pushHistory(opacityHistoryBefore);
     opacityHistoryBefore = null;
@@ -8077,7 +9028,6 @@ function paint() {
   overlayCtx.clearRect(0, 0, w, h);
   if (!state.last) return;
   const { region, camera, composite } = state.last;
-  // Play shows the game view: no grid, page outlines, selection or gizmo.
   const playing = Boolean(state.playback?.active);
   if (state.view.mode === 'orbit') {
     if (!playing) {
@@ -8088,6 +9038,19 @@ function paint() {
     }
   } else {
     drawCameraMask(region);
+    // The grid and world axes are navigation references, not scene artwork.
+    // Keep them under the camera image in camera view and editor Play so the
+    // floor and world origin stay readable while playing; exported frames skip
+    // paint() entirely and remain clean. Clip to the camera rectangle so the
+    // letterbox mask is not crossed.
+    ctx2d.save();
+    ctx2d.beginPath();
+    ctx2d.rect(region.x, region.y, region.w, region.h);
+    ctx2d.clip();
+    drawWorldGrid(camera, region);
+    drawAxisGuides(camera, region);
+    drawAxisGuideMarkers();
+    ctx2d.restore();
   }
   if (!gpu && composite) {
     // Preview animation renders below the backing resolution and scales up.
@@ -8109,6 +9072,10 @@ function paint() {
     region,
   );
   if (playing) {
+    // Keep the origin crosshair visible above the Play frame so the axis
+    // crossing is identifiable when the floor covers it.
+    ctx2d = underlayCtx;
+    drawAxisOriginMarker();
     if (overlayCanvas) overlayCanvas.hidden = true;
     ctx2d = underlayCtx;
     return;
@@ -9128,7 +10095,7 @@ function gizmoHitAt(x, y) {
 }
 
 function drawAxisOriginMarker() {
-  if (state.view.mode !== 'orbit' || !state.axisOrigin) return;
+  if (!state.axisOrigin) return;
   const [x, y] = state.axisOrigin;
   ctx2d.save();
   ctx2d.beginPath();
@@ -10318,7 +11285,19 @@ function startModal(action) {
   const objects = cameraMode ? [] : selectedObjects();
   const object = cameraMode ? null : selectedObject();
   if (!objects.length && !cameraMode) return;
-  const matrix = object ? object.matrix : state.camera.matrix;
+  const keyMode = !cameraMode && timelineEditingActive() && objects.length > 0;
+  const startMatrices = {};
+  for (const entry of objects) {
+    let pose = entry.matrix;
+    if (keyMode) {
+      const preview = ensureTimelinePreviewEntry(entry);
+      if (preview?.matrix) pose = preview.matrix;
+    }
+    startMatrices[entry.id] = pose.slice();
+  }
+  const matrix = cameraMode
+    ? state.camera.matrix.slice()
+    : (startMatrices[object?.id] || object?.matrix || M4.identity()).slice();
   const pivot = objects.length > 1
     ? objectsWorldBounds(objects).center
     : positionOf(matrix);
@@ -10326,8 +11305,9 @@ function startModal(action) {
     action,
     axis: null,
     kind: cameraMode ? 'camera' : 'object',
+    keyMode,
     objectIds: objects.map((entry) => entry.id),
-    startMatrices: Object.fromEntries(objects.map((entry) => [entry.id, entry.matrix.slice()])),
+    startMatrices,
     startMatrix: matrix.slice(),
     startFov: state.camera.fov,
     startPointer: { x: state.pointer.x, y: state.pointer.y },
@@ -10361,7 +11341,10 @@ function updateModal(event) {
   if (modal.kind === 'object' && result.groupTransform) {
     for (const id of modal.objectIds) {
       const entry = state.objects.find((candidate) => candidate.id === id);
-      if (entry) entry.matrix = M4.multiply(result.groupTransform, modal.startMatrices[id]);
+      if (!entry) continue;
+      const next = M4.multiply(result.groupTransform, modal.startMatrices[id]);
+      if (modal.keyMode) setTimelinePreviewMatrix(id, next);
+      else entry.matrix = next;
     }
   } else if (modal.kind === 'camera' && result.groupTransform) {
     state.camera.matrix = M4.multiply(result.groupTransform, modal.startMatrix);
@@ -10373,7 +11356,32 @@ function updateModal(event) {
 
 function confirmModal() {
   if (!state.modal) return;
-  const historyBefore = state.modal.historyBefore;
+  const modal = state.modal;
+  if (modal.keyMode) {
+    const changed = applyModalKeyframes(modal);
+    state.modal = null;
+    canvas.classList.remove('modal');
+    updateModalHud();
+    if (changed) {
+      const property = modal.action === 'grab'
+        ? 'position'
+        : (modal.action === 'rotate' ? 'rotation' : 'scale');
+      state.timelineKey = {
+        target: modal.objectIds[0],
+        part: null,
+        property,
+        time: state.timelineTime,
+      };
+      pushHistory(modal.historyBefore);
+      markProjectDirty();
+    }
+    syncTimelineUI();
+    applyTimelinePreview();
+    updateInspector();
+    requestRender(1);
+    return;
+  }
+  const historyBefore = modal.historyBefore;
   state.modal = null;
   canvas.classList.remove('modal');
   updateModalHud();
@@ -10383,6 +11391,15 @@ function confirmModal() {
 
 function cancelModal() {
   if (!state.modal) return;
+  if (state.modal.keyMode) {
+    state.modal = null;
+    canvas.classList.remove('modal');
+    updateInspector();
+    updateModalHud();
+    applyTimelinePreview();
+    requestRender(1);
+    return;
+  }
   if (state.modal.kind === 'object') {
     for (const id of state.modal.objectIds || []) {
       const object = state.objects.find((entry) => entry.id === id);
@@ -10409,7 +11426,7 @@ function updateModalHud() {
   modalHud.hidden = false;
   modalHud.innerHTML = '';
   const text = document.createElement('span');
-  text.textContent = labels[state.modal.action] || '';
+  text.textContent = `${state.modal.keyMode ? 'Key · ' : ''}${labels[state.modal.action] || ''}`;
   modalHud.appendChild(text);
   if (axis) {
     const axisSpan = document.createElement('span');
@@ -12571,6 +13588,10 @@ window.addEventListener('keydown', (event) => {
   }
   if (event.key === 'Delete' || event.key === 'Backspace') {
     event.preventDefault();
+    if (state.workbenchPanel === 'timeline' && selectedTimelineKey()) {
+      deleteTimelineKey();
+      return;
+    }
     deleteSelectedObject();
     return;
   }
@@ -12893,21 +13914,32 @@ window.__scene3d = {
     clearTimelinePreview();
   },
   timelineState() {
-    const clip = selectedTimelineClip();
-    const object = selectedObject();
-    const machine = object ? state.stateMachines.find((entry) => entry.objectId === object.id) || null : null;
+    return timelineStateSnapshot();
+  },
+  previewTimelineState(name, time = 0) {
+    return previewTimelineState(name, { time });
+  },
+  timelineGraphLayout() {
+    if (!timelineGraphLayout) return null;
     return {
-      clipId: clip?.id || null,
-      time: state.timelineTime,
-      preview: state.animationPreview ? {
-        objectId: state.animationPreview.objectId,
-        clipId: state.animationPreview.clipId,
-        time: state.animationPreview.time,
-        opacity: state.animationPreview.opacity,
-        parts: Object.keys(state.animationPreview.parts || {}).length,
-      } : null,
-      objectId: object?.id || null,
-      machine: machine ? JSON.parse(JSON.stringify(machine)) : null,
+      width: timelineGraphLayout.width,
+      height: timelineGraphLayout.height,
+      duration: timelineGraphLayout.duration,
+      plotLeft: timelineGraphLayout.plotLeft,
+      plotWidth: timelineGraphLayout.plotWidth,
+      rows: timelineGraphLayout.rows.map((row) => (row ? {
+        top: row.top,
+        bottom: row.bottom,
+        min: row.min,
+        max: row.max,
+        channels: row.channels,
+        keys: row.keyPoints.map((point) => ({
+          x: point.x,
+          y: point.y,
+          time: point.time,
+          channel: point.channel,
+        })),
+      } : null)),
     };
   },
   setCollider(objectId, spec = {}) {
