@@ -131,6 +131,8 @@ import {
   objectPartPlaces,
   objectOpacity as animationOpacity,
 } from '../engine/src/animation.js';
+import { buildBoxMesh } from '../engine/src/material.js';
+import { renderMaterialMesh } from '../engine/src/raster/material.js';
 
 // Headless screenshot/export runs must render on demand, never animate.
 //
@@ -225,6 +227,12 @@ const opacityRow = document.getElementById('opacity-row');
 const opacityRange = document.getElementById('opacity-range');
 const opacityInput = document.getElementById('opacity-input');
 const materialProperties = document.getElementById('material-properties');
+const mapMaterialRow = document.getElementById('map-material-row');
+const mapMaterialSelect = document.getElementById('map-material');
+const mapMaterialSizeRow = document.getElementById('map-material-size-row');
+const mapMaterialSizeInput = document.getElementById('map-material-size');
+const mapMaterialRotationRow = document.getElementById('map-material-rotation-row');
+const mapMaterialRotationInput = document.getElementById('map-material-rotation');
 const fpsMeter = document.getElementById('fps-meter');
 const settingsOpenButton = document.getElementById('settings-open');
 const settingsPopover = document.getElementById('settings-popover');
@@ -2357,6 +2365,34 @@ function sceneForObject(object) {
   return state.renderMode === "rendered" && (object.materialScene || object.materialFlatScene)
     ? (object.materialScene || object.materialFlatScene)
     : object.renderScene;
+}
+
+function nextMaterialId() {
+  const used = new Set(state.materials.map((material) => material.id));
+  let index = state.materials.length + 1;
+  while (used.has(`material${index}`)) index += 1;
+  return `material${index}`;
+}
+
+function materialForObject(object) {
+  if (!object?.materialId) return null;
+  return state.materials.find((material) => material.id === object.materialId) || null;
+}
+
+function createMapMaterial(preset = 'checker') {
+  const material = {
+    id: nextMaterialId(),
+    name: preset === 'grid' ? 'Grid' : (preset === 'triplanar' ? 'Triplanar' : 'Checker'),
+    kind: preset === 'triplanar' ? 'triplanar' : 'checker',
+    preset,
+    tileSize: 100,
+    rotation: 0,
+    colorA: '#5b8cff',
+    colorB: '#1b2430',
+    accent: '#ffb347',
+  };
+  state.materials.push(material);
+  return material;
 }
 
 function projectedPlaneSize(object, camera) {
@@ -6084,6 +6120,82 @@ function updateMaterialProperties(object = selectedObject()) {
   }
 }
 
+function syncMapMaterialUI(object, camera) {
+  const show = !camera && Boolean(object) && (object.kind === 'cube' || object.kind === 'extrusion');
+  if (mapMaterialRow) mapMaterialRow.hidden = !show;
+  if (mapMaterialSizeRow) mapMaterialSizeRow.hidden = !show;
+  if (mapMaterialRotationRow) mapMaterialRotationRow.hidden = !show;
+  if (!show || !mapMaterialSelect) return;
+  const material = materialForObject(object);
+  mapMaterialSelect.replaceChildren();
+  const none = document.createElement('option');
+  none.value = '';
+  none.textContent = 'None';
+  mapMaterialSelect.appendChild(none);
+  for (const entry of state.materials) {
+    const option = document.createElement('option');
+    option.value = entry.id;
+    option.textContent = entry.name || entry.id;
+    mapMaterialSelect.appendChild(option);
+  }
+  const newChecker = document.createElement('option');
+  newChecker.value = 'new:checker';
+  newChecker.textContent = 'New checker';
+  const newGrid = document.createElement('option');
+  newGrid.value = 'new:grid';
+  newGrid.textContent = 'New grid';
+  const newTriplanar = document.createElement('option');
+  newTriplanar.value = 'new:triplanar';
+  newTriplanar.textContent = 'New triplanar';
+  mapMaterialSelect.append(newChecker, newGrid, newTriplanar);
+  mapMaterialSelect.value = material?.id || '';
+  if (mapMaterialSizeInput) {
+    mapMaterialSizeInput.value = String(material?.tileSize ?? 100);
+    mapMaterialSizeInput.disabled = !material;
+  }
+  if (mapMaterialRotationInput) {
+    mapMaterialRotationInput.value = String(material?.rotation ?? 0);
+    mapMaterialRotationInput.disabled = !material;
+  }
+}
+
+function writeMapMaterialNumber(field, value, min, max) {
+  const object = selectedObject();
+  const material = materialForObject(object);
+  if (!material) return;
+  const next = clamp(Number(value) || 0, min, max);
+  if (Number(material[field]) === next) return;
+  const historyBefore = captureHistorySnapshot();
+  material[field] = next;
+  pushHistory(historyBefore);
+  markProjectDirty();
+  updateInspector();
+  requestFullRender();
+}
+
+mapMaterialSelect?.addEventListener('change', () => {
+  const object = selectedObject();
+  if (!object) return;
+  const historyBefore = captureHistorySnapshot();
+  const value = mapMaterialSelect.value;
+  if (value.startsWith('new:')) {
+    const material = createMapMaterial(value.slice(4));
+    object.materialId = material.id;
+  } else {
+    object.materialId = value || null;
+  }
+  pushHistory(historyBefore);
+  markProjectDirty();
+  updateInspector();
+  requestFullRender();
+});
+mapMaterialSizeInput?.addEventListener('change', () => {
+  writeMapMaterialNumber('tileSize', mapMaterialSizeInput.value, 1, 100000);
+});
+mapMaterialRotationInput?.addEventListener('change', () => {
+  writeMapMaterialNumber('rotation', mapMaterialRotationInput.value, -360, 360);
+});
+
 function updateInspector() {
   syncInspectorPin();
   updateCameraFitControls();
@@ -6131,6 +6243,7 @@ function updateInspector() {
   if (sideSolidColorInput && solidSide) {
     sideSolidColorInput.value = normalizeHexColour(object.sideSolidColor) || EXTRUSION_SIDE_FILL;
   }
+  syncMapMaterialUI(object, camera);
   faceCameraRow.hidden = camera;
   faceCameraModeRow.hidden = camera;
   const face = (object && object.faceCamera) || {};
@@ -6666,6 +6779,25 @@ function sceneEntriesForCamera(camera) {
   return state.objects
     .filter(objectVisible)
     .flatMap((object) => {
+      const mapMaterial = materialForObject(object);
+      if (object.kind === 'cube' && mapMaterial) {
+        // A mapped cube is one mesh instead of six independent face rasters.
+        // The box mesh is centred on the object origin, so the entry root is the
+        // object display matrix with no artwork placement.
+        const base = objectDisplayMatrix(object, camera);
+        const center = [base[12], base[13], base[14]];
+        const viewZ = viewZOf(camera, center);
+        return [{
+          object,
+          side: null,
+          scene: null,
+          depth: camera.nearClip === false ? Math.abs(viewZ) : viewZ,
+          priority: Number(object.renderPriority) || 0,
+          root: base,
+          meshMaterial: true,
+          material: mapMaterial,
+        }];
+      }
       if ((object.kind === 'cube' || object.kind === 'extrusion') && object.faces) {
         const base = objectDisplayMatrix(object, camera);
         const entries = [];
@@ -6742,6 +6874,7 @@ function sceneEntriesForCamera(camera) {
             priority: Number(object.renderPriority) || 0,
             root: cubeFaceRoot(object, object.faces.front, camera),
             sideFaces: sides,
+            material: object.kind === 'extrusion' ? materialForObject(object) : null,
           });
         }
         return entries;
@@ -7354,6 +7487,23 @@ function renderLegacy(quality) {
       drawTexturedTopQuad(quadContext, entry.object, entry, camera, entry.object.materialRaster);
       entryRaster += performance.now() - quadStarted;
       entryDraws = 1;
+    } else if (entry.meshMaterial && entry.material) {
+      // CPU oracle for a map-material box. The same z-buffered rasterizer is the
+      // material-check reference for the WebGL2 mesh shader.
+      const mesh = buildBoxMesh(entry.object.size || [100, 100, 100]);
+      const result = renderMaterialMesh(mesh, {
+        material: entry.material,
+        world: entry.root,
+        camera,
+        width,
+        height,
+        background: null,
+      });
+      off = document.createElement('canvas');
+      off.width = width;
+      off.height = height;
+      off.getContext('2d').putImageData(new ImageData(result.data, width, height), 0, 0);
+      entryDraws = 1;
     } else {
       const hasCubeMaterial = entry.object.kind === 'cube'
         && state.renderMode === 'rendered' && (entry.object.materialScene || entry.object.materialFlatScene || entry.object.materialSideScene);
@@ -7873,6 +8023,18 @@ function renderExportCanvas({
         entry.object.materialHeightExpression,
         1,
       );
+    } else if (entry.meshMaterial && entry.material) {
+      const mesh = buildBoxMesh(entry.object.size || [100, 100, 100]);
+      const result = renderMaterialMesh(mesh, {
+        material: entry.material,
+        world: entry.root,
+        camera,
+        width: w,
+        height: h,
+        background: null,
+      });
+      off.getContext('2d').putImageData(new ImageData(result.data, w, h), 0, 0);
+      entryDraws = 1;
     } else {
       const hasCubeMaterial = entry.object.kind === 'cube'
         && renderMode === 'rendered' && (entry.object.materialScene || entry.object.materialSideScene);
@@ -11950,6 +12112,48 @@ window.__scene3d = {
   triggerPlayAnimation(objectId, name) {
     playController.getSession()?.game.triggerAnimation(objectId, name);
     return playController.stateInfo();
+  },
+  setMapMaterial(objectId, spec = {}) {
+    const object = state.objects.find((entry) => entry.id === objectId);
+    if (!object) return null;
+    const historyBefore = captureHistorySnapshot();
+    if (spec === null) {
+      object.materialId = null;
+      pushHistory(historyBefore);
+      syncMapMaterialUI(selectedObject(), cameraSelected());
+      requestFullRender();
+      markProjectDirty();
+      return null;
+    }
+    let material = spec.id
+      ? state.materials.find((entry) => entry.id === spec.id)
+      : materialForObject(object);
+    if (!material) material = createMapMaterial(spec.preset || 'checker');
+    if (spec.name) material.name = String(spec.name);
+    if (spec.preset) {
+      material.preset = spec.preset;
+      material.kind = spec.preset === 'triplanar' ? 'triplanar' : 'checker';
+    }
+    if (spec.kind) material.kind = spec.kind;
+    if (spec.tileSize != null) material.tileSize = clamp(Number(spec.tileSize) || 100, 1, 100000);
+    if (spec.rotation != null) material.rotation = clamp(Number(spec.rotation) || 0, -360, 360);
+    if (spec.colorA) material.colorA = String(spec.colorA);
+    if (spec.colorB) material.colorB = String(spec.colorB);
+    if (spec.accent) material.accent = String(spec.accent);
+    object.materialId = material.id;
+    pushHistory(historyBefore);
+    markProjectDirty();
+    updateInspector();
+    requestFullRender();
+    return JSON.parse(JSON.stringify(material));
+  },
+  mapMaterial(objectId) {
+    const object = state.objects.find((entry) => entry.id === objectId);
+    const material = materialForObject(object);
+    return material ? JSON.parse(JSON.stringify(material)) : null;
+  },
+  materials() {
+    return state.materials.map((material) => JSON.parse(JSON.stringify(material)));
   },
   upsertAnimation(clip) {
     if (!clip || typeof clip !== 'object' || !clip.id) return null;
