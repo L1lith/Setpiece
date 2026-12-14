@@ -88,9 +88,13 @@ const MESH_VERTEX_SOURCE = `#version 300 es
   uniform int u_ortho;
   uniform float u_near;
   uniform float u_far;
+  uniform float u_tile_size;
+  uniform float u_rot_cos;
+  uniform float u_rot_sin;
   out vec3 v_world;
   out vec3 v_normal;
   out vec2 v_uv;
+  out vec2 v_matuv;
   out vec4 v_color;
 
   void main() {
@@ -126,47 +130,73 @@ const MESH_VERTEX_SOURCE = `#version 300 es
     v_normal = mat3(u_model) * a_normal;
     v_uv = a_uv;
     v_color = a_color;
+    // World-space material coordinates are linear in world position and the
+    // dominant world-normal axis is constant on a flat face, so the checker/grid
+    // plane projection can be done per vertex and interpolated perspective-
+    // correctly. That leaves a few ALU ops per fragment instead of normalize +
+    // axis switch + rotation, which matters on software GL and integrated GPUs.
+    vec3 an = abs(mat3(u_model) * a_normal);
+    vec2 p;
+    if (an.y >= an.x && an.y >= an.z) p = vec2(world.x, world.z);
+    else if (an.z >= an.x) p = vec2(world.x, world.y);
+    else p = vec2(world.z, world.y);
+    v_matuv = vec2(p.x * u_rot_cos - p.y * u_rot_sin,
+                   p.x * u_rot_sin + p.y * u_rot_cos) / max(u_tile_size, 1e-4);
   }`;
 
 // The material formula mirrors engine/src/material.js exactly. World position
 // and normal are the inputs, so an object's scale changes how many tiles fit
 // across it without changing the tile size on the surface.
-const MESH_FRAGMENT_SOURCE = `#version 300 es
+function meshFragmentSource(mode) {
+  const common = `#version 300 es
   precision highp float;
   uniform float u_opacity;
-  uniform int u_material_mode;
-  uniform int u_preset;
   uniform float u_tile_size;
-  uniform float u_rotation;
+  uniform float u_rot_cos;
+  uniform float u_rot_sin;
   uniform vec3 u_color_a;
   uniform vec3 u_color_b;
   uniform vec3 u_color_accent;
   in vec3 v_world;
   in vec3 v_normal;
   in vec2 v_uv;
+  in vec2 v_matuv;
   in vec4 v_color;
   out vec4 outColor;
-
-  vec2 rotatePlane(vec2 p) {
-    float a = radians(u_rotation);
-    float c = cos(a);
-    float s = sin(a);
-    return vec2(p.x * c - p.y * s, p.x * s + p.y * c);
+`;
+  if (mode === 'color') {
+    return `${common}
+  void main() {
+    outColor = vec4(v_color.rgb, v_color.a * u_opacity);
+  }`;
   }
-
-  vec3 patternAt(vec2 uv) {
-    float u = uv.x;
-    float v = uv.y;
-    float parity = mod(floor(u) + floor(v), 2.0);
+  if (mode === 'checker') {
+    return `${common}
+  void main() {
+    float parity = mod(floor(v_matuv.x) + floor(v_matuv.y), 2.0);
+    outColor = vec4(parity < 0.5 ? u_color_a : u_color_b, u_opacity);
+  }`;
+  }
+  if (mode === 'grid') {
+    return `${common}
+  void main() {
+    float parity = mod(floor(v_matuv.x) + floor(v_matuv.y), 2.0);
     vec3 cell = parity < 0.5 ? u_color_a : u_color_b;
-    if (u_preset == 1) {
-      float fu = fract(u);
-      float fv = fract(v);
-      if (fu < 0.055 || fv < 0.055) cell = u_color_accent;
-    }
-    return cell;
+    float fu = fract(v_matuv.x);
+    float fv = fract(v_matuv.y);
+    if (fu < 0.055 || fv < 0.055) cell = u_color_accent;
+    outColor = vec4(cell, u_opacity);
+  }`;
   }
-
+  return `${common}
+  vec2 rotatePlane(vec2 p) {
+    return vec2(p.x * u_rot_cos - p.y * u_rot_sin,
+                p.x * u_rot_sin + p.y * u_rot_cos);
+  }
+  vec3 patternAt(vec2 uv) {
+    float parity = mod(floor(uv.x) + floor(uv.y), 2.0);
+    return parity < 0.5 ? u_color_a : u_color_b;
+  }
   vec2 projectionUV(vec3 p, vec3 n) {
     float nx = abs(n.x);
     float ny = abs(n.y);
@@ -177,25 +207,16 @@ const MESH_FRAGMENT_SOURCE = `#version 300 es
     else plane = rotatePlane(vec2(p.z, p.y));
     return plane / max(u_tile_size, 1e-4);
   }
-
   void main() {
-    if (u_material_mode == 1) {
-      vec3 n = normalize(v_normal);
-      vec3 colour;
-      if (u_preset == 2) {
-        vec3 weight = pow(abs(n), vec3(4.0));
-        float total = max(weight.x + weight.y + weight.z, 1e-6);
-        colour = patternAt(projectionUV(v_world, vec3(1.0, 0.0, 0.0))) * weight.x / total
-          + patternAt(projectionUV(v_world, vec3(0.0, 1.0, 0.0))) * weight.y / total
-          + patternAt(projectionUV(v_world, vec3(0.0, 0.0, 1.0))) * weight.z / total;
-      } else {
-        colour = patternAt(projectionUV(v_world, n));
-      }
-      outColor = vec4(colour, u_opacity);
-      return;
-    }
-    outColor = vec4(v_color.rgb, v_color.a * u_opacity);
+    vec3 n = normalize(v_normal);
+    vec3 weight = pow(abs(n), vec3(4.0));
+    float total = max(weight.x + weight.y + weight.z, 1e-6);
+    vec3 colour = patternAt(projectionUV(v_world, vec3(1.0, 0.0, 0.0))) * weight.x / total
+      + patternAt(projectionUV(v_world, vec3(0.0, 1.0, 0.0))) * weight.y / total
+      + patternAt(projectionUV(v_world, vec3(0.0, 0.0, 1.0))) * weight.z / total;
+    outColor = vec4(colour, u_opacity);
   }`;
+}
 
 function compile(gl, type, source) {
   const shader = gl.createShader(type);
@@ -247,13 +268,18 @@ export function createWebGL2Backend(canvas, options = {}) {
       materialColorA: gl.getUniformLocation(program, 'u_color_a'),
       materialColorB: gl.getUniformLocation(program, 'u_color_b'),
       materialAccent: gl.getUniformLocation(program, 'u_color_accent'),
+      rotCos: gl.getUniformLocation(program, 'u_rot_cos'),
+      rotSin: gl.getUniformLocation(program, 'u_rot_sin'),
     };
   }
 
   const program = linkProgram(VERTEX_SOURCE, FRAGMENT_SOURCE);
   const uniforms = programUniforms(program);
-  const meshProgram = linkProgram(MESH_VERTEX_SOURCE, MESH_FRAGMENT_SOURCE);
-  const meshUniforms = programUniforms(meshProgram);
+  const meshPrograms = {};
+  for (const mode of ['color', 'checker', 'grid', 'triplanar']) {
+    const meshProgram = linkProgram(MESH_VERTEX_SOURCE, meshFragmentSource(mode));
+    meshPrograms[mode] = { program: meshProgram, uniforms: programUniforms(meshProgram) };
+  }
 
   const quad = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, quad);
@@ -453,9 +479,10 @@ export function createWebGL2Backend(canvas, options = {}) {
     function useKind(kind) {
       if (activeKind === kind) return;
       activeKind = kind;
-      const isMesh = kind === 'mesh';
-      const target = isMesh ? meshProgram : program;
-      const targetUniforms = isMesh ? meshUniforms : uniforms;
+      const isMesh = kind.startsWith('mesh-');
+      const meshEntry = isMesh ? meshPrograms[kind.slice(5)] : null;
+      const target = isMesh ? meshEntry.program : program;
+      const targetUniforms = isMesh ? meshEntry.uniforms : uniforms;
       gl.useProgram(target);
       gl.uniformMatrix4fv(targetUniforms.view, false, new Float32Array(view));
       gl.uniform2f(targetUniforms.viewport, width, height);
@@ -473,6 +500,11 @@ export function createWebGL2Backend(canvas, options = {}) {
         gl.enable(gl.DEPTH_TEST);
         gl.depthFunc(gl.LESS);
         gl.depthMask(true);
+        // Color meshes do not set material uniforms; give the shared vertex
+        // shader benign defaults so v_matuv stays finite and cheap.
+        gl.uniform1f(targetUniforms.materialTileSize, 100);
+        gl.uniform1f(targetUniforms.rotCos, 1);
+        gl.uniform1f(targetUniforms.rotSin, 0);
       } else {
         gl.disable(gl.DEPTH_TEST);
         gl.depthMask(false);
@@ -481,7 +513,13 @@ export function createWebGL2Backend(canvas, options = {}) {
     state.drawCalls = 0;
     for (const object of objects) {
       if (object.mesh) {
-        useKind('mesh');
+        const preset = object.material
+          ? (object.material.preset === 'grid'
+            ? 'grid'
+            : (object.material.preset === 'triplanar' ? 'triplanar' : 'checker'))
+          : 'color';
+        useKind(`mesh-${preset}`);
+        const meshUniforms = meshPrograms[preset].uniforms;
         // Each band is depth-sorted against itself only. `renderPriority` is
         // the whole-object compositor override, so a farther object with a
         // higher priority must still paint over a nearer one; letting the depth
@@ -490,25 +528,27 @@ export function createWebGL2Backend(canvas, options = {}) {
         // turning priority into a depth test.
         gl.clear(gl.DEPTH_BUFFER_BIT);
         gl.bindVertexArray(object.mesh.vao);
+        // Opaque meshes write alpha 1; skipping the blend unit saves a per-pixel
+        // read-modify-write on large material floors (software GL measured ~1.5x
+        // faster). Semi-transparent meshes keep blending.
+        if ((Number(object.opacity ?? 1)) >= 0.999) gl.disable(gl.BLEND);
+        else gl.enable(gl.BLEND);
         gl.uniformMatrix4fv(meshUniforms.model, false, new Float32Array(object.model));
         gl.uniform1f(meshUniforms.opacity, object.opacity);
         if (object.material) {
           const colours = materialColors(object.material);
-          const preset = object.material.preset === 'grid'
-            ? 1 : (object.material.preset === 'triplanar' ? 2 : 0);
-          gl.uniform1i(meshUniforms.materialMode, 1);
-          gl.uniform1i(meshUniforms.materialPreset, preset);
-          gl.uniform1f(meshUniforms.materialTileSize, Number(object.material.tileSize) || 100);
-          gl.uniform1f(meshUniforms.materialRotation, Number(object.material.rotation) || 0);
+          const angle = (Number(object.material.rotation) || 0) * Math.PI / 180;
+          gl.uniform1f(meshUniforms.materialTileSize, Math.max(1e-4, Number(object.material.tileSize) || 100));
+          gl.uniform1f(meshUniforms.rotCos, Math.cos(angle));
+          gl.uniform1f(meshUniforms.rotSin, Math.sin(angle));
           gl.uniform3fv(meshUniforms.materialColorA, colours.a);
           gl.uniform3fv(meshUniforms.materialColorB, colours.b);
           gl.uniform3fv(meshUniforms.materialAccent, colours.accent);
-        } else {
-          gl.uniform1i(meshUniforms.materialMode, 0);
         }
         gl.drawArrays(gl.TRIANGLES, 0, object.mesh.vertexCount);
       } else {
         useKind('textured');
+        gl.enable(gl.BLEND);
         gl.bindVertexArray(vao);
         gl.uniformMatrix4fv(uniforms.model, false, new Float32Array(object.model));
         gl.uniform1f(uniforms.opacity, object.opacity);

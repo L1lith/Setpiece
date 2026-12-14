@@ -576,7 +576,8 @@ function displayAnimationEntry(object) {
 }
 
 function objectPartPlacesFor(object) {
-  return displayAnimationEntry(object)?.parts || null;
+  const entry = displayAnimationEntry(object);
+  return entry?.parts || entry?.animation?.parts || null;
 }
 
 function objectRenderOpacity(object) {
@@ -8856,10 +8857,6 @@ function renderWebGL2Retained(quality) {
   // report: the retained path is the only one that can hold full resolution at
   // 60 FPS. Harnesses that need deterministic CPU pixels select CPU explicitly.
   if (state.rendererEffective !== 'webgl2') return false;
-  if (displayNeedsCpuAnimation()) {
-    state.glReason = 'animation';
-    return false;
-  }
   const reason = unsupportedSceneObjectsGL2(state.objects, state.renderMode);
   if (reason) {
     state.glReason = reason;
@@ -8874,8 +8871,18 @@ function renderWebGL2Retained(quality) {
     state.glReason = 'intersect';
     return false;
   }
+  // Whole-object animation lives in entry.root/opacity; part animation is a
+  // small SVG texture re-render inside scene-gl2 at projected resolution.
+  // Both keep the retained WebGL2 path active, which is what lets Play and
+  // camera drags hold 60 FPS at DPR 2 instead of falling back to the full-view
+  // CPU compositor.
+  const renderEntries = sorted.map((entry) => ({
+    ...entry,
+    displayOpacity: objectRenderOpacity(entry.object),
+    displayParts: objectPartPlacesFor(entry.object),
+  }));
   const result = state.sceneGL2.render({
-    entries: sorted,
+    entries: renderEntries,
     camera,
     width,
     height,
@@ -10224,6 +10231,64 @@ function drawAxisGizmo(camera) {
   }
 }
 
+/**
+ * Project one world-space segment to screen endpoints, clipped to the near
+ * plane. Grid and axis batches call this directly instead of `strokeWorldLine`
+ * so one stroke per alpha bucket replaces ~2000 individual Canvas strokes per
+ * frame (the camera-view Play grid measured 24.6 ms of paint at DPR 2).
+ */
+function projectScreenSegment(a, b, camera, region, offsetPx, out) {
+  const v = camera.view;
+  let ax = v[0] * a[0] + v[4] * a[1] + v[8] * a[2] + v[12];
+  let ay = v[1] * a[0] + v[5] * a[1] + v[9] * a[2] + v[13];
+  let az = v[2] * a[0] + v[6] * a[1] + v[10] * a[2] + v[14];
+  let bx = v[0] * b[0] + v[4] * b[1] + v[8] * b[2] + v[12];
+  let by = v[1] * b[0] + v[5] * b[1] + v[9] * b[2] + v[13];
+  let bz = v[2] * b[0] + v[6] * b[1] + v[10] * b[2] + v[14];
+  if (camera.nearClip !== false) {
+    const clipZ = camera.near + 1e-6;
+    if (az <= clipZ && bz <= clipZ) return false;
+    if (az <= clipZ) {
+      const t = (clipZ - az) / (bz - az);
+      ax += (bx - ax) * t;
+      ay += (by - ay) * t;
+      az = clipZ;
+    } else if (bz <= clipZ) {
+      const t = (clipZ - bz) / (az - bz);
+      bx += (ax - bx) * t;
+      by += (ay - by) * t;
+      bz = clipZ;
+    }
+  }
+  const p0 = camera.projectView(ax, ay, az);
+  const p1 = camera.projectView(bx, by, bz);
+  if (!Number.isFinite(p0[0]) || !Number.isFinite(p0[1])
+    || !Number.isFinite(p1[0]) || !Number.isFinite(p1[1])) return false;
+  const sx = region.w / Math.max(1, camera.width);
+  const sy = region.h / Math.max(1, camera.height);
+  let x0 = region.x + p0[0] * sx;
+  let y0 = region.y + p0[1] * sy;
+  let x1 = region.x + p1[0] * sx;
+  let y1 = region.y + p1[1] * sy;
+  if (offsetPx) {
+    if (x0 > x1 + 1e-6 || (Math.abs(x0 - x1) <= 1e-6 && y0 > y1)) {
+      let swap = x0; x0 = x1; x1 = swap;
+      swap = y0; y0 = y1; y1 = swap;
+    }
+    const dx = x1 - x0;
+    const dy = y1 - y0;
+    const length = Math.hypot(dx, dy);
+    if (length > 1e-6) {
+      const nx = (-dy / length) * offsetPx;
+      const ny = (dx / length) * offsetPx;
+      x0 += nx; x1 += nx;
+      y0 += ny; y1 += ny;
+    }
+  }
+  out.push(x0, y0, x1, y1);
+  return true;
+}
+
 function drawWorldGrid(camera, region) {
   const target = state.view.mode === 'camera' ? sceneBounds().center : state.view.target;
   const eye = camera.eye || [0, 0, 0];
@@ -10277,12 +10342,21 @@ function drawWorldGrid(camera, region) {
   const zStride = verticalLines > 140 ? 10 : verticalLines > 100 ? 5 : verticalLines > 50 ? 2 : 1;
   const majorAt = (index) => index % 5 === 0;
 
+  const parsedColors = new Map();
   const rgbaParts = (color) => {
+    let parsed = parsedColors.get(color);
+    if (parsed) return parsed;
     const match = /rgba?\(([^)]+)\)/.exec(color);
-    if (!match) return { rgb: [210, 220, 255], alpha: 1 };
-    const values = match[1].split(',').map(Number);
-    return { rgb: values.slice(0, 3), alpha: values[3] ?? 1 };
+    if (!match) parsed = { rgb: [210, 220, 255], alpha: 1 };
+    else {
+      const values = match[1].split(',').map(Number);
+      parsed = { rgb: values.slice(0, 3), alpha: values[3] ?? 1 };
+    }
+    parsedColors.set(color, parsed);
+    return parsed;
   };
+  // Quantised alpha buckets batch the whole lattice into a handful of strokes.
+  const gridBatches = new Map();
   // The fade is a radial fog centred on the nearest floor point below the
   // orbit camera, not on the origin and not on the eye itself. The lattice
   // stays world-anchored; only the opacity field follows the orbit. The outer
@@ -10312,9 +10386,12 @@ function drawWorldGrid(camera, region) {
   };
   const line = (a, b, color, offset = 0, alphaScale = 1) => {
     const { rgb, alpha } = rgbaParts(color);
+    const lineWidth = ctx2d.lineWidth;
     // Canvas linear gradients collapse when their endpoints project far outside
     // the viewport, which silently removes the whole lattice at some camera
-    // angles. Constant-alpha pieces are deterministic at every camera angle.
+    // angles. Constant-alpha pieces are deterministic at every camera angle;
+    // bucket them by quantised alpha so Canvas strokes the whole lattice in
+    // ~20 batches instead of ~1800 separate paths.
     const segments = 12;
     for (let i = 0; i < segments; i++) {
       const t0 = i / segments;
@@ -10331,8 +10408,16 @@ function drawWorldGrid(camera, region) {
       ];
       const mid = [(p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2, (p0[2] + p1[2]) / 2];
       const profile = distanceFade(mid);
-      ctx2d.strokeStyle = `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${alpha * alphaScale * profile})`;
-      strokeWorldLine(p0, p1, identity, camera, region, offset);
+      const finalAlpha = alpha * alphaScale * profile;
+      if (finalAlpha < 0.003) continue;
+      const quant = Math.max(1, Math.round(finalAlpha * 40)) / 40;
+      const key = `${rgb[0]},${rgb[1]},${rgb[2]}|${quant}|${lineWidth}`;
+      let batch = gridBatches.get(key);
+      if (!batch) {
+        batch = { rgb, alpha: quant, lineWidth, segments: [] };
+        gridBatches.set(key, batch);
+      }
+      projectScreenSegment(p0, p1, camera, region, offset, batch.segments);
     }
   };
 
@@ -10388,8 +10473,17 @@ function drawWorldGrid(camera, region) {
     }
   }
 
-
-
+  for (const batch of gridBatches.values()) {
+    if (!batch.segments.length) continue;
+    ctx2d.lineWidth = batch.lineWidth;
+    ctx2d.strokeStyle = `rgba(${batch.rgb[0]},${batch.rgb[1]},${batch.rgb[2]},${batch.alpha})`;
+    ctx2d.beginPath();
+    for (let index = 0; index < batch.segments.length; index += 4) {
+      ctx2d.moveTo(batch.segments[index], batch.segments[index + 1]);
+      ctx2d.lineTo(batch.segments[index + 2], batch.segments[index + 3]);
+    }
+    ctx2d.stroke();
+  }
 }
 
 function axisEdgeGradient(rgb, alpha, region) {
@@ -10467,6 +10561,7 @@ function drawAxisGuides(camera, region) {
       [[124, 236, 136], 0.82, [0, 1, 0]],
       [[118, 178, 255], 0.90, [0, 0, 1]],
     ];
+    const axisBatches = new Map();
     for (const [rgb, alpha, direction] of guides) {
       let length = 0;
       const guideCenter = guide.fadeCenter || [eye[0], 0, eye[2]];
@@ -10488,6 +10583,8 @@ function drawAxisGuides(camera, region) {
         // as the lattice. A projected endpoint can be behind the near plane
         // while the nearer part of this half-axis is still visible, so never
         // skip the whole half just because the endpoint projection is null.
+        // Batch quantised alpha into one path per bucket: 6 half-axes x 48
+        // strokes was ~288 Canvas paths per frame during camera drags.
         const steps = 48;
         for (let step = 0; step < steps; step++) {
           const t0 = step / steps;
@@ -10504,8 +10601,16 @@ function drawAxisGuides(camera, region) {
           ];
           const mid = [(w0[0] + w1[0]) / 2, (w0[1] + w1[1]) / 2, (w0[2] + w1[2]) / 2];
           const profile = fadeAt(mid);
-          ctx2d.strokeStyle = `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${alpha * profile})`;
-          strokeWorldLine(w0, w1, M4.identity(), camera, region, 0);
+          const finalAlpha = alpha * profile;
+          if (finalAlpha < 0.003) continue;
+          const quant = Math.max(1, Math.round(finalAlpha * 40)) / 40;
+          const key = `${rgb[0]},${rgb[1]},${rgb[2]}|${quant}`;
+          let batch = axisBatches.get(key);
+          if (!batch) {
+            batch = { rgb, alpha: quant, segments: [] };
+            axisBatches.set(key, batch);
+          }
+          projectScreenSegment(w0, w1, camera, region, 0, batch.segments);
         }
       }
       state.axisDebug.push({ direction, length, mid: origin });
@@ -10513,6 +10618,17 @@ function drawAxisGuides(camera, region) {
       if (length < 7) {
         state.axisMarkers.push({ color, x: origin[0], y: origin[1] });
       }
+    }
+    for (const batch of axisBatches.values()) {
+      if (!batch.segments.length) continue;
+      ctx2d.lineWidth = 1.55;
+      ctx2d.strokeStyle = `rgba(${batch.rgb[0]},${batch.rgb[1]},${batch.rgb[2]},${batch.alpha})`;
+      ctx2d.beginPath();
+      for (let index = 0; index < batch.segments.length; index += 4) {
+        ctx2d.moveTo(batch.segments[index], batch.segments[index + 1]);
+        ctx2d.lineTo(batch.segments[index + 2], batch.segments[index + 3]);
+      }
+      ctx2d.stroke();
     }
   } else {
     const extent = Math.max(viewSpan, 100);

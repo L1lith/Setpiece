@@ -1558,6 +1558,33 @@ Each of these was a real bug. Do not reintroduce them.
      Orbit Play view and asserts both the camera/view changes and the grid/axis
      overlays.
 
+
+155. **Play animation and camera drags run on retained WebGL2, not the CPU
+     compositor.** `renderWebGL2Retained` no longer refuses every animated
+     frame. Whole-object position/rotation/scale/opacity tracks are already in
+     `entry.root` / `displayOpacity`; part animation is a small SVG texture
+     re-render inside `scene-gl2` using the same 2x3 part transforms as the Lili
+     renderer. The texture follows projected backing pixels in stable buckets
+     (64..1024) and rebuilds the flat scene only when the bucket changes;
+     unsupported part animation falls back with `reason: 'animation'`, and
+     clearing Play/preview restores the unanimated texture. This removed the
+     full-view CPU fallback that made Play depend on JS rasterisation for the
+     whole scene. Supporting changes measured on the software host:
+     (a) WebGL2 mesh material shaders are specialised per preset (color,
+         checker, grid, triplanar), rotation cos/sin are uniforms, checker/grid
+         world-plane UVs are computed per vertex, and opaque meshes skip GL
+         blending; the full Play floor on SwiftShader went from 11 FPS to
+         ~43-50 FPS at DPR 1 (DPR 2 remains GPU-fill-bound on SwiftShader; the
+         hardware target is measured with `--hardware`).
+     (b) `drawWorldGrid` and `drawAxisGuides` batch constant-alpha pieces into
+         ~20-40 Canvas paths instead of ~2000 individual strokes; camera-view
+         Play paint dropped from 24.6 ms to ~1 ms at DPR 2.
+     (c) Play's retained path reports `partUpdates`/`partUpdateMs` in
+         `sceneGL2.measure()`; `demo-check` asserts `retained === true`,
+         `glReason === null` and `partUpdates > 0` while Pip animates.
+     The CPU compositor remains the fallback when WebGL2 is unavailable and is
+     still used by deterministic CPU-pixel checks.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
