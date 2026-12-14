@@ -362,7 +362,26 @@ export function createSetpiecePlugin(entities, options = {}) {
         };
       }
       const viewPoint = M4.transformPoint(camera.view, matrix[12], matrix[13], matrix[14]);
-      draw.depth = viewPoint[2];
+      if (record.kind === 'mesh') {
+        // Match the editor's solid painter key: a large floor cube's centre can
+        // sit nearer the camera than a prop standing on it, so mesh entries use
+        // the farthest view-space AABB corner and stay behind what sits on top.
+        const modelView = M4.multiply(camera.view, matrix);
+        const hx = (Number(record.width) || 0) / 2;
+        const hy = (Number(record.height) || 0) / 2;
+        const hz = (Number(record.depth) || 0) / 2;
+        let far = -Infinity;
+        for (const sx of [-1, 1]) {
+          for (const sy of [-1, 1]) {
+            for (const sz of [-1, 1]) {
+              far = Math.max(far, M4.transformPoint(modelView, sx * hx, sy * hy, sz * hz)[2]);
+            }
+          }
+        }
+        draw.depth = far;
+      } else {
+        draw.depth = viewPoint[2];
+      }
       list.push(draw);
     }
     list.sort((a, b) => (a.priority - b.priority) || (b.depth - a.depth));
@@ -392,6 +411,7 @@ export function createSetpiecePlugin(entities, options = {}) {
       camera,
       width: canvas.width,
       height: canvas.height,
+      flipY: true,
     });
     stats.draws = result.drawCalls;
     stats.frameMs = result.frameMs;
