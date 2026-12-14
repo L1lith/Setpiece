@@ -29,7 +29,16 @@ const VERTEX_SOURCE = `#version 300 es
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       return;
     }
-    float depth = (view.z - u_near) / max(u_far - u_near, 1e-6) * 2.0 - 1.0;
+    // Depth must be affine in 1/view.z for the rasterizer's screen-space
+    // interpolation: linear-in-z looked correct on small cubes but inverted
+    // the 20-unit floor slab's top and bottom faces at grazing angles.
+    float depth;
+    if (u_ortho == 1) {
+      depth = (view.z - u_near) / max(u_far - u_near, 1e-6) * 2.0 - 1.0;
+    } else {
+      depth = ((u_far + u_near) - (2.0 * u_far * u_near) / max(view.z, 1e-6))
+        / max(u_far - u_near, 1e-6);
+    }
     if (u_ortho == 1) {
       gl_Position = vec4(
         view.x * 2.0 * u_ortho_scale / u_viewport.x,
@@ -91,7 +100,16 @@ const MESH_VERTEX_SOURCE = `#version 300 es
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       return;
     }
-    float depth = (view.z - u_near) / max(u_far - u_near, 1e-6) * 2.0 - 1.0;
+    // Depth must be affine in 1/view.z for the rasterizer's screen-space
+    // interpolation: linear-in-z looked correct on small cubes but inverted
+    // the 20-unit floor slab's top and bottom faces at grazing angles.
+    float depth;
+    if (u_ortho == 1) {
+      depth = (view.z - u_near) / max(u_far - u_near, 1e-6) * 2.0 - 1.0;
+    } else {
+      depth = ((u_far + u_near) - (2.0 * u_far * u_near) / max(view.z, 1e-6))
+        / max(u_far - u_near, 1e-6);
+    }
     if (u_ortho == 1) {
       gl_Position = vec4(
         view.x * 2.0 * u_ortho_scale / u_viewport.x,
@@ -343,6 +361,19 @@ export function createWebGL2Backend(canvas, options = {}) {
     return texture;
   }
 
+  /** Replace an existing texture's pixels (animated parts keep one texture). */
+  function updateTexture(resource, raster) {
+    if (!resource?.texture || !raster?.data) return false;
+    gl.bindTexture(gl.TEXTURE_2D, resource.texture);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texImage2D(
+      gl.TEXTURE_2D, 0, gl.RGBA,
+      raster.texWidth ?? raster.width, raster.texHeight ?? raster.height, 0,
+      gl.RGBA, gl.UNSIGNED_BYTE, raster.data,
+    );
+    return true;
+  }
+
   function prepareSvg({ flat, texWidth, texHeight, width, height }) {
     const started = performance.now();
     const result = renderFrame(flat, {
@@ -524,6 +555,7 @@ export function createWebGL2Backend(canvas, options = {}) {
     createMesh,
     uploadMesh,
     deleteMesh,
+    updateTexture,
     createObject,
     render,
     flush,

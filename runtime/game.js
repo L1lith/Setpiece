@@ -255,6 +255,14 @@ export function createGame(options = {}) {
         emit('spawn', { action });
         continue;
       }
+      if (action.type === 'emit') {
+        emit('trigger-event', {
+          event: String(action.event || 'trigger'),
+          triggerId: trigger?.id || null,
+          action,
+        });
+        continue;
+      }
       emit('action', { action, triggerId: trigger?.id || null });
     }
   };

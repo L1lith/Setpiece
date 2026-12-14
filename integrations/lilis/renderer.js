@@ -1,0 +1,439 @@
+// Lili 3D renderer plugin.
+//
+// Owns a WebGL2 canvas/layer, loads the exported scene once, bakes each SVG
+// asset once through the CPU reference, and draws retained textured quads or a
+// material box mesh every Lili render pass. Entity properties (`x/y/z`,
+// width/height/depth, rotation, scale, visible, opacity, renderPriority) are
+// read directly; the plugin never imports editor code and never reparses SVG
+// per frame except when a part-animation clip changes the artwork pose.
+import { parseSvg, buildScene } from '../../engine/src/document.js';
+import { userSpaceOf, artworkPlacement } from '../../engine/src/camera.js';
+import { renderFrame } from '../../engine/src/frame.js';
+import { MAX_SOURCE_PIXELS, MAX_SOURCE_SIDE } from '../../engine/src/resolution.js';
+import { createImageDecoder } from '../../app/svg-images.js';
+import { migrateSceneDocument } from '../../engine/src/scene-schema.js';
+import { buildBoxMesh } from '../../engine/src/material.js';
+import {
+  sampleClip,
+  blendSamples,
+  applyObjectTracks,
+  objectPartPlaces,
+  objectOpacity,
+  objectVisible,
+} from '../../engine/src/animation.js';
+import { createStateMachine } from '../../engine/src/state-machine.js';
+import { createWebGL2Backend } from '../../runtime/backend-webgl2.js';
+import * as M4 from '../../engine/src/mat4.js';
+import { entityPosition, entityRotation, entityScale } from './coordinates.js';
+
+const FALLBACK_MATERIAL = {
+  id: 'setpiece-default-material',
+  name: 'Default',
+  kind: 'checker',
+  preset: 'checker',
+  tileSize: 100,
+  rotation: 0,
+  colorA: '#7b8ca3',
+  colorB: '#7b8ca3',
+  accent: '#9fb0c8',
+};
+
+function isSignalLike(value) {
+  return value != null && typeof value === 'object'
+    && typeof value.get === 'function' && typeof value.addListener === 'function';
+}
+
+function flattenEntities(entities) {
+  if (!entities) return [];
+  const direct = entities.deepFlat?.get?.();
+  if (Array.isArray(direct)) return direct;
+  const value = entities.get?.();
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  const walk = (item) => {
+    if (item == null) return;
+    if (isSignalLike(item) && item !== entities) {
+      const nested = item.get();
+      if (Array.isArray(nested)) nested.forEach(walk);
+      return;
+    }
+    out.push(item);
+  };
+  value.forEach(walk);
+  return out;
+}
+
+function parseCssColor(value, fallback = [123, 140, 163]) {
+  const match = /^#([0-9a-f]{6})$/i.exec(String(value || '').trim());
+  if (!match) return fallback;
+  const int = parseInt(match[1], 16);
+  return [int >> 16 & 255, int >> 8 & 255, int & 255];
+}
+
+function matrixTo2x3(matrix) {
+  return [matrix[0], matrix[1], matrix[4], matrix[5], matrix[12], matrix[13]];
+}
+
+async function loadScene(scene, sceneUrl) {
+  if (scene) return migrateSceneDocument(scene);
+  if (!sceneUrl) throw new Error('setpiece renderer needs a scene or sceneUrl');
+  const response = await fetch(sceneUrl);
+  if (!response.ok) throw new Error(`scene load failed: ${response.status}`);
+  return migrateSceneDocument(await response.json());
+}
+
+export function createSetpiecePlugin(entities, options = {}) {
+  let gameCore = null;
+  let scene = null;
+  let sceneUrl = options.sceneUrl ? new URL(options.sceneUrl, document.baseURI).href : null;
+  let backend = null;
+  let canvas = options.canvas || null;
+  let ownsCanvas = false;
+  let mounted = false;
+  let ready = false;
+  const records = new Map();
+  const materials = new Map();
+  const machines = new Map();
+  const materialOverrides = new Map();
+  const partSignatures = new Map();
+  const stats = { draws: 0, frameMs: 0, lastRender: null, errors: [] };
+
+  const findEntity = (objectId) => flattenEntities(entities)
+    .find((entity) => (entity.setpieceId || entity.sourceId || entity.id) === objectId);
+
+  const ensureCanvas = () => {
+    if (!canvas) {
+      canvas = document.createElement('canvas');
+      ownsCanvas = true;
+      (options.container || document.body).appendChild(canvas);
+      canvas.style.display = 'block';
+      canvas.style.width = `${options.displayWidth || '100%'}`;
+      canvas.style.height = `${options.displayHeight || '100%'}`;
+    }
+    const resolution = scene?.camera?.resolution || [1280, 720];
+    const defaultWidth = ownsCanvas ? resolution[0] : (canvas.width || resolution[0]);
+    const defaultHeight = ownsCanvas ? resolution[1] : (canvas.height || resolution[1]);
+    canvas.width = Math.max(1, Math.round(options.width || defaultWidth));
+    canvas.height = Math.max(1, Math.round(options.height || defaultHeight));
+    return canvas;
+  };
+
+  const prepareObject = async (object) => {
+    const id = object.id;
+    if (object.kind === 'shape') {
+      const [w, h] = object.plane?.size || object.size || [100, 100];
+      const resource = await backend.prepareSolid({
+        color: parseCssColor(object.plane?.fill),
+        width: w,
+        height: h,
+      });
+      records.set(id, {
+        object,
+        kind: 'quad',
+        resource,
+        width: Number(w) || 100,
+        height: Number(h) || 100,
+        placement: artworkPlacement({ viewBox: [0, 0, Number(w) || 100, Number(h) || 100] }),
+      });
+      return;
+    }
+    if (object.kind === 'cube') {
+      const material = materials.get(object.materialId) || FALLBACK_MATERIAL;
+      const geometry = buildBoxMesh(object.size || [100, 100, 100]);
+      const mesh = backend.createMesh();
+      backend.uploadMesh(mesh, geometry.positions, geometry.normals, geometry.uvs);
+      records.set(id, {
+        object,
+        kind: 'mesh',
+        mesh,
+        material,
+        width: Number(object.size?.[0]) || 100,
+        height: Number(object.size?.[1]) || 100,
+        depth: Number(object.size?.[2]) || 100,
+      });
+      return;
+    }
+    if (object.kind === 'extrusion') {
+      // Extrusion caps/bands need the editor's contour + side-colour pipeline.
+      // Skip cleanly here instead of drawing a wrong untextured box.
+      stats.errors.push(`extrusion ${id} is not supported by the runtime renderer yet`);
+      return;
+    }
+    if (!object.asset) return;
+    const meta = scene.assets?.[object.asset];
+    if (!meta?.src) throw new Error(`missing asset ${object.asset}`);
+    const url = new URL(meta.src, sceneUrl || document.baseURI).href;
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`asset ${meta.src} failed: HTTP ${response.status}`);
+    const contentType = meta.type || response.headers.get('content-type') || '';
+    if (/svg/i.test(contentType) || /\.svg(?:$|[?#])/i.test(url)) {
+      const text = await response.text();
+      const doc = parseSvg(text);
+      const [uw, uh] = userSpaceOf(doc);
+      const longest = Math.max(doc.width, doc.height, 1);
+      const scale = Math.min(
+        (Number(options.bakeSize) || 1024) / longest,
+        Math.sqrt(MAX_SOURCE_PIXELS / Math.max(1, doc.width * doc.height)),
+        MAX_SOURCE_SIDE / longest,
+      );
+      const decodeImage = await createImageDecoder(doc, { baseUrl: url });
+      const flat = buildScene(doc, {
+        viewMatrix: [scale, 0, 0, scale, 0, 0],
+        decodeImage,
+      });
+      const texWidth = Math.max(1, Math.round(doc.width * scale));
+      const texHeight = Math.max(1, Math.round(doc.height * scale));
+      const resource = await backend.prepareSvg({ flat, texWidth, texHeight, width: uw, height: uh });
+      records.set(id, {
+        object,
+        kind: 'quad',
+        resource,
+        width: uw,
+        height: uh,
+        placement: artworkPlacement({ viewBox: [0, 0, uw, uh] }),
+        flat,
+        texWidth,
+        texHeight,
+      });
+      return;
+    }
+    const bitmap = await createImageBitmap(new Blob([await response.arrayBuffer()], { type: contentType }));
+    const resource = await backend.prepareRaster({ bitmap, width: bitmap.width, height: bitmap.height });
+    const width = Number(object.size?.[0]) || bitmap.width;
+    const height = Number(object.size?.[1]) || bitmap.height;
+    resource.width = width;
+    resource.height = height;
+    records.set(id, {
+      object,
+      kind: 'quad',
+      resource,
+      width,
+      height,
+      placement: artworkPlacement({ viewBox: [0, 0, width, height] }),
+    });
+  };
+
+  const mount = async (core = null) => {
+    gameCore = core;
+    scene = await loadScene(options.scene, sceneUrl);
+    if (!sceneUrl && options.sceneUrl) sceneUrl = new URL(options.sceneUrl, document.baseURI).href;
+    for (const material of scene.materials || []) materials.set(material.id, material);
+    const canvasElement = ensureCanvas();
+    backend = createWebGL2Backend(canvasElement, {
+      alpha: true,
+      clearColor: options.clearColor || [0, 0, 0, 0],
+    });
+    const clips = new Map((scene.animations || []).map((clip) => [clip.id, clip]));
+    for (const machine of scene.stateMachines || []) {
+      if (!machine.objectId) continue;
+      machines.set(machine.objectId, createStateMachine(machine, { clips }));
+    }
+    await Promise.all((scene.objects || []).map((object) => prepareObject(object).catch((error) => {
+      stats.errors.push(`${object.id}: ${error.message || error}`);
+    })));
+    ready = true;
+    mounted = true;
+    return true;
+  };
+
+  const tick = (timing = {}) => {
+    if (!mounted) return;
+    const dt = Math.max(0, Math.min(0.1, Number(timing?.delta) / 1000 || 0));
+    if (dt <= 0) return;
+    for (const [objectId, machine] of machines) {
+      const entity = findEntity(objectId);
+      if (!entity) continue;
+      const previous = machine.state;
+      const velocity = entity.velocity || {};
+      const speed = Math.hypot(Number(velocity.x) || 0, Number(velocity.z) || 0);
+      machine.update(dt, {
+        speed,
+        grounded: entity.grounded === true,
+        moving: speed > 1,
+        jumping: (Number(velocity.y) || 0) > 1,
+        inputJump: false,
+        jump: false,
+      });
+      if (machine.state !== previous) {
+        const detail = {
+          objectId,
+          objectName: entity.name || objectId,
+          from: previous,
+          to: machine.state,
+          clip: machine.sample().clip?.id || null,
+        };
+        gameCore?.events?.emit?.('setpiece-animation', detail);
+      }
+    }
+  };
+
+  const sampleFor = (objectId) => {
+    const machine = machines.get(objectId);
+    if (!machine) return null;
+    const mapping = machine.sample();
+    const speed = Number(mapping.speed) || 1;
+    let sample = mapping.clip ? sampleClip(mapping.clip, mapping.time * speed) : null;
+    if (mapping.previousClip && mapping.blend > 0 && mapping.blendRemaining > 0) {
+      const previousSample = sampleClip(mapping.previousClip, mapping.previousTime * speed);
+      const weight = 1 - mapping.blendRemaining / Math.max(1e-9, mapping.blend);
+      sample = blendSamples(previousSample, sample, weight);
+    }
+    return { mapping, sample };
+  };
+
+  const updatePartTexture = (record, objectId, parts) => {
+    if (!record.flat || !record.resource || parts == null) return false;
+    const transforms = {};
+    for (const [part, matrix] of Object.entries(parts)) transforms[part] = matrixTo2x3(matrix);
+    const signature = JSON.stringify(transforms);
+    if (partSignatures.get(objectId) === signature) return false;
+    partSignatures.set(objectId, signature);
+    try {
+      const result = renderFrame(record.flat, {
+        transforms,
+        width: record.texWidth,
+        height: record.texHeight,
+        background: null,
+      });
+      backend.updateTexture(record.resource, result.image);
+      return true;
+    } catch (error) {
+      stats.errors.push(`part animation ${objectId}: ${error.message || error}`);
+      return false;
+    }
+  };
+
+  const buildDrawList = (camera) => {
+    const list = [];
+    for (const entity of flattenEntities(entities)) {
+      if (entity?.visible === false) continue;
+      const objectId = entity.setpieceId || entity.sourceId || entity.id;
+      const record = records.get(objectId);
+      if (!record) continue;
+      const position = entityPosition(entity);
+      const rotation = entityRotation(entity);
+      const scale = entityScale(entity);
+      const baseMatrix = M4.composeMatrix(position, rotation, scale);
+      const animation = sampleFor(objectId);
+      const tracks = animation?.sample?.objects?.get(objectId) || null;
+      const parts = animation?.sample ? objectPartPlaces(animation.sample, objectId) : null;
+      const matrix = applyObjectTracks(baseMatrix, tracks);
+      const opacity = Math.max(0, Math.min(1, objectOpacity(tracks, Number(entity.opacity ?? 1))));
+      const visible = objectVisible(tracks, entity.visible !== false);
+      if (!visible) continue;
+      let draw;
+      if (record.kind === 'mesh') {
+        draw = {
+          objectId,
+          mesh: record.mesh,
+          model: matrix,
+          material: materialOverrides.get(objectId) || record.material,
+          opacity,
+          priority: Number(entity.renderPriority) || 0,
+        };
+      } else {
+        if (parts) updatePartTexture(record, objectId, parts);
+        const model = M4.multiply(
+          M4.multiply(matrix, record.placement),
+          M4.scale(record.width, record.height, 1),
+        );
+        draw = {
+          objectId,
+          resource: record.resource,
+          model,
+          opacity,
+          priority: Number(entity.renderPriority) || 0,
+        };
+      }
+      const viewPoint = M4.transformPoint(camera.view, matrix[12], matrix[13], matrix[14]);
+      draw.depth = viewPoint[2];
+      list.push(draw);
+    }
+    list.sort((a, b) => (a.priority - b.priority) || (b.depth - a.depth));
+    return list;
+  };
+
+  const render = () => {
+    if (!mounted || !ready || !backend) return null;
+    const spec = scene.camera || {};
+    const view = M4.invert(Array.isArray(spec.matrix) && spec.matrix.length === 16
+      ? spec.matrix
+      : M4.identity());
+    const lens = spec.lens === 'orthographic' ? 'orthographic' : 'perspective';
+    const camera = {
+      type: lens,
+      lens,
+      view,
+      width: canvas.width,
+      height: canvas.height,
+      fov: Number(spec.fov) || 48,
+      orthoHeight: Number(spec.orthoHeight) || 360,
+    };
+    const objects = buildDrawList(camera);
+    const result = backend.render({
+      objects,
+      view,
+      camera,
+      width: canvas.width,
+      height: canvas.height,
+    });
+    stats.draws = result.drawCalls;
+    stats.frameMs = result.frameMs;
+    stats.lastRender = { objects: objects.length, ...result };
+    return stats.lastRender;
+  };
+
+  const unmount = async () => {
+    mounted = false;
+    ready = false;
+    if (ownsCanvas && canvas?.remove) canvas.remove();
+    backend = null;
+    gameCore = null;
+  };
+
+  return {
+    mount,
+    unmount,
+    tick,
+    render,
+    tickPriority: 200,
+    renderPriority: 200,
+    types: ['renderer', 'setpiece-renderer'],
+    get canvas() { return canvas; },
+    get scene() { return scene; },
+    setAnimationParameter(objectId, name, value) {
+      machines.get(objectId)?.setParameter(name, value);
+    },
+    triggerAnimation(objectId, name) {
+      machines.get(objectId)?.trigger(name);
+    },
+    animationState(objectId) {
+      const machine = machines.get(objectId);
+      return machine ? machine.snapshot() : null;
+    },
+    setMaterialOverride(objectId, material) {
+      if (material == null) materialOverrides.delete(objectId);
+      else materialOverrides.set(objectId, { ...FALLBACK_MATERIAL, ...material });
+    },
+    resize(width, height) {
+      if (!canvas) return;
+      canvas.width = Math.max(1, Math.round(width));
+      canvas.height = Math.max(1, Math.round(height));
+      if (!mounted) return;
+      render();
+    },
+    measure() {
+      return {
+        mounted,
+        ready,
+        canvas: canvas ? [canvas.width, canvas.height] : null,
+        objects: records.size,
+        materials: materials.size,
+        draws: stats.draws,
+        frameMs: stats.frameMs,
+        lastRender: stats.lastRender,
+        errors: stats.errors.slice(),
+      };
+    },
+  };
+}

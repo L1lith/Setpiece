@@ -30,7 +30,8 @@
     "check:play": "node tools/play-check.mjs",
     "check:collision": "node tools/collision-check.mjs",
     "check:anim": "node tools/anim-check.mjs",
-    "check:material": "node tools/material-check.mjs"
+    "check:material": "node tools/material-check.mjs",
+    "check:lilis": "node tools/lilis-check.mjs"
   },
   "engines": {
     "node": ">=22"
@@ -46,6 +47,7 @@
     "styled-components": "^6.7.0"
   },
   "devDependencies": {
-    "esbuild": "^0.28.2"
+    "esbuild": "^0.28.2",
+    "lilis-engine": "1.1.6"
   }
 }
