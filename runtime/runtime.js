@@ -317,6 +317,7 @@ function render() {
     camera,
     width,
     height,
+    flipY: true,
   });
   drawCalls = rendered.drawCalls;
   frameMs = performance.now() - started;

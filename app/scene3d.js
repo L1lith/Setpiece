@@ -1793,9 +1793,10 @@ function playInfoFromState() {
 
 function updatePlayStatus(info = playInfoFromState()) {
   if (!playStatusEl) return;
-  if (!info.active) playStatusEl.textContent = 'Stopped';
-  else if (info.paused) playStatusEl.textContent = `Paused ${info.time.toFixed(2)}s`;
-  else playStatusEl.textContent = `Playing ${info.time.toFixed(2)}s`;
+  if (!info.active) { playStatusEl.textContent = 'Stopped'; return; }
+  const level = info.level ? ` · ${info.level}` : '';
+  if (info.paused) playStatusEl.textContent = `Paused ${info.time.toFixed(2)}s${level}`;
+  else playStatusEl.textContent = `Playing ${info.time.toFixed(2)}s${level}`;
 }
 
 function syncPlayUI(info = playInfoFromState()) {
@@ -5037,6 +5038,27 @@ function viewZOf(camera, point) {
   return M4.transform(camera.view, point[0], point[1], point[2])[2];
 }
 
+// A large floor cube's centre can sit nearer the camera than a small prop
+// standing on it, which made the floor paint over the prop in whole-object
+// painter order (a voxel railing vanished in orbit view). Sort solid mesh
+// entries by their farthest view-space corner so a base plate stays behind
+// everything standing on it.
+function farthestBoxDepth(camera, base, size) {
+  const hx = (Number(size?.[0]) || 0) / 2;
+  const hy = (Number(size?.[1]) || 0) / 2;
+  const hz = (Number(size?.[2]) || 0) / 2;
+  let far = -Infinity;
+  for (const sx of [-1, 1]) {
+    for (const sy of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        const world = M4.transformPoint(base, sx * hx, sy * hy, sz * hz);
+        far = Math.max(far, viewZOf(camera, world));
+      }
+    }
+  }
+  return far;
+}
+
 function cameraRegion() {
   const margin = 18;
   const availableW = Math.max(1, canvas.width - margin * 2);
@@ -6923,7 +6945,9 @@ function sceneEntriesForCamera(camera) {
           object,
           side: null,
           scene: null,
-          depth: camera.nearClip === false ? Math.abs(viewZ) : viewZ,
+          depth: camera.nearClip === false
+            ? Math.abs(viewZ)
+            : farthestBoxDepth(camera, base, object.size),
           priority: Number(object.renderPriority) || 0,
           root: base,
           voxelMesh: true,
@@ -6940,7 +6964,9 @@ function sceneEntriesForCamera(camera) {
           object,
           side: null,
           scene: null,
-          depth: camera.nearClip === false ? Math.abs(viewZ) : viewZ,
+          depth: camera.nearClip === false
+            ? Math.abs(viewZ)
+            : farthestBoxDepth(camera, base, object.size),
           priority: Number(object.renderPriority) || 0,
           root: base,
           meshMaterial: true,
@@ -13721,16 +13747,58 @@ window.addEventListener('beforeunload', (event) => {
 
 updateProjectMenu();
 
+function startupSceneRequest() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const scene = params.get('scene');
+    const demo = params.get('demo');
+    const url = scene
+      ? new URL(scene, window.location.href).href
+      : demo
+        ? new URL(`/demos/${encodeURIComponent(demo)}/scene.json`, window.location.href).href
+        : null;
+    return {
+      url,
+      play: params.get('play') === '1' || params.get('autoplay') === '1',
+      renderer: params.get('renderer'),
+    };
+  } catch {
+    return { url: null, play: false, renderer: null };
+  }
+}
+
+const startupScene = startupSceneRequest();
+
 resize();
 addDocument(DOCUMENTS[0].path, { history: false })
   .then(async () => {
     window.__viewerReady = true;
     window.__sceneReady = true;
     let restored = false;
-    try {
-      restored = await restoreLastProject();
-    } catch (error) {
-      console.error('project restore failed', error);
+    let startupSceneFailed = null;
+    if (startupScene.url) {
+      try {
+        await loadSceneFromUrl(startupScene.url);
+        if (startupScene.renderer === 'cpu' || startupScene.renderer === 'webgl2') {
+          state.rendererMode = startupScene.renderer;
+          applyRendererEffective(startupScene.renderer);
+        }
+        state.projectDirty = false;
+        restored = true;
+        window.__demoSceneReady = true;
+      } catch (error) {
+        startupSceneFailed = error;
+        window.__demoSceneError = String(error?.message || error);
+        console.error('startup scene failed', error);
+        badgeEl.textContent = `scene load failed: ${error.message}`;
+      }
+    }
+    if (!startupSceneFailed) {
+      try {
+        restored = restored || await restoreLastProject();
+      } catch (error) {
+        console.error('project restore failed', error);
+      }
     }
     if (!restored && WATER_DEMO) {
       // The water cube is an opt-in demo (`?water=1`). The default scene is
@@ -13802,6 +13870,14 @@ addDocument(DOCUMENTS[0].path, { history: false })
       // refine the choice later; it must not block first paint or the water
       // demo's graph/template setup.
       if (autoBackend || autoStyle) scheduleAutoBenchmark();
+      if (startupScene.play && !playController.isActive()) {
+        playController.start()
+          .then(() => { window.__demoPlayReady = true; })
+          .catch((error) => {
+            window.__demoPlayError = String(error?.message || error);
+            console.error('demo play failed', error);
+          });
+      }
     }, 250);
   })
   .catch((error) => {

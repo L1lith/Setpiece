@@ -131,6 +131,16 @@ const handler = async (req, res) => {
       res.end();
       return;
     }
+    if (path === '/demo' || path === '/demo/') {
+      res.writeHead(302, { location: '/app/scene.html?demo=slice' });
+      res.end();
+      return;
+    }
+    if (path === '/play' || path === '/play/') {
+      res.writeHead(302, { location: '/app/scene.html?demo=slice&play=1' });
+      res.end();
+      return;
+    }
     const full = normalize(join(root, path));
     if (!full.startsWith(root)) {
       res.writeHead(403).end('forbidden');
@@ -161,6 +171,7 @@ function start(attempt = 0) {
   server.listen(port, () => {
     const sceneUrl = `http://localhost:${port}/app/scene.html`;
     console.log(`Scene editor: ${sceneUrl}`);
+    console.log(`Slice demo:   http://localhost:${port}/play`);
     console.log(`Part editor:  http://localhost:${port}/app/3d.html`);
     console.log(`2D viewer:    http://localhost:${port}/app/index.html`);
     if (!noOpen) openInBrowser(sceneUrl);

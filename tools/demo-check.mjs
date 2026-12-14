@@ -1,0 +1,181 @@
+#!/usr/bin/env node
+// Milestone A slice demo checks.
+//
+// Verifies the browser-testable demo document (`demos/slice/scene.json`) in
+// Node (fixed-step path: settle, railing block, jump, level swap) and through
+// the real editor startup URLs (`?demo=slice` and `?demo=slice&play=1`), which
+// are what `/demo` and `/play` redirect to.
+
+import puppeteer from 'puppeteer';
+import { mkdir, readFile } from 'node:fs/promises';
+import { extname, join, normalize } from 'node:path';
+import { migrateSceneDocument } from '../engine/src/scene-schema.js';
+import { createGame } from '../runtime/game.js';
+
+const failures = [];
+const assert = (condition, message) => {
+  if (!condition) failures.push(message);
+};
+const near = (a, b, tolerance = 0.05) => Math.abs(a - b) <= tolerance;
+
+const doc = migrateSceneDocument(
+  JSON.parse(await readFile('demos/slice/scene.json', 'utf8')),
+);
+assert(doc.name === 'Milestone A Slice', `demo name ${doc.name}`);
+assert(doc.objects.some((object) => object.kind === 'voxel'), 'demo has a voxel prop');
+assert(doc.objects.some((object) => object.kind === 'cube' && object.materialId), 'demo has a mapped cube floor');
+assert(doc.objects.some((object) => object.kind === 'svg' && object.asset), 'demo has an SVG character');
+assert(doc.animations.length === 3 && doc.stateMachines.length === 1, 'demo has clips and a state machine');
+assert(doc.triggers.some((trigger) => trigger.actions?.some((action) => action.type === 'loadLevel')), 'demo has a level trigger');
+
+// Deterministic simulation: the demo path must work without a browser.
+const game = createGame({ scene: doc });
+for (let index = 0; index < 30; index++) game.stepFixed();
+assert(near(game.player.y, 22), `demo player settles on floor (${game.player.y})`);
+game.input.keys.add('KeyD');
+for (let index = 0; index < 70; index++) game.stepFixed();
+assert(game.player.x > 25 && game.player.x < 34, `voxel railing blocks walking (${game.player.x})`);
+game.input.keys.add('Space');
+game.stepFixed();
+game.input.keys.delete('Space');
+for (let index = 0; index < 45; index++) game.stepFixed();
+assert(game.level === 'second', `jump clears the railing into the loading zone (${game.level})`);
+for (let index = 0; index < 120; index++) game.stepFixed();
+assert(game.level === 'main', `return loading zone swaps back to main (${game.level})`);
+
+const OUT = 'out/demo-check';
+await mkdir(OUT, { recursive: true });
+const root = process.cwd();
+const TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+};
+const browser = await puppeteer.launch({
+  headless: true,
+  protocolTimeout: 60_000,
+  args: [
+    '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu-sandbox',
+    '--enable-unsafe-swiftshader', '--no-proxy-server', '--force-color-profile=srgb',
+  ],
+});
+const errors = [];
+let browserReport = {};
+try {
+  const page = await browser.newPage();
+  await page.setViewport({ width: 1280, height: 800 });
+  page.on('pageerror', (error) => errors.push(String(error?.stack || error)));
+  page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
+  await page.setRequestInterception(true);
+  page.on('request', async (request) => {
+    const url = new URL(request.url());
+    if (url.hostname !== 'localhost') return request.abort();
+    const full = normalize(join(root, decodeURIComponent(url.pathname)));
+    if (!full.startsWith(root)) return request.abort();
+    try {
+      request.respond({
+        status: 200,
+        contentType: TYPES[extname(full)] || 'application/octet-stream',
+        body: await readFile(full),
+      });
+    } catch {
+      request.respond({ status: 404, body: 'not found' });
+    }
+  });
+  await page.goto('http://localhost/app/scene.html?demo=slice', { waitUntil: 'load', timeout: 30_000 });
+  await page.waitForFunction(
+    'window.__demoSceneReady === true || window.__demoSceneError || window.__viewerError',
+    { timeout: 30_000 },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const orbit = await page.evaluate(() => {
+    const editor = window.__scene3d;
+    const measured = editor.measure();
+    const railing = measured.objects.find((object) => object.kind === 'voxel');
+    const actor = measured.objects.find((object) => object.kind === 'svg');
+    return {
+      error: window.__demoSceneError || window.__viewerError || null,
+      sceneName: measured.sceneName,
+      objectCount: measured.objects.length,
+      railingFaces: railing?.voxel?.faces || 0,
+      railingDimensions: railing?.voxel?.dimensions || null,
+      actorAsset: actor?.asset?.src || null,
+      renderer: measured.renderer.effective,
+    };
+  });
+  assert(!orbit.error, `demo scene error ${orbit.error}`);
+  assert(orbit.sceneName === 'Milestone A Slice', `demo loaded in editor (${orbit.sceneName})`);
+  assert(orbit.objectCount === 6, `demo object count ${orbit.objectCount}`);
+  assert(orbit.railingFaces === 672, `demo voxel railing faces ${orbit.railingFaces}`);
+  assert(orbit.actorAsset === 'assets/hero.svg', `demo SVG asset ${orbit.actorAsset}`);
+  await page.screenshot({ path: join(OUT, 'demo-orbit.png'), timeout: 20_000 });
+
+  const playPage = await browser.newPage();
+  await playPage.setViewport({ width: 1280, height: 800 });
+  playPage.on('pageerror', (error) => errors.push(String(error?.stack || error)));
+  playPage.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
+  await playPage.setRequestInterception(true);
+  playPage.on('request', async (request) => {
+    const url = new URL(request.url());
+    if (url.hostname !== 'localhost') return request.abort();
+    const full = normalize(join(root, decodeURIComponent(url.pathname)));
+    if (!full.startsWith(root)) return request.abort();
+    try {
+      request.respond({
+        status: 200,
+        contentType: TYPES[extname(full)] || 'application/octet-stream',
+        body: await readFile(full),
+      });
+    } catch {
+      request.respond({ status: 404, body: 'not found' });
+    }
+  });
+  await playPage.goto('http://localhost/app/scene.html?demo=slice&play=1', { waitUntil: 'load', timeout: 30_000 });
+  await playPage.waitForFunction(
+    'window.__demoPlayReady === true || window.__demoPlayError || window.__demoSceneError || window.__viewerError',
+    { timeout: 30_000 },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await playPage.screenshot({ path: join(OUT, 'demo-play-start.png'), timeout: 20_000 });
+  const play = await playPage.evaluate(async () => {
+    const editor = window.__scene3d;
+    const ready = {
+      demoPlayReady: Boolean(window.__demoPlayReady),
+      error: window.__demoPlayError || window.__demoSceneError || window.__viewerError || null,
+    };
+    editor.pausePlay();
+    editor.setPlayInput([]);
+    editor.playAdvance(30);
+    const landed = editor.playState().player;
+    editor.setPlayInput(['KeyD']);
+    editor.playAdvance(70);
+    const blocked = editor.playState().player;
+    editor.setPlayInput(['KeyD', 'Space']);
+    editor.playAdvance(1);
+    editor.setPlayInput(['KeyD']);
+    editor.playAdvance(45);
+    const state = editor.playState();
+    const status = document.getElementById('play-status')?.textContent || '';
+    return { ready, landed, blocked, level: state.level, player: state.player, status };
+  });
+  assert(play.ready.demoPlayReady && !play.ready.error, `auto-play ready (${JSON.stringify(play.ready)})`);
+  assert(near(play.landed.y, 22), `browser player settles (${play.landed.y})`);
+  assert(play.blocked.x > 25 && play.blocked.x < 34, `browser railing blocks (${play.blocked.x})`);
+  assert(play.level === 'second', `browser loading zone swaps level (${play.level})`);
+  assert(/second/.test(play.status), `play status shows level (${play.status})`);
+  await playPage.screenshot({ path: join(OUT, 'demo-play.png'), timeout: 20_000 });
+  browserReport = { orbit, play };
+  if (errors.length) failures.push(...errors.map((error) => `page error: ${error}`));
+} finally {
+  await browser.close();
+}
+
+if (failures.length) {
+  console.error('demo-check failed:');
+  for (const failure of failures) console.error(`  - ${failure}`);
+  console.error(JSON.stringify(browserReport, null, 2));
+  process.exit(1);
+}
+console.log(JSON.stringify({ ok: true, ...browserReport }, null, 2));

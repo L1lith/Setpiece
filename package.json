@@ -33,7 +33,8 @@
     "check:material": "node tools/material-check.mjs",
     "check:lilis": "node tools/lilis-check.mjs",
     "check:video": "node tools/video-check.mjs",
-    "check:voxel": "node tools/voxel-check.mjs"
+    "check:voxel": "node tools/voxel-check.mjs",
+    "check:demo": "node tools/demo-check.mjs"
   },
   "engines": {
     "node": ">=22"

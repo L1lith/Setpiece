@@ -70,6 +70,7 @@ integrations/lilis/    Lili's Game Engine integration: renderer, 3D physics
                        exported-project templates and vendor file list
 corpus/                test documents, see below; corpus/gpu/ holds solid-fill
                        raster parity probes
+demos/slice/           browser-testable Milestone A demo (scene.json + assets)
 tools/                 render, batch, parity, compare, isolate, sheet, shot, serve,
                        parts (list/verify/check), 3d (camera views +
                        self-test), camera-check, clip-check, pick-check, project-check,
@@ -149,6 +150,7 @@ node tools/material-check.mjs                  # world-space material + CPU/WebG
 node tools/lilis-check.mjs                     # Lili plugin stack + exported project parity
 node tools/video-check.mjs                     # deterministic PNG-ZIP, Play parity, WebM
 node tools/voxel-check.mjs                     # voxel import, mesh, pick, collision, parity
+node tools/demo-check.mjs                      # /demo and /play startup paths, slice gameplay
 node tools/video-encode.mjs clip.zip out.webm --fps=30  # external ffmpeg encode fallback
 npm run build:graph                           # rebuild the committed Rete bundle
 node tools/3d.mjs corpus/user/X.svg --montage  # camera views -> out/3d/
@@ -917,11 +919,18 @@ Each of these was a real bug. Do not reintroduce them.
      marker and gizmo. Pointer events stay on the underlay; the GPU/water layers
      are `pointer-events: none`.
 
-113. **The editor's GPU quad needs a V flip; the runtime's does not.** The
-     editor's CPU path maps y-down user-space geometry through
-     `artworkPlacement`, while the retained quad samples the baked texture with
-     the opposite V orientation. `flipY` is a frame-uniform flag used by
-     `app/scene-gpu.js`; leaving it off keeps the runtime output unchanged.
+113. **Every retained quad that samples a baked SVG needs the V flip.** The CPU
+     reference maps y-down user-space geometry through `artworkPlacement`, and
+     `renderFrame` writes top-down RGBA which `texImage2D` uploads unflipped;
+     the retained quad's UVs therefore display the texture vertically inverted
+     unless `flipY` is on. The editor already passed it, while the runtime and
+     Lili renderer left it off — invisible on symmetric art and horizontal
+     probes, and masked in `lilis-check` until the floor-order fix made the
+     asymmetric prop visible (the Lili frame showed it upside down). Passing
+     `flipY: true` in `runtime/runtime.js` and `integrations/lilis/renderer.js`
+     restored orientation and raised editor/Lili parity from SSIM 0.9790/MAE
+     1.21 to 0.9989/0.12. `gpu-parity` and `runtime-check` stay green; WebGPU's
+     quad shader has the same frame-uniform flag, so both backends agree.
 
 114. **GPU picking is a click-time ID pass, not a CPU raster cache.** The pick
      fragment discards alpha <= 8/255 and writes the object ID; the host reads
@@ -1408,6 +1417,33 @@ Each of these was a real bug. Do not reintroduce them.
      document-less and Auto adapts to WebGL2. Scene JSON round-trips the
      volume and size, and Play collision uses the same volume. Paint, carve,
      fill and palette-authoring tools are Milestone B (B4), not A8.
+
+146. **Sort solid mesh entries by their farthest AABB corner, in editor and
+     Lili renderer alike.** A 400 x 20 x 400 floor cube's centre can sit nearer
+     the camera than a 32 x 24 x 8 voxel railing standing on it, so sorting by
+     object-centre distance put the railing first and the floor mesh painted
+     over it in retained WebGL2 and the CPU compositor (the railing vanished
+     in orbit view while staying visible in Play's camera). Map cube and voxel
+     entries now use the maximum view-space z over their eight box corners;
+     the Lili renderer's mesh draw list uses the same eight-corner key so
+     editor Play and the exported game agree. Textured planes keep centre
+     depth. The demo's Play camera, floor, railing and teal door stay visible
+     from every orbit angle, and `lilis-check`/`voxel-check`/`video-check`
+     remain green.
+
+147. **A browser-testable demo is a real scene document, loaded by URL.**
+     `demos/slice/scene.json` plus `assets/hero.svg` is the Milestone A slice:
+     a checker-material floor, an SVG cut-out character (`Pip`, part tracks on
+     `arm`/`head`), idle/walk/jump clips and a state machine, a voxel railing
+     with voxel-grid collision, an invisible wall, a loading-zone trigger that
+     swaps levels, and a return trigger. The editor accepts `?demo=<name>`
+     (loads `/demos/<name>/scene.json`) and `?scene=<url>`, skips last-project
+     restore for an explicit demo, and `?play=1` starts Play after the backend
+     settles; `tools/serve.mjs` exposes `/demo` and `/play` redirects for the
+     slice. `window.__demoSceneReady`, `__demoPlayReady` and `__demoSceneError`
+     report startup state; `tools/demo-check.mjs` verifies the Node fixed-step
+     path (settle, railing block, jump, level swap and return) and both browser
+     URLs.
 
 ## Retained textured-plane runtime
 
