@@ -124,6 +124,13 @@ import {
 } from './editor/project-bridge.js';
 import { emptyGraphDoc } from './editor/graph-bridge.js';
 import { createPlayController } from './editor/play-controller.js';
+import { collectParts } from '../engine/src/parts.js';
+import {
+  sampleClip,
+  applyObjectTracks,
+  objectPartPlaces,
+  objectOpacity as animationOpacity,
+} from '../engine/src/animation.js';
 
 // Headless screenshot/export runs must render on demand, never animate.
 //
@@ -269,6 +276,18 @@ const graphTitle = document.getElementById('graph-title');
 const workbenchGraph = document.getElementById('workbench-graph');
 const workbenchTimeline = document.getElementById('workbench-timeline');
 const workbenchClose = document.getElementById('workbench-close');
+const timelineClipSelect = document.getElementById('timeline-clip');
+const timelineNewClipButton = document.getElementById('timeline-new-clip');
+const timelineAddKeyButton = document.getElementById('timeline-add-key');
+const timelineTracksEl = document.getElementById('timeline-tracks');
+const timelinePartSelect = document.getElementById('timeline-part');
+const timelinePropertySelect = document.getElementById('timeline-property');
+const timelineValueInputs = ['timeline-value-x', 'timeline-value-y', 'timeline-value-z']
+  .map((id) => document.getElementById(id));
+const timelineScrub = document.getElementById('timeline-scrub');
+const timelineTimeEl = document.getElementById('timeline-time');
+const timelineClearPreview = document.getElementById('timeline-clear-preview');
+const timelineStatesEl = document.getElementById('timeline-states');
 const renderModeGroup = document.getElementById('render-mode');
 const playStartButton = document.getElementById('play-start');
 const playPauseButton = document.getElementById('play-pause');
@@ -337,6 +356,9 @@ const PROJECT_MODE_KEY = 'setpiece-project-mode';
 
 const state = createEditorState({ initialProjectMode });
 state.playback = null;
+state.animationPreview = null;
+state.animationClipId = null;
+state.timelineTime = 0;
 
 // History snapshots store logical state; object records keep their parsed
 // scene/texture references so undoing a delete stays cheap.
@@ -489,10 +511,45 @@ function playbackMatrix(object) {
   return rendered?.matrix || null;
 }
 
+function previewEntry(object) {
+  if (state.playback?.active) return null;
+  const preview = state.animationPreview;
+  return preview && preview.objectId === object.id ? preview : null;
+}
+
+function displayAnimationEntry(object) {
+  if (state.playback?.active) {
+    return state.playback.renderMap?.get(object.id) || null;
+  }
+  return previewEntry(object);
+}
+
+function objectPartPlacesFor(object) {
+  return displayAnimationEntry(object)?.parts || null;
+}
+
+function objectRenderOpacity(object) {
+  const entry = displayAnimationEntry(object);
+  if (entry?.opacity != null) return Math.max(0, Math.min(1, Number(entry.opacity)));
+  return clamp(Number(object.opacity ?? 1), 0, 1);
+}
+
+// Part transforms and animated opacity need the CPU compositor's per-entry
+// render. The retained backends bake a document once, so a state-machine clip
+// or timeline preview selects the legacy path for that frame.
+function displayNeedsCpuAnimation() {
+  if (state.animationPreview) return true;
+  if (!state.playback?.active) return false;
+  for (const entry of state.playback.renderMap?.values?.() || []) {
+    if (entry.animation) return true;
+  }
+  return false;
+}
+
 function objectDisplayMatrix(object, camera = null) {
   // Play overrides the authored matrix with the interpolated simulation pose;
-  // the document object itself is never mutated, so Stop restores exactly.
-  const baseMatrix = playbackMatrix(object) || object.matrix;
+  // a timeline scrub preview does the same without mutating the document.
+  const baseMatrix = previewEntry(object)?.matrix || playbackMatrix(object) || object.matrix;
   const face = object.faceCamera;
   const tracking = trackingView(face, camera);
   if (!tracking) return baseMatrix;
@@ -1860,6 +1917,7 @@ function commitPlayVolumeChange() {
 }
 
 function enterPlayView() {
+  state.animationPreview = null;
   if (state.view.mode !== 'camera') {
     state.view.mode = 'camera';
     syncToolbar();
@@ -1889,6 +1947,380 @@ const playController = createPlayController({
     render(1);
   },
   onStateChange: (info) => syncPlayUI(info || playInfoFromState()),
+});
+
+// --- animation timeline ----------------------------------------------------
+
+function nextAnimationId() {
+  const used = new Set(state.animations.map((clip) => clip.id));
+  let index = state.animations.length + 1;
+  while (used.has(`animation${index}`)) index += 1;
+  return `animation${index}`;
+}
+
+function nextStateMachineId() {
+  const used = new Set(state.stateMachines.map((machine) => machine.id));
+  let index = state.stateMachines.length + 1;
+  while (used.has(`stateMachine${index}`)) index += 1;
+  return `stateMachine${index}`;
+}
+
+function selectedTimelineClip() {
+  return state.animations.find((clip) => clip.id === state.animationClipId)
+    || state.animations[0]
+    || null;
+}
+
+function timelineValueFromInputs(property) {
+  const values = timelineValueInputs.map((input) => Number(input?.value) || 0);
+  if (property === 'opacity') return Math.max(0, Math.min(1, values[0]));
+  if (property === 'visible') return values[0] >= 0.5;
+  return values.slice(0, 3);
+}
+
+function setTimelineValueInputs(property, value) {
+  if (!timelineValueInputs.length) return;
+  if (Array.isArray(value)) {
+    timelineValueInputs.forEach((input, index) => {
+      if (input) input.value = String(Number(value[index]) || 0);
+    });
+  } else {
+    timelineValueInputs[0].value = String(Number(value) || 0);
+    if (timelineValueInputs[1]) timelineValueInputs[1].value = '0';
+    if (timelineValueInputs[2]) timelineValueInputs[2].value = '0';
+  }
+}
+
+function syncTimelineTracks(clip) {
+  if (!timelineTracksEl) return;
+  timelineTracksEl.replaceChildren();
+  if (!clip) {
+    const empty = document.createElement('div');
+    empty.className = 'timeline-empty-text';
+    empty.textContent = 'No clip selected';
+    timelineTracksEl.appendChild(empty);
+    return;
+  }
+  if (!clip.tracks.length) {
+    const empty = document.createElement('div');
+    empty.className = 'timeline-empty-text';
+    empty.textContent = 'No keys';
+    timelineTracksEl.appendChild(empty);
+    return;
+  }
+  for (const track of clip.tracks) {
+    const row = document.createElement('div');
+    row.className = 'timeline-track';
+    row.dataset.target = track.target || '';
+    row.dataset.part = track.part || '';
+    row.dataset.property = track.property || 'position';
+    const target = document.createElement('span');
+    target.className = 'target';
+    target.textContent = track.part ? `${track.target} · ${track.part}` : track.target;
+    const property = document.createElement('span');
+    property.textContent = track.property;
+    const keys = document.createElement('span');
+    keys.className = 'keys';
+    keys.textContent = `${track.keys.length} key${track.keys.length === 1 ? '' : 's'}`;
+    row.append(target, property, keys);
+    row.addEventListener('click', () => {
+      if (timelinePartSelect) timelinePartSelect.value = track.part || '';
+      if (timelinePropertySelect) timelinePropertySelect.value = track.property;
+      const first = track.keys[0];
+      if (first) {
+        setTimelineValueInputs(track.property, first.value);
+        state.timelineTime = first.time;
+        if (timelineScrub) timelineScrub.value = String(first.time);
+        if (timelineTimeEl) timelineTimeEl.textContent = `${first.time.toFixed(2)} s`;
+        applyTimelinePreview();
+      }
+    });
+    timelineTracksEl.appendChild(row);
+  }
+}
+
+function addTimelineState(machine, object) {
+  const used = new Set((machine?.states || []).map((state) => state.name));
+  let index = used.size + 1;
+  while (used.has(`state${index}`)) index += 1;
+  const name = `state${index}`;
+  if (!machine) {
+    machine = {
+      id: nextStateMachineId(),
+      name: `${object.name || object.id} states`,
+      objectId: object.id,
+      defaultState: name,
+      parameters: [
+        { name: 'speed', type: 'number', default: 0 },
+        { name: 'grounded', type: 'bool', default: false },
+      ],
+      states: [],
+      transitions: [],
+    };
+    state.stateMachines.push(machine);
+  }
+  machine.states.push({ name, clip: state.animations[0]?.id || null, speed: 1, loop: true });
+  if (!machine.defaultState) machine.defaultState = name;
+  return machine;
+}
+
+function syncTimelineStateMachines() {
+  if (!timelineStatesEl) return;
+  timelineStatesEl.replaceChildren();
+  const object = selectedObject();
+  if (!object) {
+    const placeholder = document.createElement('div');
+    placeholder.className = 'timeline-empty-text';
+    placeholder.textContent = 'Select an object to edit its states';
+    timelineStatesEl.appendChild(placeholder);
+    return;
+  }
+  let machine = state.stateMachines.find((entry) => entry.objectId === object.id) || null;
+  const header = document.createElement('div');
+  header.className = 'timeline-state-row';
+  const label = document.createElement('span');
+  label.className = 'state-name';
+  label.textContent = 'Default';
+  const defaultSelect = document.createElement('select');
+  defaultSelect.title = 'Default state';
+  if (!machine) {
+    const option = document.createElement('option');
+    option.value = '';
+    option.textContent = 'No state machine';
+    defaultSelect.appendChild(option);
+  } else {
+    for (const state of machine.states) {
+      const option = document.createElement('option');
+      option.value = state.name;
+      option.textContent = state.name;
+      defaultSelect.appendChild(option);
+    }
+    defaultSelect.value = machine.defaultState || machine.states[0]?.name || '';
+  }
+  defaultSelect.disabled = !machine;
+  defaultSelect.addEventListener('change', () => {
+    const historyBefore = captureHistorySnapshot();
+    machine.defaultState = defaultSelect.value;
+    pushHistory(historyBefore);
+    markProjectDirty();
+  });
+  const addButton = document.createElement('button');
+  addButton.type = 'button';
+  addButton.textContent = 'Add state';
+  addButton.addEventListener('click', () => {
+    const historyBefore = captureHistorySnapshot();
+    machine = addTimelineState(machine, object);
+    pushHistory(historyBefore);
+    markProjectDirty();
+    syncTimelineUI();
+  });
+  header.append(label, defaultSelect, addButton);
+  if (machine?.transitions?.length) {
+    const transitions = document.createElement('span');
+    transitions.className = 'timeline-time';
+    transitions.textContent = `${machine.transitions.length} transition${machine.transitions.length === 1 ? '' : 's'}`;
+    header.appendChild(transitions);
+  }
+  timelineStatesEl.appendChild(header);
+  if (!machine) return;
+  for (const timelineState of machine.states) {
+    const row = document.createElement('div');
+    row.className = 'timeline-state-row';
+    const name = document.createElement('span');
+    name.className = 'state-name';
+    name.textContent = timelineState.name;
+    const clipSelect = document.createElement('select');
+    const none = document.createElement('option');
+    none.value = '';
+    none.textContent = 'No clip';
+    clipSelect.appendChild(none);
+    for (const clip of state.animations) {
+      const option = document.createElement('option');
+      option.value = clip.id;
+      option.textContent = clip.name;
+      clipSelect.appendChild(option);
+    }
+    clipSelect.value = timelineState.clip || '';
+    clipSelect.addEventListener('change', () => {
+      const historyBefore = captureHistorySnapshot();
+      timelineState.clip = clipSelect.value || null;
+      pushHistory(historyBefore);
+      markProjectDirty();
+    });
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.textContent = '×';
+    remove.title = `Remove ${timelineState.name}`;
+    remove.addEventListener('click', () => {
+      const historyBefore = captureHistorySnapshot();
+      machine.states = machine.states.filter((entry) => entry !== timelineState);
+      if (machine.defaultState === timelineState.name) {
+        machine.defaultState = machine.states[0]?.name || '';
+      }
+      for (const transition of machine.transitions || []) {
+        if (transition.from === timelineState.name) transition.from = machine.states[0]?.name || transition.from;
+        if (transition.to === timelineState.name) transition.to = machine.states[0]?.name || transition.to;
+      }
+      pushHistory(historyBefore);
+      markProjectDirty();
+      syncTimelineUI();
+    });
+    row.append(name, clipSelect, remove);
+    timelineStatesEl.appendChild(row);
+  }
+}
+
+function syncTimelineUI() {
+  const clip = selectedTimelineClip();
+  if (clip && !state.animationClipId) state.animationClipId = clip.id;
+  if (timelineClipSelect) {
+    timelineClipSelect.replaceChildren();
+    if (!state.animations.length) {
+      const option = document.createElement('option');
+      option.value = '';
+      option.textContent = 'No clips';
+      timelineClipSelect.appendChild(option);
+    } else {
+      for (const entry of state.animations) {
+        const option = document.createElement('option');
+        option.value = entry.id;
+        option.textContent = entry.name;
+        timelineClipSelect.appendChild(option);
+      }
+      timelineClipSelect.value = clip?.id || '';
+    }
+  }
+  if (timelinePartSelect) {
+    const object = selectedObject();
+    const previous = timelinePartSelect.value;
+    timelinePartSelect.replaceChildren();
+    const objectOption = document.createElement('option');
+    objectOption.value = '';
+    objectOption.textContent = 'Object';
+    timelinePartSelect.appendChild(objectOption);
+    if (object) {
+      const scene = object.renderScene || object.scene;
+      const parts = scene ? collectParts(scene) : [];
+      for (const part of parts) {
+        const option = document.createElement('option');
+        option.value = part.key;
+        option.textContent = part.key;
+        timelinePartSelect.appendChild(option);
+      }
+    }
+    timelinePartSelect.value = [...timelinePartSelect.options].some((option) => option.value === previous)
+      ? previous : '';
+    timelinePartSelect.disabled = !object;
+  }
+  const duration = Math.max(0.01, Number(clip?.duration) || 1);
+  state.timelineTime = Math.max(0, Math.min(duration, Number(state.timelineTime) || 0));
+  if (timelineScrub) {
+    timelineScrub.max = String(duration);
+    timelineScrub.step = String(Math.max(0.001, duration / 200));
+    timelineScrub.value = String(state.timelineTime);
+    timelineScrub.disabled = !clip;
+  }
+  if (timelineTimeEl) timelineTimeEl.textContent = `${state.timelineTime.toFixed(2)} s`;
+  syncTimelineTracks(clip);
+  syncTimelineStateMachines();
+}
+
+function newTimelineClip() {
+  const historyBefore = captureHistorySnapshot();
+  const clip = {
+    id: nextAnimationId(),
+    name: `Clip ${state.animations.length + 1}`,
+    duration: 1,
+    loop: true,
+    tracks: [],
+  };
+  state.animations.push(clip);
+  state.animationClipId = clip.id;
+  state.timelineTime = 0;
+  pushHistory(historyBefore);
+  syncTimelineUI();
+  requestFullRender();
+  return clip;
+}
+
+function addTimelineKey() {
+  const object = selectedObject();
+  const clip = selectedTimelineClip();
+  if (!object || !clip || !timelinePropertySelect) return null;
+  const property = timelinePropertySelect.value;
+  const part = timelinePartSelect?.value || null;
+  const time = Math.max(0, Number(state.timelineTime) || 0);
+  const value = timelineValueFromInputs(property);
+  const historyBefore = captureHistorySnapshot();
+  let track = clip.tracks.find((entry) => entry.target === object.id
+    && (entry.part || null) === part && entry.property === property);
+  if (!track) {
+    track = { target: object.id, part, property, keys: [] };
+    clip.tracks.push(track);
+  }
+  const existing = track.keys.find((key) => Math.abs(key.time - time) < 1e-6);
+  if (existing) existing.value = value;
+  else track.keys.push({ time, value, easing: 'linear' });
+  track.keys.sort((a, b) => a.time - b.time);
+  pushHistory(historyBefore);
+  markProjectDirty();
+  syncTimelineUI();
+  applyTimelinePreview();
+  return track;
+}
+
+function applyTimelinePreview() {
+  const object = selectedObject();
+  const clip = selectedTimelineClip();
+  if (!object || !clip) {
+    clearTimelinePreview();
+    return null;
+  }
+  // A looping clip wraps at exactly its duration. A scrub at the end should
+  // show the last authored pose, not snap back to the first frame.
+  const previewTime = Math.min(
+    Math.max(0, state.timelineTime),
+    Math.max(0, (Number(clip.duration) || 1) - 1e-6),
+  );
+  const sample = sampleClip(clip, previewTime);
+  const tracks = sample.objects.get(object.id) || null;
+  const parts = objectPartPlaces(sample, object.id);
+  const matrix = applyObjectTracks(object.matrix, tracks);
+  const opacity = animationOpacity(tracks, object.opacity ?? 1);
+  state.animationPreview = {
+    objectId: object.id,
+    clipId: clip.id,
+    time: state.timelineTime,
+    matrix,
+    parts,
+    opacity,
+    tracks,
+  };
+  requestFullRender();
+  return state.animationPreview;
+}
+
+function clearTimelinePreview() {
+  state.animationPreview = null;
+  requestRender(1);
+}
+
+timelineClipSelect?.addEventListener('change', () => {
+  state.animationClipId = timelineClipSelect.value || null;
+  state.timelineTime = 0;
+  syncTimelineUI();
+  applyTimelinePreview();
+});
+timelineNewClipButton?.addEventListener('click', () => newTimelineClip());
+timelineAddKeyButton?.addEventListener('click', () => addTimelineKey());
+timelineScrub?.addEventListener('input', () => {
+  state.timelineTime = Number(timelineScrub.value) || 0;
+  if (timelineTimeEl) timelineTimeEl.textContent = `${state.timelineTime.toFixed(2)} s`;
+  applyTimelinePreview();
+});
+timelineClearPreview?.addEventListener('click', () => {
+  clearTimelinePreview();
+  requestRender(1);
 });
 
 function addPlanePrimitive() {
@@ -4575,6 +5007,7 @@ function setWorkbenchPanel(panel) {
     if (state.graphEditor) syncGraphTarget();
     else mountGraphEditor();
   }
+  if (panel === 'timeline') syncTimelineUI();
 }
 
 function setCardCollapsed(card, collapsed) {
@@ -5586,6 +6019,7 @@ function updateObjectList() {
   updateGroupButtons();
   updateAlignPanel();
   syncPlayUI();
+  if (state.workbenchPanel === 'timeline') syncTimelineUI();
 }
 
 objectsEl.addEventListener('dragover', (event) => {
@@ -6414,7 +6848,7 @@ function drawEntriesDirectly(images, width, height) {
   out.height = height;
   const context = out.getContext('2d');
   for (const image of images) {
-    context.globalAlpha = clamp(Number(image.object.opacity ?? 1), 0, 1);
+    context.globalAlpha = clamp(Number(image.opacity ?? image.object.opacity ?? 1), 0, 1);
     context.drawImage(image.off, 0, 0, width, height);
   }
   context.globalAlpha = 1;
@@ -6481,7 +6915,7 @@ function compositeEntryCanvases(images, width, height, camera) {
         .getImageData(rect.x, rect.y, rect.width, rect.height).data,
       plane: entryViewPlane(image.root, camera),
       priority: Number(image.priority) || 0,
-      opacity: clamp(Number(image.object.opacity ?? 1), 0, 1),
+      opacity: clamp(Number(image.opacity ?? image.object.opacity ?? 1), 0, 1),
     }));
 
     for (let y = 0; y < rect.height; y++) {
@@ -6755,7 +7189,11 @@ function renderLegacy(quality) {
       && !waterQuad && entry.object.materialTopMeshDisabled && entry.object.materialSideScene;
     const plainCacheable = !entry.object.materialScene && !entry.object.materialRaster
       && !entry.object.materialHeight && !entry.object.materialHeightExpression && entry.object.kind !== 'cube';
-    const cacheable = !topMesh && !waterQuad && (sideCacheable || flatTopCacheable || plainCacheable);
+    const animationEntry = displayAnimationEntry(entry.object);
+    // The cache key carries the entry root but not part matrices or animated
+    // opacity, so an animated/preview entry must rasterise again.
+    const cacheable = !topMesh && !waterQuad && (sideCacheable || flatTopCacheable || plainCacheable)
+      && !(animationEntry?.animation || animationEntry?.parts);
     // FOV, warp and orthographic scale do not appear in the view matrix, so a
     // cache keyed only by the matrix reuses rasters drawn at the previous lens
     // setting. That made the FOV slider and camera Fit move the selection
@@ -6779,6 +7217,7 @@ function renderLegacy(quality) {
         priority: entry.priority,
         side: entry.side,
         sideFaces: entry.sideFaces,
+        opacity: objectRenderOpacity(entry.object),
       });
       draws += cached.draws;
       continue;
@@ -6929,6 +7368,7 @@ function renderLegacy(quality) {
         height,
         background: null,
         rootPlacement: entry.root,
+        places: objectPartPlacesFor(entry.object) || undefined,
       });
       off = document.createElement('canvas');
       off.width = width;
@@ -6977,6 +7417,7 @@ function renderLegacy(quality) {
       priority: entry.priority,
       side: entry.side,
       sideFaces: entry.sideFaces,
+      opacity: objectRenderOpacity(entry.object),
     });
     compileMs += entryCompile;
     rasterMs += entryRaster;
@@ -7017,6 +7458,10 @@ function renderLegacy(quality) {
 
 function renderWebGPU(quality) {
   if (!state.sceneGPU) return false;
+  if (displayNeedsCpuAnimation()) {
+    state.gpuReason = 'animation';
+    return false;
+  }
   // The GPU pass always renders at the overlay canvas' resolution. `quality`
   // is a CPU-preview control; lowering it here would draw into a smaller
   // viewport without scaling the result up.
@@ -7085,6 +7530,10 @@ function renderWebGL2Retained(quality) {
   // report: the retained path is the only one that can hold full resolution at
   // 60 FPS. Harnesses that need deterministic CPU pixels select CPU explicitly.
   if (state.rendererEffective !== 'webgl2') return false;
+  if (displayNeedsCpuAnimation()) {
+    state.glReason = 'animation';
+    return false;
+  }
   const reason = unsupportedSceneObjectsGL2(state.objects, state.renderMode);
   if (reason) {
     state.glReason = reason;
@@ -7469,6 +7918,7 @@ function renderExportCanvas({
       priority: entry.priority,
       side: entry.side,
       sideFaces: entry.sideFaces,
+      opacity: objectRenderOpacity(entry.object),
     });
     compileMs += entryCompile;
     rasterMs += entryRaster;
@@ -11492,6 +11942,84 @@ window.__scene3d = {
     state.play.playerObjectId = id || null;
     syncPlayUI();
     markProjectDirty();
+  },
+  setPlayAnimationParameter(objectId, name, value) {
+    playController.getSession()?.game.setAnimationParameter(objectId, name, value);
+    return playController.stateInfo();
+  },
+  triggerPlayAnimation(objectId, name) {
+    playController.getSession()?.game.triggerAnimation(objectId, name);
+    return playController.stateInfo();
+  },
+  upsertAnimation(clip) {
+    if (!clip || typeof clip !== 'object' || !clip.id) return null;
+    const historyBefore = captureHistorySnapshot();
+    const index = state.animations.findIndex((entry) => entry.id === clip.id);
+    const next = JSON.parse(JSON.stringify(clip));
+    if (index >= 0) state.animations[index] = next;
+    else state.animations.push(next);
+    state.animationClipId = next.id;
+    pushHistory(historyBefore);
+    syncTimelineUI();
+    markProjectDirty();
+    return next;
+  },
+  upsertStateMachine(machine) {
+    if (!machine || typeof machine !== 'object' || !machine.id) return null;
+    const historyBefore = captureHistorySnapshot();
+    const index = state.stateMachines.findIndex((entry) => entry.id === machine.id);
+    const next = JSON.parse(JSON.stringify(machine));
+    if (index >= 0) state.stateMachines[index] = next;
+    else state.stateMachines.push(next);
+    pushHistory(historyBefore);
+    syncTimelineUI();
+    markProjectDirty();
+    return next;
+  },
+  animations() {
+    return state.animations.map((clip) => JSON.parse(JSON.stringify(clip)));
+  },
+  stateMachines() {
+    return state.stateMachines.map((machine) => JSON.parse(JSON.stringify(machine)));
+  },
+  setTimelineClip(id) {
+    state.animationClipId = id || null;
+    state.timelineTime = 0;
+    syncTimelineUI();
+    applyTimelinePreview();
+  },
+  setTimelineTime(time) {
+    const clip = selectedTimelineClip();
+    state.timelineTime = Math.max(0, Math.min(Number(clip?.duration) || 1, Number(time) || 0));
+    syncTimelineUI();
+    applyTimelinePreview();
+  },
+  previewAnimation(clipId = null, time = state.timelineTime) {
+    if (clipId) state.animationClipId = clipId;
+    state.timelineTime = Number(time) || 0;
+    syncTimelineUI();
+    return applyTimelinePreview();
+  },
+  clearAnimationPreview() {
+    clearTimelinePreview();
+  },
+  timelineState() {
+    const clip = selectedTimelineClip();
+    const object = selectedObject();
+    const machine = object ? state.stateMachines.find((entry) => entry.objectId === object.id) || null : null;
+    return {
+      clipId: clip?.id || null,
+      time: state.timelineTime,
+      preview: state.animationPreview ? {
+        objectId: state.animationPreview.objectId,
+        clipId: state.animationPreview.clipId,
+        time: state.animationPreview.time,
+        opacity: state.animationPreview.opacity,
+        parts: Object.keys(state.animationPreview.parts || {}).length,
+      } : null,
+      objectId: object?.id || null,
+      machine: machine ? JSON.parse(JSON.stringify(machine)) : null,
+    };
   },
   setCollider(objectId, spec = {}) {
     const historyBefore = captureHistorySnapshot();

@@ -10,6 +10,15 @@ import { migrateSceneDocument, normalizeOptionalSections } from '../engine/src/s
 import * as M4 from '../engine/src/mat4.js';
 import { createRng } from '../engine/src/random.js';
 import { createPhysicsWorld } from '../engine/src/collision.js';
+import {
+  sampleClip,
+  blendSamples,
+  applyObjectTracks,
+  objectPartPlaces,
+  objectOpacity as animatedOpacity,
+  objectVisible as animatedVisible,
+} from '../engine/src/animation.js';
+import { createStateMachine } from '../engine/src/state-machine.js';
 
 function readKey(input, code) {
   if (!input) return false;
@@ -219,6 +228,12 @@ export function createGame(options = {}) {
     groundY: Number(options.groundY ?? sections.play.groundY ?? 0),
     level: activeLevel,
   });
+  const clipsById = new Map((sections.animations || []).map((clip) => [clip.id, clip]));
+  const machineInstances = new Map();
+  for (const machine of sections.stateMachines || []) {
+    if (!machine.objectId || !entities.has(machine.objectId)) continue;
+    machineInstances.set(machine.objectId, createStateMachine(machine, { clips: clipsById }));
+  }
 
   const applyTriggerActions = (trigger) => {
     for (const action of Array.isArray(trigger?.actions) ? trigger.actions : []) {
@@ -304,6 +319,19 @@ export function createGame(options = {}) {
     for (const event of stepEvents) {
       if (event.type === 'triggerenter') applyTriggerActions(event.trigger);
     }
+    for (const entity of activeEntities()) {
+      const machine = machineInstances.get(entity.id);
+      if (!machine) continue;
+      const speed = Math.hypot(entity.velocity.x || 0, entity.velocity.z || 0);
+      machine.update(dt, {
+        speed,
+        grounded: entity.grounded === true,
+        moving: speed > 1,
+        jumping: (entity.velocity.y || 0) > 1,
+        inputJump: jumpPressed,
+        jump: jumpPressed,
+      });
+    }
     return dt;
   };
 
@@ -337,6 +365,36 @@ export function createGame(options = {}) {
         const x = previous.x + (entity.x - previous.x) * blend;
         const y = previous.y + (entity.y - previous.y) * blend;
         const z = previous.z + (entity.z - previous.z) * blend;
+        let tracks = null;
+        let parts = null;
+        let opacity = entity.opacity;
+        let visible = entity.visible;
+        let animation = null;
+        const machine = machineInstances.get(entity.id);
+        if (machine) {
+          const mapping = machine.sample();
+          const speed = Number(mapping.speed) || 1;
+          let sample = mapping.clip ? sampleClip(mapping.clip, mapping.time * speed) : null;
+          if (mapping.previousClip && mapping.blend > 0 && mapping.blendRemaining > 0) {
+            const previousSample = sampleClip(mapping.previousClip, mapping.previousTime * speed);
+            const weight = 1 - mapping.blendRemaining / Math.max(1e-9, mapping.blend);
+            sample = blendSamples(previousSample, sample, weight);
+          }
+          if (sample) {
+            tracks = sample.objects.get(entity.id) || null;
+            parts = objectPartPlaces(sample, entity.id);
+            opacity = animatedOpacity(tracks, entity.opacity);
+            visible = animatedVisible(tracks, entity.visible);
+            animation = {
+              clipId: mapping.clip?.id || null,
+              state: mapping.state,
+              time: mapping.time,
+              parts,
+              tracks,
+            };
+          }
+        }
+        const baseMatrix = matrixFromEntity({ ...entity, x, y, z });
         return {
           id: entity.id,
           name: entity.name,
@@ -350,10 +408,11 @@ export function createGame(options = {}) {
           depth: entity.depth,
           rotation: { ...entity.rotation },
           scale: { ...entity.scale },
-          matrix: matrixFromEntity({ ...entity, x, y, z }),
-          visible: entity.visible,
-          opacity: entity.opacity,
+          matrix: tracks ? applyObjectTracks(baseMatrix, tracks) : baseMatrix,
+          visible,
+          opacity,
           renderPriority: entity.renderPriority,
+          animation,
         };
       }),
     };
@@ -396,6 +455,19 @@ export function createGame(options = {}) {
     render,
     renderState,
     setLevel,
+    machineInstances,
+    setAnimationParameter(objectId, name, value) {
+      machineInstances.get(objectId)?.setParameter(name, value);
+    },
+    triggerAnimation(objectId, name) {
+      machineInstances.get(objectId)?.trigger(name);
+    },
+    animationStates() {
+      return [...machineInstances].map(([objectId, machine]) => ({
+        objectId,
+        ...machine.snapshot(),
+      }));
+    },
     snapshot() {
       return {
         clock,
@@ -403,6 +475,10 @@ export function createGame(options = {}) {
         level: activeLevel,
         rng: rng.getState(),
         physics: physics.snapshot(),
+        machines: [...machineInstances].map(([objectId, machine]) => ({
+          objectId,
+          ...machine.snapshot(),
+        })),
         entities: entityList().map((entity) => ({
           id: entity.id,
           x: entity.x,
