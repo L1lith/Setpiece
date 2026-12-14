@@ -52,7 +52,10 @@ export function defaultPlaySection() {
   return {
     startLevel: 'main',
     fixedStep: 1 / 60,
-    gravity: [0, -9.81, 0],
+    // Scene units are roughly centimetres (a character is 40-44 units tall),
+    // so an Earth-m/s² value of -9.81 made a jump take twenty seconds. These
+    // defaults give a ~90-unit jump with a ~0.6 s airtime.
+    gravity: [0, -1800, 0],
     seed: 1,
     levels: ['main'],
     playerObjectId: null,
@@ -303,6 +306,7 @@ function normalizeCollider(entry, index) {
     layer: Math.trunc(finiteNumber(entry?.layer, 1)),
     mask: Math.trunc(finiteNumber(entry?.mask, 0xffffffff)),
     tag: typeof entry?.tag === 'string' ? entry.tag : '',
+    level: typeof entry?.level === 'string' && entry.level ? entry.level : null,
   };
   if (typeof entry?.objectId === 'string' && entry.objectId) collider.objectId = entry.objectId;
   if (typeof entry?.voxelObjectId === 'string' && entry.voxelObjectId) {
@@ -328,6 +332,7 @@ function normalizeTrigger(entry, index) {
     normal: vec3(entry?.normal, [0, 1, 0]),
     once: entry?.once === true,
     tag: typeof entry?.tag === 'string' ? entry.tag : '',
+    level: typeof entry?.level === 'string' && entry.level ? entry.level : null,
     actions: (Array.isArray(entry?.actions) ? entry.actions : [])
       .filter((action) => action && typeof action === 'object')
       .map((action) => clone(action)),
@@ -487,7 +492,7 @@ export function normalizeOptionalSections(doc = {}) {
           height: finiteNumber(actor.height, 40),
           depth: finiteNumber(actor.depth, 20),
           speed: finiteNumber(actor.speed, 120),
-          jumpSpeed: finiteNumber(actor.jumpSpeed, 220),
+          jumpSpeed: finiteNumber(actor.jumpSpeed, 560),
           level: typeof actor.level === 'string' && actor.level ? actor.level : null,
         })),
     },

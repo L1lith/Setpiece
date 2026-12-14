@@ -332,6 +332,30 @@
   .play-actions button:hover:not(:disabled) { background: #23262b; }
   .play-actions button:disabled { opacity: .35; cursor: default; }
   .play-panel .hint { margin: 0; color: var(--faint); font-size: 10px; }
+  .play-field input[type="number"],
+  .play-field input[type="text"] {
+    min-width: 0;
+    width: 100%;
+    background: #1b1d21;
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 4px 6px;
+    font: inherit;
+    font-size: 10.5px;
+    outline: none;
+  }
+  .play-size { display: flex; gap: 4px; min-width: 0; }
+  .play-size input { width: 0; flex: 1 1 0; }
+  .play-check {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--muted);
+    font-size: 10.5px;
+    cursor: pointer;
+  }
+  .play-check input { accent-color: var(--accent); }
 
 
   .axis-x { color: var(--x); }
@@ -1601,6 +1625,48 @@
       <div class="play-actions">
         <button id="play-add-actor" type="button" title="Add a billboard test actor and make it the player">Add test actor</button>
       </div>
+      <label class="play-field">
+        <span>Collider</span>
+        <select id="play-collider-shape" title="Physics shape for the selected object">
+          <option value="">None</option>
+          <option value="box">Box</option>
+          <option value="capsule">Capsule</option>
+          <option value="plane">Plane</option>
+          <option value="voxel-grid">Voxel grid</option>
+        </select>
+      </label>
+      <label class="play-field" id="play-collider-size-row" hidden>
+        <span>Size</span>
+        <span class="play-size">
+          <input id="play-collider-size-x" type="number" step="1" title="Collider width">
+          <input id="play-collider-size-y" type="number" step="1" title="Collider height">
+          <input id="play-collider-size-z" type="number" step="1" title="Collider depth">
+        </span>
+      </label>
+      <label class="play-check">
+        <input id="play-trigger-enabled" type="checkbox">
+        <span>Trigger (detect, do not block)</span>
+      </label>
+      <label class="play-field" id="play-trigger-action-row" hidden>
+        <span>Action</span>
+        <select id="play-trigger-action">
+          <option value="">None</option>
+          <option value="loadLevel">Load level</option>
+          <option value="emit">Emit event</option>
+        </select>
+      </label>
+      <label class="play-field" id="play-trigger-level-row" hidden>
+        <span>Level</span>
+        <input id="play-trigger-level" type="text" placeholder="main" spellcheck="false">
+      </label>
+      <label class="play-field" id="play-trigger-spawn-row" hidden>
+        <span>Spawn</span>
+        <input id="play-trigger-spawn" type="text" placeholder="0,40,0" spellcheck="false">
+      </label>
+      <label class="play-field" id="play-trigger-event-row" hidden>
+        <span>Event</span>
+        <input id="play-trigger-event" type="text" placeholder="door" spellcheck="false">
+      </label>
       <p class="hint" id="play-hint">WASD move · Space jump</p>
     </div>
   </details>

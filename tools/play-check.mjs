@@ -197,6 +197,64 @@ try {
   check(JSON.stringify(first.snapshot) === JSON.stringify(second.snapshot),
     'two Play runs with the same inputs match bit-for-bit');
 
+  // Collider authoring through the real Play panel. The selected cube becomes
+  // a box collider; changing its size, converting it to a loading-zone trigger
+  // and switching back all write authored scene data.
+  await page.evaluate((id) => window.__scene3d.select(id), setup.cubeId);
+  await page.select('#play-collider-shape', 'box');
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  let authored = await page.evaluate(() => window.__scene3d.colliders());
+  check(authored.colliders.some((collider) => collider.objectId === setup.cubeId),
+    'Collider select creates a collider for the selected object');
+  await page.evaluate(() => {
+    const input = document.getElementById('play-collider-size-x');
+    input.value = '120';
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  authored = await page.evaluate(() => window.__scene3d.colliders());
+  const sized = authored.colliders.find((collider) => collider.objectId === setup.cubeId);
+  check(sized?.size?.[0] === 120, `Collider size input resizes the volume (${sized?.size?.[0]})`);
+
+  await page.evaluate(() => document.getElementById('play-trigger-enabled').click());
+  await page.select('#play-trigger-action', 'loadLevel');
+  await page.evaluate(() => {
+    const level = document.getElementById('play-trigger-level');
+    level.value = 'second';
+    level.dispatchEvent(new Event('change', { bubbles: true }));
+    const spawn = document.getElementById('play-trigger-spawn');
+    spawn.value = '100,40,0';
+    spawn.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  authored = await page.evaluate(() => window.__scene3d.colliders());
+  const trigger = authored.triggers.find((entry) => entry.objectId === setup.cubeId);
+  check(Boolean(trigger), 'Trigger toggle converts the collider into a trigger volume');
+  check(trigger?.actions?.[0]?.type === 'loadLevel' && trigger.actions[0].level === 'second',
+    'Trigger action/level fields persist a loading-zone action');
+  check(JSON.stringify(trigger?.actions?.[0]?.spawn) === JSON.stringify([100, 40, 0]),
+    'Trigger spawn field persists the spawn point');
+
+  // Back to a box collider for the overlay screenshot; then hide the artwork
+  // and prove the collider survives as an invisible wall.
+  await page.evaluate(() => document.getElementById('play-trigger-enabled').click());
+  await new Promise((resolve) => setTimeout(resolve, 140));
+  await page.screenshot({ path: join(OUT, 'collider-overlay.png'), timeout: 20_000 });
+  const overlayCount = await page.evaluate(() => window.__scene3d.colliders().colliders.length);
+  check(overlayCount >= 1, 'a collider volume exists for the overlay');
+  const persisted = await page.evaluate(async (id) => {
+    window.__scene3d.setVisible(id, false);
+    const doc = await window.__scene3d.sceneJSON();
+    const object = doc.objects.find((entry) => entry.id === id);
+    return {
+      visible: object?.visible,
+      colliders: doc.colliders.length,
+      triggers: doc.triggers.length,
+    };
+  }, setup.cubeId);
+  check(persisted.visible === false, 'hidden artwork stays hidden in scene.json');
+  check(persisted.colliders >= 1, 'invisible wall keeps its collider in scene.json');
+
   if (errors.length) {
     console.log('page errors:');
     for (const error of errors) console.log(`  - ${error}`);
