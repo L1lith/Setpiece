@@ -393,11 +393,13 @@ function normalizeAnimation(entry, index) {
 }
 
 function normalizeStateMachine(entry, index) {
+  const defaultBlend = Math.max(0, finiteNumber(entry?.defaultBlend ?? entry?.blend, 0.2));
   const machine = {
     id: String(entry?.id || `stateMachine${index + 1}`),
     name: String(entry?.name || entry?.id || `State Machine ${index + 1}`),
     objectId: String(entry?.objectId || ''),
     defaultState: String(entry?.defaultState || ''),
+    defaultBlend,
     parameters: (Array.isArray(entry?.parameters) ? entry.parameters : [])
       .filter((parameter) => parameter && typeof parameter.name === 'string')
       .map((parameter) => ({
@@ -429,7 +431,9 @@ function normalizeStateMachine(entry, index) {
               : '==',
             value: clone(condition.value ?? true),
           })),
-        blend: Math.max(0, finiteNumber(transition.blend, 0)),
+        blend: transition.blend == null
+          ? defaultBlend
+          : Math.max(0, finiteNumber(transition.blend, 0)),
       })),
   };
   return machine;

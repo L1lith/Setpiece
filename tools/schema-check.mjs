@@ -93,8 +93,9 @@ const withSections = createSceneDocument({
     id: 'sm1',
     objectId: 'actor1',
     defaultState: 'idle',
+    defaultBlend: 0.25,
     states: [{ name: 'idle', clip: 'clip1' }],
-    transitions: [],
+    transitions: [{ from: 'idle', to: 'idle' }],
   }],
   materials: [{ id: 'mat1', kind: 'triplanar', tileSize: 50 }],
   play: { playerObjectId: 'actor1', seed: 7, fixedStep: 1 / 60, levels: ['main'] },
@@ -103,6 +104,9 @@ const reloaded = migrateSceneDocument(JSON.parse(JSON.stringify(withSections)));
 assert(reloaded.colliders[0].id === 'ground', 'collider round trip');
 assert(reloaded.materials[0].tileSize === 50, 'material round trip');
 assert(reloaded.play.playerObjectId === 'actor1', 'player id round trip');
+assert(reloaded.stateMachines[0].defaultBlend === 0.25, 'state machine default blend round trip');
+assert(reloaded.stateMachines[0].transitions[0].blend === 0.25,
+  'transition without an explicit blend inherits the machine default');
 
 // Determinism: same scene + seed + fixed steps + input => identical snapshot.
 const sceneWithActor = { ...reloaded };

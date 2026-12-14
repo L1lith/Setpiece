@@ -3819,7 +3819,7 @@
     {
       "id": "idle",
       "name": "Idle",
-      "duration": 1,
+      "duration": 1.2,
       "loop": true,
       "tracks": [
         {
@@ -3837,92 +3837,50 @@
               "easing": "easeInOut"
             },
             {
-              "time": 0.5,
-              "value": [
-                0,
-                3,
-                0
-              ],
-              "easing": "easeInOut"
-            },
-            {
-              "time": 1,
-              "value": [
-                0,
-                0,
-                0
-              ],
-              "easing": "linear"
-            }
-          ]
-        },
-        {
-          "target": "actor",
-          "part": "arm",
-          "property": "position",
-          "keys": [
-            {
-              "time": 0,
-              "value": [
-                0,
-                0,
-                0
-              ],
-              "easing": "easeInOut"
-            },
-            {
-              "time": 0.5,
-              "value": [
-                0,
-                -2,
-                0
-              ],
-              "easing": "easeInOut"
-            },
-            {
-              "time": 1,
-              "value": [
-                0,
-                0,
-                0
-              ],
-              "easing": "linear"
-            }
-          ]
-        }
-      ]
-    },
-    {
-      "id": "walk",
-      "name": "Walk",
-      "duration": 0.4,
-      "loop": true,
-      "tracks": [
-        {
-          "target": "actor",
-          "part": null,
-          "property": "position",
-          "keys": [
-            {
-              "time": 0,
-              "value": [
-                0,
-                0,
-                0
-              ],
-              "easing": "linear"
-            },
-            {
-              "time": 0.2,
+              "time": 0.6,
               "value": [
                 0,
                 4,
                 0
               ],
-              "easing": "linear"
+              "easing": "easeInOut"
             },
             {
-              "time": 0.4,
+              "time": 1.2,
+              "value": [
+                0,
+                0,
+                0
+              ],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "actor",
+          "part": null,
+          "property": "rotation",
+          "keys": [
+            {
+              "time": 0,
+              "value": [
+                0,
+                0,
+                0
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.6,
+              "value": [
+                0,
+                0,
+                3
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 1.2,
               "value": [
                 0,
                 0,
@@ -3944,92 +3902,41 @@
                 0,
                 0
               ],
-              "easing": "linear"
-            },
-            {
-              "time": 0.1,
-              "value": [
-                2,
-                -1,
-                0
-              ],
-              "easing": "linear"
-            },
-            {
-              "time": 0.2,
-              "value": [
-                0,
-                0,
-                0
-              ],
-              "easing": "linear"
+              "easing": "easeInOut"
             },
             {
               "time": 0.3,
               "value": [
                 2,
-                -1,
+                -6,
                 0
               ],
-              "easing": "linear"
+              "easing": "easeInOut"
             },
             {
-              "time": 0.4,
+              "time": 0.6,
+              "value": [
+                -2,
+                -10,
+                0
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.9,
+              "value": [
+                2,
+                -6,
+                0
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 1.2,
               "value": [
                 0,
                 0,
                 0
-              ],
-              "easing": "linear"
-            }
-          ]
-        }
-      ]
-    },
-    {
-      "id": "jump",
-      "name": "Jump",
-      "duration": 0.5,
-      "loop": false,
-      "tracks": [
-        {
-          "target": "actor",
-          "part": null,
-          "property": "scale",
-          "keys": [
-            {
-              "time": 0,
-              "value": [
-                1,
-                1,
-                1
-              ],
-              "easing": "linear"
-            },
-            {
-              "time": 0.15,
-              "value": [
-                1.08,
-                0.94,
-                1
-              ],
-              "easing": "linear"
-            },
-            {
-              "time": 0.4,
-              "value": [
-                0.96,
-                1.06,
-                1
-              ],
-              "easing": "linear"
-            },
-            {
-              "time": 0.5,
-              "value": [
-                1,
-                1,
-                1
               ],
               "easing": "linear"
             }
@@ -4047,10 +3954,294 @@
                 0,
                 0
               ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.6,
+              "value": [
+                0,
+                -2,
+                0
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 1.2,
+              "value": [
+                0,
+                0,
+                0
+              ],
+              "easing": "linear"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "walk",
+      "name": "Walk",
+      "duration": 0.6,
+      "loop": true,
+      "tracks": [
+        {
+          "target": "actor",
+          "part": null,
+          "property": "position",
+          "keys": [
+            {
+              "time": 0,
+              "value": [
+                0,
+                0,
+                0
+              ],
               "easing": "linear"
             },
             {
-              "time": 0.25,
+              "time": 0.15,
+              "value": [
+                0,
+                10,
+                0
+              ],
+              "easing": "linear"
+            },
+            {
+              "time": 0.3,
+              "value": [
+                0,
+                0,
+                0
+              ],
+              "easing": "linear"
+            },
+            {
+              "time": 0.45,
+              "value": [
+                0,
+                10,
+                0
+              ],
+              "easing": "linear"
+            },
+            {
+              "time": 0.6,
+              "value": [
+                0,
+                0,
+                0
+              ],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "actor",
+          "part": null,
+          "property": "rotation",
+          "keys": [
+            {
+              "time": 0,
+              "value": [
+                0,
+                0,
+                -7
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.3,
+              "value": [
+                0,
+                0,
+                7
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.6,
+              "value": [
+                0,
+                0,
+                -7
+              ],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "actor",
+          "part": "arm",
+          "property": "position",
+          "keys": [
+            {
+              "time": 0,
+              "value": [
+                8,
+                -4,
+                0
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.15,
+              "value": [
+                -6,
+                -10,
+                0
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.3,
+              "value": [
+                -10,
+                -2,
+                0
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.45,
+              "value": [
+                -6,
+                -10,
+                0
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.6,
+              "value": [
+                8,
+                -4,
+                0
+              ],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "actor",
+          "part": "leg-left",
+          "property": "position",
+          "keys": [
+            {
+              "time": 0,
+              "value": [
+                0,
+                0,
+                0
+              ],
+              "easing": "linear"
+            },
+            {
+              "time": 0.15,
+              "value": [
+                -4,
+                2,
+                0
+              ],
+              "easing": "linear"
+            },
+            {
+              "time": 0.3,
+              "value": [
+                0,
+                0,
+                0
+              ],
+              "easing": "linear"
+            },
+            {
+              "time": 0.45,
+              "value": [
+                4,
+                0,
+                0
+              ],
+              "easing": "linear"
+            },
+            {
+              "time": 0.6,
+              "value": [
+                0,
+                0,
+                0
+              ],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "actor",
+          "part": "leg-right",
+          "property": "position",
+          "keys": [
+            {
+              "time": 0,
+              "value": [
+                0,
+                0,
+                0
+              ],
+              "easing": "linear"
+            },
+            {
+              "time": 0.15,
+              "value": [
+                4,
+                0,
+                0
+              ],
+              "easing": "linear"
+            },
+            {
+              "time": 0.3,
+              "value": [
+                0,
+                0,
+                0
+              ],
+              "easing": "linear"
+            },
+            {
+              "time": 0.45,
+              "value": [
+                -4,
+                2,
+                0
+              ],
+              "easing": "linear"
+            },
+            {
+              "time": 0.6,
+              "value": [
+                0,
+                0,
+                0
+              ],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "actor",
+          "part": "head",
+          "property": "position",
+          "keys": [
+            {
+              "time": 0,
+              "value": [
+                0,
+                1,
+                0
+              ],
+              "easing": "linear"
+            },
+            {
+              "time": 0.15,
               "value": [
                 0,
                 -2,
@@ -4059,7 +4250,293 @@
               "easing": "linear"
             },
             {
+              "time": 0.3,
+              "value": [
+                0,
+                1,
+                0
+              ],
+              "easing": "linear"
+            },
+            {
+              "time": 0.45,
+              "value": [
+                0,
+                -2,
+                0
+              ],
+              "easing": "linear"
+            },
+            {
+              "time": 0.6,
+              "value": [
+                0,
+                1,
+                0
+              ],
+              "easing": "linear"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "jump",
+      "name": "Jump",
+      "duration": 0.7,
+      "loop": false,
+      "tracks": [
+        {
+          "target": "actor",
+          "part": null,
+          "property": "scale",
+          "keys": [
+            {
+              "time": 0,
+              "value": [
+                1,
+                1,
+                1
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.12,
+              "value": [
+                1.28,
+                0.72,
+                1
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.3,
+              "value": [
+                0.82,
+                1.25,
+                1
+              ],
+              "easing": "easeInOut"
+            },
+            {
               "time": 0.5,
+              "value": [
+                1.06,
+                0.94,
+                1
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.7,
+              "value": [
+                1,
+                1,
+                1
+              ],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "actor",
+          "part": "arm",
+          "property": "position",
+          "keys": [
+            {
+              "time": 0,
+              "value": [
+                0,
+                0,
+                0
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.12,
+              "value": [
+                6,
+                2,
+                0
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.3,
+              "value": [
+                -4,
+                -18,
+                0
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.5,
+              "value": [
+                4,
+                -12,
+                0
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.7,
+              "value": [
+                0,
+                0,
+                0
+              ],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "actor",
+          "part": "leg-left",
+          "property": "position",
+          "keys": [
+            {
+              "time": 0,
+              "value": [
+                0,
+                0,
+                0
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.12,
+              "value": [
+                -2,
+                4,
+                0
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.3,
+              "value": [
+                -3,
+                -7,
+                0
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.5,
+              "value": [
+                -1,
+                -2,
+                0
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.7,
+              "value": [
+                0,
+                0,
+                0
+              ],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "actor",
+          "part": "leg-right",
+          "property": "position",
+          "keys": [
+            {
+              "time": 0,
+              "value": [
+                0,
+                0,
+                0
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.12,
+              "value": [
+                2,
+                4,
+                0
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.3,
+              "value": [
+                3,
+                -7,
+                0
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.5,
+              "value": [
+                1,
+                -2,
+                0
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.7,
+              "value": [
+                0,
+                0,
+                0
+              ],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "actor",
+          "part": "head",
+          "property": "position",
+          "keys": [
+            {
+              "time": 0,
+              "value": [
+                0,
+                0,
+                0
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.12,
+              "value": [
+                0,
+                3,
+                0
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.3,
+              "value": [
+                0,
+                -3,
+                0
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.5,
+              "value": [
+                0,
+                -1,
+                0
+              ],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 0.7,
               "value": [
                 0,
                 0,
@@ -4121,7 +4598,7 @@
               "value": true
             }
           ],
-          "blend": 0
+          "blend": 0.18
         },
         {
           "from": "walk",
@@ -4133,7 +4610,7 @@
               "value": true
             }
           ],
-          "blend": 0
+          "blend": 0.18
         },
         {
           "from": "jump",
@@ -4150,7 +4627,7 @@
               "value": 1
             }
           ],
-          "blend": 0.08
+          "blend": 0.22
         },
         {
           "from": "jump",
@@ -4167,7 +4644,7 @@
               "value": 1
             }
           ],
-          "blend": 0.08
+          "blend": 0.22
         },
         {
           "from": "idle",
@@ -4179,7 +4656,7 @@
               "value": 1
             }
           ],
-          "blend": 0.1
+          "blend": 0.25
         },
         {
           "from": "walk",
@@ -4191,9 +4668,10 @@
               "value": 1
             }
           ],
-          "blend": 0.1
+          "blend": 0.25
         }
-      ]
+      ],
+      "defaultBlend": 0.2
     }
   ],
   "materials": [
