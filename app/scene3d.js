@@ -9030,12 +9030,12 @@ function paint() {
   const { region, camera, composite } = state.last;
   const playing = Boolean(state.playback?.active);
   if (state.view.mode === 'orbit') {
-    if (!playing) {
-      drawWorldGrid(camera, region);
-      drawPageOutlines(camera, region);
-      drawAxisGuides(camera, region);
-      drawAxisGuideMarkers();
-    }
+    // Grid and axes are navigation overlays and stay visible in Orbit view
+    // during Play too; page outlines are authoring-only.
+    drawWorldGrid(camera, region);
+    if (!playing) drawPageOutlines(camera, region);
+    drawAxisGuides(camera, region);
+    drawAxisGuideMarkers();
   } else {
     drawCameraMask(region);
     // The grid and world axes are navigation references, not scene artwork.
@@ -13247,15 +13247,15 @@ function stopCameraDragLoop() {
 }
 
 canvas.addEventListener('pointerdown', (event) => {
-  if (state.playback?.active) return;
+  const playing = Boolean(state.playback?.active);
   cancelViewSnap();
-  if (state.modal) {
+  if (!playing && state.modal) {
     if (event.button === 2) cancelModal();
     else confirmModal();
     return;
   }
   if (event.button !== 0 && event.button !== 1) return;
-  if (state.mouseMode === 'extrude' && event.button === 0) {
+  if (!playing && state.mouseMode === 'extrude' && event.button === 0) {
     const target = extrudeTargetAt(event);
     if (target) {
       startExtrudeDrag(event, target);
@@ -13264,12 +13264,17 @@ canvas.addEventListener('pointerdown', (event) => {
     // Nothing extrudable under the pointer: fall through to the normal orbit /
     // pan gesture. A tool must not make empty space un-navigable.
   }
+  // Camera navigation is allowed during Play: wheel already moved the camera,
+  // and blocking pointer drag made Play feel frozen in both view modes. Play
+  // only disables authoring gestures (extrude, selection, undo history).
   canvas.setPointerCapture(event.pointerId);
   state.dragging = { x: event.clientX, y: event.clientY };
   state.panning = event.shiftKey || event.button === 1;
   state.orbit = !state.panning;
   state.moved = 0;
-  state.cameraDragHistory = state.view.mode === 'camera' ? captureHistorySnapshot() : null;
+  state.cameraDragHistory = !playing && state.view.mode === 'camera'
+    ? captureHistorySnapshot()
+    : null;
   canvas.classList.add('dragging');
   setCameraInteracting(true);
   startCameraDragLoop();
@@ -13358,7 +13363,7 @@ function endDrag(event) {
   canvas.classList.remove('dragging');
   if (!wasClick && cameraDragHistory) pushHistory(cameraDragHistory);
   if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
-  if (wasClick) pickAt(event);
+  if (wasClick && !state.playback?.active) pickAt(event);
   else requestFullRender();
 }
 canvas.addEventListener('pointerup', endDrag);
