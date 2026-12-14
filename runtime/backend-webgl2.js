@@ -58,6 +58,57 @@ const FRAGMENT_SOURCE = `#version 300 es
     outColor = vec4(color.rgb, color.a * u_opacity);
   }`;
 
+// Extrusion side walls are one mesh per object: two triangles per contour edge,
+// each corner carrying its own colour. The band is drawn with the depth test on
+// so far walls cannot paint over near ones. The CPU path sorts the quads far to
+// near per frame; a mesh cannot, because a wall's screen order changes with the
+// camera and rebuilding the mesh per camera frame would defeat the retained
+// path. The projection math is identical to the textured-quad program,
+// including keeping the perspective divide in w.
+const MESH_VERTEX_SOURCE = `#version 300 es
+  layout(location = 0) in vec3 a_position;
+  layout(location = 1) in vec4 a_color;
+  uniform mat4 u_view;
+  uniform mat4 u_model;
+  uniform vec2 u_viewport;
+  uniform float u_focal;
+  uniform float u_ortho_scale;
+  uniform int u_ortho;
+  uniform float u_near;
+  uniform float u_far;
+  out vec4 v_color;
+
+  void main() {
+    vec4 view = u_view * u_model * vec4(a_position, 1.0);
+    if (view.z < u_near) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      return;
+    }
+    float depth = (view.z - u_near) / max(u_far - u_near, 1e-6) * 2.0 - 1.0;
+    if (u_ortho == 1) {
+      gl_Position = vec4(
+        view.x * 2.0 * u_ortho_scale / u_viewport.x,
+        view.y * 2.0 * u_ortho_scale / u_viewport.y,
+        depth, 1.0);
+    } else {
+      gl_Position = vec4(
+        view.x * 2.0 * u_focal / u_viewport.x,
+        view.y * 2.0 * u_focal / u_viewport.y,
+        depth * view.z,
+        view.z);
+    }
+    v_color = a_color;
+  }`;
+
+const MESH_FRAGMENT_SOURCE = `#version 300 es
+  precision highp float;
+  uniform float u_opacity;
+  in vec4 v_color;
+  out vec4 outColor;
+  void main() {
+    outColor = vec4(v_color.rgb, v_color.a * u_opacity);
+  }`;
+
 function compile(gl, type, source) {
   const shader = gl.createShader(type);
   gl.shaderSource(shader, source);
@@ -78,26 +129,36 @@ export function createWebGL2Backend(canvas, options = {}) {
   });
   if (!gl) throw new Error('WebGL2 is required by the runtime');
 
-  const program = gl.createProgram();
-  gl.attachShader(program, compile(gl, gl.VERTEX_SHADER, VERTEX_SOURCE));
-  gl.attachShader(program, compile(gl, gl.FRAGMENT_SHADER, FRAGMENT_SOURCE));
-  gl.linkProgram(program);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-    throw new Error(gl.getProgramInfoLog(program) || 'shader link failed');
+  function linkProgram(vertexSource, fragmentSource) {
+    const program = gl.createProgram();
+    gl.attachShader(program, compile(gl, gl.VERTEX_SHADER, vertexSource));
+    gl.attachShader(program, compile(gl, gl.FRAGMENT_SHADER, fragmentSource));
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(program) || 'shader link failed');
+    }
+    return program;
   }
-  const uniforms = {
-    view: gl.getUniformLocation(program, 'u_view'),
-    model: gl.getUniformLocation(program, 'u_model'),
-    viewport: gl.getUniformLocation(program, 'u_viewport'),
-    focal: gl.getUniformLocation(program, 'u_focal'),
-    orthoScale: gl.getUniformLocation(program, 'u_ortho_scale'),
-    ortho: gl.getUniformLocation(program, 'u_ortho'),
-    near: gl.getUniformLocation(program, 'u_near'),
-    far: gl.getUniformLocation(program, 'u_far'),
-    flipY: gl.getUniformLocation(program, 'u_flip_y'),
-    texture: gl.getUniformLocation(program, 'u_texture'),
-    opacity: gl.getUniformLocation(program, 'u_opacity'),
-  };
+  function programUniforms(program) {
+    return {
+      view: gl.getUniformLocation(program, 'u_view'),
+      model: gl.getUniformLocation(program, 'u_model'),
+      viewport: gl.getUniformLocation(program, 'u_viewport'),
+      focal: gl.getUniformLocation(program, 'u_focal'),
+      orthoScale: gl.getUniformLocation(program, 'u_ortho_scale'),
+      ortho: gl.getUniformLocation(program, 'u_ortho'),
+      near: gl.getUniformLocation(program, 'u_near'),
+      far: gl.getUniformLocation(program, 'u_far'),
+      flipY: gl.getUniformLocation(program, 'u_flip_y'),
+      texture: gl.getUniformLocation(program, 'u_texture'),
+      opacity: gl.getUniformLocation(program, 'u_opacity'),
+    };
+  }
+
+  const program = linkProgram(VERTEX_SOURCE, FRAGMENT_SOURCE);
+  const uniforms = programUniforms(program);
+  const meshProgram = linkProgram(MESH_VERTEX_SOURCE, MESH_FRAGMENT_SOURCE);
+  const meshUniforms = programUniforms(meshProgram);
 
   const quad = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, quad);
@@ -128,6 +189,50 @@ export function createWebGL2Backend(canvas, options = {}) {
   gl.clearColor(clear[0], clear[1], clear[2], clear[3]);
 
   const state = { drawCalls: 0, frameMs: 0, bakeMs: 0 };
+
+  // One VAO + VBO per extrusion band. The buffer is reused across depth-drag
+  // rebuilds (bufferData replaces the contents) because a drag rebuilds the
+  // band every pointer move; creating and deleting GL objects at that rate is
+  // pure churn. `vertexCount` is what the render loop draws.
+  function createMesh() {
+    const buffer = gl.createBuffer();
+    const meshVao = gl.createVertexArray();
+    gl.bindVertexArray(meshVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    // Interleaved position vec3 + colour vec4 = 28 bytes.
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 28, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 28, 12);
+    gl.bindVertexArray(null);
+    return { mode: 'mesh', vao: meshVao, buffer, vertexCount: 0 };
+  }
+
+  function uploadMesh(resource, positions, colors) {
+    const count = Math.floor(positions.length / 3);
+    const data = new Float32Array(count * 7);
+    for (let i = 0; i < count; i++) {
+      data[i * 7] = positions[i * 3];
+      data[i * 7 + 1] = positions[i * 3 + 1];
+      data[i * 7 + 2] = positions[i * 3 + 2];
+      data[i * 7 + 3] = colors[i * 4];
+      data[i * 7 + 4] = colors[i * 4 + 1];
+      data[i * 7 + 5] = colors[i * 4 + 2];
+      data[i * 7 + 6] = colors[i * 4 + 3];
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, resource.buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    resource.vertexCount = count;
+    return resource;
+  }
+
+  function deleteMesh(resource) {
+    if (!resource) return;
+    gl.deleteBuffer(resource.buffer);
+    gl.deleteVertexArray(resource.vao);
+    resource.vertexCount = 0;
+  }
 
   function uploadTexture(raster, bitmap = null) {
     const texture = gl.createTexture();
@@ -218,29 +323,71 @@ export function createWebGL2Backend(canvas, options = {}) {
     } else {
       gl.viewport(0, 0, width, height);
     }
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.useProgram(program);
-    gl.bindVertexArray(vao);
+    // The band mesh uses the depth test, so the depth buffer must be reset with
+    // the colour buffer each frame. Textured quads still paint in painter order
+    // with the test off and must not be occluded by a mesh drawn earlier.
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     const focal = width / (2 * Math.tan((camera.fov * Math.PI) / 360));
     const orthoScale = height / Math.max(camera.orthoHeight, 1e-6);
-    gl.uniformMatrix4fv(uniforms.view, false, new Float32Array(view));
-    gl.uniform2f(uniforms.viewport, width, height);
-    gl.uniform1f(uniforms.focal, focal);
-    gl.uniform1f(uniforms.orthoScale, orthoScale);
-    gl.uniform1i(uniforms.ortho, camera.lens === 'orthographic' ? 1 : 0);
-    gl.uniform1f(uniforms.near, 0.05);
-    gl.uniform1f(uniforms.far, 100000);
-    gl.uniform1i(uniforms.flipY, flipY ? 1 : 0);
+    let activeKind = null;
+    function useKind(kind) {
+      if (activeKind === kind) return;
+      activeKind = kind;
+      const isMesh = kind === 'mesh';
+      const target = isMesh ? meshProgram : program;
+      const targetUniforms = isMesh ? meshUniforms : uniforms;
+      gl.useProgram(target);
+      gl.uniformMatrix4fv(targetUniforms.view, false, new Float32Array(view));
+      gl.uniform2f(targetUniforms.viewport, width, height);
+      gl.uniform1f(targetUniforms.focal, focal);
+      gl.uniform1f(targetUniforms.orthoScale, orthoScale);
+      gl.uniform1i(targetUniforms.ortho, camera.lens === 'orthographic' ? 1 : 0);
+      gl.uniform1f(targetUniforms.near, 0.05);
+      gl.uniform1f(targetUniforms.far, 100000);
+      if (!isMesh) gl.uniform1i(targetUniforms.flipY, flipY ? 1 : 0);
+      if (isMesh) {
+        // Depth-test the band without writing blending state: the walls are
+        // opaque samples and the near wall must win regardless of contour
+        // order (the CPU path stable-sorts quads far to near every frame, which
+        // a retained mesh cannot do without a per-camera rebuild).
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthFunc(gl.LESS);
+        gl.depthMask(true);
+      } else {
+        gl.disable(gl.DEPTH_TEST);
+        gl.depthMask(false);
+      }
+    }
     state.drawCalls = 0;
     for (const object of objects) {
-      gl.uniformMatrix4fv(uniforms.model, false, new Float32Array(object.model));
-      gl.uniform1f(uniforms.opacity, object.opacity);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, object.resource.texture);
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      if (object.mesh) {
+        useKind('mesh');
+        // Each band is depth-sorted against itself only. `renderPriority` is
+        // the whole-object compositor override, so a farther object with a
+        // higher priority must still paint over a nearer one; letting the depth
+        // buffer compare across objects would invert that ordering. Clearing
+        // depth per band keeps the walls correct inside one solid without
+        // turning priority into a depth test.
+        gl.clear(gl.DEPTH_BUFFER_BIT);
+        gl.bindVertexArray(object.mesh.vao);
+        gl.uniformMatrix4fv(meshUniforms.model, false, new Float32Array(object.model));
+        gl.uniform1f(meshUniforms.opacity, object.opacity);
+        gl.drawArrays(gl.TRIANGLES, 0, object.mesh.vertexCount);
+      } else {
+        useKind('textured');
+        gl.bindVertexArray(vao);
+        gl.uniformMatrix4fv(uniforms.model, false, new Float32Array(object.model));
+        gl.uniform1f(uniforms.opacity, object.opacity);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, object.resource.texture);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      }
       state.drawCalls += 1;
     }
     gl.bindVertexArray(null);
+    gl.disable(gl.DEPTH_TEST);
+    gl.depthMask(false);
+    gl.useProgram(program);
     state.frameMs = performance.now() - started;
     return { drawCalls: state.drawCalls, frameMs: state.frameMs };
   }
@@ -271,6 +418,9 @@ export function createWebGL2Backend(canvas, options = {}) {
     prepareSvg,
     prepareRaster,
     prepareSolid,
+    createMesh,
+    uploadMesh,
+    deleteMesh,
     createObject,
     render,
     flush,

@@ -177,6 +177,8 @@ const priorityRow = document.getElementById('priority-row');
 const priorityInput = document.getElementById('render-priority');
 const sideColorRow = document.getElementById('side-color-row');
 const sideColorButtons = [...document.querySelectorAll('.side-color-mode')];
+const sideSolidRow = document.getElementById('side-solid-row');
+const sideSolidColorInput = document.getElementById('side-solid-color');
 const modalHud = document.getElementById('modal-hud');
 const selectionHint = document.getElementById('selection-hint');
 const lensTarget = document.getElementById('lens-target');
@@ -351,6 +353,8 @@ const state = {
   autoBenchmarkTimer: null,
   pendingQuality: null,
   renderMs: 0,
+  lastExtrudeCost: null,
+  lastAddCost: null,
   pointer: { x: 0, y: 0 },
   dragging: null,
   orbit: false,
@@ -413,6 +417,7 @@ function historySnapshotKey(snapshot) {
         Array.isArray(object.size) ? object.size.map(clean) : null,
         Number(object.depth) || 0,
         object.sideColorMode || 'exact',
+        object.sideSolidColor || '',
         object.renderPriority || 0, object.opacity ?? 1,
         face.x ? 1 : 0, face.y ? 1 : 0, face.z ? 1 : 0, face.mode || 'active',
         object.visible === false ? 0 : 1, object.groupId || '', object.order ?? 0];
@@ -1413,6 +1418,59 @@ function setupFirstObjectCamera(size) {
   state.camera.orthoHeight = radius * 2.2;
 }
 
+let objectClipboard = [];
+
+/** Copy the current selection as logical records (Ctrl/Cmd+C). */
+function copySelectionToClipboard() {
+  const ids = new Set(state.selectedIds || []);
+  if (!ids.size) return 0;
+  // Logical records only: parsed documents, scenes and textures are shared
+  // references, exactly like an undo snapshot. Copying pixels would make the
+  // clipboard huge and freeze on a filtered artwork.
+  objectClipboard = state.objects
+    .filter((object) => ids.has(object.id))
+    .map((object) => ({
+      ...object,
+      matrix: object.matrix.slice(),
+      faceCamera: { ...(object.faceCamera || {}) },
+    }));
+  return objectClipboard.length;
+}
+
+/** Paste the clipboard as new objects, offset beside the originals. */
+function pasteClipboardObjects() {
+  if (!objectClipboard.length) return 0;
+  const historyBefore = captureHistorySnapshot();
+  const pastedIds = [];
+  objectClipboard.forEach((source, index) => {
+    const step = Math.max(2, Math.max(source.size?.[0] || 0, source.size?.[1] || 0) * 0.08);
+    const copy = {
+      ...source,
+      id: `object${++state.objectSeq}`,
+      name: uniqueName(source.name || 'object'),
+      matrix: M4.multiply(M4.translate(step, -step, 0), source.matrix),
+      faceCamera: { ...(source.faceCamera || {}) },
+      // A copy joins the same group, at the end of it.
+      order: nextOrder(source.groupId || null),
+      renderCacheMap: null,
+    };
+    pastedIds.push(copy.id);
+    // One history entry for the whole paste: the first insert records it and
+    // the rest are part of the same command.
+    insertNewObject(copy, {
+      historyBefore: index === 0 ? historyBefore : null,
+      fit: false,
+      select: false,
+    });
+  });
+  state.selectedIds = pastedIds;
+  state.selected = pastedIds[pastedIds.length - 1] || null;
+  updateObjectList();
+  updateInspector();
+  requestRender(1);
+  return pastedIds.length;
+}
+
 function insertNewObject(object, { historyBefore = null, fit = true, select = true } = {}) {
   if (!Number.isFinite(object.order)) object.order = nextOrder(null);
   state.objects.push(object);
@@ -1558,7 +1616,9 @@ async function createSvgFileObject(file) {
   let baked = null;
   if (hasUnsupported3dEffects(scene)) {
     try {
-      baked = bakeObjectScene(doc, { decodeImage });
+      // Start at 768 px: a full-size bake blocks the drop for seconds, and the
+      // first full-quality frame raises it to the projected size.
+      baked = bakeObjectScene(doc, { decodeImage, target: 768 });
     } catch (error) {
       console.error('bake failed; falling back to the vector 3D path', error);
     }
@@ -1918,7 +1978,12 @@ function updateRendererStatus() {
       `${adapter.vendor} ${adapter.architecture} ${adapter.description}`,
     )) software = ' · software GPU';
   }
-  const reason = state.gpuReason ? ` · ${state.gpuReason}` : '';
+  // Say *why* a frame was composited on the CPU: without this the status read
+  // "WebGL2" while an extrusion, cube or pair of intersecting planes was
+  // actually being drawn by the legacy compositor at preview quality, which is
+  // what makes the artwork look soft while the camera moves.
+  const fallback = state.glReason || state.gpuReason;
+  const reason = fallback ? ` · ${fallback}` : '';
   rendererStatusEl.textContent = `${auto}${backend} · ${style}${fps ? ` · ${Math.round(fps)} FPS` : ''}${software}${reason}`;
 }
 
@@ -1990,7 +2055,6 @@ async function prepareGpuScene({ request = true } = {}) {
 }
 
 function ensureSceneGL2() {
-  if (HEADLESS_RENDER) return null;
   if (state.sceneGL2) return state.sceneGL2;
   const reason = unsupportedSceneObjectsGL2(state.objects, state.renderMode);
   if (reason) {
@@ -3282,7 +3346,7 @@ function filterFreeRaster(object) {
   const doc = object.doc;
   const longest = Math.max(doc.width, doc.height, 1);
   const scale = Math.min(
-    2048 / longest,
+    1024 / longest,
     Math.sqrt(MAX_SOURCE_PIXELS / Math.max(1, doc.width * doc.height)),
     MAX_EXPORT_SIDE / longest,
   );
@@ -3310,6 +3374,46 @@ function extrusionRaster(object) {
   }
 }
 
+/**
+ * Box-downsample an image's alpha to a bounded mask for tracing.
+ *
+ * The trace only decides the contour, which is simplified to at most 1600
+ * points anyway; running it over a 2048 px mask cost 9 s once the flood fill
+ * was fast. Max-pooling keeps one-pixel outlines and hole edges alive.
+ */
+function alphaMaskImage(image, maxSide = 768) {
+  const longest = Math.max(image.width, image.height, 1);
+  if (longest <= maxSide) return image;
+  const scale = maxSide / longest;
+  const width = Math.max(1, Math.round(image.width * scale));
+  const height = Math.max(1, Math.round(image.height * scale));
+  const data = new Uint8ClampedArray(width * height * 4);
+  const blockX = image.width / width;
+  const blockY = image.height / height;
+  for (let y = 0; y < height; y++) {
+    const y0 = Math.floor(y * blockY);
+    const y1 = Math.max(y0 + 1, Math.floor((y + 1) * blockY));
+    for (let x = 0; x < width; x++) {
+      const x0 = Math.floor(x * blockX);
+      const x1 = Math.max(x0 + 1, Math.floor((x + 1) * blockX));
+      let alpha = 0;
+      for (let sy = y0; sy < y1; sy++) {
+        const row = sy * image.width;
+        for (let sx = x0; sx < x1; sx++) {
+          const value = image.data[(row + sx) * 4 + 3];
+          if (value > alpha) alpha = value;
+        }
+      }
+      const out = (y * width + x) * 4;
+      data[out] = 255;
+      data[out + 1] = 255;
+      data[out + 2] = 255;
+      data[out + 3] = alpha;
+    }
+  }
+  return { width, height, data };
+}
+
 function contoursFromImage(image, uw, uh, scaleX, scaleY) {
   const raw = traceAlphaContours(image, { threshold: 128, minArea: 2 });
   let tolerance = 0.4;
@@ -3317,7 +3421,10 @@ function contoursFromImage(image, uw, uh, scaleX, scaleY) {
     ...contour,
     points: simplifyContour(contour.points, tolerance),
   })).filter((contour) => contour.points.length >= 3);
-  while (contours.reduce((sum, contour) => sum + contour.points.length, 0) > 1600
+  // One quad per vertex is one Canvas fill and stroke per frame, so the point
+  // budget is a frame-rate budget: 1600 points on a 469-edge silhouette cost 3x
+  // the band time for no visible gain once the mask is 768 px.
+  while (contours.reduce((sum, contour) => sum + contour.points.length, 0) > 1000
     && tolerance < 12) {
     tolerance *= 1.5;
     contours = raw.map((contour) => ({
@@ -3326,7 +3433,7 @@ function contoursFromImage(image, uw, uh, scaleX, scaleY) {
     })).filter((contour) => contour.points.length >= 3);
   }
   contours.sort((a, b) => Math.abs(b.area) - Math.abs(a.area));
-  let budget = 1600;
+  let budget = 1000;
   const kept = [];
   for (const contour of contours) {
     if (contour.points.length > budget) break;
@@ -3339,17 +3446,22 @@ function contoursFromImage(image, uw, uh, scaleX, scaleY) {
   ]));
 }
 
-function extrusionContours(object) {
+function extrusionContours(object, timings = null) {
   const vector = vectorContours(object);
   if (vector?.length) return vector;
   const [uw, uh] = object.size || [100, 100];
+  const startedAt = performance.now();
   const raster = extrusionRaster(object);
+  if (timings) timings.raster = Math.round(performance.now() - startedAt);
+  const traceAt = performance.now();
   if (raster) {
+    const mask = alphaMaskImage(raster);
     const contours = contoursFromImage(
-      raster, uw, uh,
-      raster.width / Math.max(uw, 1e-6),
-      raster.height / Math.max(uh, 1e-6),
+      mask, uw, uh,
+      mask.width / Math.max(uw, 1e-6),
+      mask.height / Math.max(uh, 1e-6),
     );
+    if (timings) timings.trace = Math.round(performance.now() - traceAt);
     if (contours.length) return contours;
   }
   const longest = Math.max(uw, uh, 1);
@@ -3442,6 +3554,21 @@ function extrusionSideColors(object, contours) {
     }
   }
   const colors = [];
+  // Sample *past* the artwork's own edge treatment, but not so deep that the
+  // sample reaches an interior feature. A bevel, outline or shadow near the
+  // silhouette is a few percent of the document, so a fixed pixel offset lands
+  // inside it on some corners only (the DeepSand logo's two top-left quads went
+  // black). A single deeper sample over-corrects the other way: at 7% of the
+  // Skulltula it landed on the glowing eye and painted one head wall blue.
+  // Instead: several points *along* the edge, a shallow and a deeper inward
+  // probe (the shallow one counts double because it is closest to the colour
+  // the extrusion is actually extending), plus the edge midpoint. The majority
+  // of the valid samples wins, so a bevel or a small interior feature is a
+  // minority and cannot become the wall colour.
+  const longestSide = Math.max(uw, uh, 1);
+  const shallowDepth = Math.max(2, longestSide * 0.03);
+  const deepDepth = Math.max(shallowDepth + 1, longestSide * 0.055);
+  const alongEdge = [0.15, 0.38, 0.62, 0.85];
   for (const contour of contours) {
     const n = contour.length;
     const edgeColors = [];
@@ -3457,17 +3584,34 @@ function extrusionSideColors(object, contours) {
       }
       const nx = -dy / length;
       const ny = dx / length;
+      const votes = new Map();
+      const vote = (colour, weight = 1) => {
+        if (!colour) return;
+        votes.set(colour, (votes.get(colour) || 0) + weight);
+      };
+      for (const t of alongEdge) {
+        const sx = a[0] + dx * t;
+        const sy = a[1] + dy * t;
+        const px = (sx + uw / 2) * scaleX;
+        const py = (uh / 2 - sy) * scaleY;
+        for (const [depth, weight] of [[shallowDepth, 2], [deepDepth, 1]]) {
+          const ox = nx * depth * scaleX;
+          const oy = ny * depth * scaleY;
+          vote(sampleSideColor(image, px + ox, py - oy), weight);
+          vote(sampleSideColor(image, px - ox, py + oy), weight);
+        }
+      }
       const mx = (a[0] + b[0]) / 2;
       const my = (a[1] + b[1]) / 2;
-      const px = (mx + uw / 2) * scaleX;
-      const py = (uh / 2 - my) * scaleY;
-      // Sample just inside the edge, not at the deep fill. This is the colour
-      // the extrusion is actually extending, and the smooth mode interpolates
-      // these adjacent samples rather than inventing a gradient.
-      const color = sampleSideColor(image, px + nx * 8, py - ny * 8)
-        || sampleSideColor(image, px - nx * 8, py + ny * 8)
-        || sampleSideColor(image, px, py, 3)
-        || fallback;
+      vote(sampleSideColor(image, (mx + uw / 2) * scaleX, (uh / 2 - my) * scaleY, 3));
+      let color = fallback;
+      let bestVotes = 0;
+      for (const [candidate, count] of votes) {
+        if (count > bestVotes) {
+          color = candidate;
+          bestVotes = count;
+        }
+      }
       edgeColors.push(color);
     }
     for (let i = 0; i < n; i++) {
@@ -3482,8 +3626,24 @@ function buildExtrusionFaces(object) {
   const rawDepth = Number(object.depth);
   const depth = Number.isFinite(rawDepth) && rawDepth !== 0 ? rawDepth : 0.02;
   const half = depth / 2;
-  const positive = depth > 0;
+  const sign = depth >= 0 ? 1 : -1;
   const frontScene = object.renderScene || object.scene;
+  // Both end faces place the document in the same object-space orientation and
+  // only their outward normal differs. The side wall joins their silhouettes,
+  // so the prism's cross-section and every end face must coincide. Rotating the
+  // far face by 180 degrees mirrored its artwork in x: on asymmetric artwork
+  // the visible face then poked out of its own side band and the band showed
+  // through the transparent half of the document rect (the "vector face does
+  // not match the extrusion mesh" bug). Viewing a plate from behind already
+  // mirrors it because the camera flips; mirroring the geometry as well
+  // mirrors it twice. Flipping only z in the linear part is a reflection, which
+  // is exactly "print the same artwork on the other side of the sheet".
+  const endFace = (z, normalSign) => [
+    1, 0, 0, 0,
+    0, 1, 0, 0,
+    0, 0, normalSign, 0,
+    0, 0, z, 1,
+  ];
   const faces = {
     front: {
       doc: object.doc,
@@ -3492,9 +3652,7 @@ function buildExtrusionFaces(object) {
       size: [uw, uh],
       // The front face is the actively extruded one. When depth goes negative
       // it has crossed the fixed face and now points the other way.
-      matrix: positive
-        ? M4.translate(0, 0, half)
-        : M4.multiply(M4.rotateY(180), M4.translate(0, 0, -half)),
+      matrix: endFace(half, sign),
     },
     back: {
       doc: object.doc,
@@ -3503,9 +3661,7 @@ function buildExtrusionFaces(object) {
       size: [uw, uh],
       // The fixed face stays put in the world but its outward normal swaps when
       // the active face passes through it.
-      matrix: positive
-        ? M4.multiply(M4.rotateY(180), M4.translate(0, 0, half))
-        : M4.translate(0, 0, -half),
+      matrix: endFace(-half, -sign),
     },
   };
   const { doc: sideDoc, scene: sideScene } = extrusionSideResources();
@@ -3514,14 +3670,36 @@ function buildExtrusionFaces(object) {
   // reads as a hole at grazing angles. Push the side wall a hair past each end
   // so the opaque end face covers the overlap.
   const sideOverlap = Math.max(0.35, Math.abs(depth) * 0.012);
+  // "Past each end" is along the outward normal, which flips with the depth
+  // sign. Using depth/2 unconditionally inset both ends when the depth was
+  // negative and left a hairline of background between the band and the faces.
+  const frontZ = half + sign * sideOverlap;
+  const backZ = -half - sign * sideOverlap;
+  const solidSide = object.sideColorMode === 'solid'
+    ? (normalizeHexColour(object.sideSolidColor) || EXTRUSION_SIDE_FILL)
+    : null;
+  const sourceColours = object.extrusionSideColors || [];
+  const sideColourOf = (value) => (Array.isArray(value)
+    ? (value[0] || EXTRUSION_SIDE_FILL)
+    : (value || EXTRUSION_SIDE_FILL));
   let index = 0;
   for (const contour of object.extrusionContours || []) {
-    for (let i = 0; i < contour.length; i++) {
+    const count = contour.length;
+    // One sample per contour vertex, then smoothed along the contour. Smooth
+    // interpolates the *smoothed* field between neighbouring vertices, so a
+    // band edge fades over several quads instead of cutting; the raw samples
+    // stay on each face so Exact keeps its flat bands.
+    const rawVertex = [];
+    for (let i = 0; i < count; i++) {
+      rawVertex.push(solidSide || sideColourOf(sourceColours[index + i]));
+    }
+    const smoothed = solidSide ? rawVertex : sideBandColours(rawVertex);
+    for (let i = 0; i < count; i++) {
       const p0 = contour[i];
-      const p1 = contour[(i + 1) % contour.length];
-      const a = [p0[0], p0[1], depth / 2 + sideOverlap];
-      const b = [p1[0], p1[1], depth / 2 + sideOverlap];
-      const d = [p0[0], p0[1], -depth / 2 - sideOverlap];
+      const p1 = contour[(i + 1) % count];
+      const a = [p0[0], p0[1], frontZ];
+      const b = [p1[0], p1[1], frontZ];
+      const d = [p0[0], p0[1], backZ];
       const ex = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
       const ey = [d[0] - a[0], d[1] - a[1], d[2] - a[2]];
       let normal = cross3(ex, ey);
@@ -3532,13 +3710,14 @@ function buildExtrusionFaces(object) {
         a[1] + ex[1] * 0.5 + ey[1] * 0.5,
         a[2] + ex[2] * 0.5 + ey[2] * 0.5,
       ];
-      const rawColor = object.extrusionSideColors?.[index];
-      const vertexColors = Array.isArray(rawColor)
-        ? rawColor.map((value) => value || EXTRUSION_SIDE_FILL)
-        : [rawColor || EXTRUSION_SIDE_FILL, rawColor || EXTRUSION_SIDE_FILL];
+      // Solid mode paints every wall with one authored colour; the sampled
+      // colours stay on the object so switching back to Exact/Smooth is free.
+      const vertexColors = [rawVertex[i], rawVertex[(i + 1) % count]];
+      const smoothColors = [smoothed[i], smoothed[(i + 1) % count]];
       const color = vertexColors[0] || EXTRUSION_SIDE_FILL;
       faces[`side${index}`] = {
         vertexColors,
+        smoothColors,
         doc: sideDoc,
         scene: sideScene,
         fill: color,
@@ -3566,22 +3745,43 @@ function replaceObjectRecord(object, patch) {
 
 function convertObjectToExtrusion(object, depth = 2) {
   if (!object || object.kind === 'cube' || object.faces) return null;
-  const contours = extrusionContours(object);
+  // Conversion is a one-off but it used to take eleven seconds on the
+  // Skulltula, so each phase is timed and reported by `measure()`.
+  const timings = {};
+  let mark = performance.now();
+  const lap = (name) => {
+    const now = performance.now();
+    timings[name] = Math.round(now - mark);
+    mark = now;
+  };
+  const contours = extrusionContours(object, timings);
+  lap('contours');
+  const sideColors = extrusionSideColors(object, contours);
+  lap('colours');
   const next = {
     ...object,
     kind: 'extrusion',
     kindLabel: 'EXTRUDE',
-    sideColorMode: object.sideColorMode === 'smooth' ? 'smooth' : 'exact',
+    // Default to Solid with a colour taken from the artwork: a wall sampled from
+    // a striped or shaded edge reads as noise, while one flat colour taken from
+    // the fill reads as a solid. Exact and Smooth stay one click away.
+    sideColorMode: object.sideColorMode === 'smooth' || object.sideColorMode === 'exact'
+      ? object.sideColorMode
+      : 'solid',
+    sideSolidColor: normalizeHexColour(object.sideSolidColor)
+      || artworkSideColor({ extrusionSideColors: sideColors }),
     depth: (() => {
       const value = Number(depth);
       return Number.isFinite(value) && Math.abs(value) >= 0.02 ? value : 2;
     })(),
     extrusionContours: contours,
-    extrusionSideColors: extrusionSideColors(object, contours),
+    extrusionSideColors: sideColors,
     faces: null,
     renderCacheMap: null,
   };
   next.faces = buildExtrusionFaces(next);
+  lap('faces');
+  state.lastExtrudeCost = timings;
   return replaceObjectRecord(object, next);
 }
 
@@ -3641,38 +3841,74 @@ function extrudeExtrusionFace(object, side, amount, normal, start = object) {
   }
   if (!side || !side.startsWith('side')) return object;
   // A silhouette side is not a rectangle, so a true side extrusion would need
-  // a new cross-section. Scale the solid along that side's world normal while
-  // keeping the opposite extent as the hinge; front and back textures stretch
+  // a new cross-section. Scale the solid along that side's outward direction
+  // while keeping the opposite extent as the hinge; the face texture stretches
   // with the object and the side face moves out or in.
-  const corners = objectCorners(start);
-  const projected = corners.map((point) => (
-    point[0] * normal[0] + point[1] * normal[1] + point[2] * normal[2]
-  ));
-  const minimum = Math.min(...projected);
-  const maximum = Math.max(...projected);
+  //
+  // The grab normal of a rounded corner is diagonal, and scaling along it with
+  // a rank-1 world matrix shears the solid diagonally. Snap to the artwork's
+  // own x or y axis and scale in *local* space instead: two orthogonal local
+  // axes stay orthogonal under a diagonal scale, so the end faces stretch but
+  // never skew, whichever corner the pointer found.
+  const snapped = snapSideAxis(start, normal);
+  if (!snapped) return object;
+  const { axis, sign: outward, worldPerLocal } = snapped;
+  let minimum = Infinity;
+  let maximum = -Infinity;
+  for (const contour of start.extrusionContours || []) {
+    for (const point of contour) {
+      const u = axis === 0 ? point[0] : point[1];
+      if (u < minimum) minimum = u;
+      if (u > maximum) maximum = u;
+    }
+  }
   const extent = maximum - minimum;
-  if (extent < 1e-6) return object;
-  const factor = Math.max(0.05, (extent + amount) / extent);
-  const scale = factor - 1;
-  const [nx, ny, nz] = normal;
-  const linear = [
-    1 + scale * nx * nx, scale * nx * ny, scale * nx * nz, 0,
-    scale * ny * nx, 1 + scale * ny * ny, scale * ny * nz, 0,
-    scale * nz * nx, scale * nz * ny, 1 + scale * nz * nz, 0,
+  if (!Number.isFinite(extent) || extent < 1e-6) return object;
+  const factor = Math.max(0.05, 1 + amount / (extent * worldPerLocal));
+  // The opposite side is the hinge, so that extreme maps to itself.
+  const hinge = outward > 0 ? minimum : maximum;
+  const local = [
+    1, 0, 0, 0,
+    0, 1, 0, 0,
+    0, 0, 1, 0,
     0, 0, 0, 1,
   ];
-  // The opposite side is the hinge. Scale about the minimum projection plane
-  // rather than the object origin: translating by amount/2 moved the whole
-  // solid along the normal and made the far side slide.
-  const shift = -minimum * scale;
+  local[axis * 5] = factor;
+  local[12 + axis] = hinge * (1 - factor);
   const next = {
     ...object,
-    matrix: M4.multiply(
-      M4.translate(nx * shift, ny * shift, nz * shift),
-      M4.multiply(linear, start.matrix),
-    ),
+    matrix: M4.multiply(start.matrix, local),
   };
   return replaceObjectRecord(object, next);
+}
+
+/**
+ * The artwork's own x or y axis nearest a world-space side normal.
+ *
+ * Returns the local axis index, the outward sign along it, the world direction
+ * of that axis and its length in world units per local unit. `null` when the
+ * object's matrix is singular.
+ */
+function snapSideAxis(object, normal) {
+  const inverse = M4.invert(object.matrix);
+  if (!inverse) return null;
+  const local = [
+    inverse[0] * normal[0] + inverse[4] * normal[1] + inverse[8] * normal[2],
+    inverse[1] * normal[0] + inverse[5] * normal[1] + inverse[9] * normal[2],
+  ];
+  const axis = Math.abs(local[0]) >= Math.abs(local[1]) ? 0 : 1;
+  const outward = local[axis] < 0 ? -1 : 1;
+  const column = axis === 0
+    ? [object.matrix[0], object.matrix[1], object.matrix[2]]
+    : [object.matrix[4], object.matrix[5], object.matrix[6]];
+  const length = Math.hypot(column[0], column[1], column[2]);
+  if (!(length > 1e-9)) return null;
+  return {
+    axis,
+    outward,
+    worldPerLocal: length,
+    world: column.map((value) => (value / length) * outward),
+  };
 }
 
 function addCubePrimitive() {
@@ -3704,6 +3940,13 @@ function addCubePrimitive() {
 
 async function addDocument(path, options = {}) {
   const historyBefore = options.history === false ? null : captureHistorySnapshot(true);
+  const addTimings = {};
+  let addMark = performance.now();
+  const addLap = (name) => {
+    const now = performance.now();
+    addTimings[name] = Math.round(now - addMark);
+    addMark = now;
+  };
   const response = await fetch(`/corpus/${path}`);
   if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
   const source = await response.text();
@@ -3714,6 +3957,7 @@ async function addDocument(path, options = {}) {
     baseUrl: new URL(`/corpus/${path}`, window.location.href),
   });
   const scene = buildScene(doc, { viewMatrix: [1, 0, 0, 1, 0, 0], space: 'user', decodeImage });
+  addLap('build');
   const [uw, uh] = userSpaceOf(doc);
   const size = Math.max(uw, uh) || 1;
   const label = DOCUMENTS.find((entry) => entry.path === path)?.label || path.split('/').pop();
@@ -3727,10 +3971,14 @@ async function addDocument(path, options = {}) {
     badgeEl.textContent = `baking ${label}...`;
     await new Promise((resolve) => setTimeout(resolve, 0));
     try {
-      baked = bakeObjectScene(doc, { decodeImage });
+      // 768 px to start. A 1280 px bake of a filtered artwork blocked the add
+      // for 4 s; `syncBakedResolutions` raises it to the projected size on the
+      // first full-quality frame, so the final image is unchanged.
+      baked = bakeObjectScene(doc, { decodeImage, target: 768 });
     } catch (error) {
       console.error('bake failed; falling back to the vector 3D path', error);
     }
+    addLap('bake');
   }
   const object = {
     id: `object${++state.objectSeq}`,
@@ -3757,6 +4005,8 @@ async function addDocument(path, options = {}) {
     order: nextOrder(null),
   };
   state.objects.push(object);
+  addLap('record');
+  state.lastAddCost = addTimings;
   if (state.objects.length === 1) {
     fitScene();
     const center = state.view.target;
@@ -5424,6 +5674,12 @@ function updateInspector() {
   sideColorButtons.forEach((button) => {
     button.setAttribute('aria-pressed', String((object?.sideColorMode || 'exact') === button.dataset.sideColor));
   });
+  const solidSide = Boolean(object) && object.kind === 'extrusion'
+    && object.sideColorMode === 'solid';
+  if (sideSolidRow) sideSolidRow.hidden = !solidSide;
+  if (sideSolidColorInput && solidSide) {
+    sideSolidColorInput.value = normalizeHexColour(object.sideSolidColor) || EXTRUSION_SIDE_FILL;
+  }
   faceCameraRow.hidden = camera;
   faceCameraModeRow.hidden = camera;
   const face = (object && object.faceCamera) || {};
@@ -5561,13 +5817,139 @@ faceActionButtons.forEach((button) => {
     setFaceCameraAxes({ x: enabled, y: enabled, z: enabled });
   });
 });
+/**
+ * One flat colour for a solid wall, taken from the artwork's own sampled edges.
+ *
+ * The most frequent *chromatic* sample, not the average and not the mode: the
+ * mode of a striped artwork is whatever covers most of the contour, which on
+ * the Skulltula is black and reads as a hole, and averaging black with yellow
+ * gives a muddy olive. The most common saturated colour keeps the artwork's
+ * signature hue (navy for the DeepSand logo, the tiger yellow for Skulltula).
+ * A near-monochrome artwork has nothing chromatic to offer, so the most common
+ * sample wins there.
+ */
+function artworkSideColor(object, fallback = EXTRUSION_SIDE_FILL) {
+  const counts = new Map();
+  for (const pair of object.extrusionSideColors || []) {
+    for (const colour of Array.isArray(pair) ? pair : [pair]) {
+      const hex = normalizeHexColour(colour);
+      if (hex) counts.set(hex, (counts.get(hex) || 0) + 1);
+    }
+  }
+  let chromatic = null;
+  let chromaticCount = 0;
+  let common = fallback;
+  let commonCount = 0;
+  for (const [hex, count] of counts) {
+    if (count > commonCount) {
+      common = hex;
+      commonCount = count;
+    }
+    const tone = colourTone(hex);
+    if (tone && tone.chroma >= 0.2 && count > chromaticCount) {
+      chromatic = hex;
+      chromaticCount = count;
+    }
+  }
+  return chromatic || common;
+}
+
+/**
+ * Turn the sampled contour colours into a field whose band edges feather.
+ *
+ * Two passes, because the samples are noisy: neighbouring vertices land on a
+ * stripe edge, a bevel or a shadow, so the raw sequence flickers within a band
+ * and a plain average washes the whole wall to its mean (it turned olive).
+ * A circular median removes the flicker but keeps a step a step, then a
+ * triangular blur turns each step into a ramp a few percent of the contour
+ * wide. Wide bands keep their colour; their boundaries blend into the next
+ * band instead of cutting.
+ */
+function sideBandColours(colours, feather = null) {
+  const count = colours.length;
+  if (count < 5) return colours.slice();
+  const rgb = colours.map((hex) => hexChannels(hex) || hexChannels(EXTRUSION_SIDE_FILL));
+  const at = (i) => rgb[((i % count) + count) % count];
+  const window = Math.max(3, Math.round(count * 0.01)) | 1;
+  const median = [];
+  for (let i = 0; i < count; i++) {
+    const samples = [];
+    for (let k = -(window >> 1); k <= window >> 1; k++) samples.push(at(i + k));
+    const channel = (index) => samples.map((c) => c[index]).sort((a, b) => a - b)[window >> 1];
+    median.push([channel(0), channel(1), channel(2)]);
+  }
+  const reach = Math.max(2, feather ?? Math.round(count * 0.009));
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    let weight = 0;
+    for (let k = -reach; k <= reach; k++) {
+      const w = reach + 1 - Math.abs(k);
+      const sample = median[((i + k) % count + count) % count];
+      r += sample[0] * w;
+      g += sample[1] * w;
+      b += sample[2] * w;
+      weight += w;
+    }
+    out.push(channelsHex([r / weight, g / weight, b / weight]));
+  }
+  return out;
+}
+
+/** '#rrggbb' -> [r, g, b], or null. */
+function hexChannels(value) {
+  const hex = normalizeHexColour(value);
+  if (!hex) return null;
+  return [
+    parseInt(hex.slice(1, 3), 16),
+    parseInt(hex.slice(3, 5), 16),
+    parseInt(hex.slice(5, 7), 16),
+  ];
+}
+
+/** [r, g, b] -> '#rrggbb', clamped and rounded. */
+function channelsHex(channels) {
+  const byte = (value) => Math.max(0, Math.min(255, Math.round(value)))
+    .toString(16)
+    .padStart(2, '0');
+  return `#${byte(channels[0])}${byte(channels[1])}${byte(channels[2])}`;
+}
+
+/** Apply a side colour change to the selected extrusion and rebuild its walls. */
+function applySideColorChange(object, patch) {
+  const next = { ...object, ...patch };
+  next.faces = buildExtrusionFaces(next);
+  next.renderCacheMap = null;
+  const index = state.objects.findIndex((entry) => entry.id === object.id);
+  if (index >= 0) state.objects[index] = next;
+  return next;
+}
+
 function setSideColorMode(mode) {
   const object = selectedObject();
   if (!object || object.kind !== 'extrusion') return;
-  const next = mode === 'smooth' ? 'smooth' : 'exact';
+  const next = mode === 'smooth' || mode === 'solid' ? mode : 'exact';
   if ((object.sideColorMode || 'exact') === next) return;
   const historyBefore = captureHistorySnapshot();
-  object.sideColorMode = next;
+  const patch = { sideColorMode: next };
+  if (next === 'solid' && !normalizeHexColour(object.sideSolidColor)) {
+    patch.sideSolidColor = artworkSideColor(object);
+  }
+  applySideColorChange(object, patch);
+  updateInspector();
+  pushHistory(historyBefore);
+  requestRender(1);
+}
+
+function setSideSolidColor(value) {
+  const object = selectedObject();
+  if (!object || object.kind !== 'extrusion') return;
+  const hex = normalizeHexColour(value);
+  if (!hex || object.sideSolidColor === hex) return;
+  const historyBefore = captureHistorySnapshot();
+  applySideColorChange(object, { sideSolidColor: hex, sideColorMode: 'solid' });
   updateInspector();
   pushHistory(historyBefore);
   requestRender(1);
@@ -5575,6 +5957,37 @@ function setSideColorMode(mode) {
 
 sideColorButtons.forEach((button) => {
   button.addEventListener('click', () => setSideColorMode(button.dataset.sideColor));
+});
+// The native colour picker fires `input` continuously while the user drags.
+// Apply those live without history, then commit the single entry on `change`;
+// otherwise the one-shot setter sees no difference and history gets nothing.
+let sideSolidPreview = null;
+sideSolidColorInput?.addEventListener('input', () => {
+  const object = selectedObject();
+  if (!object || object.kind !== 'extrusion') return;
+  const hex = normalizeHexColour(sideSolidColorInput.value);
+  if (!hex) return;
+  if (!sideSolidPreview || sideSolidPreview.id !== object.id) {
+    sideSolidPreview = { id: object.id, before: captureHistorySnapshot() };
+  }
+  if (object.sideColorMode !== 'solid' || object.sideSolidColor !== hex) {
+    applySideColorChange(object, { sideSolidColor: hex, sideColorMode: 'solid' });
+    requestRender(1);
+  }
+});
+sideSolidColorInput?.addEventListener('change', () => {
+  const object = selectedObject();
+  const preview = sideSolidPreview;
+  sideSolidPreview = null;
+  if (!object || object.kind !== 'extrusion') return;
+  const hex = normalizeHexColour(sideSolidColorInput.value);
+  if (!hex) return;
+  if (object.sideColorMode !== 'solid' || object.sideSolidColor !== hex) {
+    applySideColorChange(object, { sideSolidColor: hex, sideColorMode: 'solid' });
+  }
+  if (preview && preview.id === object.id) pushHistory(preview.before);
+  updateInspector();
+  requestRender(1);
 });
 faceModeButtons.forEach((button) => {
   button.addEventListener('click', () => setFaceCameraMode(button.dataset.faceMode));
@@ -5837,8 +6250,17 @@ function sceneEntriesForCamera(camera) {
             camera.view[1] * normal[0] + camera.view[5] * normal[1] + camera.view[9] * normal[2],
             camera.view[2] * normal[0] + camera.view[6] * normal[1] + camera.view[10] * normal[2],
           ];
-          if (!face.doubleSided && camera.nearClip !== false
-            && normalView[0] * centerView[0] + normalView[1] * centerView[1] + normalView[2] * centerView[2] >= 0) continue;
+          // A closed extrusion's back-facing end cap is always behind its own
+          // side walls. A 360 lens disables the near clip, but that is not a
+          // reason to paint the far cap over the solid: when the camera sits
+          // beside the slab both caps face away, and the "near" one by entry
+          // depth still landed on top of the visible wall at the ends. Cap
+          // culling is back-face culling of a closed solid, not discarding
+          // geometry behind the camera.
+          const capCulled = !face.doubleSided
+            && (camera.nearClip !== false || object.kind === 'extrusion')
+            && normalView[0] * centerView[0] + normalView[1] * centerView[1] + normalView[2] * centerView[2] >= 0;
+          if (capCulled) continue;
           const viewZ = viewZOf(camera, center);
           const entry = {
             object,
@@ -5849,7 +6271,12 @@ function sceneEntriesForCamera(camera) {
             root: cubeFaceRoot(object, face, camera),
           };
           if (object.kind === 'extrusion' && side.startsWith('side')) {
-            sides.push({ side, root: entry.root, fill: face.fill || EXTRUSION_SIDE_FILL });
+            // Keep the face record intact: drawExtrusionSides reads its
+            // vertexColors for the Smooth side-colour mode, and the per-side
+            // root is what projectionQuad projects. The old reduced copy
+            // ({side, root, fill}) silently dropped the samples, so Smooth
+            // never interpolated anything.
+            sides.push({ ...face, side, root: entry.root });
           } else {
             entries.push(entry);
           }
@@ -5858,14 +6285,25 @@ function sceneEntriesForCamera(camera) {
         // face's canvas avoids one full-canvas render per contour edge: the
         // logo's 132 edges would otherwise be 132 extra Canvas2D rasters per frame.
         if (sides.length) {
-          // Side bands are always their own entry and always painted before
-          // the end faces. Hanging them off whichever end survived culling made
-          // the band disappear when the visible end changed or went edge-on.
+          // Side bands are always their own entry. A front-only lens draws one
+          // end face, so the band is painted first and that face covers its
+          // rim. A 360 lens sets nearClip false and draws BOTH end faces; the
+          // band used to sit behind both of them, so the far face painted its
+          // artwork straight over the side wall — the solid read as two
+          // see-through faces at several angles. The band spans both ends, so
+          // its painter slot is between them: after the far face, before the
+          // near one. Hanging it off whichever end survived culling made the
+          // band disappear when the visible end changed or went edge-on.
           const center = objectCenter(object);
           const viewZ = viewZOf(camera, center);
-          const sideDepth = entries.length
-            ? Math.max(...entries.map((entry) => entry.depth)) + 0.01
-            : (camera.nearClip === false ? Math.abs(viewZ) : viewZ);
+          const capDepths = entries.map((entry) => entry.depth);
+          const furthest = capDepths.length ? Math.max(...capDepths) : null;
+          const nearest = capDepths.length ? Math.min(...capDepths) : null;
+          const sideDepth = furthest == null
+            ? (camera.nearClip === false ? Math.abs(viewZ) : viewZ)
+            : (furthest - nearest > 0.02
+              ? (furthest + nearest) / 2
+              : furthest + 0.01);
           entries.push({
             object,
             side: 'sides',
@@ -6152,31 +6590,117 @@ function projectionQuad(face, camera) {
     .filter((point) => point && Number.isFinite(point[0]) && Number.isFinite(point[1]));
 }
 
+/**
+ * Squared camera distance to a side quad's centre, in view space.
+ *
+ * Every wall of one extrusion shares a single canvas, so the painter has no
+ * per-wall depth of its own: drawing them in contour order let a wall on the
+ * far side of the solid paint its flat colour over the wall facing the camera.
+ * That is the "one wall looks right, the others glitch" half of the report.
+ */
+function sideQuadDepth(face, camera) {
+  const m = M4.multiply(camera.view, face.root);
+  const x = m[0] * 0.5 + m[4] * 0.5 + m[12];
+  const y = m[1] * 0.5 + m[5] * 0.5 + m[13];
+  const z = m[2] * 0.5 + m[6] * 0.5 + m[14];
+  return x * x + y * y + z * z;
+}
+
+/** '#rgb' or '#rrggbb' -> lowercase '#rrggbb', or null. */
+function normalizeHexColour(value) {
+  const text = String(value || '').trim().toLowerCase();
+  if (/^#[0-9a-f]{6}$/.test(text)) return text;
+  if (/^#[0-9a-f]{3}$/.test(text)) {
+    return `#${text.slice(1).split('').map((digit) => digit + digit).join('')}`;
+  }
+  return null;
+}
+
+/**
+ * Hue and chroma of a CSS hex colour, or null when it is not a hex string.
+ *
+ * `artworkSideColor` uses this to tell a real colour from a near-neutral: the
+ * most frequent chromatic sample becomes the default solid wall colour, so a
+ * striped artwork does not default to its black band.
+ */
+function colourTone(value) {
+  const hex = String(value || '').trim();
+  if (!/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(hex)) return null;
+  const digits = hex.slice(1);
+  const expanded = digits.length === 3
+    ? digits.split('').map((d) => d + d).join('')
+    : digits;
+  const r = parseInt(expanded.slice(0, 2), 16) / 255;
+  const g = parseInt(expanded.slice(2, 4), 16) / 255;
+  const b = parseInt(expanded.slice(4, 6), 16) / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const chroma = max - min;
+  let hue = 0;
+  if (chroma > 1e-6) {
+    if (max === r) hue = ((g - b) / chroma) % 6;
+    else if (max === g) hue = (b - r) / chroma + 2;
+    else hue = (r - g) / chroma + 4;
+    hue *= 60;
+    if (hue < 0) hue += 360;
+  }
+  return { hue, chroma };
+}
+
+/** True when two side colours are the same material at different lightness. */
+
 function drawExtrusionSides(context, faces, camera, colorMode = 'exact') {
   context.save();
   context.globalAlpha = 1;
   context.globalCompositeOperation = 'source-over';
   context.lineJoin = 'round';
   context.lineWidth = 1.5;
-  for (const face of faces || []) {
+  // Stable sort, far to near: coplanar or equidistant walls keep contour order.
+  const ordered = (faces || []).slice()
+    .sort((a, b) => sideQuadDepth(b, camera) - sideQuadDepth(a, camera));
+  const quads = [];
+  for (const face of ordered) {
     const points = projectionQuad(face, camera);
     if (points.length < 3) continue;
-    context.beginPath();
-    context.moveTo(points[0][0], points[0][1]);
-    for (let i = 1; i < points.length; i++) context.lineTo(points[i][0], points[i][1]);
-    context.closePath();
-    const fill = face.fill || EXTRUSION_SIDE_FILL;
-    let paint = fill;
-    if (colorMode === 'smooth' && face.vertexColors?.length && points.length >= 2) {
-      const gradient = context.createLinearGradient(
-        points[0][0], points[0][1], points[1][0], points[1][1],
-      );
-      gradient.addColorStop(0, face.vertexColors[0] || fill);
-      gradient.addColorStop(1, face.vertexColors[1] || face.vertexColors[0] || fill);
-      paint = gradient;
+    let paint = face.fill || EXTRUSION_SIDE_FILL;
+    if (colorMode === 'smooth' && points.length === 4) {
+      // Fade along the contour, between the smoothed samples: that is the
+      // direction a colour band runs, so one band blends into the next instead
+      // of stopping at a clean cut. The ramp is a per-quad Canvas gradient, so
+      // the two stops are the values at the quad's own contour vertices and the
+      // wall stays continuous across neighbours.
+      const stops = face.smoothColors || face.vertexColors;
+      const [start, end] = Array.isArray(stops) && stops.length >= 2 ? stops : [];
+      if (start && end && start !== end) {
+        const spanX = points[1][0] - points[0][0];
+        const spanY = points[1][1] - points[0][1];
+        // A degenerate axis paints nothing at all, which would leave the quad
+        // transparent; keep the flat fill when the projected edge collapses.
+        if (Math.hypot(spanX, spanY) > 0.75) {
+          const gradient = context.createLinearGradient(
+            points[0][0], points[0][1], points[1][0], points[1][1],
+          );
+          gradient.addColorStop(0, start);
+          gradient.addColorStop(1, end);
+          paint = gradient;
+        }
+      }
     }
-    context.fillStyle = paint;
-    context.strokeStyle = typeof paint === 'string' ? paint : fill;
+    quads.push({ points, paint, key: typeof paint === 'string' ? paint : null });
+  }
+  // Fill and stroke each wall separately. Batching same-colour walls into one
+  // compound path looked like an obvious win and measured 4x slower: a Canvas
+  // path with hundreds of subpaths and a round-joined stroke is expensive in
+  // software, so the fill/stroke per quad stays.
+  for (const quad of quads) {
+    context.beginPath();
+    context.moveTo(quad.points[0][0], quad.points[0][1]);
+    for (let i = 1; i < quad.points.length; i++) {
+      context.lineTo(quad.points[i][0], quad.points[i][1]);
+    }
+    context.closePath();
+    context.fillStyle = quad.paint;
+    context.strokeStyle = quad.paint;
     context.fill();
     context.stroke();
   }
@@ -6244,7 +6768,7 @@ function renderLegacy(quality) {
       ? `ortho|${camera.fov}|${camera.scale}`
       : `${camera.type}|${camera.fov}|${camera.warp ?? ''}`;
     const cacheKey = cacheable
-      ? `${state.renderMode}|${width}x${height}|${lensKey}|${camera.view.join(',')}|${entry.object.matrix.join(',')}|${entry.root.join(',')}|${entry.side || ''}|${entry.object.sideColorMode || 'exact'}|${entry.object.materialSideVersion || 0}`
+      ? `${state.renderMode}|${width}x${height}|${lensKey}|${camera.view.join(',')}|${entry.object.matrix.join(',')}|${entry.root.join(',')}|${entry.side || ''}|${entry.object.sideColorMode || 'exact'}|${entry.object.sideSolidColor || ''}|${entry.object.materialSideVersion || 0}`
       : '';
     const cacheStore = cacheable
       ? (entry.object.renderCacheMap || (entry.object.renderCacheMap = new Map()))
@@ -6559,9 +7083,11 @@ function renderWebGPU(quality) {
 }
 
 function renderWebGL2Retained(quality) {
-  // Screenshot/regression harnesses read deterministic CPU pixels from #view.
-  // The retained GL context is for interactive use only.
-  if (HEADLESS_RENDER) return false;
+  // No headless guard here. `navigator.webdriver` is also true in the operator's
+  // embedded preview, and the guard made every such session fall back to the
+  // CPU compositor, which is the "vectors go soft while the camera moves"
+  // report: the retained path is the only one that can hold full resolution at
+  // 60 FPS. Harnesses that need deterministic CPU pixels select CPU explicitly.
   if (state.rendererEffective !== 'webgl2') return false;
   const reason = unsupportedSceneObjectsGL2(state.objects, state.renderMode);
   if (reason) {
@@ -6598,6 +7124,9 @@ function renderWebGL2Retained(quality) {
     root: entry.root,
     priority: entry.priority,
     side: entry.side,
+    // Extrude-mode targeting reads the per-quad records; a retained frame has
+    // no per-object CPU raster, so the side band is found from its geometry.
+    sideFaces: entry.sideFaces,
   }));
   state.last = {
     region,
@@ -6627,8 +7156,33 @@ function renderWebGL2Retained(quality) {
   return true;
 }
 
+/**
+ * Move an Auto session off WebGPU when the scene contains a construct WebGPU
+ * cannot draw but retained WebGL2 can.
+ *
+ * WebGPU rejects a cube, an extrusion (faces) or a material for the whole
+ * scene. `render()` used to give up to the CPU compositor for that frame, which
+ * is the blurry drag preview the retained backends exist to avoid. That is a
+ * capability mismatch, not a measurement question, so the effective backend
+ * moves rather than the scene degrading. CPU is left alone: it can draw the
+ * construct, just slowly, and Auto may have measured it as the winner.
+ */
+function adaptWebGPUScene() {
+  if (state.rendererEffective !== 'webgpu') return false;
+  // A WebGPU-only browser (the SwiftShader Vulkan harness path) has no WebGL2
+  // to move to; leave the per-asset/CPU fallback in charge there.
+  if (!hasWebGL2()) return false;
+  if (!unsupportedSceneObjects(state.objects, state.renderMode)) return false;
+  if (unsupportedSceneObjectsGL2(state.objects, state.renderMode)) return false;
+  state.gpuReason = 'scene-requires-webgl2';
+  applyRendererEffective('webgl2');
+  updateRendererStatus();
+  return true;
+}
+
 function render(quality) {
   state.renderCount = (state.renderCount || 0) + 1;
+  if (adaptWebGPUScene()) return;
   if (state.rendererEffective === 'webgpu' && renderWebGPU(quality)) return;
   if (state.rendererEffective === 'webgl2' && renderWebGL2Retained(quality)) return;
   renderLegacy(quality);
@@ -6896,7 +7450,9 @@ function renderExportCanvas({
       const exportContext = off.getContext('2d');
       exportContext.save();
       exportContext.globalCompositeOperation = 'destination-over';
-      drawExtrusionSides(exportContext, entry.sideFaces, camera);
+      // Same colour mode as the viewport pass, or an exported Smooth band keeps
+      // an Exact copy underneath its gradients.
+      drawExtrusionSides(exportContext, entry.sideFaces, camera, entry.object.sideColorMode);
       exportContext.restore();
     }
     images.push({
@@ -8087,6 +8643,34 @@ function waterOverlayHitAt(x, y, camera) {
   return null;
 }
 
+/**
+ * Is a viewport pixel over an extrusion's end-face silhouette?
+ *
+ * Contours are traced in the centred, y-up frame (`x - uw/2`, `uh/2 - y`),
+ * while a cap entry's root space is the document's own user space (0..uw,
+ * 0..uh, y down). Comparing the unprojected point directly against the
+ * contours shifted the silhouette by half a document; the mapping is explicit
+ * here so a click on the flat face cannot fall through to the side band, and
+ * so retained frames (which have no per-object alpha raster) still aim the
+ * extrude tool at the same geometry as CPU frames.
+ */
+function extrusionSilhouetteAt(entry, camera, x, y) {
+  const object = entry.object;
+  const contours = object.extrusionContours;
+  if (!contours?.length) return true;
+  const unproject = planeUnprojector(camera, entry.root);
+  const local = unproject ? unproject(x, y) : null;
+  if (!local) return false;
+  const [uw, uh] = object.size || [1, 1];
+  const px = local[0] - uw / 2;
+  const py = uh / 2 - local[1];
+  let inside = false;
+  for (const contour of contours) {
+    if (pointInPolygon(px, py, contour)) inside = !inside;
+  }
+  return inside;
+}
+
 function extrudeTargetAt(event) {
   if (!state.last || !state.lastCamera) return null;
   const camera = state.lastCamera;
@@ -8105,30 +8689,24 @@ function extrudeTargetAt(event) {
   const sy = clamp(Math.floor(renderY), 0, Math.max(0, state.last.height - 1));
   let best = null;
   for (const entry of state.last.entries || []) {
-    if (!entry.off || !objectVisible(entry.object)) continue;
-    let alpha = 0;
-    try {
-      alpha = entry.off.getContext('2d').getImageData(sx, sy, 1, 1).data[3];
-    } catch {
-      alpha = 0;
+    if (!objectVisible(entry.object)) continue;
+    // Retained frames keep no per-object CPU raster. Their faces are still
+    // targetable: the side quads and the end-face silhouette are geometry.
+    if (entry.off) {
+      let alpha = 0;
+      try {
+        alpha = entry.off.getContext('2d').getImageData(sx, sy, 1, 1).data[3];
+      } catch {
+        alpha = 0;
+      }
+      if (alpha <= 8) continue;
     }
-    if (alpha <= 8) continue;
     let sideHit = null;
     if (entry.sideFaces?.length) {
       // The side quads are behind the end texture. Test the click against the
       // exact silhouette rather than the document rectangle: a star or rounded
       // square has visible side bands inside its document bounds.
-      const unproject = planeUnprojector(camera, entry.root);
-      const local = unproject ? unproject(renderX, renderY) : null;
-      let insideFront = false;
-      if (local) {
-        const [uw, uh] = entry.object.size || [100, 100];
-        const x = local[0] - uw / 2;
-        const y = uh / 2 - local[1];
-        for (const contour of entry.object.extrusionContours || []) {
-          if (pointInPolygon(x, y, contour)) insideFront = !insideFront;
-        }
-      }
+      const insideFront = extrusionSilhouetteAt(entry, camera, renderX, renderY);
       if (!insideFront) {
         for (const face of entry.sideFaces) {
           const quad = projectionQuad(face, camera);
@@ -8156,6 +8734,10 @@ function extrudeTargetAt(event) {
     // The side band is a picking surface only where its quads are actually
     // outside the silhouette. It must never masquerade as an end face.
     if (entry.side === 'sides') continue;
+    // A retained end face has no alpha raster to gate it, so use its traced
+    // silhouette; otherwise the whole document rectangle would be grabbable.
+    if (!entry.off && entry.object.kind === 'extrusion'
+      && !extrusionSilhouetteAt(entry, camera, renderX, renderY)) continue;
     const t = planeRayT(entryViewPlane(entry.root, camera), ray.origin, ray.direction);
     if (t == null) continue;
     const priority = Number(entry.priority) || 0;
@@ -8183,6 +8765,14 @@ function extrudeTargetAt(event) {
     ];
     if (normal[0] * outward[0] + normal[1] * outward[1] + normal[2] * outward[2] < 0) {
       normal = [-normal[0], -normal[1], -normal[2]];
+    }
+    // A rounded corner's normal is diagonal. The side drag scales the solid
+    // along the artwork's nearest own axis, so measure the pointer along that
+    // same axis or the amount and the geometry disagree (and the first drag
+    // pulled the solid diagonally).
+    if (best.object.kind === 'extrusion') {
+      const snapped = snapSideAxis(best.object, normal);
+      if (snapped) normal = snapped.world;
     }
   }
   const p0 = projectWorld(origin, M4.identity(), camera);
@@ -9412,7 +10002,10 @@ function objectToDocument(object) {
     entry.extrusionSideColors = (object.extrusionSideColors || []).map((colors) => (
       Array.isArray(colors) ? colors.slice(0, 2) : [colors, colors]
     ));
-    entry.sideColorMode = object.sideColorMode === 'smooth' ? 'smooth' : 'exact';
+    entry.sideColorMode = object.sideColorMode === 'smooth' || object.sideColorMode === 'solid'
+      ? object.sideColorMode
+      : 'exact';
+    entry.sideSolidColor = normalizeHexColour(object.sideSolidColor) || null;
   }
   if (kind === 'shape') {
     entry.plane = {
@@ -9613,7 +10206,12 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
     base.texture = baked ? baked.raster : null;
     base.size = Array.isArray(entry.size) ? entry.size.slice(0, 2) : userSpaceOf(doc);
     base.kindLabel = kind === 'extrusion' ? 'EXTRUDE' : 'SVG';
-    base.sideColorMode = entry.sideColorMode === 'smooth' ? 'smooth' : 'exact';
+    // Solid is the default: the sampled stripes read as noise on a wall, and the
+    // artwork's own colour is a far better starting point than a sampled edge.
+    base.sideColorMode = entry.sideColorMode === 'smooth' || entry.sideColorMode === 'exact'
+      ? entry.sideColorMode
+      : 'solid';
+    base.sideSolidColor = normalizeHexColour(entry.sideSolidColor) || null;
     if (kind === 'extrusion') {
       {
         const value = Number(entry.depth);
@@ -9630,6 +10228,12 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
           ? [String(colors[0] || EXTRUSION_SIDE_FILL), String(colors[1] || colors[0] || EXTRUSION_SIDE_FILL)]
           : [String(colors), String(colors)]))
         : extrusionSideColors(base, base.extrusionContours);
+      // A document saved before the Solid mode existed has no colour, and the
+      // sampler runs after the mode is chosen: derive the default from the
+      // artwork instead of leaving the neutral fallback.
+      if (base.sideColorMode === 'solid' && !base.sideSolidColor) {
+        base.sideSolidColor = artworkSideColor(base);
+      }
       base.faces = buildExtrusionFaces(base);
     }
   } else if (kind === 'raster') {
@@ -10526,10 +11130,14 @@ canvas.addEventListener('pointermove', (event) => {
   if (!dx && !dy) return;
   state.dragging = { x: event.clientX, y: event.clientY };
   state.moved += Math.abs(dx) + Math.abs(dy);
-  // A DPR-2 backing store doubles the cost of the full-canvas composite. A drag
-  // is a preview, so drop to DPR 1 once movement is real (not on a click) and
-  // restore the authored backing size for the release render.
-  if (!state.dragDprCap && window.devicePixelRatio > 1 && state.moved >= 5) {
+  // A DPR-2 backing store doubles the cost of the legacy full-canvas composite,
+  // so that path drops to DPR 1 once movement is real (not on a click) and
+  // restores the authored size for the release render. The retained backends
+  // draw a handful of textured quads per frame: halving their backing store
+  // bought nothing and made the artwork soft while it moved, which is the
+  // complaint that vectors must stay crisp at 60 FPS.
+  if (!state.dragDprCap && window.devicePixelRatio > 1 && state.moved >= 5
+    && state.rendererEffective !== 'webgl2' && state.rendererEffective !== 'webgpu') {
     state.dragDprCap = 1;
     resizeBacking();
   }
@@ -10742,6 +11350,18 @@ window.addEventListener('keydown', (event) => {
       if (state.modal) return;
       if (event.shiftKey) ungroupSelectedObjects();
       else groupSelectedObjects();
+      return;
+    }
+    if (key === 'c') {
+      event.preventDefault();
+      if (state.extrude) return;
+      copySelectionToClipboard();
+      return;
+    }
+    if (key === 'v') {
+      event.preventDefault();
+      if (state.modal || state.extrude) return;
+      pasteClipboardObjects();
       return;
     }
     if (key === 's') {
@@ -10976,6 +11596,9 @@ window.__scene3d = {
     await applySceneDocument(snapshot.doc, { files });
   },
   setSideColorMode(mode) { setSideColorMode(mode); },
+  copySelection() { return copySelectionToClipboard(); },
+  pasteClipboard() { return pasteClipboardObjects(); },
+  setSideSolidColor(colour) { setSideSolidColor(colour); },
   setRendererMode(mode) {
     setRendererPreference(mode);
   },
@@ -11371,6 +11994,34 @@ window.__scene3d = {
           backDocument: object.faces?.back?.doc === object.doc,
           sideFill: object.faces?.side0?.fill || null,
           sideColorMode: object.sideColorMode || 'exact',
+          sideSolidColor: object.sideSolidColor || null,
+          cost: state.lastExtrudeCost || null,
+          // How much Smooth softens the sampled steps: the raw colour distance
+          // across each wall, and the distance between its feathered stops.
+          blend: (() => {
+            const sides = Object.entries(object.faces || {})
+              .filter(([key]) => key.startsWith('side'))
+              .map(([, face]) => face);
+            const distance = (a, b) => {
+              const ca = hexChannels(a);
+              const cb = hexChannels(b);
+              if (!ca || !cb) return 0;
+              return Math.hypot(ca[0] - cb[0], ca[1] - cb[1], ca[2] - cb[2]);
+            };
+            let maxRaw = 0;
+            let maxSmooth = 0;
+            let graded = 0;
+            for (const face of sides) {
+              const [rawA, rawB] = face.vertexColors || [];
+              const [smoothA, smoothB] = face.smoothColors || [];
+              const raw = distance(rawA, rawB);
+              const smooth = distance(smoothA, smoothB);
+              if (raw > maxRaw) maxRaw = raw;
+              if (smooth > maxSmooth) maxSmooth = smooth;
+              if (raw > 24 && smooth < raw - 4) graded += 1;
+            }
+            return { faces: sides.length, maxRaw: Math.round(maxRaw), maxSmooth: Math.round(maxSmooth), graded };
+          })(),
         } : null,
         matrix: object.matrix,
         transform: decompose(object.matrix),
@@ -11432,6 +12083,8 @@ window.__scene3d = {
           rasterMs: state.rasterMs || 0,
           frameMs: state.renderMs || 0,
           paintMs: state.paintMs || 0,
+          addCost: state.lastAddCost || null,
+          fallback: state.glReason || state.gpuReason || null,
           dragQuality: state.dragQuality,
           topMesh: state.last.topMesh || 0,
           waterQuad: state.last.waterQuad || 0,
@@ -11746,8 +12399,13 @@ addDocument(DOCUMENTS[0].path, { history: false })
         // Apply a usable backend immediately. The last measured Auto winner is
         // a good default, but a cached CPU/WebGPU choice from a different scene
         // must not flatten the water demo or initialize an unsupported device.
+        // `unsupportedSceneObjects` is what rejects cubes and faces objects, so
+        // the fallback below must consult it too: clearing `initial` only to
+        // re-pick WebGPU on the next line sent an extrusion to the legacy
+        // compositor until the deferred benchmark finished.
+        const unsupportedInitial = unsupportedSceneObjects(state.objects, state.renderMode);
         let initial = state.autoRendererDefault;
-        if (initial === 'webgpu' && unsupportedSceneObjects(state.objects, state.renderMode)) {
+        if (initial === 'webgpu' && unsupportedInitial) {
           initial = null;
         }
         if (initial === 'cpu' && hasMaterialObjects() && hasWebGL2()) initial = 'webgl2';
@@ -11755,8 +12413,9 @@ addDocument(DOCUMENTS[0].path, { history: false })
           // A vector-only scene is the case the retained WebGPU path was built
           // for: fixed-resolution object textures, one quad per object, and no
           // per-frame CPU raster/blur. Start there when the browser exposes
-          // WebGPU; the deferred Auto measurement can still reject it.
-          initial = !hasMaterialObjects() && navigator.gpu
+          // WebGPU and the scene has no WebGPU-unsupported construct; the
+          // deferred Auto measurement can still reject it.
+          initial = !hasMaterialObjects() && !unsupportedInitial && navigator.gpu
             ? 'webgpu'
             : (hasWebGL2() ? 'webgl2' : 'cpu');
         }

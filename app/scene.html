@@ -816,6 +816,13 @@
   .side-color-row .face-buttons { width: 100%; }
   .side-color-row .face-buttons button { flex: 1 1 0; }
   .side-color-row .side-color-mode[aria-pressed="true"] { background: #2a3346; border-color: #3d4f75; color: #fff; }
+  .side-solid-row { grid-template-columns: 74px 1fr; align-items: center; }
+  .side-solid-row input[type="color"] {
+    width: 100%; height: 24px; padding: 2px 3px; cursor: pointer;
+    background: #14161a; border: 1px solid #30333a; border-radius: 5px;
+  }
+  .side-solid-row input[type="color"]::-webkit-color-swatch-wrapper { padding: 0; }
+  .side-solid-row input[type="color"]::-webkit-color-swatch { border: 0; border-radius: 3px; }
   .face-buttons { display: flex; align-items: center; gap: 3px; }
   .face-buttons button {
     height: 24px;
@@ -1764,7 +1771,12 @@
       <div class="face-buttons">
         <button type="button" class="side-color-mode" data-side-color="exact" title="Use the sampled edge colour for each side face" aria-pressed="true">Exact</button>
         <button type="button" class="side-color-mode" data-side-color="smooth" title="Interpolate the sampled edge colours across each side face" aria-pressed="false">Smooth</button>
+        <button type="button" class="side-color-mode" data-side-color="solid" title="Use one colour for every side face" aria-pressed="false">Solid</button>
       </div>
+    </div>
+    <div class="field-row side-solid-row" id="side-solid-row" hidden>
+      <span>Side color</span>
+      <input id="side-solid-color" type="color" value="#7f8792" title="Colour for every side face">
     </div>
     <div class="field-row face-camera-row" id="face-camera-row">
       <span>Face camera</span>
