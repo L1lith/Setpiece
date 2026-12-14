@@ -136,9 +136,12 @@ import {
   applyObjectTracks,
   objectPartPlaces,
   objectOpacity as animationOpacity,
+  objectVisible as animationVisible,
 } from '../engine/src/animation.js';
 import { buildBoxMesh } from '../engine/src/material.js';
 import { renderMaterialMesh } from '../engine/src/raster/material.js';
+import { muxWebM } from '../engine/src/webm.js';
+import { createGame } from '../runtime/game.js';
 
 // Headless screenshot/export runs must render on demand, never animate.
 //
@@ -339,6 +342,7 @@ const overlapApply = document.getElementById('overlap-apply');
 const overlapInputs = ['x', 'y', 'z'].map((axis) => document.getElementById(`overlap-${axis}`));
 const exportOpenButton = document.getElementById('export-open');
 const exportBackdrop = document.getElementById('export-backdrop');
+const exportTitle = document.getElementById('export-title');
 const exportSource = document.getElementById('export-source');
 const exportStyle = document.getElementById('export-style');
 const exportWidth = document.getElementById('export-width');
@@ -347,6 +351,13 @@ const exportFormat = document.getElementById('export-format');
 const exportQualityRow = document.getElementById('export-quality-row');
 const exportQuality = document.getElementById('export-quality');
 const exportQualityOutput = document.getElementById('export-quality-output');
+const exportMotionRow = document.getElementById('export-motion-row');
+const exportMotion = document.getElementById('export-motion');
+const exportRangeRow = document.getElementById('export-range-row');
+const exportRangeStart = document.getElementById('export-range-start');
+const exportRangeEnd = document.getElementById('export-range-end');
+const exportFpsRow = document.getElementById('export-fps-row');
+const exportFps = document.getElementById('export-fps');
 const exportBackground = document.getElementById('export-background');
 const exportMeta = document.getElementById('export-meta');
 const exportRunButton = document.getElementById('export-run');
@@ -373,6 +384,7 @@ state.playback = null;
 state.animationPreview = null;
 state.animationClipId = null;
 state.timelineTime = 0;
+state.exportOverride = null;
 
 // History snapshots store logical state; object records keep their parsed
 // scene/texture references so undoing a delete stays cheap.
@@ -525,6 +537,10 @@ function playbackMatrix(object) {
   return rendered?.matrix || null;
 }
 
+function exportOverrideEntry(object) {
+  return state.exportOverride?.entries?.get(object.id) || null;
+}
+
 function previewEntry(object) {
   if (state.playback?.active) return null;
   const preview = state.animationPreview;
@@ -532,6 +548,8 @@ function previewEntry(object) {
 }
 
 function displayAnimationEntry(object) {
+  const exported = exportOverrideEntry(object);
+  if (exported) return exported;
   if (state.playback?.active) {
     return state.playback.renderMap?.get(object.id) || null;
   }
@@ -563,7 +581,10 @@ function displayNeedsCpuAnimation() {
 function objectDisplayMatrix(object, camera = null) {
   // Play overrides the authored matrix with the interpolated simulation pose;
   // a timeline scrub preview does the same without mutating the document.
-  const baseMatrix = previewEntry(object)?.matrix || playbackMatrix(object) || object.matrix;
+  const baseMatrix = exportOverrideEntry(object)?.matrix
+    || previewEntry(object)?.matrix
+    || playbackMatrix(object)
+    || object.matrix;
   const face = object.faceCamera;
   const tracking = trackingView(face, camera);
   if (!tracking) return baseMatrix;
@@ -641,7 +662,9 @@ function cubeFaceRoot(object, face, camera) {
 }
 
 function objectCenter(object) {
-  const matrix = playbackMatrix(object) || object.matrix;
+  const matrix = exportOverrideEntry(object)?.matrix
+    || playbackMatrix(object)
+    || object.matrix;
   return positionOf(matrix);
 }
 
@@ -710,6 +733,10 @@ function objectGroup(object) {
 
 function objectVisible(object) {
   if (!object || object.visible === false) return false;
+  const exported = exportOverrideEntry(object);
+  if (exported && exported.visible === false) return false;
+  // A full Play export renders only the active level's simulation entities.
+  if (state.exportOverride?.exclusive && !exported) return false;
   // Play renders only the active level's simulation entities. An object on
   // another level (or hidden by the simulation) must not leak into the frame.
   if (state.playback?.active) {
@@ -7950,6 +7977,10 @@ const EXPORT_FORMATS = {
   png: { mime: 'image/png', extension: 'png', label: 'PNG', lossless: true },
   jpeg: { mime: 'image/jpeg', extension: 'jpg', label: 'JPEG', lossless: false },
   webp: { mime: 'image/webp', extension: 'webp', label: 'WebP', lossless: false },
+  'png-sequence': {
+    mime: 'application/zip', extension: 'zip', label: 'PNG sequence', lossless: true, animated: true,
+  },
+  webm: { mime: 'video/webm', extension: 'webm', label: 'WebM', lossless: false, animated: true },
 };
 const MAX_EXPORT_SIZE = MAX_EXPORT_SIDE;
 
@@ -8058,6 +8089,7 @@ function renderExportCanvas({
         height: h,
         background: null,
         rootPlacement: entry.root,
+        places: objectPartPlacesFor(entry.object) || undefined,
       });
       const exportContext = off.getContext('2d');
       exportContext.putImageData(new ImageData(result.image.data, w, h), 0, 0);
@@ -8136,8 +8168,252 @@ function exportFileName(options, format) {
   return `${sceneFileStem()}-${options.source}-${options.width}x${options.height}.${EXPORT_FORMATS[format].extension}`;
 }
 
+async function supportedVideoCodec(width, height, fps) {
+  if (typeof VideoEncoder === 'undefined') return null;
+  const bitrate = Math.max(200000, Math.round(width * height * fps * 0.18));
+  for (const codec of ['vp09.00.10.08', 'vp8']) {
+    try {
+      const support = await VideoEncoder.isConfigSupported({
+        codec, width, height, bitrate, framerate: fps,
+      });
+      if (support?.supported) return { codec, bitrate };
+    } catch {
+      // Try the next codec.
+    }
+  }
+  return null;
+}
+
+function animationMotionValue(options) {
+  const motion = String(options.motion || 'play');
+  if (motion === 'play') return { mode: 'play', clip: null };
+  const clipId = motion.startsWith('clip:') ? motion.slice(5) : motion;
+  const clip = state.animations.find((entry) => entry.id === clipId) || null;
+  if (clip) return { mode: 'clip', clip };
+  return { mode: 'play', clip: null };
+}
+
+async function exportAnimatedScene(options) {
+  const formatKey = options.format;
+  const format = EXPORT_FORMATS[formatKey];
+  if (!format?.animated) throw new Error(`not an animated export format: ${formatKey}`);
+  const started = performance.now();
+  const w = validExportSize(options.width);
+  const h = validExportSize(options.height);
+  if (!w || !h) throw new Error(`size must be 1-${MAX_EXPORT_SIZE} px`);
+  const fps = clamp(Math.round(Number(options.fps) || 30), 1, 60);
+  const rangeStart = Math.max(0, Number(options.rangeStart) || 0);
+  let rangeEnd = Number(options.rangeEnd);
+  if (!Number.isFinite(rangeEnd)) rangeEnd = rangeStart + 3;
+  rangeEnd = Math.max(rangeStart, rangeEnd);
+  if (rangeEnd - rangeStart < 1e-6) throw new Error('range end must be greater than range start');
+  const frameCount = Math.max(1, Math.ceil((rangeEnd - rangeStart) * fps - 1e-9));
+  if (frameCount > 2400) throw new Error('animation export is limited to 2400 frames');
+  const source = options.source === 'camera' ? 'camera' : 'orbit';
+  const style = options.style === 'editor' ? 'editor' : 'rendered';
+  let background = options.background || 'transparent';
+  const camera = source === 'camera' ? buildCameraObjectCamera(w, h) : buildOrbitCamera(w, h);
+  const motion = animationMotionValue(options);
+
+  let clipObject = null;
+  if (motion.mode === 'clip') {
+    const targetId = motion.clip.tracks.find((track) => !track.part)?.target
+      || motion.clip.tracks[0]?.target;
+    clipObject = state.objects.find((object) => object.id === targetId) || null;
+    if (!clipObject) throw new Error(`animation clip ${motion.clip.id} has no scene object target`);
+  }
+  let playGame = null;
+  if (motion.mode === 'play') {
+    const { doc } = await serializeSceneDocument();
+    const keys = Array.isArray(options.input)
+      ? options.input.map(String)
+      : (typeof options.input === 'string' && options.input
+        ? options.input.split(',').map((key) => key.trim()).filter(Boolean)
+        : []);
+    playGame = createGame({ scene: doc, input: { keys: new Set(keys) } });
+  }
+  const codecInfo = formatKey === 'webm' ? await supportedVideoCodec(w, h, fps) : null;
+  if (formatKey === 'webm' && !codecInfo) {
+    throw new Error('WebCodecs VideoEncoder is unavailable; export a PNG sequence and run tools/video-encode.mjs to encode externally');
+  }
+  const material = style === 'editor'
+    ? null
+    : syncMaterialTextureResolution(MAX_EXPORT_TEXTURE_SIDE, { camera, force: true });
+  let materialMs = 0;
+  if (material) {
+    const materialStarted = performance.now();
+    await waitForMaterialResolution(material.object, material.target);
+    materialMs = performance.now() - materialStarted;
+  }
+  const bakePrep = prepareBakedForExport(camera, MAX_EXPORT_TEXTURE_SIDE);
+  let result = null;
+  try {
+    const sampleFrame = (time) => {
+      if (motion.mode === 'clip') {
+        const sample = sampleClip(motion.clip, time);
+        const tracks = sample.objects.get(clipObject.id) || null;
+        const parts = objectPartPlaces(sample, clipObject.id);
+        const matrix = applyObjectTracks(clipObject.matrix, tracks);
+        const opacity = animationOpacity(tracks, clipObject.opacity ?? 1);
+        const visible = animationVisible(tracks, clipObject.visible !== false);
+        state.exportOverride = {
+          exclusive: false,
+          entries: new Map([[clipObject.id, { matrix, parts, opacity, visible }]]),
+        };
+        return;
+      }
+      while (playGame.clock + 1e-9 < time) playGame.stepFixed();
+      const alpha = clamp(
+        (time - (playGame.clock - playGame.fixedStep)) / playGame.fixedStep,
+        0, 1,
+      );
+      const rendered = playGame.renderState(alpha);
+      const entries = new Map();
+      for (const entity of rendered.entities) {
+        entries.set(entity.id, {
+          matrix: entity.matrix,
+          parts: entity.animation?.parts || null,
+          opacity: entity.opacity,
+          visible: entity.visible !== false,
+          animation: entity.animation || null,
+        });
+      }
+      state.exportOverride = { exclusive: true, entries };
+    };
+    const renderAt = (time) => {
+      sampleFrame(time);
+      return renderExportCanvas({
+        source,
+        style,
+        width: w,
+        height: h,
+        background,
+        camera,
+      });
+    };
+
+    if (formatKey === 'png-sequence') {
+      const zipEntries = {};
+      let compileMs = 0;
+      let rasterMs = 0;
+      let compositeMs = 0;
+      for (let index = 0; index < frameCount; index++) {
+        const time = rangeStart + index / fps;
+        const rendered = renderAt(time);
+        const blob = await canvasToBlob(rendered.canvas, 'image/png');
+        zipEntries[`frame-${String(index).padStart(4, '0')}.png`] = new Uint8Array(await blob.arrayBuffer());
+        compileMs += rendered.timings.compile;
+        rasterMs += rendered.timings.raster;
+        compositeMs += rendered.timings.composite;
+      }
+      const zipped = zipSync(zipEntries, { level: 6 });
+      const blob = new Blob([zipped], { type: 'application/zip' });
+      result = {
+        blob,
+        width: w,
+        height: h,
+        format: formatKey,
+        mime: format.mime,
+        bytes: blob.size,
+        background,
+        frames: frameCount,
+        fps,
+        range: [rangeStart, rangeEnd],
+        motion: motion.mode === 'clip' ? `clip:${motion.clip.id}` : 'play',
+        timings: {
+          compile: compileMs,
+          raster: rasterMs,
+          composite: compositeMs,
+          material: materialMs,
+        },
+        materialTarget: material?.target || null,
+        bakeTargets: bakePrep.targets,
+        elapsedMs: performance.now() - started,
+        fileName: exportFileName({ ...options, width: w, height: h }, formatKey),
+      };
+    } else {
+      const chunks = [];
+      let encoderError = null;
+      const encoder = new VideoEncoder({
+        output(chunk) {
+          const data = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(data);
+          chunks.push({
+            data,
+            timestamp: chunk.timestamp,
+            duration: chunk.duration ?? undefined,
+            type: chunk.type,
+          });
+        },
+        error(error) { encoderError = error; },
+      });
+      encoder.configure({
+        codec: codecInfo.codec,
+        width: w,
+        height: h,
+        bitrate: codecInfo.bitrate,
+        framerate: fps,
+      });
+      const keyEvery = Math.max(1, Math.round(fps));
+      let compileMs = 0;
+      let rasterMs = 0;
+      for (let index = 0; index < frameCount; index++) {
+        if (encoderError) throw encoderError;
+        const time = rangeStart + index / fps;
+        const rendered = renderAt(time);
+        compileMs += rendered.timings.compile;
+        rasterMs += rendered.timings.raster;
+        const frame = new VideoFrame(rendered.canvas, {
+          timestamp: Math.round(index * 1_000_000 / fps),
+          duration: Math.round(1_000_000 / fps),
+        });
+        encoder.encode(frame, { keyFrame: index % keyEvery === 0 });
+        frame.close();
+        if (encoder.encodeQueueSize > 16) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+      }
+      await encoder.flush();
+      encoder.close();
+      if (encoderError) throw encoderError;
+      const bytes = muxWebM({ chunks, width: w, height: h, fps, codec: codecInfo.codec });
+      const blob = new Blob([bytes], { type: 'video/webm' });
+      result = {
+        blob,
+        width: w,
+        height: h,
+        format: formatKey,
+        mime: format.mime,
+        bytes: blob.size,
+        background,
+        frames: frameCount,
+        fps,
+        range: [rangeStart, rangeEnd],
+        motion: motion.mode === 'clip' ? `clip:${motion.clip.id}` : 'play',
+        codec: codecInfo.codec,
+        timings: {
+          compile: compileMs,
+          raster: rasterMs,
+          composite: 0,
+          material: materialMs,
+        },
+        materialTarget: material?.target || null,
+        bakeTargets: bakePrep.targets,
+        elapsedMs: performance.now() - started,
+        fileName: exportFileName({ ...options, width: w, height: h }, formatKey),
+      };
+    }
+  } finally {
+    state.exportOverride = null;
+    bakePrep.restore();
+    scheduleMaterialResolutionSync();
+  }
+  return result;
+}
+
 async function exportScene(options) {
   const format = EXPORT_FORMATS[options.format] || EXPORT_FORMATS.png;
+  if (format.animated) return exportAnimatedScene({ ...options, format: options.format });
   let background = options.background || 'transparent';
   if (format.mime === 'image/jpeg' && background === 'transparent') background = 'white';
   const started = performance.now();
@@ -8198,6 +8474,48 @@ function downloadBlob(blob, fileName) {
   setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
+function syncExportMotionOptions() {
+  if (!exportMotion) return;
+  const previous = exportMotion.value;
+  exportMotion.replaceChildren();
+  const play = document.createElement('option');
+  play.value = 'play';
+  play.textContent = 'Play simulation';
+  exportMotion.appendChild(play);
+  for (const clip of state.animations) {
+    const option = document.createElement('option');
+    option.value = `clip:${clip.id}`;
+    option.textContent = `Clip · ${clip.name || clip.id}`;
+    exportMotion.appendChild(option);
+  }
+  const values = [...exportMotion.options].map((option) => option.value);
+  if (!previous || !values.includes(previous)) {
+    const selected = selectedObject();
+    const machine = selected
+      ? state.stateMachines.find((entry) => entry.objectId === selected.id)
+      : null;
+    if (machine || !state.animations.length) exportMotion.value = 'play';
+    else exportMotion.value = `clip:${state.animations[0].id}`;
+  } else {
+    exportMotion.value = previous;
+  }
+}
+
+function setDefaultRangeForMotion() {
+  if (!exportMotion || !exportRangeStart || !exportRangeEnd) return;
+  const value = exportMotion.value;
+  if (value.startsWith('clip:')) {
+    const clip = state.animations.find((entry) => entry.id === value.slice(5));
+    if (clip) {
+      exportRangeStart.value = '0';
+      exportRangeEnd.value = String(Math.max(0.1, Number(clip.duration) || 1));
+      return;
+    }
+  }
+  exportRangeStart.value = '0';
+  exportRangeEnd.value = '3';
+}
+
 function exportOptionsFromUI() {
   const format = EXPORT_FORMATS[exportFormat.value] ? exportFormat.value : 'png';
   const width = validExportSize(exportWidth.value);
@@ -8208,7 +8526,7 @@ function exportOptionsFromUI() {
   // Older cached pages and test fixtures may not carry the style select; fall
   // back to the current viewport mode rather than throwing on a missing node.
   const style = exportStyle ? exportStyle.value : state.renderMode;
-  return {
+  const base = {
     source: exportSource.value === 'camera' ? 'camera' : 'orbit',
     style: style === 'editor' ? 'editor' : 'rendered',
     width,
@@ -8217,6 +8535,13 @@ function exportOptionsFromUI() {
     quality: clamp(Number(exportQuality.value) / 100, 0.01, 1),
     background,
   };
+  if (EXPORT_FORMATS[format].animated) {
+    base.motion = exportMotion?.value || 'play';
+    base.rangeStart = Math.max(0, Number(exportRangeStart?.value) || 0);
+    base.rangeEnd = Math.max(base.rangeStart + 0.01, Number(exportRangeEnd?.value) || 3);
+    base.fps = clamp(Math.round(Number(exportFps?.value) || 30), 1, 60);
+  }
+  return base;
 }
 
 function exportDefaultSize(source = 'orbit') {
@@ -8232,11 +8557,18 @@ function exportDefaultSize(source = 'orbit') {
 
 function syncExportSettings({ resetSize = false, sourceChanged = false } = {}) {
   const format = EXPORT_FORMATS[exportFormat.value] ? exportFormat.value : 'png';
+  const formatInfo = EXPORT_FORMATS[format];
+  const animated = Boolean(formatInfo.animated);
+  if (exportTitle) exportTitle.textContent = animated ? 'Export animation' : 'Export image';
   const supportsAlpha = format !== 'jpeg';
   const transparentOption = exportBackground.querySelector('option[value="transparent"]');
   if (transparentOption) transparentOption.disabled = !supportsAlpha;
   if (!supportsAlpha && exportBackground.value === 'transparent') exportBackground.value = 'white';
-  exportQualityRow.hidden = format === 'png';
+  exportQualityRow.hidden = format === 'png' || animated;
+  if (exportMotionRow) exportMotionRow.hidden = !animated;
+  if (exportRangeRow) exportRangeRow.hidden = !animated;
+  if (exportFpsRow) exportFpsRow.hidden = !animated;
+  if (animated) syncExportMotionOptions();
   exportQualityOutput.textContent = `${Math.round(Number(exportQuality.value))}%`;
   if (sourceChanged || resetSize) {
     const [defaultWidth, defaultHeight] = exportDefaultSize(
@@ -8248,22 +8580,37 @@ function syncExportSettings({ resetSize = false, sourceChanged = false } = {}) {
   const width = validExportSize(exportWidth.value);
   const height = validExportSize(exportHeight.value);
   exportMeta.classList.remove('error');
-  exportMeta.textContent = `${EXPORT_FORMATS[format].label} · ${width || '?'} × ${height || '?'} · ` +
-    `${EXPORT_FORMATS[format].lossless ? 'lossless' : `${Math.round(Number(exportQuality.value))}% quality`}`;
+  if (animated) {
+    const start = Math.max(0, Number(exportRangeStart?.value) || 0);
+    const end = Math.max(start, Number(exportRangeEnd?.value) || 3);
+    const fps = clamp(Math.round(Number(exportFps?.value) || 30), 1, 60);
+    const frames = Math.max(1, Math.ceil((end - start) * fps - 1e-9));
+    exportMeta.textContent = `${formatInfo.label} · ${width || '?'} × ${height || '?'} · ` +
+      `${frames} frame${frames === 1 ? '' : 's'} at ${fps} fps`;
+    return;
+  }
+  exportMeta.textContent = `${formatInfo.label} · ${width || '?'} × ${height || '?'} · ` +
+    `${formatInfo.lossless ? 'lossless' : `${Math.round(Number(exportQuality.value))}% quality`}`;
 }
 
 function openExportPanel() {
   if (state.modal) confirmModal();
   exportSource.value = state.view.mode === 'camera' ? 'camera' : 'orbit';
   if (exportStyle) exportStyle.value = state.renderMode;
+  const hadMotion = Boolean(exportMotion?.value);
+  syncExportMotionOptions();
+  if (!hadMotion) setDefaultRangeForMotion();
   syncExportSettings({ sourceChanged: true });
-  exportMeta.textContent = 'Editor guides are not included.';
   exportBackdrop.hidden = false;
   exportRunButton.disabled = false;
   exportRunButton.textContent = 'Export';
   exportOpenButton.setAttribute('aria-expanded', 'true');
-  exportWidth.focus();
-  exportWidth.select();
+  if (EXPORT_FORMATS[exportFormat.value]?.animated) {
+    exportRangeStart?.focus();
+  } else {
+    exportWidth.focus();
+    exportWidth.select();
+  }
 }
 
 function closeExportPanel() {
@@ -8284,13 +8631,20 @@ async function runExportFromUI() {
   exportRunButton.disabled = true;
   exportRunButton.textContent = 'Rendering…';
   exportMeta.classList.remove('error');
-  exportMeta.textContent = `Rendering ${options.width} × ${options.height}…`;
+  const formatInfo = EXPORT_FORMATS[options.format];
+  if (formatInfo.animated) {
+    const frames = Math.max(1, Math.ceil((options.rangeEnd - options.rangeStart) * options.fps - 1e-9));
+    exportMeta.textContent = `Rendering ${frames} frame${frames === 1 ? '' : 's'} at ${options.width} × ${options.height}…`;
+  } else {
+    exportMeta.textContent = `Rendering ${options.width} × ${options.height}…`;
+  }
   await nextFrame();
   try {
     const result = await exportScene(options);
     downloadBlob(result.blob, result.fileName);
     badgeEl.textContent = `exported ${result.width}×${result.height} ` +
-      `${EXPORT_FORMATS[result.format].label} · ${formatBytes(result.bytes)}`;
+      `${EXPORT_FORMATS[result.format].label} · ${formatBytes(result.bytes)}` +
+      (result.frames ? ` · ${result.frames} frames` : '');
     closeExportPanel();
   } catch (error) {
     exportMeta.classList.add('error');
@@ -12661,12 +13015,21 @@ window.__scene3d = {
       format,
       quality: options.quality == null ? 0.92 : Number(options.quality),
       background: options.background || 'transparent',
+      motion: options.motion,
+      rangeStart: options.rangeStart,
+      rangeEnd: options.rangeEnd,
+      fps: options.fps,
+      input: options.input,
     });
     return {
       ...result,
       blob: undefined,
       dataUrl: await blobToDataUrl(result.blob),
     };
+  },
+  async videoSupport() {
+    const codec = await supportedVideoCodec(640, 360, 30);
+    return codec || null;
   },
   saveProject(options) {
     return saveProject(options);
@@ -12997,6 +13360,13 @@ exportBackdrop.addEventListener('click', (event) => {
 });
 exportSource.addEventListener('change', () => syncExportSettings({ sourceChanged: true }));
 exportFormat.addEventListener('change', () => syncExportSettings());
+exportMotion?.addEventListener('change', () => {
+  setDefaultRangeForMotion();
+  syncExportSettings();
+});
+exportRangeStart?.addEventListener('input', () => syncExportSettings());
+exportRangeEnd?.addEventListener('input', () => syncExportSettings());
+exportFps?.addEventListener('input', () => syncExportSettings());
 exportQuality.addEventListener('input', () => syncExportSettings());
 exportWidth.addEventListener('input', () => syncExportSettings());
 exportHeight.addEventListener('input', () => syncExportSettings());

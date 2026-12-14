@@ -589,7 +589,9 @@
     margin: 0;
   }
   .export-row input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
-  .export-size b { color: var(--faint); font-weight: 400; }
+  .export-size b, .export-range b { color: var(--faint); font-weight: 400; }
+  .export-range { display: flex; align-items: center; gap: 6px; }
+  .export-range input { flex: 1 1 0; }
   .export-quality { display: flex; align-items: center; gap: 8px; }
   .export-quality input { flex: 1 1 auto; accent-color: var(--accent); }
   .export-quality output { width: 36px; text-align: right; font-variant-numeric: tabular-nums; color: var(--text); }
@@ -2162,7 +2164,26 @@
           <option value="png">PNG &middot; lossless</option>
           <option value="jpeg">JPEG &middot; compressed</option>
           <option value="webp">WebP &middot; compressed</option>
+          <option value="png-sequence">PNG sequence &middot; ZIP</option>
+          <option value="webm">WebM &middot; WebCodecs</option>
         </select>
+      </label>
+      <label class="export-row" id="export-motion-row" hidden>
+        <span>Motion</span>
+        <select id="export-motion"></select>
+      </label>
+      <label class="export-row" id="export-range-row" hidden>
+        <span>Range</span>
+        <span class="export-range">
+          <input id="export-range-start" type="number" min="0" step="0.1" value="0" title="Start seconds">
+          <b>&ndash;</b>
+          <input id="export-range-end" type="number" min="0" step="0.1" value="3" title="End seconds">
+          <b>s</b>
+        </span>
+      </label>
+      <label class="export-row" id="export-fps-row" hidden>
+        <span>FPS</span>
+        <input id="export-fps" type="number" min="1" max="60" step="1" value="30" title="Frames per second">
       </label>
       <label class="export-row" id="export-quality-row" hidden>
         <span>Quality</span>
