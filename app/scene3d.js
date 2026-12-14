@@ -123,6 +123,7 @@ import {
   readAssetBytes,
 } from './editor/project-bridge.js';
 import { emptyGraphDoc } from './editor/graph-bridge.js';
+import { createPlayController } from './editor/play-controller.js';
 
 // Headless screenshot/export runs must render on demand, never animate.
 //
@@ -269,6 +270,12 @@ const workbenchGraph = document.getElementById('workbench-graph');
 const workbenchTimeline = document.getElementById('workbench-timeline');
 const workbenchClose = document.getElementById('workbench-close');
 const renderModeGroup = document.getElementById('render-mode');
+const playStartButton = document.getElementById('play-start');
+const playPauseButton = document.getElementById('play-pause');
+const playStopButton = document.getElementById('play-stop');
+const playPlayerSelect = document.getElementById('play-player');
+const playAddActorButton = document.getElementById('play-add-actor');
+const playStatusEl = document.getElementById('play-status');
 const undoButton = document.getElementById('undo');
 const redoButton = document.getElementById('redo');
 const addImageButton = document.getElementById('add-image');
@@ -316,6 +323,7 @@ const faceModeButtons = ['active', 'camera'].map((mode) =>
 const PROJECT_MODE_KEY = 'setpiece-project-mode';
 
 const state = createEditorState({ initialProjectMode });
+state.playback = null;
 
 // History snapshots store logical state; object records keep their parsed
 // scene/texture references so undoing a delete stays cheap.
@@ -462,18 +470,27 @@ function cameraRoll(matrix) {
   ));
 }
 
+function playbackMatrix(object) {
+  if (!state.playback?.active) return null;
+  const rendered = state.playback.renderMap?.get(object.id);
+  return rendered?.matrix || null;
+}
+
 function objectDisplayMatrix(object, camera = null) {
+  // Play overrides the authored matrix with the interpolated simulation pose;
+  // the document object itself is never mutated, so Stop restores exactly.
+  const baseMatrix = playbackMatrix(object) || object.matrix;
   const face = object.faceCamera;
   const tracking = trackingView(face, camera);
-  if (!tracking) return object.matrix;
-  const base = decompose(object.matrix);
+  if (!tracking) return baseMatrix;
+  const base = decompose(baseMatrix);
   const toCamera = [
     tracking.eye[0] - base.position[0],
     tracking.eye[1] - base.position[1],
     tracking.eye[2] - base.position[2],
   ];
   const distance = Math.hypot(...toCamera);
-  if (distance < 1e-6) return object.matrix;
+  if (distance < 1e-6) return baseMatrix;
   const direction = toCamera.map((value) => value / distance);
 
   let rotation;
@@ -486,7 +503,7 @@ function objectDisplayMatrix(object, camera = null) {
       up = [0, 0, 1];
     }
     const target = M4.invert(M4.lookAt(tracking.eye, base.position, up));
-    if (!target) return object.matrix;
+    if (!target) return baseMatrix;
     rotation = target.slice();
     rotation[12] = 0;
     rotation[13] = 0;
@@ -540,7 +557,8 @@ function cubeFaceRoot(object, face, camera) {
 }
 
 function objectCenter(object) {
-  return positionOf(object.matrix);
+  const matrix = playbackMatrix(object) || object.matrix;
+  return positionOf(matrix);
 }
 
 function objectWorldBounds(object) {
@@ -608,6 +626,12 @@ function objectGroup(object) {
 
 function objectVisible(object) {
   if (!object || object.visible === false) return false;
+  // Play renders only the active level's simulation entities. An object on
+  // another level (or hidden by the simulation) must not leak into the frame.
+  if (state.playback?.active) {
+    const rendered = state.playback.renderMap?.get(object.id);
+    if (!rendered || rendered.visible === false) return false;
+  }
   const seen = new Set();
   let group = objectGroup(object);
   while (group) {
@@ -1539,6 +1563,139 @@ imageFileInput.addEventListener('change', async () => {
   const files = [...imageFileInput.files];
   imageFileInput.value = '';
   await addImageFiles(files);
+});
+
+function playInfoFromState() {
+  const playback = state.playback;
+  if (!playback?.active) {
+    return { active: false, paused: false, time: 0, stepCount: 0 };
+  }
+  return {
+    active: true,
+    paused: Boolean(playback.paused),
+    time: playback.game.clock,
+    stepCount: playback.game.stepCount,
+    level: playback.game.level,
+  };
+}
+
+function updatePlayStatus(info = playInfoFromState()) {
+  if (!playStatusEl) return;
+  if (!info.active) playStatusEl.textContent = 'Stopped';
+  else if (info.paused) playStatusEl.textContent = `Paused ${info.time.toFixed(2)}s`;
+  else playStatusEl.textContent = `Playing ${info.time.toFixed(2)}s`;
+}
+
+function syncPlayUI(info = playInfoFromState()) {
+  updatePlayStatus(info);
+  if (playPlayerSelect) {
+    const current = state.play?.playerObjectId || '';
+    playPlayerSelect.innerHTML = '';
+    const none = document.createElement('option');
+    none.value = '';
+    none.textContent = 'None';
+    playPlayerSelect.appendChild(none);
+    for (const object of state.objects) {
+      const option = document.createElement('option');
+      option.value = object.id;
+      option.textContent = object.name || object.id;
+      playPlayerSelect.appendChild(option);
+    }
+    playPlayerSelect.value = state.objects.some((object) => object.id === current) ? current : '';
+    playPlayerSelect.disabled = Boolean(info.active);
+  }
+  if (playAddActorButton) playAddActorButton.disabled = Boolean(info.active);
+  if (playStartButton) {
+    playStartButton.disabled = Boolean(info.active && !info.paused);
+    playStartButton.setAttribute('aria-pressed', String(Boolean(info.active)));
+    playStartButton.title = info.active ? 'Resume simulation' : 'Play simulation';
+  }
+  if (playPauseButton) playPauseButton.disabled = !(info.active && !info.paused);
+  if (playStopButton) playStopButton.disabled = !info.active;
+}
+
+function createTestActor() {
+  if (state.playback?.active) return null;
+  const historyBefore = captureHistorySnapshot(true);
+  const width = 24;
+  const height = 44;
+  const fill = '#ff9f43';
+  const source = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><rect width="${width}" height="${height}" rx="4" fill="${fill}"/></svg>`;
+  const doc = parseSvg(source);
+  const scene = buildScene(doc, { viewMatrix: [1, 0, 0, 1, 0, 0], space: 'user' });
+  const [uw, uh] = userSpaceOf(doc);
+  const object = {
+    id: `object${++state.objectSeq}`,
+    name: uniqueName('Actor'),
+    path: 'primitive/actor',
+    planeFill: fill,
+    doc,
+    scene,
+    renderScene: scene,
+    baked: false,
+    texture: null,
+    size: [uw, uh],
+    matrix: M4.translate(0, uh / 2, 0),
+    renderPriority: 0,
+    opacity: 1,
+    faceCamera: { x: true, y: true, z: true, mode: 'active' },
+    visible: true,
+    groupId: null,
+    kind: 'shape',
+    kindLabel: 'ACTOR',
+    level: 'main',
+  };
+  state.play.playerObjectId = object.id;
+  state.play.actors = (state.play.actors || []).filter((actor) => actor.objectId !== object.id);
+  state.play.actors.push({
+    id: `actor${state.play.actors.length + 1}`,
+    name: object.name,
+    objectId: object.id,
+    controller: 'character',
+    spawn: [0, uh / 2, 0],
+    width: uw,
+    height: uh,
+    depth: uw,
+    speed: 120,
+    jumpSpeed: 220,
+    level: 'main',
+  });
+  const result = insertNewObject(object, { historyBefore, select: false });
+  selectObject(object.id);
+  syncPlayUI();
+  return result;
+}
+
+function enterPlayView() {
+  if (state.view.mode !== 'camera') {
+    state.view.mode = 'camera';
+    syncToolbar();
+    syncLensControls();
+  }
+}
+
+function restorePlayView(saved) {
+  state.view = {
+    ...state.view,
+    ...saved,
+    target: Array.isArray(saved?.target) ? saved.target.slice() : [...state.view.target],
+  };
+  syncToolbar();
+  syncLensControls();
+  updateInspector();
+  requestFullRender();
+}
+
+const playController = createPlayController({
+  getState: () => state,
+  buildDocument: async () => (await serializeSceneDocument()).doc,
+  enterView: enterPlayView,
+  restoreView: restorePlayView,
+  renderNow: () => {
+    updatePlayStatus();
+    render(1);
+  },
+  onStateChange: (info) => syncPlayUI(info || playInfoFromState()),
 });
 
 function addPlanePrimitive() {
@@ -5235,6 +5392,7 @@ function updateObjectList() {
   if (primaryRow) primaryRow.scrollIntoView({ block: 'nearest' });
   updateGroupButtons();
   updateAlignPanel();
+  syncPlayUI();
 }
 
 objectsEl.addEventListener('dragover', (event) => {
@@ -6902,11 +7060,15 @@ function paint() {
   overlayCtx.clearRect(0, 0, w, h);
   if (!state.last) return;
   const { region, camera, composite } = state.last;
+  // Play shows the game view: no grid, page outlines, selection or gizmo.
+  const playing = Boolean(state.playback?.active);
   if (state.view.mode === 'orbit') {
-    drawWorldGrid(camera, region);
-    drawPageOutlines(camera, region);
-    drawAxisGuides(camera, region);
-    drawAxisGuideMarkers();
+    if (!playing) {
+      drawWorldGrid(camera, region);
+      drawPageOutlines(camera, region);
+      drawAxisGuides(camera, region);
+      drawAxisGuideMarkers();
+    }
   } else {
     drawCameraMask(region);
   }
@@ -6929,6 +7091,11 @@ function paint() {
     state.last.height,
     region,
   );
+  if (playing) {
+    if (overlayCanvas) overlayCanvas.hidden = true;
+    ctx2d = underlayCtx;
+    return;
+  }
   // In GPU mode or when a water overlay is present selection lives above the
   // scene canvases. Otherwise the overlay layer stays hidden.
   if (gpu || waterVisible) {
@@ -10521,6 +10688,7 @@ function stopCameraDragLoop() {
 }
 
 canvas.addEventListener('pointerdown', (event) => {
+  if (state.playback?.active) return;
   cancelViewSnap();
   if (state.modal) {
     if (event.button === 2) cancelModal();
@@ -10764,6 +10932,7 @@ canvas.addEventListener('wheel', (event) => {
 }, { passive: false });
 
 window.addEventListener('keydown', (event) => {
+  if (state.playback?.active) return;
   if (!exportBackdrop.hidden) return;
   if (state.extrude && (event.key === 'Escape' || event.key === 'Enter')) {
     event.preventDefault();
@@ -10959,6 +11128,26 @@ addButton.addEventListener('click', async () => {
   }
 });
 
+playStartButton?.addEventListener('click', async () => {
+  try {
+    if (state.playback?.paused) playController.resume();
+    else await playController.start();
+  } catch (error) {
+    badgeEl.textContent = `play failed: ${error.message}`;
+    console.error(error);
+  }
+});
+playPauseButton?.addEventListener('click', () => playController.pause());
+playStopButton?.addEventListener('click', () => playController.stop());
+playAddActorButton?.addEventListener('click', () => createTestActor());
+playPlayerSelect?.addEventListener('change', () => {
+  const historyBefore = captureHistorySnapshot();
+  state.play.playerObjectId = playPlayerSelect.value || null;
+  pushHistory(historyBefore);
+  syncPlayUI();
+  markProjectDirty();
+});
+
 sidebarToggle.addEventListener('click', () => setSidebarCollapsed(!state.sidebarCollapsed));
 for (const button of mouseModeButtons) {
   button.addEventListener('click', () => setMouseMode(button.dataset.mouseMode));
@@ -10987,6 +11176,36 @@ window.__scene3d = {
   },
   addCube() {
     return addCubePrimitive();
+  },
+  addTestActor() {
+    const object = createTestActor();
+    return object ? { id: object.id, name: object.name, kind: object.kind } : null;
+  },
+  async play() {
+    if (state.playback?.paused) playController.resume();
+    else await playController.start();
+    return playController.stateInfo();
+  },
+  pausePlay() {
+    playController.pause();
+    return playController.stateInfo();
+  },
+  stopPlay() {
+    return playController.stop();
+  },
+  playState() {
+    return playController.stateInfo();
+  },
+  setPlayInput(codes) {
+    playController.setInput(codes);
+  },
+  playAdvance(steps = 1) {
+    return playController.advance(steps);
+  },
+  setPlayPlayer(id) {
+    state.play.playerObjectId = id || null;
+    syncPlayUI();
+    markProjectDirty();
   },
   setRenderMode(mode) {
     setRenderMode(mode);
@@ -11382,6 +11601,19 @@ window.__scene3d = {
       mode: state.view.mode,
       sceneName: state.sceneName,
       groups: state.groups.map((group) => ({ ...group })),
+      play: (() => {
+        const info = playController.stateInfo();
+        return {
+          active: info.active,
+          paused: info.paused,
+          time: info.time,
+          stepCount: info.stepCount,
+          fixedStep: info.fixedStep,
+          level: info.level,
+          player: info.player,
+          entities: info.entities,
+        };
+      })(),
       pickThroughTransparent: state.pickThroughTransparent,
       renderer: {
         mode: state.rendererMode,
