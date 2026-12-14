@@ -1,0 +1,167 @@
+// Keyframe clips for cut-out vector characters.
+//
+// Clips are authored data (scene.json) and sampled by the same code in editor
+// Play, the exported Lili game and the offline video renderer. Object transform
+// keys are offsets from the simulated entity pose, so a character can bob or
+// lean while physics keeps moving the body; part keys are transforms inserted
+// in that part's parent space, exactly like parts.js.
+import * as M4 from './mat4.js';
+
+export function easeValue(easing, t) {
+  const value = Math.max(0, Math.min(1, t));
+  switch (easing) {
+    case 'step': return 0;
+    case 'easeIn': return value * value * value;
+    case 'easeOut': return 1 - Math.pow(1 - value, 3);
+    case 'easeInOut': return value < 0.5
+      ? 4 * value * value * value
+      : 1 - Math.pow(-2 * value + 2, 3) / 2;
+    default: return value;
+  }
+}
+
+function lerpValue(a, b, t, easing = 'linear') {
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.map((value, index) => lerpValue(value, b[index], t, easing));
+  }
+  if (a && b && typeof a === 'object' && typeof b === 'object') {
+    const out = {};
+    for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+      out[key] = lerpValue(a[key], b[key], t, easing);
+    }
+    return out;
+  }
+  if (typeof a === 'boolean' || typeof b === 'boolean') return t < 0.5 ? a : b;
+  if (typeof a === 'number' && typeof b === 'number') {
+    return a + (b - a) * easeValue(easing, t);
+  }
+  return t < 0.5 ? a : b;
+}
+
+export function sampleTrack(track, time) {
+  const keys = track?.keys || [];
+  if (!keys.length) return undefined;
+  if (time <= keys[0].time) return keys[0].value;
+  const last = keys[keys.length - 1];
+  if (time >= last.time) return last.value;
+  for (let index = 0; index < keys.length - 1; index++) {
+    const a = keys[index];
+    const b = keys[index + 1];
+    if (time < a.time || time > b.time) continue;
+    const span = Math.max(1e-9, b.time - a.time);
+    const t = (time - a.time) / span;
+    // Easing belongs to the outgoing key: a `step` key holds its value until
+    // the next key, regardless of how that next key leaves.
+    return lerpValue(a.value, b.value, t, a.easing || b.easing || 'linear');
+  }
+  return last.value;
+}
+
+function addTrack(map, key, track, value) {
+  if (!map.has(key)) map.set(key, {});
+  map.get(key)[track.property] = value;
+}
+
+export function sampleClip(clip, time) {
+  if (!clip) return { time: 0, objects: new Map(), parts: new Map() };
+  const duration = Math.max(1e-6, Number(clip.duration) || 1);
+  const sampleTime = clip.loop === false
+    ? Math.min(duration, Math.max(0, time))
+    : ((time % duration) + duration) % duration;
+  const objects = new Map();
+  const parts = new Map();
+  for (const track of clip.tracks || []) {
+    const value = sampleTrack(track, sampleTime);
+    if (value === undefined) continue;
+    if (track.part) {
+      addTrack(parts, `${track.target}|${track.part}`, track, value);
+    } else {
+      addTrack(objects, track.target, track, value);
+    }
+  }
+  return { time: sampleTime, objects, parts };
+}
+
+/** Blend two samples so a state transition can cross-fade. */
+export function blendSamples(a, b, weight) {
+  const t = Math.max(0, Math.min(1, weight));
+  if (!a) return b;
+  if (!b) return a;
+  const merge = (mapA, mapB) => {
+    const out = new Map();
+    for (const [key, value] of mapA) out.set(key, { ...value });
+    for (const [key, value] of mapB) {
+      const existing = out.get(key);
+      if (!existing) {
+        out.set(key, { ...value });
+        continue;
+      }
+      for (const [property, target] of Object.entries(value)) {
+        existing[property] = lerpValue(existing[property], target, t);
+      }
+    }
+    return out;
+  };
+  return {
+    time: t < 0.5 ? a.time : b.time,
+    objects: merge(a.objects, b.objects),
+    parts: merge(a.parts, b.parts),
+  };
+}
+
+/**
+ * Apply object-level offset tracks to the simulated base matrix. Position and
+ * rotation keys are offsets; scale keys multiply the base scale.
+ */
+export function applyObjectTracks(baseMatrix, tracks = null) {
+  if (!tracks) return baseMatrix;
+  const base = M4.decompose(baseMatrix);
+  const position = tracks.position
+    ? base.position.map((value, index) => value + (Number(tracks.position[index]) || 0))
+    : base.position;
+  const rotation = tracks.rotation
+    ? base.rotation.map((value, index) => value + (Number(tracks.rotation[index]) || 0))
+    : base.rotation;
+  const scale = tracks.scale
+    ? base.scale.map((value, index) => value * (Number(tracks.scale[index]) ?? 1))
+    : base.scale;
+  return M4.composeMatrix(position, rotation, scale);
+}
+
+/** Matrix inserted in a part's parent space from its sampled tracks. */
+export function partMatrix(tracks = {}) {
+  const transform = tracks.transform && typeof tracks.transform === 'object' ? tracks.transform : {};
+  const position = tracks.position || transform.position || [0, 0, 0];
+  const rotation = tracks.rotation || transform.rotation || [0, 0, 0];
+  const scale = tracks.scale || transform.scale || [1, 1, 1];
+  return M4.composeMatrix(
+    [Number(position[0]) || 0, Number(position[1]) || 0, Number(position[2]) || 0],
+    [Number(rotation[0]) || 0, Number(rotation[1]) || 0, Number(rotation[2]) || 0],
+    [Number(scale[0]) ?? 1, Number(scale[1]) ?? 1, Number(scale[2]) ?? 1],
+  );
+}
+
+export function objectPartPlaces(sample, objectId) {
+  if (!sample?.parts) return null;
+  let places = null;
+  for (const [key, tracks] of sample.parts) {
+    const separator = key.indexOf('|');
+    if (separator < 0) continue;
+    const target = key.slice(0, separator);
+    const part = key.slice(separator + 1);
+    if (target !== objectId || !part) continue;
+    places = places || {};
+    places[part] = partMatrix(tracks);
+  }
+  return places;
+}
+
+export function objectOpacity(tracks, fallback = 1) {
+  if (!tracks || tracks.opacity == null) return fallback;
+  return Math.max(0, Math.min(1, Number(tracks.opacity)));
+}
+
+export function objectVisible(tracks, fallback = true) {
+  if (!tracks || tracks.visible == null) return fallback;
+  return Boolean(tracks.visible);
+}

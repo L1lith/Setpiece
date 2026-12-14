@@ -1499,6 +1499,89 @@
     color: var(--faint);
     font-size: 11px;
   }
+  .timeline-view {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .timeline-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 11px;
+  }
+  .timeline-head strong { color: var(--text); font-size: 11.5px; font-weight: 600; }
+  .timeline-head select,
+  .timeline-field select,
+  .timeline-field input[type="number"],
+  .timeline-field input[type="text"] {
+    min-width: 0;
+    background: #1b1d21;
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 4px 6px;
+    font: inherit;
+    font-size: 10.5px;
+    outline: none;
+  }
+  .timeline-head button,
+  .timeline-side button {
+    border: 1px solid #303845;
+    background: #1c2027;
+    color: var(--text);
+    border-radius: 5px;
+    padding: 4px 8px;
+    font: inherit;
+    font-size: 10px;
+    cursor: pointer;
+  }
+  .timeline-head button:hover,
+  .timeline-side button:hover { background: #252b34; }
+  .timeline-body { flex: 1 1 auto; min-height: 0; display: flex; gap: 10px; padding: 8px 10px; }
+  .timeline-track-list { flex: 1 1 auto; min-width: 0; overflow: auto; display: grid; align-content: start; gap: 2px; }
+  .timeline-track {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-height: 22px;
+    padding: 3px 6px;
+    border-radius: 4px;
+    color: var(--muted);
+    font-size: 10.5px;
+    background: #17191d;
+  }
+  .timeline-track .target { color: var(--text); }
+  .timeline-track .keys { margin-left: auto; color: var(--faint); font-variant-numeric: tabular-nums; }
+  .timeline-side { flex: 0 0 230px; display: grid; align-content: start; gap: 6px; }
+  .timeline-field { display: grid; grid-template-columns: 48px 1fr; gap: 6px; align-items: center; color: var(--muted); font-size: 10.5px; }
+  .timeline-field input[type="range"] { width: 100%; accent-color: var(--accent); }
+  .timeline-value { display: flex; gap: 4px; }
+  .timeline-value input { width: 0; flex: 1 1 0; }
+  .timeline-time { color: var(--faint); font-size: 10px; font-variant-numeric: tabular-nums; }
+  .timeline-states {
+    border-top: 1px solid var(--line);
+    padding: 6px 10px 8px;
+    display: grid;
+    gap: 3px;
+    max-height: 104px;
+    overflow: auto;
+  }
+  .timeline-state-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--muted);
+    font-size: 10.5px;
+  }
+  .timeline-state-row .state-name { color: var(--text); min-width: 58px; }
+  .timeline-state-row select { flex: 1 1 auto; min-width: 0; background: #1b1d21; color: var(--text); border: 1px solid var(--line); border-radius: 5px; padding: 3px 5px; font: inherit; font-size: 10px; }
+  .timeline-state-row button { padding: 3px 6px; }
+  .timeline-empty-text { color: var(--faint); font-size: 10.5px; padding: 4px 0; }
 
   .zoom {
     position: absolute;
@@ -1983,7 +2066,38 @@
         <div class="graph-head"><strong id="graph-title">Material graph</strong><span>RMB pan · wheel zoom</span></div>
         <div class="graph-surface" id="graph-surface"></div>
       </div>
-      <div class="workbench-view timeline-empty" data-view="timeline" hidden>No animation tracks yet</div>
+      <div class="workbench-view timeline-view" data-view="timeline" hidden>
+        <div class="timeline-head">
+          <strong>Animation</strong>
+          <select id="timeline-clip" title="Animation clip"></select>
+          <button id="timeline-new-clip" type="button">New clip</button>
+          <button id="timeline-add-key" type="button">Add key</button>
+        </div>
+        <div class="timeline-body">
+          <div class="timeline-track-list" id="timeline-tracks"></div>
+          <div class="timeline-side">
+            <label class="timeline-field"><span>Part</span><select id="timeline-part"></select></label>
+            <label class="timeline-field"><span>Property</span>
+              <select id="timeline-property">
+                <option value="position">Position</option>
+                <option value="rotation">Rotation</option>
+                <option value="scale">Scale</option>
+                <option value="opacity">Opacity</option>
+                <option value="visible">Visible</option>
+              </select>
+            </label>
+            <div class="timeline-value">
+              <input id="timeline-value-x" type="number" step="1" value="0" title="X / value">
+              <input id="timeline-value-y" type="number" step="1" value="0" title="Y">
+              <input id="timeline-value-z" type="number" step="1" value="0" title="Z">
+            </div>
+            <label class="timeline-field"><span>Scrub</span><input id="timeline-scrub" type="range" min="0" max="1" step="0.01" value="0"></label>
+            <span class="timeline-time" id="timeline-time">0.00 s</span>
+            <button id="timeline-clear-preview" type="button">Clear preview</button>
+          </div>
+        </div>
+        <div class="timeline-states" id="timeline-states"></div>
+      </div>
     </div>
     <div class="workbench-tabs">
       <button id="workbench-graph" type="button" data-panel="graph" aria-pressed="false">Graph</button>
