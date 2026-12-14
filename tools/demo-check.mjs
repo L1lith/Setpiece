@@ -215,6 +215,40 @@ try {
   );
   await new Promise((resolve) => setTimeout(resolve, 1600));
   await playPage.screenshot({ path: join(OUT, 'demo-play-start.png'), timeout: 20_000 });
+
+  // Normal click selection works while Play is running, and the selection
+  // outline stays visible above the retained scene.
+  const actorPoint = await playPage.evaluate(() => {
+    const editor = window.__scene3d;
+    const measured = editor.measure();
+    const actor = measured.objects.find((object) => object.id === 'actor');
+    const matrix = actor.displayMatrix;
+    const pixel = editor.project(matrix[12], matrix[13], matrix[14]);
+    const canvas = document.getElementById('view');
+    const rect = canvas.getBoundingClientRect();
+    const region = measured.region;
+    const sx = rect.width / Math.max(1, canvas.width);
+    const sy = rect.height / Math.max(1, canvas.height);
+    return {
+      x: rect.left + (region.x + pixel[0]) * sx,
+      y: rect.top + (region.y + pixel[1]) * sy,
+    };
+  });
+  await playPage.evaluate(() => window.__scene3d.select(null));
+  await playPage.mouse.click(actorPoint.x, actorPoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const playSelection = await playPage.evaluate(() => {
+    const measured = window.__scene3d.measure();
+    return {
+      selected: measured.selected,
+      active: measured.play?.active === true,
+      overlays: !document.getElementById('overlay-view').hidden || Boolean(measured.render?.retained) === false,
+    };
+  });
+  assert(playSelection.active && playSelection.selected?.kind === 'object' && playSelection.selected.id === 'actor',
+    `clicking Pip during Play selects it (${JSON.stringify(playSelection)})`);
+  await playPage.screenshot({ path: join(OUT, 'demo-play-selected.png'), timeout: 20_000 });
+
   const playNavBefore = await playPage.evaluate(() => {
     const measured = window.__scene3d.measure();
     return {
@@ -300,7 +334,7 @@ try {
   assert(play.level === 'second', `browser loading zone swaps level (${play.level})`);
   assert(/second/.test(play.status), `play status shows level (${play.status})`);
   await playPage.screenshot({ path: join(OUT, 'demo-play.png'), timeout: 20_000 });
-  browserReport = { orbit, orbitNav: { before: orbitBefore, after: orbitAfter }, playNav: { before: playNavBefore, after: playOrbitAfter }, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined } }, play };
+  browserReport = { orbit, selection: playSelection, orbitNav: { before: orbitBefore, after: orbitAfter }, playNav: { before: playNavBefore, after: playOrbitAfter }, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined } }, play };
   if (errors.length) failures.push(...errors.map((error) => `page error: ${error}`));
 } finally {
   await browser.close();

@@ -496,7 +496,11 @@ export function createSceneGL2Renderer(canvas) {
       if (hasParts && entry.object.kind !== 'svg') return { ok: false, reason: 'animation' };
       if (entry.object.kind === 'svg') {
         const prepared = resources.get(entry.object.id);
-        if (prepared && (hasParts || prepared.partSignature != null)) {
+        // Pick entries omit displayParts; only render entries may update or
+        // restore the animated texture. Otherwise clicking an animated object
+        // while Play is paused would reset it to the base pose.
+        if (prepared && entry.displayParts !== undefined
+          && (hasParts || prepared.partSignature != null)) {
           if (!updatePartTexture(entry, prepared, context.camera, context.width, context.height)) {
             return { ok: false, reason: 'animation' };
           }

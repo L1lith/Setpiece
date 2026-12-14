@@ -9078,17 +9078,10 @@ function paint() {
     state.last.height,
     region,
   );
-  if (playing) {
-    // Keep the origin crosshair visible above the Play frame so the axis
-    // crossing is identifiable when the floor covers it.
-    ctx2d = underlayCtx;
-    drawAxisOriginMarker();
-    if (overlayCanvas) overlayCanvas.hidden = true;
-    ctx2d = underlayCtx;
-    return;
-  }
   // In GPU mode or when a water overlay is present selection lives above the
-  // scene canvases. Otherwise the overlay layer stays hidden.
+  // scene canvases. Otherwise the overlay layer stays hidden. Play keeps the
+  // same selection overlay so clicking an entity (or a scene-list row) still
+  // selects and outlines it while the simulation runs.
   if (gpu || waterVisible) {
     if (overlayCanvas) overlayCanvas.hidden = false;
     ctx2d = overlayCtx;
@@ -9101,7 +9094,7 @@ function paint() {
     ctx2d.rect(region.x, region.y, region.w, region.h);
     ctx2d.clip();
   }
-  drawCollisionOverlays(camera, region);
+  if (!playing) drawCollisionOverlays(camera, region);
   if (state.view.mode === 'orbit') drawCameraObject(camera, region);
   drawSelection(camera, region);
   drawAxisOriginMarker();
@@ -13479,7 +13472,7 @@ function endDrag(event) {
   canvas.classList.remove('dragging');
   if (!wasClick && cameraDragHistory) pushHistory(cameraDragHistory);
   if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
-  if (wasClick && !state.playback?.active) pickAt(event);
+  if (wasClick) pickAt(event);
   else requestFullRender();
 }
 canvas.addEventListener('pointerup', endDrag);

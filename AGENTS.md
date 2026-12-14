@@ -1585,6 +1585,22 @@ Each of these was a real bug. Do not reintroduce them.
      The CPU compositor remains the fallback when WebGL2 is unavailable and is
      still used by deterministic CPU-pixel checks.
 
+
+156. **Selection stays available during Play, and selecting never rewrites an
+     animated pose.** Play used to skip click picking and return early from
+     `paint()` before selection overlays, so clicking the running demo (or its
+     scene-list rows) showed no outline or inspector reaction. Play now runs the
+     normal click-pick path after a camera drag ends without movement, draws the
+     selection outline/camera icon/inspector in both Camera and Orbit views
+     (clipped to the camera rectangle), and keeps collision debug overlays and
+     page outlines hidden while playing. Retained picking uses the last render's
+     playback `root` and the updated part texture; pick entries omit
+     `displayParts`, so `scene-gl2` only updates or restores an animated SVG
+     texture for render entries and a click on a paused animated object cannot
+     reset Pip to the base pose. `demo-check` projects Pip's world pose to client
+     coordinates and clicks it during active Play, asserting `selected.id ===
+     'actor'`.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
