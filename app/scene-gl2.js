@@ -267,6 +267,18 @@ export function createSceneGL2Renderer(canvas) {
     };
   }
 
+  // Padding can dwarf the document once a part is expanded many times. Keep the
+  // padded texture inside the source budgets (8192 px / 24 MP) instead of asking
+  // WebGL for an oversized surface or rasterising hundreds of megapixels.
+  function boundedTextureScale(doc, padding, preferred) {
+    const px = paddingPixels(doc, padding);
+    const width = (Number(doc.width) || 1) + px.left + px.right;
+    const height = (Number(doc.height) || 1) + px.top + px.bottom;
+    const sideBound = MAX_SOURCE_SIDE / Math.max(width, height, 1);
+    const pixelBound = Math.sqrt(MAX_SOURCE_PIXELS / Math.max(width * height, 1));
+    return Math.min(preferred, sideBound, pixelBound);
+  }
+
   async function prepareObject(object, style = 'editor', options = {}) {
     if (resources.has(object.id)) return resources.get(object.id);
     const reason = unsupportedReason(object, style);
@@ -285,12 +297,13 @@ export function createSceneGL2Renderer(canvas) {
         MAX_SOURCE_SIDE / longest,
       );
       const padding = normalizePadding(options.padding || object.animationPadding || ZERO_PADDING);
-      const layout = paddedTextureLayout(doc, scale, padding);
+      const boundedScale = boundedTextureScale(doc, padding, scale);
+      const layout = paddedTextureLayout(doc, boundedScale, padding);
       const texWidth = layout.texWidth;
       const texHeight = layout.texHeight;
       const decodeImage = object.imageDecoder || (() => null);
       const flat = buildScene(doc, {
-        viewMatrix: [scale, 0, 0, scale, layout.offsetX, layout.offsetY],
+        viewMatrix: [boundedScale, 0, 0, boundedScale, layout.offsetX, layout.offsetY],
         decodeImage,
       });
       const commands = compileScene(flat).commands;
@@ -311,10 +324,10 @@ export function createSceneGL2Renderer(canvas) {
         padding,
         flat,
         renderFlat: flat,
-        renderScale: scale,
+        renderScale: boundedScale,
         width,
         height,
-        scale,
+        scale: boundedScale,
         texWidth,
         texHeight,
         baseTexWidth: texWidth,
@@ -492,7 +505,8 @@ export function createSceneGL2Renderer(canvas) {
     }
     const doc = prepared.doc;
     const longest = Math.max(doc.width || 1, doc.height || 1);
-    const scale = clamp(bucket / longest, 1e-3, 64);
+    const preferredScale = clamp(bucket / longest, 1e-3, 64);
+    const scale = boundedTextureScale(doc, prepared.padding, preferredScale);
     const layout = paddedTextureLayout(doc, scale, prepared.padding);
     const texWidth = layout.texWidth;
     const texHeight = layout.texHeight;

@@ -10,7 +10,7 @@
 // texture layout stay fixed while the animation plays.
 import { buildScene } from './document.js';
 import { userSpaceOf } from './camera.js';
-import { applyPartTransforms, partBounds } from './parts.js';
+import { applyPartTransforms, partBounds, partRestPivot } from './parts.js';
 import { partMatrix, sampleClip } from './animation.js';
 import * as M2 from './matrix.js';
 import * as M4 from './mat4.js';
@@ -98,7 +98,7 @@ export function matrixTo2x3(matrix) {
   return [matrix[0], matrix[1], matrix[4], matrix[5], matrix[12], matrix[13]];
 }
 
-function placesFromSample(sample, objectId) {
+function placesFromSample(sample, objectId, pivotFor = null) {
   const places = {};
   for (const [key, tracks] of sample.parts || []) {
     const separator = key.indexOf('|');
@@ -106,7 +106,7 @@ function placesFromSample(sample, objectId) {
     if (key.slice(0, separator) !== objectId) continue;
     const part = key.slice(separator + 1);
     if (!part) continue;
-    places[part] = matrixTo2x3(partMatrix(tracks));
+    places[part] = matrixTo2x3(partMatrix(tracks, pivotFor ? pivotFor(part) : null));
   }
   return places;
 }
@@ -152,6 +152,12 @@ export function contentPaddingForAnimations({
     }
   }
 
+  const pivotFor = (part) => {
+    const rest = partRestPivot(scene, part);
+    if (!rest) return null;
+    const authoredDelta = authored[part];
+    return authoredDelta ? M2.apply(authoredDelta, rest[0], rest[1]) : rest;
+  };
   let minX = 0;
   let minY = 0;
   let maxX = uw;
@@ -160,7 +166,7 @@ export function contentPaddingForAnimations({
     if (!Object.keys(places).length) return;
     applyPartTransforms(scene, places);
     for (const part of Object.keys(places)) {
-      const box = partBounds(scene, part);
+      const box = partBounds(scene, part, { visual: true });
       if (!box) continue;
       if (box[0] < minX) minX = box[0];
       if (box[1] < minY) minY = box[1];
@@ -197,7 +203,7 @@ export function contentPaddingForAnimations({
         ? Math.min(time, clipDuration)
         : Math.min(time, clipDuration - 1e-6);
       const sample = sampleClip(clip, sampleTime);
-      const places = withAuthored(placesFromSample(sample, objectId));
+      const places = withAuthored(placesFromSample(sample, objectId, pivotFor));
       collectBounds(places);
     }
   }

@@ -1808,6 +1808,89 @@ Each of these was a real bug. Do not reintroduce them.
      is restored on release/confirm, so resting and exported artwork keep the
      original resolution.
 
+165. **Multi-part selection is ordered, with a primary entry for single-part
+     consumers.** `state.selectedParts` is the authoritative ordered list of
+     `{ objectId, part }` entries; `state.selectedPart` is always the last
+     (primary) entry so existing inspector/timeline code keeps working. Viewport
+     part picking in the Edit pencil tool uses Shift to add and Ctrl/Cmd to
+     toggle; tree part rows use the same modifiers in any mouse mode, while
+     Select/Extrude only select whole objects in the viewport. Owner objects are
+     synced into `selectedIds` so parts from different SVG objects can be
+     selected together, and history snapshots persist the part selection so
+     undo/redo keeps the same parts active. Every selected part draws its own
+     box (primary gets handles), the inspector shows `N PARTS`, and the panel
+     count reflects the part entries.
+
+166. **Alignment, distribution, anchors and overlap packing work on selected
+     parts.** When parts are selected, `selectionEntries()` returns one
+     `kind: 'part'` unit per part instead of the owner objects. Each unit's
+     bounds are the **world AABB of the part's visual bounds** (including scaled
+     stroke reach), projected through the object's authored matrix and
+     `artworkPlacement`. Translating a part resolves the world-axis delta onto
+     the object's plane (least squares), then into the part's parent frame, and
+     composes the translation onto the authored `partTransforms` delta. Parts
+     across objects align together: a pasted hero's arm aligned its world X-min
+     to the original's 12.52. Relative to: Last selected uses the primary part
+     as the fixed anchor; Move selection as group, Distribute and Remove
+     overlaps share the same units; Rearrange stays disabled because parts have
+     no render priority; preserve-group mode is ignored for parts. Every command
+     records one history entry and preserves the multi-part selection.
+
+167. **Multi-part G/R/S shares one pivot, and timeline keys write every selected
+     part.** `beginPartModal` snapshots every selected part target (object, part,
+     parent matrix, authored/animation deltas), computes a shared world pivot
+     from all visual bounds and maps it into each object's plane. For parts on
+     one object the same user-space transform is applied to every target through
+     `parent⁻¹ * T * parent * start`; for parts spanning objects, grab converts
+     the primary user delta into world space and back into each target's plane,
+     while rotate/scale use the mapped pivot. The HUD shows `N parts · Move`.
+     While Timeline preview is paused, confirm writes `position`, `rotation`
+     and/or `scale` keys at the playhead for every target that changed, without
+     mutating authored `partTransforms`; Esc/cancel restores every target.
+     One drag is one undo step, and undo restores the multi-part selection.
+
+168. **Part padding and overlays use visual bounds, including scaled strokes.**
+     A part transform scales its stroke as well as its geometry: the DeepSand
+     logo shackle (`rect3`, stroke-width 5.7) expanded 10x has a 57-unit stroke,
+     extending 28.5 user units beyond its path bounds. Geometry-only padding plus
+     the 6-unit safety margin clipped the expanded sides (the operator's
+     screenshot). `visualNodeBounds` expands every stroked shape by
+     `strokeWidth / 2 * (miter ? clamp(miterLimit, 1, 4) : 1)` before applying
+     the part matrix; `contentPaddingForAnimations` and the editor's
+     `partUserBoundsAt` (selection boxes, keyframe overlay, pivot, alignment)
+     use it. A Node render of the shackle at 3x and 10x reports zero non-empty
+     pixels on any padded-texture border, and `anim-check` asserts the margin and
+     edge coverage. Padded texture scale is also bounded by the 8192 px / 24 MP
+     source budgets so an extreme expansion cannot request an oversized surface.
+
+169. **Part rotation and scale animation pivot around the part, never the
+     document origin.** `partMatrix` used `M4.composeMatrix(position, rotation,
+     scale)`, so adding a 49 degree rotation key to a part that already had a
+     position track orbited the part around the parent's `(0, 0)` and flung it
+     far outside the SVG (the operator's screenshot; `rect3` centre is ~40 user
+     units from the layer origin, so the origin orbit displaced it ~33 units).
+     `parts.js` now exports `partRestPivot(scene, key)` (cached WeakMap): the
+     visual-bounds centre of the part subtree in its parent/delta coordinate
+     space. `partMatrix(tracks, fallbackPivot)` composes `T(position) *
+     T(pivot) * R * S * T(-pivot)`, using `tracks.pivot` or a caller fallback;
+     a rotation-only track leaves its pivot fixed. `sampleClip` carries
+     `track.pivot` onto sampled part tracks, `blendSamples` preserves it,
+     `scene-schema` serializes it, `animation-bounds` falls back to the scene
+     rest pivot, and all editor samplers pass a live fallback through
+     `partPivotForTrack` (which applies the authored part delta so an animation
+     rotates the statically posed part in place). Pivots are hydrated on scene
+     load, history restore, `upsertAnimation` and before save, and refreshed
+     whenever `setAuthoredPartMatrix` changes a part. `applyPartModalKeyframes`
+     converts decomposed deltas back into stored position keys by subtracting
+     `pivot - R*S*pivot`: a single-part rotation writes position 0 (no bogus
+     compensating translation) while shared-pivot multi-part rotation writes the
+     orbit offset. Tests: `anim-check` checks fixed pivot / rotated point /
+     sampled pivot / blended pivot / no origin-orbit padding; `schema-check`
+     preserves `pivot`; `demo-check` adds a 49 degree arm rotation through the
+     real Timeline Add key UI on top of its position track, asserts the sampled
+     pivot is `[31.5, 25.25]`, the rendered part centre shifts < 6 units, and
+     undo removes the track.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the

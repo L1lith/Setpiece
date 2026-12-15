@@ -130,7 +130,7 @@ import {
 } from './editor/project-bridge.js';
 import { emptyGraphDoc } from './editor/graph-bridge.js';
 import { createPlayController } from './editor/play-controller.js';
-import { collectParts, partKey } from '../engine/src/parts.js';
+import { collectParts, partKey, visualNodeBounds, partRestPivot } from '../engine/src/parts.js';
 import * as M2 from '../engine/src/matrix.js';
 import {
   sampleClip,
@@ -411,7 +411,8 @@ state.timelineDrag = null;
 state.timelinePreviewPlaying = false;
 state.timelineTransition = null;
 state.keyframeOverlayDebug = null;
-state.selectedPart = null; // { objectId, part } virtual SVG component selection
+state.selectedPart = null; // primary/only virtual SVG component selection
+state.selectedParts = []; // ordered { objectId, part } multi-part selection
 state.vectorCollapsed = new Set();
 state.vectorPartCollapsed = new Set();
 state.exportOverride = null;
@@ -453,6 +454,7 @@ function restoreHistorySnapshot(snapshot) {
   if (snapshot.colliders) state.colliders = JSON.parse(JSON.stringify(snapshot.colliders));
   if (snapshot.triggers) state.triggers = JSON.parse(JSON.stringify(snapshot.triggers));
   if (snapshot.animations) state.animations = JSON.parse(JSON.stringify(snapshot.animations));
+  hydratePartTrackPivots();
   if (snapshot.stateMachines) state.stateMachines = JSON.parse(JSON.stringify(snapshot.stateMachines));
   if (snapshot.rig) state.rig = JSON.parse(JSON.stringify(snapshot.rig));
   if (snapshot.voxel) state.voxel = JSON.parse(JSON.stringify(snapshot.voxel));
@@ -462,7 +464,6 @@ function restoreHistorySnapshot(snapshot) {
   state.groupSeq = snapshot.groupSeq || state.groupSeq;
   state.sceneRadius = snapshot.sceneRadius;
   if (snapshot.view) state.view = { ...snapshot.view, target: [...snapshot.view.target] };
-  state.selectedPart = null;
   const selected = snapshot.selected;
   const selectedIds = (snapshot.selectedIds || (selected?.kind === 'object' ? [selected.id] : []))
     .filter((id) => state.objects.some((object) => object.id === id));
@@ -476,6 +477,20 @@ function restoreHistorySnapshot(snapshot) {
   } else {
     state.selected = null;
   }
+  state.selectedParts = [];
+  const snapshotParts = Array.isArray(snapshot.selectedParts)
+    ? snapshot.selectedParts
+    : (snapshot.selectedPart ? [snapshot.selectedPart] : []);
+  for (const entry of snapshotParts) {
+    if (!entry?.objectId || !entry.part) continue;
+    if (!selectedIds.includes(entry.objectId)) continue;
+    const object = state.objects.find((candidate) => candidate.id === entry.objectId);
+    if (!object || object.kind !== 'svg') continue;
+    if (!vectorPartsFor(object)?.nodes.has(entry.part)) continue;
+    if (state.selectedParts.some((candidate) => candidate.objectId === entry.objectId && candidate.part === entry.part)) continue;
+    state.selectedParts.push({ objectId: entry.objectId, part: entry.part });
+  }
+  state.selectedPart = state.selectedParts.length ? { ...state.selectedParts[state.selectedParts.length - 1] } : null;
   syncToolbar();
   syncLensControls();
   updateObjectList();
@@ -608,6 +623,51 @@ function authoredPartDeltas(object) {
   return normalizePartTransforms(object?.partTransforms);
 }
 
+function trackPropertyNeedsPivot(property) {
+  return property === 'rotation' || property === 'scale' || property === 'transform';
+}
+
+// Rotation/scale part keys act around the part's own geometry centre (in its
+// parent/delta coordinate space), transformed by the current authored part
+// transform so animation rotates the posed part in place. Without this the
+// matrix rotated around the document origin and the part flew across the SVG.
+function partPivotForTrack(object, partKey) {
+  const scene = object?.scene || object?.renderScene;
+  const rest = partRestPivot(scene, partKey);
+  if (!rest) return null;
+  const authored = authoredPartDeltas(object)[partKey];
+  return authored ? M2.apply(authored, rest[0], rest[1]) : [rest[0], rest[1]];
+}
+
+function syncPartTrackPivot(track) {
+  if (!track || !track.part || !trackPropertyNeedsPivot(track.property)) return false;
+  const object = state.objects.find((entry) => entry.id === track.target);
+  if (!object) return false;
+  const pivot = partPivotForTrack(object, track.part);
+  if (!pivot) return false;
+  if (Array.isArray(track.pivot)
+    && Math.abs(Number(track.pivot[0]) - pivot[0]) < 1e-6
+    && Math.abs(Number(track.pivot[1]) - pivot[1]) < 1e-6) return false;
+  track.pivot = [Number(pivot[0]), Number(pivot[1])];
+  return true;
+}
+
+function refreshObjectPartTrackPivots(object) {
+  if (!object || !Array.isArray(state.animations)) return;
+  for (const clip of state.animations) {
+    for (const track of clip.tracks || []) {
+      if (track.target === object.id) syncPartTrackPivot(track);
+    }
+  }
+}
+
+function hydratePartTrackPivots() {
+  if (!Array.isArray(state.animations)) return;
+  for (const clip of state.animations) {
+    for (const track of clip.tracks || []) syncPartTrackPivot(track);
+  }
+}
+
 function setAuthoredPartMatrix(object, partKey, matrix) {
   if (!object || !partKey) return;
   const identity = !matrix || (
@@ -620,10 +680,12 @@ function setAuthoredPartMatrix(object, partKey, matrix) {
       delete object.partTransforms[partKey];
       if (!Object.keys(object.partTransforms).length) object.partTransforms = undefined;
     }
+    refreshObjectPartTrackPivots(object);
     return;
   }
   if (!object.partTransforms) object.partTransforms = {};
   object.partTransforms[partKey] = matrix.slice(0, 6).map(Number);
+  refreshObjectPartTrackPivots(object);
 }
 
 function objectPartPlacesFor(object) {
@@ -897,13 +959,31 @@ const cameraSelected = () => state.selected && state.selected.kind === 'camera';
 // without inventing a frustum-sized bounding box. Before this, selecting the
 // camera together with objects left the camera out of both the count and the
 // motion, and Relative to: Last selected dereferenced a null anchor.
+function partAlignmentEntries() {
+  return partSelectionEntries().map((entry) => ({
+    kind: 'part',
+    id: `${entry.objectId}|${entry.part}`,
+    objectId: entry.objectId,
+    part: entry.part,
+    object: state.objects.find((object) => object.id === entry.objectId),
+  })).filter((entry) => entry.object);
+}
+
 function primarySelectionEntry() {
+  const parts = partAlignmentEntries();
+  if (parts.length) {
+    const primary = state.selectedPart;
+    return parts.find((entry) => entry.objectId === primary?.objectId
+      && entry.part === primary?.part) || parts[parts.length - 1];
+  }
   if (cameraSelected()) return { kind: 'camera', id: 'camera' };
   const object = selectedObject();
   return object ? { kind: 'object', id: object.id, object } : null;
 }
 
 function selectionEntries() {
+  const parts = partAlignmentEntries();
+  if (parts.length) return parts;
   const entries = selectedObjects().map((object) => ({
     kind: 'object',
     id: object.id,
@@ -913,7 +993,30 @@ function selectionEntries() {
   return entries;
 }
 
+function partAlignmentBounds(object, part) {
+  const bounds = partUserBoundsAt(object, part, objectPartPlacesFor(object));
+  if (!bounds) return null;
+  const root = M4.multiply(object.matrix, artworkPlacement(object.doc));
+  const [x0, y0, x1, y1] = bounds;
+  const min = [Infinity, Infinity, Infinity];
+  const max = [-Infinity, -Infinity, -Infinity];
+  for (const [x, y] of [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]) {
+    const point = M4.transformPoint(root, x, y, 0);
+    for (let axis = 0; axis < 3; axis++) {
+      min[axis] = Math.min(min[axis], point[axis]);
+      max[axis] = Math.max(max[axis], point[axis]);
+    }
+  }
+  return {
+    min,
+    max,
+    center: [(min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2],
+    size: [max[0] - min[0], max[1] - min[1], max[2] - min[2]],
+  };
+}
+
 function entryWorldBounds(entry) {
+  if (entry.kind === 'part') return partAlignmentBounds(entry.object, entry.part);
   if (entry.kind !== 'camera') return objectWorldBounds(entry.object);
   const position = positionOf(state.camera.matrix);
   return {
@@ -938,8 +1041,42 @@ function entriesWorldBounds(entries) {
   return { min, max, center, size: [max[0] - min[0], max[1] - min[1], max[2] - min[2]] };
 }
 
+function translatePartWorldAxis(object, part, axis, amount) {
+  if (!Number.isFinite(amount) || Math.abs(amount) < 1e-9) return;
+  const world = [0, 0, 0];
+  world[AXIS_INDEX[axis]] = amount;
+  // Solve the world translation in the object's authored plane (least squares
+  // for an axis outside the plane), then convert it to the part's parent frame.
+  const root = M4.multiply(object.matrix, artworkPlacement(object.doc));
+  const ux = [root[0], root[1], root[2]];
+  const vy = [root[4], root[5], root[6]];
+  const a = dot3(ux, ux);
+  const b = dot3(ux, vy);
+  const c = dot3(vy, vy);
+  const d = dot3(ux, world);
+  const e = dot3(vy, world);
+  const det = a * c - b * b;
+  if (Math.abs(det) < 1e-12) return;
+  const userX = (d * c - b * e) / det;
+  const userY = (a * e - b * d) / det;
+  const authored = authoredPartDeltas(object);
+  const context = partTransformContext(object, part, authored);
+  if (!context?.parentMatrix) return;
+  const parent = context.parentMatrix;
+  const pdet = parent[0] * parent[3] - parent[2] * parent[1];
+  if (Math.abs(pdet) < 1e-12) return;
+  const tx = (userX * parent[3] - parent[2] * userY) / pdet;
+  const ty = (parent[0] * userY - userX * parent[1]) / pdet;
+  const current = authored[part] ? authored[part].slice() : M2.identity();
+  setAuthoredPartMatrix(object, part, M2.multiply(M2.translate(tx, ty), current));
+}
+
 function translateEntryAxis(entry, axis, amount) {
   if (!Number.isFinite(amount) || Math.abs(amount) < 1e-9) return;
+  if (entry.kind === 'part') {
+    translatePartWorldAxis(entry.object, entry.part, axis, amount);
+    return;
+  }
   const delta = [0, 0, 0];
   delta[AXIS_INDEX[axis]] = amount;
   const translation = M4.translate(delta[0], delta[1], delta[2]);
@@ -956,7 +1093,7 @@ function translateEntryAxis(entry, axis, amount) {
 // group participate as a single aligned box next to ungrouped objects.
 function alignmentUnits() {
   const entries = selectionEntries();
-  if (!state.alignPreserveGroups) {
+  if (!state.alignPreserveGroups || entries.some((entry) => entry.kind === 'part')) {
     return entries.map((entry) => ({
       kind: entry.kind,
       id: entry.kind === 'camera' ? 'camera' : entry.id,
@@ -1205,6 +1342,7 @@ function updateAlignPanel() {
   if (!alignGrid) return;
   const entries = selectionEntries();
   const objects = selectedObjects();
+  const partMode = entries.some((entry) => entry.kind === 'part');
   const count = entries.length;
   if (alignCountEl) alignCountEl.textContent = count ? `${count} selected` : '';
   const relative = alignRelative.value;
@@ -1222,10 +1360,11 @@ function updateAlignPanel() {
     button.disabled = count < 3;
   });
   rearrangeRow.querySelectorAll('button[data-rearrange]').forEach((button) => {
-    button.disabled = objects.length === 0;
+    button.disabled = partMode || objects.length === 0;
   });
-  overlapApply.disabled = objects.length < 2;
-  overlapInputs.forEach((input) => { input.disabled = objects.length < 2; });
+  const canPack = partMode ? count >= 2 : objects.length >= 2;
+  overlapApply.disabled = !canPack;
+  overlapInputs.forEach((input) => { input.disabled = !canPack; });
 }
 
 function translateObjectAxis(object, axis, amount) {
@@ -1353,6 +1492,7 @@ function distributeSelected(axis, mode) {
 }
 
 function rearrangeSelected(mode) {
+  if (partSelectionEntries().length) return;
   const objects = selectedObjects();
   if (!objects.length) return;
   const historyBefore = captureHistorySnapshot();
@@ -1372,6 +1512,32 @@ function rearrangeSelected(mode) {
 }
 
 function removeOverlaps() {
+  if (partSelectionEntries().length) {
+    const units = alignmentUnits();
+    if (units.length < 2) return;
+    const historyBefore = captureHistorySnapshot();
+    const gaps = overlapInputs.map((input) => Number(input.value) || 0);
+    for (const axis of ['x', 'y', 'z']) {
+      const index = AXIS_INDEX[axis];
+      const gap = gaps[index];
+      const items = units
+        .map((unit) => ({ unit, bounds: unitWorldBounds(unit) }))
+        .sort((a, b) => a.bounds.min[index] - b.bounds.min[index]);
+      let cursor = null;
+      for (const item of items) {
+        if (cursor != null) {
+          const bounds = unitWorldBounds(item.unit);
+          const targetMin = cursor + gap;
+          if (bounds.min[index] < targetMin - 1e-9) {
+            translateUnitAxis(item.unit, axis, targetMin - bounds.min[index]);
+          }
+        }
+        cursor = unitWorldBounds(item.unit).max[index];
+      }
+    }
+    finishAlignment(historyBefore);
+    return;
+  }
   const objects = selectedObjects();
   if (objects.length < 2) return;
   const historyBefore = captureHistorySnapshot();
@@ -1548,7 +1714,7 @@ function pasteClipboardObjects() {
   });
   state.selectedIds = pastedIds;
   state.selected = pastedIds[pastedIds.length - 1] || null;
-  state.selectedPart = null;
+  clearSelectedParts();
   updateObjectList();
   updateInspector();
   requestRender(1);
@@ -2351,6 +2517,7 @@ function ensureTimelineTrack(clip, targetId, part, property) {
 function setTimelineKeyValue(clip, targetId, part, property, time, value, easing = null) {
   if (!clip) return null;
   const track = ensureTimelineTrack(clip, targetId, part, property);
+  if (part && trackPropertyNeedsPivot(property)) syncPartTrackPivot(track);
   const at = Math.max(0, Number(time) || 0);
   let key = track.keys.find((entry) => Math.abs(entry.time - at) < 1e-5);
   if (key) {
@@ -2661,20 +2828,17 @@ function syncPartSelectionForTrack(track) {
   if (!track) return;
   const object = state.objects.find((entry) => entry.id === track.target);
   if (!object) return;
-  const previous = state.selectedPart;
+  const previous = partSelectionEntries();
+  let next = previous;
   if (track.part && vectorPartsFor(object)?.nodes.has(track.part)) {
-    state.selectedPart = { objectId: object.id, part: track.part };
-  } else if (state.selectedPart?.objectId === object.id) {
-    state.selectedPart = null;
+    next = [{ objectId: object.id, part: track.part }];
+  } else if (previous.some((entry) => entry.objectId === object.id)) {
+    next = previous.filter((entry) => entry.objectId !== object.id);
   }
-  const changed = Boolean(previous !== state.selectedPart
-    && (!previous || !state.selectedPart
-      || previous.objectId !== state.selectedPart.objectId
-      || previous.part !== state.selectedPart.part));
-  if (changed) {
-    syncOutlinerPartSelection();
-    updateInspector();
-  }
+  if (JSON.stringify(previous) === JSON.stringify(next)) return;
+  setPartSelection(next, { syncObjects: false });
+  syncOutlinerPartSelection();
+  updateInspector();
 }
 
 function syncTimelineTracks(clip) {
@@ -3245,7 +3409,7 @@ function deleteTimelineKey() {
 
 function buildTimelinePreviewEntry(object, sample) {
   const tracks = sample.objects.get(object.id) || null;
-  const parts = objectPartPlaces(sample, object.id);
+  const parts = objectPartPlaces(sample, object.id, (part) => partPivotForTrack(object, part));
   const matrix = applyObjectTracks(object.matrix, tracks);
   const opacity = animationOpacity(tracks, object.opacity ?? 1);
   const visible = animationVisible(tracks, object.visible !== false);
@@ -3894,9 +4058,9 @@ timelinePartSelect?.addEventListener('change', () => {
   const part = timelinePartSelect.value || null;
   if (object) {
     if (part && vectorPartsFor(object)?.nodes.has(part)) {
-      state.selectedPart = { objectId: object.id, part };
-    } else if (state.selectedPart?.objectId === object.id) {
-      state.selectedPart = null;
+      setPartSelection([{ objectId: object.id, part }], { syncObjects: false });
+    } else if (partSelectionEntries().some((entry) => entry.objectId === object.id)) {
+      setPartSelection(partSelectionEntries().filter((entry) => entry.objectId !== object.id), { syncObjects: false });
     }
     syncOutlinerPartSelection();
     updateInspector();
@@ -3922,6 +4086,7 @@ timelineValueInputs.forEach((input) => {
     if (!selection) return;
     if ((timelinePropertySelect?.value || 'position') !== selection.track.property) return;
     if ((timelinePartSelect?.value || null) !== (selection.track.part || null)) return;
+    if (selection.track.part) syncPartTrackPivot(selection.track);
     selection.key.value = timelineValueFromInputs(selection.track.property);
     markProjectDirty();
     applyTimelinePreview();
@@ -6295,7 +6460,7 @@ function deleteSelectedObject() {
   pruneEmptyGroups();
   state.selected = null;
   state.selectedIds = [];
-  state.selectedPart = null;
+  clearSelectedParts();
   updateObjectList();
   updateSceneMeta();
   updateInspector();
@@ -6942,32 +7107,121 @@ function dismissInspector() {
   syncInspectorPin();
 }
 
-function selectVectorPart(objectId, partKey, { additive = false } = {}) {
+function clearSelectedParts() {
+  state.selectedPart = null;
+  state.selectedParts = [];
+}
+
+// Ordered, validated part selection entries. `state.selectedPart` stays the
+// primary (last-selected) entry for single-part consumers, while
+// `state.selectedParts` carries the multi-selection.
+function partSelectionEntries() {
+  const raw = Array.isArray(state.selectedParts) && state.selectedParts.length
+    ? state.selectedParts
+    : (state.selectedPart ? [state.selectedPart] : []);
+  const out = [];
+  const seen = new Set();
+  for (const entry of raw) {
+    if (!entry || !entry.objectId || !entry.part) continue;
+    const key = `${entry.objectId}|${entry.part}`;
+    if (seen.has(key)) continue;
+    const object = state.objects.find((candidate) => candidate.id === entry.objectId);
+    if (!object || object.kind !== 'svg') continue;
+    const tree = vectorPartsFor(object);
+    if (!tree || !tree.nodes.has(entry.part)) continue;
+    seen.add(key);
+    out.push({ objectId: entry.objectId, part: entry.part });
+  }
+  return out;
+}
+
+function selectedPartsForObject(objectId) {
+  return partSelectionEntries().filter((entry) => entry.objectId === objectId);
+}
+
+function isSelectedPart(objectId, part) {
+  return partSelectionEntries().some((entry) => entry.objectId === objectId && entry.part === part);
+}
+
+function samePartEntry(a, b) {
+  return Boolean(a && b && a.objectId === b.objectId && a.part === b.part);
+}
+
+function setPartSelection(entries, { fallbackObjectId = null, syncObjects = true } = {}) {
+  const valid = [];
+  const seen = new Set();
+  for (const entry of entries || []) {
+    if (!entry || !entry.objectId || !entry.part) continue;
+    const key = `${entry.objectId}|${entry.part}`;
+    if (seen.has(key)) continue;
+    const object = state.objects.find((candidate) => candidate.id === entry.objectId);
+    if (!object || object.kind !== 'svg') continue;
+    const tree = vectorPartsFor(object);
+    if (!tree || !tree.nodes.has(entry.part)) continue;
+    seen.add(key);
+    valid.push({ objectId: entry.objectId, part: entry.part });
+  }
+  state.selectedParts = valid;
+  state.selectedPart = valid.length ? { ...valid[valid.length - 1] } : null;
+  if (syncObjects) {
+    if (valid.length) {
+      const ids = [];
+      for (const entry of valid) {
+        if (!ids.includes(entry.objectId)) ids.push(entry.objectId);
+      }
+      selectObjectIdsExact(state, ids);
+      const primary = valid[valid.length - 1];
+      state.selected = { kind: 'object', id: primary.objectId };
+      state.selectionAnchor = { kind: 'object', id: primary.objectId };
+      state.inspectorDismissed = Boolean(pinnedCardFor({ kind: 'object', id: primary.objectId }));
+    } else if (fallbackObjectId) {
+      selectObjectInState(state, fallbackObjectId, {
+        additive: false,
+        pinned: Boolean(pinnedCardFor({ kind: 'object', id: fallbackObjectId })),
+      });
+    }
+  }
+  return valid;
+}
+
+function selectVectorPart(objectId, partKey, { additive = false, toggle = false } = {}) {
   const object = state.objects.find((entry) => entry.id === objectId);
   if (!object) return null;
-  if (additive) {
-    selectObject(objectId, { additive: true });
-    return state.selectedPart ? { ...state.selectedPart } : null;
-  }
   const tree = vectorPartsFor(object);
-  if (!partKey || !tree?.nodes?.has(partKey)) {
-    selectObject(objectId);
+  if (!object || object.kind !== 'svg' || !partKey || !tree?.nodes?.has(partKey)) {
+    if (!additive) selectObject(objectId);
     return null;
   }
-  selectObjectInState(state, objectId, {
-    additive: false,
-    pinned: Boolean(pinnedCardFor({ kind: 'object', id: objectId })),
-  });
-  state.selectedPart = { objectId, part: partKey };
+  if (!additive) {
+    selectObjectInState(state, objectId, {
+      additive: false,
+      pinned: Boolean(pinnedCardFor({ kind: 'object', id: objectId })),
+    });
+    setPartSelection([{ objectId, part: partKey }], { syncObjects: true });
+  } else {
+    const entries = partSelectionEntries();
+    const index = entries.findIndex((entry) => entry.objectId === objectId && entry.part === partKey);
+    if (toggle && index >= 0) {
+      entries.splice(index, 1);
+    } else if (index < 0) {
+      entries.push({ objectId, part: partKey });
+    } else {
+      // Shift-clicking an already selected part keeps it selected and makes
+      // it the primary/anchor entry, matching the last-selected convention.
+      entries.splice(index, 1);
+      entries.push({ objectId, part: partKey });
+    }
+    setPartSelection(entries, { fallbackObjectId: objectId, syncObjects: true });
+  }
   updateObjectList();
   updateInspector();
   syncTimelineForSelection();
   requestRender(1);
-  return { ...state.selectedPart };
+  return state.selectedPart ? { ...state.selectedPart } : null;
 }
 
 function selectObject(id, { additive = false } = {}) {
-  state.selectedPart = null;
+  clearSelectedParts();
   if (!id) {
     clearSelection();
     return;
@@ -6983,7 +7237,7 @@ function selectObject(id, { additive = false } = {}) {
 }
 
 function selectCamera({ additive = false } = {}) {
-  state.selectedPart = null;
+  clearSelectedParts();
   selectCameraInState(state, {
     additive,
     pinned: Boolean(pinnedCardFor({ kind: 'camera' })),
@@ -6995,7 +7249,7 @@ function selectCamera({ additive = false } = {}) {
 }
 
 function clearSelection() {
-  state.selectedPart = null;
+  clearSelectedParts();
   clearSelectionInState(state);
   updateObjectList();
   updateInspector();
@@ -7028,7 +7282,7 @@ function makeEyeButton(visible, label, onToggle) {
 
 function selectObjectSet(ids, { additive = false, primary = null } = {}) {
   const validIds = state.objects.map((object) => object.id);
-  state.selectedPart = null;
+  clearSelectedParts();
   if (!selectObjectSetInState(state, ids, { additive, primary, validIds })) return;
   updateObjectList();
   updateInspector();
@@ -7145,7 +7399,7 @@ function findListRow(entry) {
 }
 
 function finishListSelection(entries, primary) {
-  state.selectedPart = null;
+  clearSelectedParts();
   const ids = entries.flatMap(listEntryIds);
   state.selectedIds = [...new Set(ids)];
   state.cameraInSelection = entries.some((entry) => entry.kind === 'camera');
@@ -7173,7 +7427,7 @@ function finishListSelection(entries, primary) {
 }
 
 function toggleListEntry(entry) {
-  state.selectedPart = null;
+  clearSelectedParts();
   if (entry.kind === 'camera') {
     state.cameraInSelection = !state.cameraInSelection;
     if (!state.cameraInSelection) {
@@ -7469,7 +7723,7 @@ function vectorPartsFor(object) {
 function selectedPartKey(object = selectedObject()) {
   const selection = state.selectedPart;
   if (!selection || !object || selection.objectId !== object.id) return null;
-  if (state.selectedIds.length !== 1) return null;
+  if (!state.selectedIds.includes(object.id)) return null;
   const tree = vectorPartsFor(object);
   if (!tree || !tree.nodes.has(selection.part)) return null;
   return selection.part;
@@ -7483,20 +7737,24 @@ function vectorPartLabel(object, partKey) {
 
 function syncOutlinerPartSelection() {
   if (!objectsEl) return;
-  const partObjectId = selectedPartKey() ? state.selectedPart.objectId : null;
-  const partKey = selectedPartKey();
+  const entries = partSelectionEntries();
+  const primary = state.selectedPart && entries.some((entry) => samePartEntry(entry, state.selectedPart))
+    ? state.selectedPart
+    : null;
+  const partObjectIds = new Set(entries.map((entry) => entry.objectId));
   for (const row of objectsEl.querySelectorAll('.object[data-id]')) {
     const id = row.dataset.id;
     if (id === 'camera') continue;
-    const partSelected = Boolean(partObjectId && partObjectId === id);
+    const partSelected = partObjectIds.has(id);
     row.setAttribute('aria-current', String(!partSelected && state.selectedIds.includes(id)));
     row.classList.toggle('primary', !partSelected
       && state.selected?.kind === 'object' && state.selected.id === id);
   }
   for (const row of objectsEl.querySelectorAll('.vector-part, .vector-part-group')) {
-    const selected = Boolean(partKey && row.dataset.objectId === partObjectId && row.dataset.part === partKey);
+    const selected = entries.some((entry) => entry.objectId === row.dataset.objectId && entry.part === row.dataset.part);
+    const isPrimary = Boolean(primary && primary.objectId === row.dataset.objectId && primary.part === row.dataset.part);
     row.setAttribute('aria-current', String(selected));
-    row.classList.toggle('primary', selected);
+    row.classList.toggle('primary', isPrimary);
   }
 }
 
@@ -7712,7 +7970,8 @@ function updateObjectList() {
 
   const appendVectorPartRow = (node, object, depth, container) => {
     const hasChildren = node.children.length > 0;
-    const selected = Boolean(state.selectedPart
+    const selected = isSelectedPart(object.id, node.key);
+    const primaryPart = Boolean(state.selectedPart
       && state.selectedPart.objectId === object.id
       && state.selectedPart.part === node.key);
     const row = document.createElement('div');
@@ -7723,7 +7982,7 @@ function updateObjectList() {
     row.style.paddingLeft = `${depth * 14}px`;
     row.draggable = false;
     row.setAttribute('aria-current', String(selected));
-    row.classList.toggle('primary', selected);
+    row.classList.toggle('primary', primaryPart);
     row.classList.toggle('eye-off', !objectVisible(object));
     row.title = `${node.tag || node.kind} · ${node.key}`;
     const eyeSpacer = document.createElement('span');
@@ -7746,8 +8005,12 @@ function updateObjectList() {
       hit.append(kind);
     }
     hit.addEventListener('click', (event) => {
-      if (event.shiftKey || event.metaKey || event.ctrlKey) {
-        selectObject(object.id, { additive: true });
+      if (event.shiftKey) {
+        selectVectorPart(object.id, node.key, { additive: true, toggle: false });
+        return;
+      }
+      if (event.metaKey || event.ctrlKey) {
+        selectVectorPart(object.id, node.key, { additive: true, toggle: true });
         return;
       }
       selectVectorPart(object.id, node.key);
@@ -7769,7 +8032,13 @@ function updateObjectList() {
       row.classList.toggle('collapsed', collapsed);
       row.addEventListener('click', (event) => {
         if (event.target.closest('.row-hit, .disclosure, button, input, select')) return;
-        if (!event.shiftKey && !event.metaKey && !event.ctrlKey) selectVectorPart(object.id, node.key);
+        if (event.shiftKey) {
+          selectVectorPart(object.id, node.key, { additive: true, toggle: false });
+        } else if (event.metaKey || event.ctrlKey) {
+          selectVectorPart(object.id, node.key, { additive: true, toggle: true });
+        } else {
+          selectVectorPart(object.id, node.key);
+        }
       });
     }
     container.appendChild(row);
@@ -7792,7 +8061,7 @@ function updateObjectList() {
     const vectorTree = object.kind === 'svg' ? vectorPartsFor(object) : null;
     const vectorRoots = vectorTree?.roots || [];
     const hasParts = vectorRoots.length > 0;
-    const partSelected = Boolean(selectedPartKey(object));
+    const partSelected = selectedPartsForObject(object.id).length > 0;
     const objectCurrent = !partSelected && state.selectedIds.includes(object.id);
     const row = document.createElement('div');
     row.className = `object${inGroup ? ' child' : ''}${hasParts ? ' vector-group' : ''}`;
@@ -8149,7 +8418,10 @@ function updateInspector() {
   selName.textContent = object
     ? (selectedPart ? `${object.name} · ${vectorPartLabel(object, selectedPart)}` : object.name)
     : 'Camera';
-  selKind.textContent = object ? (selectedPart ? 'PART' : (object.kindLabel || 'SVG')) : 'CAM';
+  const partCount = partSelectionEntries().length;
+  selKind.textContent = object
+    ? (selectedPart ? (partCount > 1 ? `${partCount} PARTS` : 'PART') : (object.kindLabel || 'SVG'))
+    : 'CAM';
   posInputs.forEach((input, index) => { input.value = roundText(parts.position[index]); });
   rotInputs.forEach((input, index) => { input.value = roundText(parts.rotation[index]); });
   scaleInputs.forEach((input, index) => { input.value = roundText(parts.scale[index]); });
@@ -8193,7 +8465,7 @@ function updateInspector() {
   document.getElementById('frame-camera-row').hidden = !camera;
   selectionHint.textContent = object
     ? (selectedPart
-      ? `${vectorPartLabel(object, selectedPart)} · G move · R rotate · S scale · X/Y/Z axis`
+      ? `${partCount > 1 ? `${partCount} parts` : vectorPartLabel(object, selectedPart)} · G move · R rotate · S scale · X/Y/Z axis`
       : (timelineEditingActive() && preview
         ? `Key ${state.timelineTime.toFixed(2)}s · G move · R rotate · S scale`
         : 'G move · R rotate · S scale · X/Y/Z axis'))
@@ -10355,7 +10627,7 @@ async function exportAnimatedScene(options) {
       if (motion.mode === 'clip') {
         const sample = sampleClip(motion.clip, time);
         const tracks = sample.objects.get(clipObject.id) || null;
-        const parts = objectPartPlaces(sample, clipObject.id);
+        const parts = objectPartPlaces(sample, clipObject.id, (part) => partPivotForTrack(clipObject, part));
         const matrix = applyObjectTracks(clipObject.matrix, tracks);
         const opacity = animationOpacity(tracks, clipObject.opacity ?? 1);
         const visible = animationVisible(tracks, clipObject.visible !== false);
@@ -11851,8 +12123,9 @@ function partUserBoundsAt(object, targetPart, places) {
       found = true;
       insideNow = true;
     }
-    if (insideNow && Array.isArray(node.bounds)) {
-      const [x0, y0, x1, y1] = node.bounds;
+    const visualBounds = insideNow ? visualNodeBounds(node) : null;
+    if (visualBounds) {
+      const [x0, y0, x1, y1] = visualBounds;
       for (const [x, y] of [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]) {
         const [px, py] = M2.apply(matrix, x, y);
         if (px < minX) minX = px;
@@ -11891,7 +12164,7 @@ function keyframeReferencePoint(bounds, property) {
 function sampleKeyframeTarget(object, camera, clip, time, part, property) {
   const sample = sampleClip(clip, time);
   const pose = applyObjectTracks(object.matrix, sample.objects.get(object.id) || null);
-  const places = combinePartPlaces4x4(authoredPartDeltas(object), objectPartPlaces(sample, object.id));
+  const places = combinePartPlaces4x4(authoredPartDeltas(object), objectPartPlaces(sample, object.id, (part) => partPivotForTrack(object, part)));
   let bounds;
   if (part) bounds = partUserBoundsAt(object, part, places);
   else {
@@ -12170,26 +12443,52 @@ function drawKeyframeOverlay(camera, region) {
 function drawSelection(camera, region) {
   const objects = selectedObjects().filter(objectVisible);
   const primary = selectedObject();
-  for (const object of objects) {
-    const partKey = selectedPartKey(object);
-    let corners;
-    if (partKey) {
-      const bounds = partUserBoundsAt(object, partKey, objectPartPlacesFor(object));
-      if (!bounds) continue;
-      const entry = displayAnimationEntry(object);
-      const pose = entry?.matrix || object.matrix;
-      const root = M4.multiply(objectDisplayMatrix(object, camera, pose), artworkPlacement(object.doc));
-      const [x0, y0, x1, y1] = bounds;
-      corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
-        .map(([x, y]) => projectWorld([x, y, 0], root, camera))
-        .filter(Boolean)
-        .map((point) => toScreen(point, region, camera));
-    } else {
-      corners = objectCorners(object, camera)
-        .map((point) => projectWorld(point, M4.identity(), camera))
-        .filter(Boolean)
-        .map((point) => toScreen(point, region, camera));
+  const partEntries = partSelectionEntries();
+  const primaryPart = partEntries.some((entry) => samePartEntry(entry, state.selectedPart))
+    ? state.selectedPart
+    : null;
+  const drawPartBox = (object, partKey, { strong, handles }) => {
+    const bounds = partUserBoundsAt(object, partKey, objectPartPlacesFor(object));
+    if (!bounds) return;
+    const entry = displayAnimationEntry(object);
+    const pose = entry?.matrix || object.matrix;
+    const root = M4.multiply(objectDisplayMatrix(object, camera, pose), artworkPlacement(object.doc));
+    const [x0, y0, x1, y1] = bounds;
+    const corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+      .map(([x, y]) => projectWorld([x, y, 0], root, camera))
+      .filter(Boolean)
+      .map((point) => toScreen(point, region, camera));
+    if (corners.length < 3) return;
+    const xs = corners.map((point) => point[0]);
+    const ys = corners.map((point) => point[1]);
+    const pad = 3;
+    const rx0 = Math.min(...xs) - pad;
+    const ry0 = Math.min(...ys) - pad;
+    const rx1 = Math.max(...xs) + pad;
+    const ry1 = Math.max(...ys) + pad;
+    ctx2d.strokeStyle = strong ? '#5b8cff' : 'rgba(91,140,255,0.65)';
+    ctx2d.lineWidth = strong ? 1.5 : 1.2;
+    ctx2d.strokeRect(rx0, ry0, rx1 - rx0, ry1 - ry0);
+    if (!handles) return;
+    ctx2d.fillStyle = '#5b8cff';
+    const arm = 5;
+    for (const [x, y] of [[rx0, ry0], [rx1, ry0], [rx1, ry1], [rx0, ry1]]) {
+      ctx2d.fillRect(x - arm / 2, y - arm / 2, arm, arm);
     }
+  };
+  for (const object of objects) {
+    const entries = partEntries.filter((entry) => entry.objectId === object.id);
+    if (entries.length) {
+      for (const entry of entries) {
+        const isPrimary = Boolean(primaryPart && samePartEntry(primaryPart, entry));
+        drawPartBox(object, entry.part, { strong: isPrimary, handles: isPrimary });
+      }
+      continue;
+    }
+    const corners = objectCorners(object, camera)
+      .map((point) => projectWorld(point, M4.identity(), camera))
+      .filter(Boolean)
+      .map((point) => toScreen(point, region, camera));
     if (corners.length < 3) continue;
     const xs = corners.map((point) => point[0]);
     const ys = corners.map((point) => point[1]);
@@ -12651,21 +12950,27 @@ function vectorPartAtScreenPoint(object, camera, renderX, renderY) {
   return vectorPartAtUserPoint(object, point[0], point[1], objectPartPlacesFor(object));
 }
 
-function selectPickedObject(objectId, { additive = false, camera = null, renderX = null, renderY = null } = {}) {
+function selectPickedObject(objectId, {
+  additive = false,
+  toggle = false,
+  camera = null,
+  renderX = null,
+  renderY = null,
+} = {}) {
   if (!objectId) {
     if (!additive) clearSelection();
     return;
   }
   // Part-level viewport picking lives in the Edit mouse tool. Other mouse
   // modes always select the overall object; outliner part rows still select
-  // and edit individual parts in any mode.
-  if (!additive && state.mouseMode === 'edit'
+  // and edit individual parts in any mode. Shift adds parts, Ctrl/Cmd toggles.
+  if (state.mouseMode === 'edit'
     && camera && Number.isFinite(renderX) && Number.isFinite(renderY)) {
     const object = state.objects.find((entry) => entry.id === objectId);
     if (object && object.kind === 'svg') {
       const part = vectorPartAtScreenPoint(object, camera, renderX, renderY);
       if (part) {
-        selectVectorPart(objectId, part);
+        selectVectorPart(objectId, part, { additive, toggle });
         return;
       }
     }
@@ -12681,6 +12986,7 @@ async function pickAt(event) {
   const cssX = (event.clientX - rect.left) * scale.x;
   const cssY = (event.clientY - rect.top) * scale.y;
   const additive = event.shiftKey || event.metaKey || event.ctrlKey;
+  const toggle = event.metaKey || event.ctrlKey;
   if (state.view.mode === 'camera' &&
       (cssX < region.x || cssX > region.x + region.w || cssY < region.y || cssY > region.y + region.h)) {
     if (!additive) clearSelection();
@@ -12708,7 +13014,7 @@ async function pickAt(event) {
   if (!state.pickThroughTransparent) {
     const bounds = pickByBounds(camera, renderX, renderY);
     if (bounds) {
-      selectPickedObject(bounds.object.id, { additive, camera, renderX, renderY });
+      selectPickedObject(bounds.object.id, { additive, toggle, camera, renderX, renderY });
       return;
     }
   }
@@ -12731,7 +13037,7 @@ async function pickAt(event) {
       state.lastPick = objectId
         ? [{ id: objectId, side: null, alpha: 255, t: 0, priority: 0 }]
         : [];
-      if (objectId) selectPickedObject(objectId, { additive, camera, renderX, renderY });
+      if (objectId) selectPickedObject(objectId, { additive, toggle, camera, renderX, renderY });
       else if (!additive) clearSelection();
       return;
     } catch (error) {
@@ -12751,12 +13057,12 @@ async function pickAt(event) {
       y: renderY,
     });
     if (objectId) {
-      selectPickedObject(objectId, { additive, camera, renderX, renderY });
+      selectPickedObject(objectId, { additive, toggle, camera, renderX, renderY });
     } else {
       // Shape primitives have their own local quad origin; use the plane-bounds
       // fallback when the retained texture mapping cannot produce a sample.
       const bounds = pickByBounds(camera, renderX, renderY);
-      if (bounds) selectPickedObject(bounds.object.id, { additive, camera, renderX, renderY });
+      if (bounds) selectPickedObject(bounds.object.id, { additive, toggle, camera, renderX, renderY });
       else if (!additive) clearSelection();
     }
     return;
@@ -12802,7 +13108,7 @@ async function pickAt(event) {
   }
   state.lastPick = candidates;
 
-  if (best) selectPickedObject(best.object.id, { additive, camera, renderX, renderY });
+  if (best) selectPickedObject(best.object.id, { additive, toggle, camera, renderX, renderY });
   else if (!additive) clearSelection();
 }
 
@@ -12962,49 +13268,124 @@ function partUserTransformForModal(modal, { dx, dy, snapping, event }) {
   return null;
 }
 
-function beginPartModal(action, object, partKey, keyMode) {
+function rootVectorToWorld(root, vx, vy) {
+  return [
+    root[0] * vx + root[4] * vy,
+    root[1] * vx + root[5] * vy,
+    root[2] * vx + root[6] * vy,
+  ];
+}
+
+function worldVectorToRootUser(root, vector) {
+  const ux = [root[0], root[1], root[2]];
+  const vy = [root[4], root[5], root[6]];
+  const a = dot3(ux, ux);
+  const b = dot3(ux, vy);
+  const c = dot3(vy, vy);
+  const d = dot3(ux, vector);
+  const e = dot3(vy, vector);
+  const det = a * c - b * b;
+  if (Math.abs(det) < 1e-12) return null;
+  return [(d * c - b * e) / det, (a * e - b * d) / det];
+}
+
+function worldPointToRootUser(root, point) {
+  return worldVectorToRootUser(root, [
+    point[0] - root[12],
+    point[1] - root[13],
+    point[2] - root[14],
+  ]);
+}
+
+function beginPartModal(action, primaryObject, primaryPartKey, keyMode) {
   const camera = state.lastCamera;
   if (!camera) return false;
-  const entry = keyMode ? ensureTimelinePreviewEntry(object) : null;
-  const authored = authoredPartDeltas(object);
-  const authoredTarget = authored[partKey] ? authored[partKey].slice() : M2.identity();
-  const combined = objectPartPlacesFor(object) || {};
-  const deltas = placeMatrices2x3(combined);
-  const context = partTransformContext(object, partKey, keyMode ? deltas : authored);
-  if (!context?.bounds) return false;
-  const startDisplay = keyMode ? (context.delta ? context.delta.slice() : M2.identity()) : authoredTarget;
-  const startAnim = keyMode && entry?.parts?.[partKey]
-    ? matrixTo2x3Part(entry.parts[partKey])
-    : (keyMode ? M2.identity() : null);
-  const displayEntry = displayAnimationEntry(object);
-  const pose = (keyMode ? entry?.matrix : displayEntry?.matrix) || object.matrix;
-  const root = M4.multiply(objectDisplayMatrix(object, camera, pose), artworkPlacement(object.doc));
-  const [x0, y0, x1, y1] = context.bounds;
-  const pivotUser = [(x0 + x1) / 2, (y0 + y1) / 2];
-  const pivotWorld = M4.transformPoint(root, pivotUser[0], pivotUser[1], 0);
-  const startUser = pointerToObjectUser(object, camera, state.pointer.x, state.pointer.y) || pivotUser;
+  const entries = partSelectionEntries();
+  const selected = entries.length ? entries : [{ objectId: primaryObject.id, part: primaryPartKey }];
+  const targets = [];
+  for (const item of selected) {
+    const object = state.objects.find((entry) => entry.id === item.objectId);
+    if (!object || object.kind !== 'svg') continue;
+    const authored = authoredPartDeltas(object);
+    const authoredTarget = authored[item.part] ? authored[item.part].slice() : M2.identity();
+    const combined = objectPartPlacesFor(object) || {};
+    const deltas = placeMatrices2x3(combined);
+    const context = partTransformContext(object, item.part, keyMode ? deltas : authored);
+    if (!context?.bounds) continue;
+    const entry = keyMode ? ensureTimelinePreviewEntry(object) : null;
+    const displayEntry = displayAnimationEntry(object);
+    const pose = (keyMode ? entry?.matrix : displayEntry?.matrix) || object.matrix;
+    const root = M4.multiply(objectDisplayMatrix(object, camera, pose), artworkPlacement(object.doc));
+    const startDisplay = keyMode ? (context.delta ? context.delta.slice() : M2.identity()) : authoredTarget;
+    const startAnim = keyMode && entry?.parts?.[item.part]
+      ? matrixTo2x3Part(entry.parts[item.part])
+      : (keyMode ? M2.identity() : null);
+    targets.push({
+      objectId: object.id,
+      part: item.part,
+      object,
+      pose: pose.slice(),
+      root,
+      parentMatrix: context.parentMatrix.slice(),
+      bounds: context.bounds.slice(),
+      pivotUser: [(context.bounds[0] + context.bounds[2]) / 2, (context.bounds[1] + context.bounds[3]) / 2],
+      startPartDelta: authoredTarget,
+      startAuthoredDelta: authoredTarget,
+      startDisplayDelta: startDisplay,
+      startAnimDelta: startAnim,
+      previewEntry: entry,
+      lastAnimDelta: null,
+      hadAuthored: Boolean(object.partTransforms?.[item.part]),
+    });
+  }
+  if (!targets.length) return false;
+  const primary = targets.find((target) => target.objectId === primaryObject.id
+    && target.part === primaryPartKey) || targets[targets.length - 1];
+  // Shared world pivot = centre of every selected part's world AABB. Converting
+  // it into each object's plane keeps a cross-object multi-selection rotating
+  // and scaling about the same point.
+  const min = [Infinity, Infinity, Infinity];
+  const max = [-Infinity, -Infinity, -Infinity];
+  for (const target of targets) {
+    const [x0, y0, x1, y1] = target.bounds;
+    for (const [x, y] of [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]) {
+      const point = M4.transformPoint(target.root, x, y, 0);
+      for (let axis = 0; axis < 3; axis++) {
+        min[axis] = Math.min(min[axis], point[axis]);
+        max[axis] = Math.max(max[axis], point[axis]);
+      }
+    }
+  }
+  const pivotWorld = [(min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2];
+  for (const target of targets) {
+    const user = worldPointToRootUser(target.root, pivotWorld);
+    if (user) target.pivotUser = user;
+  }
+  const startUser = pointerToObjectUser(primary.object, camera, state.pointer.x, state.pointer.y)
+    || primary.pivotUser;
   state.modal = {
     action,
     axis: null,
     kind: 'part',
     keyMode,
-    objectIds: [object.id],
-    partTarget: { objectId: object.id, part: partKey },
-    startMatrices: { [object.id]: pose.slice() },
-    startMatrix: pose.slice(),
+    objectIds: [...new Set(targets.map((target) => target.objectId))],
+    partTargets: targets,
+    partTarget: { objectId: primary.objectId, part: primary.part },
+    startMatrices: Object.fromEntries(targets.map((target) => [target.objectId, target.pose.slice()])),
+    startMatrix: primary.pose.slice(),
     startFov: state.camera.fov,
     startPointer: { x: state.pointer.x, y: state.pointer.y },
     pivot: pivotWorld,
-    pivotUser,
+    pivotUser: primary.pivotUser.slice(),
     startUser,
-    parentMatrix: context.parentMatrix.slice(),
-    startPartDelta: authoredTarget,
-    startAuthoredDelta: authoredTarget,
-    startDisplayDelta: startDisplay,
-    startAnimDelta: startAnim,
-    previewEntry: entry,
+    parentMatrix: primary.parentMatrix.slice(),
+    startPartDelta: primary.startPartDelta.slice(),
+    startAuthoredDelta: primary.startAuthoredDelta.slice(),
+    startDisplayDelta: primary.startDisplayDelta.slice(),
+    startAnimDelta: primary.startAnimDelta ? primary.startAnimDelta.slice() : null,
+    previewEntry: primary.previewEntry,
     lastAnimDelta: null,
-    hadAuthored: Boolean(object.partTransforms?.[partKey]),
+    hadAuthored: primary.hadAuthored,
     historyBefore: captureHistorySnapshot(),
   };
   canvas.classList.add('modal');
@@ -13013,33 +13394,60 @@ function beginPartModal(action, object, partKey, keyMode) {
 }
 
 function applyPartModalKeyframes(modal) {
-  const object = state.objects.find((entry) => entry.id === modal.partTarget.objectId);
   const clip = selectedTimelineClip();
-  if (!object || !clip) return false;
-  const entry = modal.previewEntry || displayAnimationEntry(object);
-  let finalDelta = modal.lastAnimDelta;
-  if (!finalDelta && entry?.parts?.[modal.partTarget.part]) {
-    finalDelta = matrixTo2x3Part(entry.parts[modal.partTarget.part]);
+  if (!clip) return false;
+  const targets = modal.partTargets || (modal.partTarget ? [{
+    objectId: modal.partTarget.objectId,
+    part: modal.partTarget.part,
+    object: state.objects.find((entry) => entry.id === modal.partTarget.objectId),
+    previewEntry: modal.previewEntry,
+    lastAnimDelta: modal.lastAnimDelta,
+    startAnimDelta: modal.startAnimDelta,
+  }] : []);
+  let changed = false;
+  for (const target of targets) {
+    const object = target.object || state.objects.find((entry) => entry.id === target.objectId);
+    if (!object) continue;
+    const entry = target.previewEntry || displayAnimationEntry(object);
+    let finalDelta = target.lastAnimDelta;
+    if (!finalDelta && entry?.parts?.[target.part]) {
+      finalDelta = matrixTo2x3Part(entry.parts[target.part]);
+    }
+    if (!finalDelta) continue;
+    const start = target.startAnimDelta || M2.identity();
+    if (Math.hypot(finalDelta[0] - start[0], finalDelta[1] - start[1],
+      finalDelta[2] - start[2], finalDelta[3] - start[3],
+      finalDelta[4] - start[4], finalDelta[5] - start[5]) < 1e-7) continue;
+    const endTrs = decomposePartAffine(finalDelta);
+    const startTrs = decomposePartAffine(start);
+    const differs = (a, b, tolerance) => a.some((value, index) => Math.abs(value - b[index]) > tolerance);
+    const pivot = partPivotForTrack(object, target.part) || [0, 0];
+    // Tracks evaluate as T(pos) * T(pivot) * R * S * T(-pivot). Convert the
+    // decomposed delta's origin translation into the stored position key so
+    // rotating a single part around its own centre writes position 0 (not a
+    // compensating offset), while shared-pivot multi-part rotation writes the
+    // orbit offset needed to match the union pivot.
+    const storedPosition = (trs) => {
+      const rs = M2.multiply(M2.rotate(trs.rotation[2]), M2.scale(trs.scale[0], trs.scale[1]));
+      const [px, py] = M2.apply(rs, pivot[0], pivot[1]);
+      return [trs.position[0] + px - pivot[0], trs.position[1] + py - pivot[1], 0];
+    };
+    const endPosition = storedPosition(endTrs);
+    const startPosition = storedPosition(startTrs);
+    if (differs(endPosition, startPosition, 1e-5)) {
+      setTimelineKeyValue(clip, object.id, target.part, 'position', state.timelineTime, endPosition, 'linear');
+      changed = true;
+    }
+    if (Math.abs(endTrs.rotation[2] - startTrs.rotation[2]) > 1e-4) {
+      setTimelineKeyValue(clip, object.id, target.part, 'rotation', state.timelineTime, endTrs.rotation, 'linear');
+      changed = true;
+    }
+    if (differs(endTrs.scale, startTrs.scale, 1e-4)) {
+      setTimelineKeyValue(clip, object.id, target.part, 'scale', state.timelineTime, endTrs.scale, 'linear');
+      changed = true;
+    }
   }
-  if (!finalDelta) return false;
-  const start = modal.startAnimDelta || M2.identity();
-  if (Math.hypot(finalDelta[0] - start[0], finalDelta[1] - start[1],
-    finalDelta[2] - start[2], finalDelta[3] - start[3],
-    finalDelta[4] - start[4], finalDelta[5] - start[5]) < 1e-7) return false;
-  const endTrs = decomposePartAffine(finalDelta);
-  const startTrs = decomposePartAffine(start);
-  const differs = (a, b, tolerance) => a.some((value, index) => Math.abs(value - b[index]) > tolerance);
-  const part = modal.partTarget.part;
-  if (differs(endTrs.position, startTrs.position, 1e-5)) {
-    setTimelineKeyValue(clip, object.id, part, 'position', state.timelineTime, endTrs.position, 'linear');
-  }
-  if (Math.abs(endTrs.rotation[2] - startTrs.rotation[2]) > 1e-4) {
-    setTimelineKeyValue(clip, object.id, part, 'rotation', state.timelineTime, endTrs.rotation, 'linear');
-  }
-  if (differs(endTrs.scale, startTrs.scale, 1e-4)) {
-    setTimelineKeyValue(clip, object.id, part, 'scale', state.timelineTime, endTrs.scale, 'linear');
-  }
-  return true;
+  return changed;
 }
 
 function startModal(action) {
@@ -13049,10 +13457,15 @@ function startModal(action) {
   const object = cameraMode ? null : selectedObject();
   if (!objects.length && !cameraMode) return;
   const keyMode = !cameraMode && timelineEditingActive() && objects.length > 0;
-  if (!cameraMode && object && objects.length === 1) {
-    const partKey = selectedPartKey(object);
-    if (partKey) {
-      beginPartModal(action, object, partKey, keyMode);
+  const partEntries = cameraMode ? [] : partSelectionEntries();
+  if (partEntries.length) {
+    const primaryPart = state.selectedPart
+      && partEntries.some((entry) => samePartEntry(entry, state.selectedPart))
+      ? state.selectedPart
+      : partEntries[partEntries.length - 1];
+    const primaryObject = state.objects.find((entry) => entry.id === primaryPart.objectId);
+    if (primaryObject) {
+      beginPartModal(action, primaryObject, primaryPart.part, keyMode);
       return;
     }
   }
@@ -13097,28 +13510,55 @@ function updateModal(event) {
   const snapping = Boolean(event.ctrlKey || event.metaKey);
   modal.snapping = snapping;
   if (modal.kind === 'part') {
-    const object = state.objects.find((entry) => entry.id === modal.partTarget.objectId);
-    if (!object) return;
+    const primaryTarget = modal.partTargets?.find((target) => target.objectId === modal.partTarget?.objectId
+      && target.part === modal.partTarget?.part) || modal.partTargets?.[modal.partTargets.length - 1];
+    if (!primaryTarget) return;
     const userTransform = partUserTransformForModal(modal, { dx, dy, snapping, event });
     if (!userTransform) return;
-    const parentInverse = M2.invert(modal.parentMatrix) || M2.identity();
-    const applyUser = (start) => M2.multiply(
-      parentInverse,
-      M2.multiply(userTransform, M2.multiply(modal.parentMatrix, start)),
-    );
-    if (modal.keyMode) {
-      const newDisplay = applyUser(modal.startDisplayDelta);
-      const authoredInverse = M2.invert(modal.startAuthoredDelta) || M2.identity();
-      const animated = M2.multiply(newDisplay, authoredInverse);
-      modal.lastAnimDelta = animated;
-      const entry = modal.previewEntry || ensureTimelinePreviewEntry(object);
-      if (entry) {
-        entry.parts = entry.parts || {};
-        entry.parts[modal.partTarget.part] = M4.lift(animated);
-        entry.animated = true;
+    const allSameObject = modal.partTargets.every((target) => target.objectId === primaryTarget.objectId);
+    for (const target of modal.partTargets) {
+      let transform = userTransform;
+      if (!allSameObject) {
+        if (modal.action === 'grab') {
+          const worldDelta = rootVectorToWorld(primaryTarget.root, userTransform[4], userTransform[5]);
+          const local = worldVectorToRootUser(target.root, worldDelta) || [0, 0];
+          transform = M2.translate(local[0], local[1]);
+        } else if (modal.action === 'rotate') {
+          const angle = Math.atan2(userTransform[1], userTransform[0]) * 180 / Math.PI;
+          transform = M2.rotate(angle, target.pivotUser[0], target.pivotUser[1]);
+        } else if (modal.action === 'scale') {
+          const sx = userTransform[0];
+          const sy = userTransform[3];
+          const [cx, cy] = target.pivotUser;
+          transform = M2.multiply(
+            M2.multiply(M2.translate(cx, cy), M2.scale(sx, sy)),
+            M2.translate(-cx, -cy),
+          );
+        }
       }
-    } else {
-      setAuthoredPartMatrix(object, modal.partTarget.part, applyUser(modal.startPartDelta));
+      const parentInverse = M2.invert(target.parentMatrix) || M2.identity();
+      const applyUser = (start) => M2.multiply(
+        parentInverse,
+        M2.multiply(transform, M2.multiply(target.parentMatrix, start)),
+      );
+      if (modal.keyMode) {
+        const newDisplay = applyUser(target.startDisplayDelta);
+        const authoredInverse = M2.invert(target.startAuthoredDelta) || M2.identity();
+        const animated = M2.multiply(newDisplay, authoredInverse);
+        target.lastAnimDelta = animated;
+        if (target.objectId === primaryTarget.objectId && target.part === primaryTarget.part) {
+          modal.lastAnimDelta = animated;
+        }
+        const entry = target.previewEntry || ensureTimelinePreviewEntry(target.object);
+        if (entry) {
+          target.previewEntry = entry;
+          entry.parts = entry.parts || {};
+          entry.parts[target.part] = M4.lift(animated);
+          entry.animated = true;
+        }
+      } else {
+        setAuthoredPartMatrix(target.object, target.part, applyUser(target.startPartDelta));
+      }
     }
     updateInspector();
     updateModalHud();
@@ -13227,12 +13667,20 @@ function cancelModal() {
   if (state.modal.kind === 'part' && state.modal.partTarget) {
     const modal = state.modal;
     if (!modal.keyMode) {
-      const object = state.objects.find((entry) => entry.id === modal.partTarget.objectId);
-      if (object) {
+      const targets = modal.partTargets || [{
+        objectId: modal.partTarget.objectId,
+        part: modal.partTarget.part,
+        object: state.objects.find((entry) => entry.id === modal.partTarget.objectId),
+        hadAuthored: modal.hadAuthored,
+        startPartDelta: modal.startPartDelta,
+      }];
+      for (const target of targets) {
+        const object = target.object || state.objects.find((entry) => entry.id === target.objectId);
+        if (!object) continue;
         setAuthoredPartMatrix(
           object,
-          modal.partTarget.part,
-          modal.hadAuthored ? modal.startPartDelta : null,
+          target.part,
+          target.hadAuthored ? target.startPartDelta : null,
         );
       }
     }
@@ -13280,12 +13728,13 @@ function updateModalHud() {
   modalHud.hidden = false;
   modalHud.innerHTML = '';
   const text = document.createElement('span');
+  const partTargets = state.modal.partTargets || [];
   const partObject = state.modal.partTarget
     ? state.objects.find((entry) => entry.id === state.modal.partTarget.objectId)
     : null;
-  const partPrefix = partObject
-    ? `${vectorPartLabel(partObject, state.modal.partTarget.part)} · `
-    : '';
+  const partPrefix = partTargets.length > 1
+    ? `${partTargets.length} parts · `
+    : (partObject ? `${vectorPartLabel(partObject, state.modal.partTarget.part)} · ` : '');
   text.textContent = `${state.modal.keyMode ? 'Key · ' : ''}${partPrefix}${labels[state.modal.action] || ''}`;
   modalHud.appendChild(text);
   if (axis) {
@@ -14039,6 +14488,7 @@ async function collectSceneAssets({ all = false } = {}) {
 }
 
 async function serializeSceneDocument({ allAssets = false } = {}) {
+  hydratePartTrackPivots();
   if (state.graphEditor && state.graphTargetId) saveGraphForTarget(state.graphTargetId);
   const { manifest, files } = await collectSceneAssets({ all: allAssets });
   const sections = normalizeOptionalSections(state);
@@ -14340,6 +14790,7 @@ async function applySceneDocument(input, sources = {}) {
   state.colliders = sections.colliders;
   state.triggers = sections.triggers;
   state.animations = sections.animations;
+  hydratePartTrackPivots();
   state.stateMachines = sections.stateMachines;
   state.rig = sections.rig;
   state.voxel = sections.voxel;
@@ -14359,7 +14810,7 @@ async function applySceneDocument(input, sources = {}) {
   ensureNodeOrders();
   state.selected = null;
   state.selectedIds = [];
-  state.selectedPart = null;
+  clearSelectedParts();
   state.vectorCollapsed.clear();
   state.vectorPartCollapsed.clear();
   state.cameraInSelection = false;
@@ -14769,7 +15220,7 @@ function newProject() {
   state.cameraInSelection = false;
   state.selected = null;
   state.selectedIds = [];
-  state.selectedPart = null;
+  clearSelectedParts();
   state.vectorCollapsed.clear();
   state.vectorPartCollapsed.clear();
   state.project = null;
@@ -15743,6 +16194,7 @@ window.__scene3d = {
     const next = JSON.parse(JSON.stringify(clip));
     if (index >= 0) state.animations[index] = next;
     else state.animations.push(next);
+    hydratePartTrackPivots();
     state.animationClipId = next.id;
     pushHistory(historyBefore);
     syncTimelineUI();
@@ -15965,8 +16417,8 @@ window.__scene3d = {
     return selectVectorPart(objectId, partKey, { additive: Boolean(additive) });
   },
   clearPartSelection() {
-    if (!state.selectedPart) return null;
-    state.selectedPart = null;
+    if (!state.selectedPart && !state.selectedParts.length) return null;
+    clearSelectedParts();
     updateObjectList();
     updateInspector();
     requestRender(1);
@@ -16024,7 +16476,7 @@ window.__scene3d = {
   selectMany(ids) {
     const list = Array.isArray(ids) ? ids : String(ids || '').split(',');
     const names = list.map((id) => String(id).trim()).filter(Boolean);
-    state.selectedPart = null;
+    clearSelectedParts();
     selectObjectIdsExact(state, names, names.includes('camera'));
     updateObjectList();
     updateInspector();
@@ -16365,6 +16817,7 @@ window.__scene3d = {
       selected: state.selected,
       selectedIds: [...state.selectedIds],
       selectedPart: state.selectedPart && selectedPartKey() ? { ...state.selectedPart } : null,
+      selectedParts: partSelectionEntries().map((entry) => ({ ...entry })),
       graphTargetId: state.graphTargetId,
       graphLoading: state.graphLoading,
       objects: state.objects.map((object) => ({

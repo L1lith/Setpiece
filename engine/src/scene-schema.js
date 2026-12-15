@@ -397,6 +397,10 @@ function normalizeAnimation(entry, index) {
             : 'linear',
         }))
         .sort((a, b) => a.time - b.time),
+      ...(Array.isArray(track.pivot) && track.pivot.length >= 2
+        && Number.isFinite(Number(track.pivot[0])) && Number.isFinite(Number(track.pivot[1]))
+        ? { pivot: [Number(track.pivot[0]), Number(track.pivot[1])] }
+        : {}),
     });
   }
   return clip;

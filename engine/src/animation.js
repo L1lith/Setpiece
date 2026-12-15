@@ -57,9 +57,25 @@ export function sampleTrack(track, time) {
   return last.value;
 }
 
+const PIVOT_PROPERTIES = new Set(['rotation', 'scale', 'transform']);
+
+function finitePivot(value) {
+  if (!Array.isArray(value) || value.length < 2) return null;
+  const x = Number(value[0]);
+  const y = Number(value[1]);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  const z = Number(value[2]);
+  return [x, y, Number.isFinite(z) ? z : 0];
+}
+
 function addTrack(map, key, track, value) {
   if (!map.has(key)) map.set(key, {});
-  map.get(key)[track.property] = value;
+  const entry = map.get(key);
+  entry[track.property] = value;
+  if (track.part && PIVOT_PROPERTIES.has(track.property)) {
+    const pivot = finitePivot(track.pivot);
+    if (pivot) entry.pivot = pivot;
+  }
 }
 
 export function sampleClip(clip, time) {
@@ -118,7 +134,10 @@ export function blendSamples(a, b, weight) {
       const valueA = mapA.get(key) || {};
       const valueB = mapB.get(key) || {};
       const merged = {};
-      const properties = new Set([...Object.keys(valueA), ...Object.keys(valueB)]);
+      const pivot = finitePivot(valueA.pivot) || finitePivot(valueB.pivot);
+      if (pivot) merged.pivot = pivot;
+      const properties = new Set([...Object.keys(valueA), ...Object.keys(valueB)]
+        .filter((property) => property !== 'pivot'));
       for (const property of properties) {
         const peer = valueA[property] ?? valueB[property];
         const start = valueA[property] ?? neutralTrackValue(property, peer);
@@ -155,22 +174,43 @@ export function applyObjectTracks(baseMatrix, tracks = null) {
   return M4.composeMatrix(position, rotation, scale);
 }
 
-/** Matrix inserted in a part's parent space from its sampled tracks. */
-export function partMatrix(tracks = {}) {
+/**
+ * Matrix inserted in a part's parent space from its sampled tracks.
+ *
+ * Rotation and scale act around the part's own pivot (the sampled `tracks.pivot`
+ * or the fallback supplied by the caller), then position translates that pose.
+ * Rotating around the parent origin made a keyed part orbit the whole document
+ * and fly off its parent instead of turning in place.
+ */
+export function partMatrix(tracks = {}, fallbackPivot = null) {
   const transform = tracks.transform && typeof tracks.transform === 'object' ? tracks.transform : {};
   const position = tracks.position || transform.position || [0, 0, 0];
   const rotation = tracks.rotation || transform.rotation || [0, 0, 0];
   const scale = tracks.scale || transform.scale || [1, 1, 1];
-  return M4.composeMatrix(
-    [Number(position[0]) || 0, Number(position[1]) || 0, Number(position[2]) || 0],
+  const pivot = finitePivot(tracks.pivot) || finitePivot(fallbackPivot) || [0, 0, 0];
+  const translation = M4.translate(
+    Number(position[0]) || 0,
+    Number(position[1]) || 0,
+    Number(position[2]) || 0,
+  );
+  const rotateScale = M4.composeMatrix(
+    [0, 0, 0],
     [Number(rotation[0]) || 0, Number(rotation[1]) || 0, Number(rotation[2]) || 0],
     [Number(scale[0]) ?? 1, Number(scale[1]) ?? 1, Number(scale[2]) ?? 1],
   );
+  const aroundPivot = M4.multiply(
+    M4.multiply(M4.translate(pivot[0], pivot[1], pivot[2]), rotateScale),
+    M4.translate(-pivot[0], -pivot[1], -pivot[2]),
+  );
+  return M4.multiply(translation, aroundPivot);
 }
 
-export function objectPartPlaces(sample, objectId) {
+export function objectPartPlaces(sample, objectId, pivots = null) {
   if (!sample?.parts) return null;
   let places = null;
+  const pivotFor = typeof pivots === 'function'
+    ? pivots
+    : (pivots ? (part) => pivots[part] : null);
   for (const [key, tracks] of sample.parts) {
     const separator = key.indexOf('|');
     if (separator < 0) continue;
@@ -178,7 +218,7 @@ export function objectPartPlaces(sample, objectId) {
     const part = key.slice(separator + 1);
     if (target !== objectId || !part) continue;
     places = places || {};
-    places[part] = partMatrix(tracks);
+    places[part] = partMatrix(tracks, pivotFor ? pivotFor(part) : null);
   }
   return places;
 }

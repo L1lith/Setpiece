@@ -9,9 +9,10 @@ import puppeteer from 'puppeteer';
 import { mkdir, readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import { createSceneDocument } from '../engine/src/scene-schema.js';
-import { parseSvg } from '../engine/src/document.js';
-import { sampleClip, blendSamples, applyObjectTracks, partMatrix } from '../engine/src/animation.js';
-import { contentPaddingForAnimations } from '../engine/src/animation-bounds.js';
+import { parseSvg, buildScene } from '../engine/src/document.js';
+import { sampleClip, blendSamples, applyObjectTracks, partMatrix, objectPartPlaces } from '../engine/src/animation.js';
+import { contentPaddingForAnimations, paddingPixels } from '../engine/src/animation-bounds.js';
+import { renderFrame } from '../engine/src/frame.js';
 import { createStateMachine } from '../engine/src/state-machine.js';
 import { createGame } from '../runtime/game.js';
 import * as M4 from '../engine/src/mat4.js';
@@ -60,6 +61,58 @@ assert(partTracks && JSON.stringify(partTracks.position) === JSON.stringify([2.5
   'part track samples independently of object tracks');
 const part = partMatrix(partTracks);
 assert(near(part[12], 2.5), `part matrix translation x=${part[12]}`);
+
+// Rotation/scale part keys rotate around the part pivot, never the parent
+// origin. A rotation key must leave the part's centre fixed instead of orbiting
+// the SVG document (operator: part flew far off the SVG when adding a rotation
+// animation to a part that already had position keys).
+const pivotTracks = { rotation: [0, 0, 90], pivot: [10, 5] };
+const pivotMatrix = partMatrix(pivotTracks);
+const fixed = M4.transformPoint(pivotMatrix, 10, 5, 0);
+const swung = M4.transformPoint(pivotMatrix, 20, 5, 0);
+assert(near(fixed[0], 10) && near(fixed[1], 5),
+  `part rotation leaves its pivot fixed (${JSON.stringify(fixed)})`);
+assert(near(swung[0], 10) && near(swung[1], 15),
+  `part rotation turns about the pivot (${JSON.stringify(swung)})`);
+
+const pivotClip = {
+  id: 'pivot', duration: 1, loop: true,
+  tracks: [{
+    target: 'actor', part: 'arm', property: 'rotation', pivot: [10, 5],
+    keys: [{ time: 0, value: [0, 0, 90] }],
+  }],
+};
+const pivotSample = sampleClip(pivotClip, 0);
+const pivotSampleTracks = pivotSample.parts.get('actor|arm');
+const pivotPlace = objectPartPlaces(pivotSample, 'actor')?.arm;
+assert(JSON.stringify(pivotSampleTracks.pivot) === JSON.stringify([10, 5, 0]),
+  'sampleClip carries the part pivot with the sampled track');
+const pivotPlaced = pivotPlace ? M4.transformPoint(pivotPlace, 10, 5, 0) : null;
+assert(pivotPlace && pivotPlaced && near(pivotPlaced[0], 10) && near(pivotPlaced[1], 5)
+  && near(pivotPlace[12], 15) && near(pivotPlace[13], -5),
+  `objectPartPlaces applies the sampled pivot (${JSON.stringify({ pivotPlace, pivotPlaced })})`);
+const blendedPivot = blendSamples(pivotSample, sampleClip({
+  id: 'other', duration: 1,
+  tracks: [{ target: 'actor', part: 'arm', property: 'position', keys: [{ time: 0, value: [4, 0, 0] }] }],
+}, 0), 0.5);
+assert(JSON.stringify(blendedPivot.parts.get('actor|arm').pivot) === JSON.stringify([10, 5, 0]),
+  'blendSamples preserves the part pivot');
+
+// Padding for a pure rotation around the part's own centre stays within the
+// existing viewBox; an origin rotation would demand ~18 units on the left.
+const turnDoc = parseSvg('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40"><g id="arm"><rect x="30" y="10" width="8" height="8" fill="#ff9f43"/></g></svg>');
+const turnPadding = contentPaddingForAnimations({
+  doc: turnDoc, objectId: 'actor',
+  animations: [{
+    id: 'turn', duration: 1, loop: true,
+    tracks: [{
+      target: 'actor', part: 'arm', property: 'rotation',
+      keys: [{ time: 0, value: [0, 0, 0] }, { time: 1, value: [0, 0, 90] }],
+    }],
+  }],
+});
+assert(turnPadding.left < 4 && turnPadding.right < 4 && turnPadding.top < 4 && turnPadding.bottom < 4,
+  `rotation about the part centre needs no origin-orbit padding (${JSON.stringify(turnPadding)})`);
 
 const reversed = sampleClip({ ...clip, loop: false }, 2);
 assert(JSON.stringify(reversed.objects.get('actor').position) === JSON.stringify([0, 20, 0]),
@@ -121,6 +174,37 @@ const padding = contentPaddingForAnimations({
 });
 assert(padding.right >= 10 && padding.top >= 6 && padding.left > 0 && padding.bottom > 0,
   `animated part padding ${JSON.stringify(padding)}`);
+
+// A part transform scales its stroke as well. Padding from geometry-only bounds
+// clipped the expanded stroke (operator report: expanded logo shackle cut off at
+// the sides), so authored part padding must include the visible stroke reach.
+const strokeDoc = parseSvg('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40"><rect id="bar" x="5" y="5" width="20" height="8" fill="#ffffff" stroke="#000000" stroke-width="4" stroke-linejoin="round"/></svg>');
+const strokeTransforms = { bar: [10, 0, 0, 10, 0, 0] };
+const strokePadding = contentPaddingForAnimations({
+  doc: strokeDoc, objectId: 'probe', partTransforms: strokeTransforms,
+});
+// Base bounds x 5..25, y 5..13; round stroke pad 2 -> scaled 10x bounds
+// -30..270, -30..150, so padding right is 230 + safety and bottom 110 + safety.
+assert(strokePadding.right >= 230 && strokePadding.bottom >= 110,
+  `stroke-aware part padding ${JSON.stringify(strokePadding)}`);
+const strokePx = paddingPixels(strokeDoc, strokePadding);
+const strokeScale = 0.5;
+const strokeW = Math.max(1, Math.round((strokeDoc.width + strokePx.left + strokePx.right) * strokeScale));
+const strokeH = Math.max(1, Math.round((strokeDoc.height + strokePx.top + strokePx.bottom) * strokeScale));
+const strokeFlat = buildScene(strokeDoc, {
+  viewMatrix: [strokeScale, 0, 0, strokeScale, strokePx.left * strokeScale, strokePx.top * strokeScale],
+});
+const strokeFrame = renderFrame(strokeFlat, {
+  transforms: strokeTransforms, width: strokeW, height: strokeH, background: null,
+});
+let strokeEdgeAlpha = 0;
+for (let y = 0; y < strokeH; y++) {
+  for (let x = 0; x < strokeW; x++) {
+    if (x > 0 && x < strokeW - 1 && y > 0 && y < strokeH - 1) continue;
+    if (strokeFrame.image.data[(y * strokeW + x) * 4 + 3] > 0) strokeEdgeAlpha += 1;
+  }
+}
+assert(strokeEdgeAlpha === 0, `expanded stroke stays inside padded texture (edge alpha=${strokeEdgeAlpha})`);
 
 // A state machine cross-fades and consumes trigger parameters.
 const walkClip = {
