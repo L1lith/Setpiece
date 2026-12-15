@@ -1954,6 +1954,43 @@ Each of these was a real bug. Do not reintroduce them.
      object orbit asserts -720°; existing straight horizontal part R drags still
      pass).
 
+174. **Edit-tool transforms use the same retained layer path with or without the
+     animation pane.** Four pane-dependent costs/behaviours were found:
+     (a) the part-layer plan was first built on the initial rotation pointer
+     move when a part was transformed, while opening/using the Timeline prebuilt
+     it from the animation preview; a 1024 px logo plan bake (264 ms on this
+     host) was therefore a one-time hitch in Edit-tool rotation until an
+     animation-pane rotation had warmed it. `renderEntries` now includes every
+     `selectedPart`/`selectedParts` key in the plan request (not just active
+     modal targets), so selecting a part in Edit mode or the outliner pre-warms
+     the same key set (clip tracks + selected parts) the coming R/G/S modal
+     uses; `beginPartModal` also requests a render. Translation and rotation
+     keep the plan key/budgets stable, so the drag itself performs zero bakes.
+     `demo-check` asserts selection raised `partPlans`/`partPlanBakes`, then a
+     drag and a 360-degree rotation reused that plan with zero additional bakes
+     and zero `partUpdates` at bucket 640.
+     (b) static authored edits called `refreshObjectPartTrackPivots` on every
+     pointer move, while animation key mode did not; the refresh is deferred
+     until modal confirm/cancel. `sceneEntriesForCamera` also skips
+     `animationPaddingFor` while a part modal is active and the retained WebGL2
+     plan covers the object (`object.partPlanActive` is set by `scene-gl2`),
+     since plan quads do not read padding; the next post-modal render refreshes
+     it for CPU fallback/export.
+     (c) only single-clip/single-state scenes auto-played outside the Timeline;
+     opening and closing the panel left multi-state animations playing while a
+     fresh load stayed static. `autoStartDefaultAnimationPreview` now starts any
+     state machine's `defaultState` (or the first clip targeting an object) on
+     load, so `/demo` plays the actor's idle state before Timeline is opened;
+     `tools/demo-check.mjs` captures and pauses that initial preview for
+     deterministic part-edit assertions, then tests single-clip and single-state
+     snapshots again.
+     (d) starting a modal transform while preview was playing left the playhead
+     advancing in the open-pane key mode (and the preview overriding static
+     edits when closed); `startModal` now pauses timeline preview for the drag,
+     so both contexts freeze the same timestamp and resume only explicitly.
+     `autoStartDefaultAnimationPreview` skips `?play=1`/`?autoplay=1` so game
+     playback startup is unchanged.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the

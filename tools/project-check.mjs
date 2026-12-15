@@ -560,6 +560,11 @@ async function main() {
       // this test can stay on-demand and still exercise autosave.
       window.__SETPIECE_HEADLESS__ = true;
     });
+    // Finish unloading the previous embedded iframe/WebGL page before the next
+    // document boots; navigating straight across left the restored water page
+    // stalled in some headless/SwiftShader runs even though the app was fine.
+    await page.goto('about:blank', { waitUntil: 'load', timeout: stepMs });
+    await new Promise((resolve) => setTimeout(resolve, 600));
     await page.goto('http://localhost/app/scene.html?water=1', { waitUntil: 'load', timeout: stepMs });
     await page.waitForFunction('window.__waterDemoReady === true || window.__waterDemoError', { timeout: stepMs });
     const restored = await page.evaluate(() => window.__scene3d.projectState());
