@@ -15,6 +15,7 @@ import {
   blendSamples,
   applyObjectTracks,
   objectPartPlaces,
+  objectPartStates,
   objectOpacity as animatedOpacity,
   objectVisible as animatedVisible,
 } from '../engine/src/animation.js';
@@ -391,6 +392,7 @@ export function createGame(options = {}) {
           if (sample) {
             tracks = sample.objects.get(entity.id) || null;
             parts = objectPartPlaces(sample, entity.id);
+            const partStates = objectPartStates(sample, entity.id);
             opacity = animatedOpacity(tracks, entity.opacity);
             visible = animatedVisible(tracks, entity.visible);
             animation = {
@@ -398,6 +400,7 @@ export function createGame(options = {}) {
               state: mapping.state,
               time: mapping.time,
               parts,
+              partStates,
               tracks,
             };
           }

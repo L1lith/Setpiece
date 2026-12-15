@@ -9,7 +9,7 @@ import * as M from './matrix.js';
 import * as M4 from './mat4.js';
 import { compileScene } from './compile.js';
 import { rasterize } from './raster/cpu.js';
-import { applyPartTransforms, applyWorldTransforms } from './parts.js';
+import { applyPartTransforms, applyWorldTransforms, applyPartOverrides } from './parts.js';
 
 /**
  * Render an already-built scene.
@@ -46,6 +46,7 @@ export function renderFrame(scene, options = {}) {
     }
     parts = { ...(parts || {}), placed: Object.keys(options.places || {}) };
   }
+  if (options.partOverrides) applyPartOverrides(scene, options.partOverrides);
   const t1 = now();
   const compiled = compileScene(scene, { camera });
   const t2 = now();

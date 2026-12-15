@@ -10,7 +10,8 @@ import { mkdir, readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import { createSceneDocument } from '../engine/src/scene-schema.js';
 import { parseSvg, buildScene } from '../engine/src/document.js';
-import { sampleClip, blendSamples, applyObjectTracks, partMatrix, objectPartPlaces } from '../engine/src/animation.js';
+import { sampleClip, blendSamples, applyObjectTracks, partMatrix, objectPartPlaces, objectPartStates } from '../engine/src/animation.js';
+import { applyPartOverrides, partStatesForScene } from '../engine/src/parts.js';
 import { contentPaddingForAnimations, paddingPixels } from '../engine/src/animation-bounds.js';
 import { renderFrame } from '../engine/src/frame.js';
 import { analyzePartLayers, buildLayerScene } from '../engine/src/part-layers.js';
@@ -122,6 +123,39 @@ const armQuarter = M4.transformPoint(quarterMatrix, 34.5, 25.25, 0);
 assert(near(pivotQuarter[0], 31.5) && near(pivotQuarter[1], 25.25)
   && near(armQuarter[0], 31.5) && near(armQuarter[1], 22.25),
   `partMatrix rotates continuously around the pivot at 270 degrees (${JSON.stringify(armQuarter)})`);
+
+// Per-part visibility and opacity: authored overrides compile as hidden
+// subtrees and as one opacity layer around the part (not separate fill/stroke
+// alpha), and sampled part tracks expose opacity/visible for the renderers.
+const styleDoc = parseSvg('<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><g id="layer1"><rect id="r1" x="10" y="10" width="60" height="60" fill="#ff0000"/><rect id="r2" x="30" y="30" width="60" height="60" fill="#0000ff"/></g></svg>');
+const styleScene = buildScene(styleDoc, { viewMatrix: [1, 0, 0, 1, 0, 0], space: 'user' });
+applyPartOverrides(styleScene, { visibility: { r2: false }, opacity: { r1: 0.5 } });
+const styleFrame = renderFrame(styleScene, { width: 100, height: 100, background: null });
+const stylePixel = (x, y) => {
+  const offset = (y * 100 + x) * 4;
+  return [...styleFrame.image.data.slice(offset, offset + 4)];
+};
+const styleStates = partStatesForScene(styleScene, { visibility: { r2: false }, opacity: { r1: 0.5 } });
+assert(stylePixel(20, 20)[0] === 255 && stylePixel(20, 20)[3] === 128
+  && stylePixel(70, 70)[3] === 0
+  && styleStates.r1?.opacity === 0.5 && styleStates.r2?.hidden === true,
+`part opacity layers and hidden subtrees render correctly (${JSON.stringify({ r1: stylePixel(20, 20), hidden: stylePixel(70, 70), styleStates })})`);
+const appearanceClip = {
+  id: 'appearance', duration: 1, loop: true,
+  tracks: [
+    { target: 'actor', part: 'arm', property: 'opacity', keys: [
+      { time: 0, value: 0, easing: 'linear' }, { time: 1, value: 0.4, easing: 'linear' },
+    ] },
+    { target: 'actor', part: 'arm', property: 'visible', keys: [
+      { time: 0, value: true }, { time: 1, value: false },
+    ] },
+  ],
+};
+const earlyAppearance = objectPartStates(sampleClip(appearanceClip, 0.4), 'actor');
+const lateAppearance = objectPartStates(sampleClip(appearanceClip, 0.6), 'actor');
+assert(near(earlyAppearance.arm.opacity, 0.16) && earlyAppearance.arm.visible === true
+  && near(lateAppearance.arm.opacity, 0.24) && lateAppearance.arm.visible === false,
+`part appearance tracks sample opacity and visibility (${JSON.stringify({ earlyAppearance, lateAppearance })})`);
 
 // Padding for a pure rotation around the part's own centre stays within the
 // existing viewBox; an origin rotation would demand ~18 units on the left.

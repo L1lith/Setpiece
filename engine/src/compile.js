@@ -217,6 +217,28 @@ export function normalizeLayers(commands, options = {}) {
 }
 
 function compileNode(node, out, ctx) {
+  if (!node || node.partHidden) return;
+  const partAlpha = node.partOpacity == null
+    ? 1
+    : Math.max(0, Math.min(1, Number(node.partOpacity)));
+  if (partAlpha < 0.999) {
+    // A per-part opacity wraps the whole subtree as one layer. Multiplying
+    // fill/stroke alpha separately would double-composite where a path's fill
+    // and stroke overlap, unlike SVG opacity semantics.
+    const layer = { op: 'layer', alpha: partAlpha, blend: 'normal', clip: null, mask: null, filter: null };
+    if (ctx.camera) {
+      const world = node.world || (node.matrix ? M4.lift(node.matrix) : null);
+      if (world) layer.depth = planeDepth(world, ctx.camera);
+    }
+    out.push(layer);
+    compileNodeBody(node, out, ctx);
+    out.push({ op: 'pop' });
+    return;
+  }
+  compileNodeBody(node, out, ctx);
+}
+
+function compileNodeBody(node, out, ctx) {
   if (!node) return;
   if (node.kind === 'group') {
     const clip = node.clipRef ? compileClip(node.clipRef, node, ctx) : null;

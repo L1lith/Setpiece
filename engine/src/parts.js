@@ -102,6 +102,69 @@ export function applyPartTransforms(scene, deltas = {}) {
 }
 
 /**
+ * Apply editor part appearance overrides onto a built user-space scene tree.
+ *
+ * `visibility` maps a part key to false to hide its subtree; `opacity` maps a
+ * key to 0..1 and is wrapped as one opacity layer around that part's subtree so
+ * overlapping children composite as a group, exactly like an SVG `opacity`.
+ * Visibility inherits down the element chain (parent hidden => descendants
+ * hidden), matching scene groups. The flags are reset on every call so an
+ * override removal restores the authored appearance without rebuilding the
+ * scene. Compile reads `node.partHidden` / `node.partOpacity`.
+ */
+export function applyPartOverrides(scene, { visibility = null, opacity = null } = {}) {
+  const hiddenMap = visibility && typeof visibility === 'object' ? visibility : {};
+  const opacityMap = opacity && typeof opacity === 'object' ? opacity : {};
+  if (!scene) return;
+  const walk = (node, parentKey, parentHidden) => {
+    if (!isElement(node)) return;
+    const key = partKey(node);
+    const primary = Boolean(key && key !== parentKey);
+    let hidden = parentHidden;
+    let ownOpacity = null;
+    if (primary) {
+      if (hiddenMap[key] === false || hiddenMap[key] === 0) hidden = true;
+      const numeric = Number(opacityMap[key]);
+      if (Number.isFinite(numeric)) ownOpacity = Math.max(0, Math.min(1, numeric));
+    }
+    if (hidden) node.partHidden = true;
+    else delete node.partHidden;
+    if (ownOpacity != null && ownOpacity < 0.999) node.partOpacity = ownOpacity;
+    else delete node.partOpacity;
+    for (const child of node.children || []) walk(child, key || parentKey, hidden);
+  };
+  for (const child of scene.children || []) walk(child, null, false);
+}
+
+/**
+ * Effective static override for every keyed part node: hidden includes hidden
+ * ancestors; opacity is that part's own layer opacity (nested parts composite
+ * through nested layers). Used for plan quad opacity/visibility and picks.
+ */
+export function partStatesForScene(scene, { visibility = null, opacity = null } = {}) {
+  const hiddenMap = visibility && typeof visibility === 'object' ? visibility : {};
+  const opacityMap = opacity && typeof opacity === 'object' ? opacity : {};
+  const out = {};
+  if (!scene) return out;
+  const walk = (node, parentKey, parentHidden) => {
+    if (!isElement(node)) return;
+    const key = partKey(node);
+    const primary = Boolean(key && key !== parentKey);
+    const hidden = parentHidden || (primary && (hiddenMap[key] === false || hiddenMap[key] === 0));
+    if (primary) {
+      const numeric = Number(opacityMap[key]);
+      out[key] = {
+        hidden,
+        opacity: Number.isFinite(numeric) ? Math.max(0, Math.min(1, numeric)) : 1,
+      };
+    }
+    for (const child of node.children || []) walk(child, key || parentKey, hidden);
+  };
+  for (const child of scene.children || []) walk(child, null, false);
+  return out;
+}
+
+/**
  * Self-check: recomposing with no deltas must reproduce every built matrix
  * bit-for-bit. Any node where it does not has a `local` that is not the true
  * parent-to-node factor, and animating it would drift.

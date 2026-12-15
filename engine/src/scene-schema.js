@@ -172,6 +172,29 @@ function normalizeFaceCamera(value) {
   };
 }
 
+export function normalizePartVisibility(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const out = {};
+  for (const [key, visible] of Object.entries(value)) {
+    if (!key) continue;
+    if (visible === false || visible === 0) out[key] = false;
+  }
+  return out;
+}
+
+export function normalizePartOpacity(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const out = {};
+  for (const [key, raw] of Object.entries(value)) {
+    if (!key) continue;
+    const numeric = Number(raw);
+    if (!Number.isFinite(numeric)) continue;
+    const opacity = Math.max(0, Math.min(1, numeric));
+    if (opacity < 0.9995) out[key] = opacity;
+  }
+  return out;
+}
+
 function normalizeObject(entry) {
   const kind = entry.kind || 'svg';
   const out = {
@@ -247,6 +270,10 @@ function normalizeObject(entry) {
     }
     if (Object.keys(transforms).length) out.partTransforms = transforms;
   }
+  const partVisibility = normalizePartVisibility(entry.partVisibility);
+  if (Object.keys(partVisibility).length) out.partVisibility = partVisibility;
+  const partOpacity = normalizePartOpacity(entry.partOpacity);
+  if (Object.keys(partOpacity).length) out.partOpacity = partOpacity;
   if (typeof entry.materialId === 'string' && entry.materialId) out.materialId = entry.materialId;
   if (typeof entry.level === 'string' && entry.level) out.level = entry.level;
   if (entry.material && typeof entry.material === 'object') out.material = clone(entry.material);
@@ -654,6 +681,10 @@ export function objectToDocument(object) {
     }
     if (Object.keys(transforms).length) entry.partTransforms = transforms;
   }
+  const partVisibility = normalizePartVisibility(object.partVisibility);
+  if (Object.keys(partVisibility).length) entry.partVisibility = partVisibility;
+  const partOpacity = normalizePartOpacity(object.partOpacity);
+  if (Object.keys(partOpacity).length) entry.partOpacity = partOpacity;
   if (object.materialId) entry.materialId = object.materialId;
   if (object.level) entry.level = object.level;
   if (object.graph) entry.material = clone(object.graph);

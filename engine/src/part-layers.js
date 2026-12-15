@@ -94,8 +94,9 @@ export function analyzePartLayers(scene, requestedKeys = []) {
       parentAbs,
       ancestors,
       end: index,
-      leafBounds: leafUserBounds(node),
-      hasFilter: Boolean(node.filterRef),
+      hidden: Boolean(node.partHidden),
+      leafBounds: node.partHidden ? null : leafUserBounds(node),
+      hasFilter: !node.partHidden && Boolean(node.filterRef),
     };
     records.push(record);
     if (key && key !== parentKey && requested.has(key)) {
@@ -121,7 +122,7 @@ export function analyzePartLayers(scene, requestedKeys = []) {
     const bounds = emptyBounds();
     for (let i = start; i <= end; i++) {
       const record = records[i];
-      if (!record) continue;
+      if (!record || record.hidden) continue;
       if (record.node.kind === 'group') continue;
       unionBounds(bounds, record.leafBounds);
     }
@@ -129,7 +130,7 @@ export function analyzePartLayers(scene, requestedKeys = []) {
   };
   const spanHasFilter = (start, end) => {
     for (let i = start; i <= end; i++) {
-      if (records[i]?.hasFilter) return true;
+      if (!records[i]?.hidden && records[i]?.hasFilter) return true;
     }
     return false;
   };
@@ -139,6 +140,7 @@ export function analyzePartLayers(scene, requestedKeys = []) {
     if (!matches.length) return { ok: false, reason: `missing-part:${key}` };
     if (matches.length > 1) return { ok: false, reason: `duplicate-part:${key}` };
     const record = matches[0];
+    if (record.hidden) continue;
     for (const ancestor of record.ancestors) {
       if (nodeHasLayerEffect(ancestor)) {
         return { ok: false, reason: `part-in-layer:${key}` };
@@ -152,6 +154,7 @@ export function analyzePartLayers(scene, requestedKeys = []) {
   const intervals = [];
   for (const key of requested) {
     const record = keyMatches.get(key)[0];
+    if (!record || record.hidden) continue;
     const bounds = spanBounds(record.index, record.end);
     if (!bounds) return { ok: false, reason: `empty-part:${key}` };
     intervals.push({
@@ -196,6 +199,7 @@ export function analyzePartLayers(scene, requestedKeys = []) {
     ok: true,
     nodeCount: records.length,
     orderEnd,
+    hiddenOrder: Uint8Array.from(records, (record) => (record.hidden ? 1 : 0)),
     animatedOrder,
     items,
     parts: Object.fromEntries(intervals.map((part) => [part.key, part])),
@@ -215,6 +219,10 @@ export function buildLayerScene(freshScene, plan, item) {
   let index = 0;
   const prune = (node) => {
     const order = index;
+    if (plan.hiddenOrder?.[order]) {
+      index = Math.max(index + 1, (plan.orderEnd[order] ?? order) + 1);
+      return null;
+    }
     if (plan.animatedOrder[order]) {
       index = Math.max(index + 1, (plan.orderEnd[order] ?? order) + 1);
       return null;

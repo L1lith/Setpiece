@@ -1685,7 +1685,176 @@ try {
     && editScaleAfter.scale > 1.5,
   `Edit-tool scale locks its plan budget during the drag and re-bakes once on confirm (${JSON.stringify({ editRotate, editScale, editScaleAfter })})`);
 
-  browserReport = { orbit, initialAutoPreview, vectorTree, vectorSelection: { bodySelection, picked, viewportAdded, viewportMulti, collapsed, cleared }, partEditing: { treeEditMode, modalHud, movedPart, undonePart, rotatedPart, scaledPart, inspectorEdit }, multiPart: { multiTree, distCentres, multiUndo, alignAfter, anchorAfter, packed, multiHud, moveState, rotAfter }, selection: playSelection, keyframeOverlay: { arm: armOverlay, scale: scaleOverlay }, timelinePartEdit: { partKeyHud, partKeyResult, partKeyUndo, pivotBefore, pivotAfter, pivotShift, savedRotationPivot, rotationUndone, circleHud, circleKey, circleUndone, objectCircleHud, objectCircleKey }, orbitNav: { before: orbitBefore, after: orbitAfter }, playNav: { before: playNavBefore, after: playOrbitAfter }, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined }, jump: { ...timeline.jump, pose: undefined } }, closedPreview, playTimeline, autoPreview, planQuality, editPlanQuality: { editStart, editDuring, editAfter, editRotate, editScale, editScaleAfter }, play };
+  // Ctrl+wheel cycles the mouse-mode strip from the canvas or any panel;
+  // plain wheel keeps navigating without switching modes.
+  await page.evaluate(() => window.__scene3d.setMouseMode('select'));
+  await page.mouse.move(700, 320);
+  const wheelModes = [];
+  const ctrlWheel = async (deltaY, point = null) => {
+    if (point) await page.mouse.move(point.x, point.y);
+    await page.keyboard.down('Control');
+    await page.mouse.wheel({ deltaY });
+    await page.keyboard.up('Control');
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    wheelModes.push(await page.evaluate(() => window.__scene3d.measure().mouseMode));
+  };
+  await ctrlWheel(100);
+  await ctrlWheel(100);
+  await ctrlWheel(100);
+  await ctrlWheel(-100);
+  await ctrlWheel(100, { x: 140, y: 260 });
+  const modeAfterPlainWheel = await page.evaluate(async () => {
+    const before = window.__scene3d.measure().mouseMode;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    return before;
+  });
+  await page.mouse.move(700, 320);
+  await page.mouse.wheel({ deltaY: 100 });
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  const plainWheelMode = await page.evaluate(() => window.__scene3d.measure().mouseMode);
+  assert(JSON.stringify(wheelModes) === JSON.stringify(['edit', 'extrude', 'placeholder-3', 'extrude', 'placeholder-3'])
+    && modeAfterPlainWheel === 'placeholder-3' && plainWheelMode === 'placeholder-3',
+  `Ctrl+wheel cycles mouse modes over canvas and panels (${JSON.stringify({ wheelModes, modeAfterPlainWheel, plainWheelMode })})`);
+
+  // Per-part outliner eyes (indented with each layer/part row), individual
+  // part opacity, and scene persistence/undo.
+  const partAppearance = await page.evaluate(async (id) => {
+    const editor = window.__scene3d;
+    editor.setMouseMode('edit');
+    editor.select(id);
+    editor.selectPart(id, 'rect3');
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const objectRow = document.querySelector(`.object[data-id="${id}"]`);
+    const layerRow = document.querySelector(`.vector-part-group[data-object-id="${id}"]`);
+    const partRows = [...document.querySelectorAll(`.vector-part[data-object-id="${id}"]`)];
+    const objectEye = objectRow?.querySelector(':scope > .eye');
+    const layerEye = layerRow?.querySelector(':scope > .eye');
+    const partEye = partRows[0]?.querySelector(':scope > .eye');
+    const rows = {
+      objectEye: Boolean(objectEye),
+      layerEye: Boolean(layerEye),
+      partEyes: partRows.length > 0 && partRows.every((row) => row.querySelectorAll(':scope > .eye').length === 1),
+      layerPad: layerRow ? getComputedStyle(layerRow).paddingLeft : null,
+      partPad: partRows[0] ? getComputedStyle(partRows[0]).paddingLeft : null,
+      indented: Boolean(objectEye && layerEye && partEye
+        && layerEye.getBoundingClientRect().left > objectEye.getBoundingClientRect().left
+        && partEye.getBoundingClientRect().left > layerEye.getBoundingClientRect().left),
+    };
+    const before = editor.measure();
+    const input = document.getElementById('opacity-input');
+    input.value = '35';
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const afterOpacity = editor.measure();
+    const opacityObject = afterOpacity.objects.find((object) => object.id === id);
+    const docOpacity = (await editor.sceneJSON()).objects.find((object) => object.id === id);
+    editor.undo();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const undoneOpacity = editor.measure().objects.find((object) => object.id === id)?.partOpacity || {};
+    editor.redo();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const redoneOpacity = editor.measure().objects.find((object) => object.id === id)?.partOpacity || {};
+    return {
+      undoneOpacity,
+      redoneOpacity,
+      rows,
+      opacityValue: opacityObject?.partOpacity || {},
+      inputValue: document.getElementById('opacity-input').value,
+      opacityTitle: document.getElementById('opacity-row').title,
+      beforePlans: before.renderer.gl?.partPlans || 0,
+      afterPlans: afterOpacity.renderer.gl?.partPlans || 0,
+      beforeBakes: before.renderer.gl?.partPlanBakes || 0,
+      afterBakes: afterOpacity.renderer.gl?.partPlanBakes || 0,
+      beforeDraws: before.renderer.gl?.drawCalls || 0,
+      afterDraws: afterOpacity.renderer.gl?.drawCalls || 0,
+      retained: afterOpacity.render?.retained === true,
+      docOpacity: docOpacity?.partOpacity || null,
+    };
+  }, editStart.logoId);
+  assert(partAppearance.rows.objectEye && partAppearance.rows.layerEye && partAppearance.rows.partEyes
+    && partAppearance.rows.layerPad === '14px' && partAppearance.rows.partPad === '28px'
+    && partAppearance.rows.indented
+    && Math.abs((partAppearance.opacityValue.rect3 ?? 1) - 0.35) < 1e-4
+    && partAppearance.inputValue === '35'
+    && partAppearance.opacityTitle === 'Opacity of the selected part'
+    && partAppearance.retained
+    && partAppearance.afterPlans === partAppearance.beforePlans
+    && partAppearance.afterBakes === partAppearance.beforeBakes
+    && partAppearance.afterDraws === partAppearance.beforeDraws
+    && Math.abs((partAppearance.docOpacity?.rect3 ?? 1) - 0.35) < 1e-4
+    && partAppearance.undoneOpacity.rect3 === undefined
+    && Math.abs((partAppearance.redoneOpacity.rect3 ?? 1) - 0.35) < 1e-4,
+  `part rows expose indented eyes and part opacity persists without a plan re-bake (${JSON.stringify(partAppearance)})`);
+
+  const partVisibility = await page.evaluate(async (id) => {
+    const editor = window.__scene3d;
+    const clickPartEye = (part, selector) => {
+      const row = document.querySelector(`${selector}[data-object-id="${id}"][data-part="${part}"]`);
+      const eye = row?.querySelector(':scope > .eye');
+      eye?.click();
+      return Boolean(eye);
+    };
+    const before = editor.measure();
+    const clicked = clickPartEye('rect2', '.vector-part');
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const hidden = editor.measure();
+    const hiddenObject = hidden.objects.find((object) => object.id === id);
+    const hiddenRow = document.querySelector(`.vector-part[data-object-id="${id}"][data-part="rect2"]`);
+    const hiddenDoc = (await editor.sceneJSON()).objects.find((object) => object.id === id);
+    editor.undo();
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const undone = editor.measure();
+    const undoneObject = undone.objects.find((object) => object.id === id);
+    // Layer eye hides the whole subtree and dims every descendant row.
+    const layerClicked = clickPartEye('layer1', '.vector-part-group');
+    await new Promise((resolve) => setTimeout(resolve, 240));
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const layerHidden = editor.measure();
+    const layerHiddenObject = layerHidden.objects.find((object) => object.id === id);
+    const childEyeOff = [...document.querySelectorAll(`.vector-part[data-object-id="${id}"]`)]
+      .every((row) => row.classList.contains('eye-off'));
+    clickPartEye('layer1', '.vector-part-group');
+    await new Promise((resolve) => setTimeout(resolve, 240));
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const layerShown = editor.measure();
+    const layerShownObject = layerShown.objects.find((object) => object.id === id);
+    return {
+      clicked,
+      beforeDraws: before.renderer.gl?.drawCalls || 0,
+      beforePlans: before.renderer.gl?.partPlans || 0,
+      hiddenDraws: hidden.renderer.gl?.drawCalls || 0,
+      hiddenPlans: hidden.renderer.gl?.partPlans || 0,
+      hiddenVisibility: hiddenObject?.partVisibility || {},
+      hiddenEyePressed: hiddenRow?.querySelector(':scope > .eye')?.getAttribute('aria-pressed'),
+      hiddenDoc: hiddenDoc?.partVisibility || null,
+      undoneVisibility: undoneObject?.partVisibility || {},
+      undoneDraws: undone.renderer.gl?.drawCalls || 0,
+      layerClicked,
+      layerVisibility: layerHiddenObject?.partVisibility || {},
+      childEyeOff,
+      layerRestoredVisibility: layerShownObject?.partVisibility || {},
+      layerRestoredDraws: layerShown.renderer.gl?.drawCalls || 0,
+    };
+  }, editStart.logoId);
+  assert(partVisibility.clicked
+    && partVisibility.hiddenVisibility.rect2 === false
+    && partVisibility.hiddenEyePressed === 'false'
+    && partVisibility.hiddenDoc?.rect2 === false
+    && partVisibility.hiddenDraws < partVisibility.beforeDraws
+    && partVisibility.hiddenPlans > partVisibility.beforePlans
+    && partVisibility.undoneVisibility.rect2 === undefined
+    && partVisibility.undoneDraws === partVisibility.beforeDraws
+    && partVisibility.layerClicked
+    && partVisibility.layerVisibility.layer1 === false
+    && partVisibility.childEyeOff
+    && partVisibility.layerRestoredVisibility.layer1 === undefined
+    && partVisibility.layerRestoredDraws === partVisibility.undoneDraws,
+  `part and layer eye toggles hide, inherit, serialize, undo and restore draws (${JSON.stringify(partVisibility)})`);
+
+  browserReport = { orbit, initialAutoPreview, vectorTree, vectorSelection: { bodySelection, picked, viewportAdded, viewportMulti, collapsed, cleared }, partEditing: { treeEditMode, modalHud, movedPart, undonePart, rotatedPart, scaledPart, inspectorEdit }, multiPart: { multiTree, distCentres, multiUndo, alignAfter, anchorAfter, packed, multiHud, moveState, rotAfter }, selection: playSelection, keyframeOverlay: { arm: armOverlay, scale: scaleOverlay }, timelinePartEdit: { partKeyHud, partKeyResult, partKeyUndo, pivotBefore, pivotAfter, pivotShift, savedRotationPivot, rotationUndone, circleHud, circleKey, circleUndone, objectCircleHud, objectCircleKey }, orbitNav: { before: orbitBefore, after: orbitAfter }, playNav: { before: playNavBefore, after: playOrbitAfter }, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined }, jump: { ...timeline.jump, pose: undefined } }, closedPreview, playTimeline, autoPreview, planQuality, editPlanQuality: { editStart, editDuring, editAfter, editRotate, editScale, editScaleAfter }, wheelModes, partAppearance, partVisibility, play };
   if (errors.length) failures.push(...errors.map((error) => `page error: ${error}`));
 } finally {
   await browser.close();

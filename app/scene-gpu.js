@@ -10,6 +10,7 @@
 
 import { buildScene } from '../engine/src/document.js';
 import { compileScene } from '../engine/src/compile.js';
+import { applyPartOverrides } from '../engine/src/parts.js';
 import { userSpaceOf } from '../engine/src/camera.js';
 import { MAX_SOURCE_PIXELS, MAX_SOURCE_SIDE } from '../engine/src/resolution.js';
 import * as M4 from '../engine/src/mat4.js';
@@ -104,6 +105,10 @@ export async function createSceneGPURenderer(canvas, options = {}) {
       const flat = buildScene(doc, {
         viewMatrix: [scale, 0, 0, scale, 0, 0],
         decodeImage,
+      });
+      applyPartOverrides(flat, {
+        visibility: object.partVisibility || null,
+        opacity: object.partOpacity || null,
       });
       const commands = compileScene(flat).commands;
       const resource = await backend.prepareSvg({
