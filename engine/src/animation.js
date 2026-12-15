@@ -223,6 +223,34 @@ export function objectPartPlaces(sample, objectId, pivots = null) {
   return places;
 }
 
+/**
+ * Non-transform appearance sampled for an object's parts: opacity and
+ * visibility. Part tracks in a clip already sample through `sampleClip` (and
+ * blend through `blendSamples`); the renderers combine them with the object's
+ * authored per-part overrides when building layers and quads.
+ */
+export function objectPartStates(sample, objectId) {
+  if (!sample?.parts) return null;
+  let states = null;
+  for (const [key, tracks] of sample.parts) {
+    const separator = key.indexOf('|');
+    if (separator < 0) continue;
+    const target = key.slice(0, separator);
+    const part = key.slice(separator + 1);
+    if (target !== objectId || !part) continue;
+    if (tracks.opacity == null && tracks.visible == null) continue;
+    states = states || {};
+    const state = states[part] || {};
+    if (tracks.opacity != null) {
+      const value = Number(tracks.opacity);
+      state.opacity = Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 1;
+    }
+    if (tracks.visible != null) state.visible = Boolean(tracks.visible);
+    states[part] = state;
+  }
+  return states;
+}
+
 export function objectOpacity(tracks, fallback = 1) {
   if (!tracks || tracks.opacity == null) return fallback;
   return Math.max(0, Math.min(1, Number(tracks.opacity)));

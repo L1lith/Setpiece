@@ -72,10 +72,14 @@ const liveObject = {
   asset: { id: 'asset1' },
 };
 liveObject.partTransforms = { arm: [1, 0, 0, 1, 6, -2] };
+liveObject.partVisibility = { legs: false };
+liveObject.partOpacity = { arm: 0.4 };
 const serialized = objectToDocument(liveObject);
 assert(serialized.asset === 'asset1', 'asset id should serialize');
 assert(JSON.stringify(serialized.partTransforms?.arm) === JSON.stringify([1, 0, 0, 1, 6, -2]),
   'part transforms serialize with the object');
+assert(serialized.partVisibility?.legs === false && Math.abs(serialized.partOpacity?.arm - 0.4) < 1e-6,
+  'part visibility and opacity serialize with the object');
 for (const key of ['doc', 'scene', 'renderScene', 'texture', 'baked', 'faces']) {
   assert(!(key in serialized), `derived field ${key} leaked into scene.json`);
 }
@@ -83,7 +87,8 @@ for (const key of ['doc', 'scene', 'renderScene', 'texture', 'baked', 'faces']) 
 // Round trip: createSceneDocument -> migrateSceneDocument keeps authored data.
 const withSections = createSceneDocument({
   name: 'Sections',
-  objects: [{ ...migrated.objects[0], partTransforms: { arm: [0.966, -0.259, 0.259, 0.966, -2, 5] } }],
+  objects: [{ ...migrated.objects[0], partTransforms: { arm: [0.966, -0.259, 0.259, 0.966, -2, 5] },
+    partVisibility: { legs: false }, partOpacity: { arm: 0.25 } }],
   colliders: [{ id: 'ground', shape: 'box', position: [0, -1, 0], size: [200, 2, 200] }],
   triggers: [{ id: 'door', shape: 'box', actions: [{ type: 'emit', event: 'door' }] }],
   animations: [{
@@ -113,6 +118,9 @@ assert(reloaded.materials[0].tileSize === 50, 'material round trip');
 assert(reloaded.play.playerObjectId === 'actor1', 'player id round trip');
 assert(JSON.stringify(reloaded.objects[0].partTransforms?.arm) === JSON.stringify([0.966, -0.259, 0.259, 0.966, -2, 5]),
   'part transforms survive scene migration');
+assert(reloaded.objects[0].partVisibility?.legs === false
+  && Math.abs(reloaded.objects[0].partOpacity?.arm - 0.25) < 1e-6,
+  'part visibility and opacity survive scene migration');
 assert(JSON.stringify(reloaded.animations[0].tracks[1].pivot) === JSON.stringify([12.5, 7]),
   'part track pivot survives scene serialization');
 assert(reloaded.stateMachines[0].defaultBlend === 0.25, 'state machine default blend round trip');

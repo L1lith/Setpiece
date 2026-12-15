@@ -2012,6 +2012,66 @@ Each of these was a real bug. Do not reintroduce them.
      continuous DPR-1 software Edit-tool scale measures 60 FPS with 1 plan / 3
      bakes before and during the drag.
 
+176. **Ctrl+wheel cycles the mouse-mode strip.** `handleMouseModeWheel` in
+     `scene3d` normalises wheel delta units, accumulates trackpad deltas and
+     consumes one mode per 24-unit threshold, so one wheel notch or gesture
+     moves exactly one button in strip order (Select -> Edit -> Extrude ->
+     Placeholder 3 -> Placeholder 4 -> Select; scrolling up reverses). The
+     canvas wheel handler intercepts Ctrl/Meta before zoom/navigation and a
+     window-level `{ passive: false }` wheel listener handles the same chord
+     over the sidebar/outliner while skipping already-prevented events, so the
+     browser page zoom never fires and there is no double step. Plain wheel
+     still zooms/navigates without changing modes. `tools/demo-check.mjs`
+     asserts wheel-down x3, wheel-up, and wheel over the outliner produce the
+     expected mode sequence and a plain wheel leaves the mode unchanged.
+177. **Part opacity and per-part eyes are authored per-part state with full
+     renderer, picking, persistence and runtime support.** Schema fields
+     `partVisibility` (false entries) and `partOpacity` (0..1, <1 entries) are
+     normalised by `normalizePartVisibility`/`normalizePartOpacity`, preserved
+     in `normalizeObject` and `objectToDocument`, cloned in history/copy-paste,
+     included in `historySnapshotKey`, sorted in scene JSON, and reported by
+     `measure().objects[]`. Engine `applyPartOverrides` marks hidden subtrees
+     (`node.partHidden`) and own layer opacity (`node.partOpacity`), and
+     `compile.js` skips hidden nodes and wraps a part opacity in one `layer`
+     alpha (overlapping fill/stroke must composite as a group, not as separate
+     alpha). `partStatesForScene` returns effective hidden (including hidden
+     ancestors) plus own opacity; `part-layers.js` records `hiddenOrder` so
+     hidden subtrees are pruned from static layer bakes and skipped requested
+     parts produce no interval. Retained WebGL2 isolates every visibility and
+     opacity key plus every clip-track part as its own plan item; the static
+     visibility signature is part of the plan key (eye toggles re-bake once),
+     while the layer root's own opacity/visibility are deliberately excluded
+     from the texture and applied live from `entry.partStates` to each quad in
+     `buildObjects` (hidden or opacity <= 0 items are skipped, opacity
+     multiplies object opacity). Dragging the opacity slider or scrubbing a
+     part opacity track therefore updates uniforms with zero plan re-bakes and
+     zero `partUpdates`; picks rebuild the same items, so hidden/zero parts
+     click through. The legacy CPU path receives combined overrides through
+     `renderFrame(..., { partOverrides })`, its cache key includes static part
+     appearance, export passes combined overrides, and the fallback retained
+     texture signature includes appearance so nested/effect-layer objects
+     update too. `runtime/game.js` emits `animation.partStates` via
+     `objectPartStates` for Play, and `runtime/runtime.js` applies authored
+     part overrides when baking an SVG (per-override texture cache key).
+     Outliner vector-part-group (layer) and vector-part rows replace the
+     eye spacer with `makeEyeButton`; row `paddingLeft = depth * 14px` places
+     the eye on the same indented grid as the row name (layer rows 14 px, leaf
+     parts 28 px) and parent visibility dims descendant rows. Toggling calls
+     `setPartVisible`, updates `object.partVisibility`, removes hidden selected
+     parts, serializes, and records one undo entry (undo/redo restore draws).
+     The inspector's Opacity slider targets the selected part(s) when any part
+     is selected (title `Opacity of the selected part`), writes the part track
+     when Timeline key editing is active, and otherwise edits `object.partOpacity`
+     in one history entry. Picking (`vectorPartAtUserPoint` and retained plans)
+     and selection outlines skip hidden or fully transparent parts.
+     Measurements: `anim-check` rasterises a 50% red part overlapping a hidden
+     blue part to alpha 128 / alpha 0 and samples animated part opacity
+     0.16/0.24 with visible true/false; `schema-check` round-trips both maps;
+     `demo-check` verifies the layer/part eye counts and 14/28 px indentation,
+     35% rect3 opacity with unchanged plans/bakes/draws plus undo/redo, hiding
+     rect2 drops retained draws 3 -> 2 and adds one plan, scene JSON stores the
+     maps, and hiding `layer1` dims every child row then restores draws 3.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the

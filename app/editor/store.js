@@ -177,6 +177,12 @@ export function captureHistorySnapshot(state, includeView = false) {
       partTransforms: object.partTransforms
         ? JSON.parse(JSON.stringify(object.partTransforms))
         : undefined,
+      partVisibility: object.partVisibility
+        ? JSON.parse(JSON.stringify(object.partVisibility))
+        : undefined,
+      partOpacity: object.partOpacity
+        ? JSON.parse(JSON.stringify(object.partOpacity))
+        : undefined,
       faceCamera: { ...(object.faceCamera || { x: false, y: false, z: false, mode: 'active' }) },
     })),
     camera: cloneCameraState(state),
@@ -223,6 +229,14 @@ export function historySnapshotKey(snapshot) {
           ? Object.entries(object.partTransforms)
             .sort(([a], [b]) => a.localeCompare(b))
             .map(([key, matrix]) => [key, matrix.map(clean)])
+          : null,
+        object.partVisibility && Object.keys(object.partVisibility).length
+          ? Object.entries(object.partVisibility).sort(([a], [b]) => a.localeCompare(b))
+          : null,
+        object.partOpacity && Object.keys(object.partOpacity).length
+          ? Object.entries(object.partOpacity)
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([key, value]) => [key, clean(value)])
           : null];
     }),
     groups: (snapshot.groups || []).map((group) => [

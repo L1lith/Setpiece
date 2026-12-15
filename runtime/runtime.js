@@ -7,6 +7,8 @@
 // until the parity/performance harness says otherwise.
 
 import { parseSvg, buildScene } from '../engine/src/document.js';
+import { applyPartOverrides } from '../engine/src/parts.js';
+import { normalizePartVisibility, normalizePartOpacity } from '../engine/src/scene-schema.js';
 import { compileScene } from '../engine/src/compile.js';
 import { userSpaceOf, artworkPlacement } from '../engine/src/camera.js';
 import { viewPixelRatio, MAX_SOURCE_PIXELS, MAX_SOURCE_SIDE } from '../engine/src/resolution.js';
@@ -43,7 +45,7 @@ async function readAsset(asset, baseUrl) {
   };
 }
 
-async function prepareSvgSource(bytes, url, target, needCommands) {
+async function prepareSvgSource(bytes, url, target, needCommands, overrides = null) {
   const text = new TextDecoder().decode(bytes);
   const doc = parseSvg(text);
   const [uw, uh] = userSpaceOf(doc);
@@ -60,6 +62,7 @@ async function prepareSvgSource(bytes, url, target, needCommands) {
     viewMatrix: [scale, 0, 0, scale, 0, 0],
     decodeImage,
   });
+  if (overrides) applyPartOverrides(flat, overrides);
   const commands = needCommands ? compileScene(flat).commands : null;
   return {
     width: uw,
@@ -109,8 +112,13 @@ async function createSceneResources(doc, baseUrl, backend) {
   const objects = [];
   let skipped = 0;
 
-  const getTexture = async (assetId) => {
-    if (textures.has(assetId)) return textures.get(assetId);
+  const getTexture = async (assetId, overrides = null) => {
+    const overrideKey = overrides && (Object.keys(overrides.visibility || {}).length
+      || Object.keys(overrides.opacity || {}).length)
+      ? JSON.stringify(overrides)
+      : '';
+    const cacheKey = overrideKey ? `${assetId}|${overrideKey}` : assetId;
+    if (textures.has(cacheKey)) return textures.get(cacheKey);
     const meta = doc.assets?.[assetId];
     if (!meta?.src) throw new Error(`missing asset ${assetId}`);
     const asset = assets.get(assetId) || await readAsset(meta, baseUrl);
@@ -119,7 +127,7 @@ async function createSceneResources(doc, baseUrl, backend) {
     let resource;
     if (isSvg) {
       const source = await prepareSvgSource(
-        asset.bytes, asset.url, 1024, backend.kind === 'webgpu',
+        asset.bytes, asset.url, 1024, backend.kind === 'webgpu', overrides,
       );
       resource = await backend.prepareSvg(source);
     } else {
@@ -132,7 +140,7 @@ async function createSceneResources(doc, baseUrl, backend) {
         height: bitmap.height,
       });
     }
-    textures.set(assetId, resource);
+    textures.set(cacheKey, resource);
     return resource;
   };
 
@@ -151,7 +159,12 @@ async function createSceneResources(doc, baseUrl, backend) {
         height: h,
       });
     } else if (entry.asset) {
-      resource = await getTexture(entry.asset);
+      const visibility = normalizePartVisibility(entry.partVisibility);
+      const opacity = normalizePartOpacity(entry.partOpacity);
+      const overrides = Object.keys(visibility).length || Object.keys(opacity).length
+        ? { visibility, opacity }
+        : null;
+      resource = await getTexture(entry.asset, overrides);
       if (entry.kind === 'raster' && Array.isArray(entry.size)) {
         resource = { ...resource, width: entry.size[0], height: entry.size[1] };
       }

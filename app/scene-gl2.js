@@ -18,6 +18,7 @@ import { MAX_SOURCE_PIXELS, MAX_SOURCE_SIDE } from '../engine/src/resolution.js'
 import * as M4 from '../engine/src/mat4.js';
 import * as M2 from '../engine/src/matrix.js';
 import { analyzePartLayers, buildLayerScene } from '../engine/src/part-layers.js';
+import { applyPartOverrides } from '../engine/src/parts.js';
 import { createWebGL2Backend } from '../runtime/backend-webgl2.js';
 import { buildBoxMesh } from '../engine/src/material.js';
 import { voxelMesh } from '../engine/src/voxel.js';
@@ -312,6 +313,10 @@ export function createSceneGL2Renderer(canvas) {
         viewMatrix: [boundedScale, 0, 0, boundedScale, layout.offsetX, layout.offsetY],
         decodeImage,
       });
+      applyPartOverrides(flat, {
+        visibility: object.partVisibility || null,
+        opacity: object.partOpacity || null,
+      });
       const commands = compileScene(flat).commands;
       const authored = normalizePartTransforms(object.partTransforms);
       const resource = await backend.prepareSvg({
@@ -521,9 +526,20 @@ export function createSceneGL2Renderer(canvas) {
     const budgets = entry.partScaleBudget && typeof entry.partScaleBudget === 'object'
       ? entry.partScaleBudget
       : {};
+    const staticVisibility = entry.partStaticVisibility && typeof entry.partStaticVisibility === 'object'
+      ? entry.partStaticVisibility
+      : (object.partVisibility && typeof object.partVisibility === 'object' ? object.partVisibility : {});
+    const staticOpacity = entry.partStaticOpacity && typeof entry.partStaticOpacity === 'object'
+      ? entry.partStaticOpacity
+      : (object.partOpacity && typeof object.partOpacity === 'object' ? object.partOpacity : {});
+    applyPartOverrides(scene, { visibility: staticVisibility, opacity: staticOpacity });
     const sortedKeys = keys.slice().sort();
     const budgetSig = sortedKeys.map((key) => `${key}:${(Math.max(1, Number(budgets[key]) || 1)).toFixed(2)}`).join(',');
-    const planKey = `${bucket}|${sortedKeys.join(',')}|${budgetSig}`;
+    const visibilitySig = Object.keys(staticVisibility)
+      .filter((key) => staticVisibility[key] === false || staticVisibility[key] === 0)
+      .sort()
+      .join(',');
+    const planKey = `${bucket}|${sortedKeys.join(',')}|${budgetSig}|vis:${visibilitySig}`;
     if (prepared.partPlan && prepared.partPlan.key === planKey) {
       return prepared.partPlan.ok ? prepared.partPlan : null;
     }
@@ -579,6 +595,17 @@ export function createSceneGL2Renderer(canvas) {
         failure = 'prune-layer';
         break;
       }
+      // Bake hidden descendants out of every layer, and opacity-bake nested
+      // overrides, but leave the layer root's own opacity/visibility to the
+      // live quad: dragging the opacity slider or toggling an eye then costs
+      // no texture re-bake.
+      const layerVisibility = { ...staticVisibility };
+      const layerOpacity = { ...staticOpacity };
+      if (layer.type === 'part' && layer.key) {
+        delete layerVisibility[layer.key];
+        delete layerOpacity[layer.key];
+      }
+      applyPartOverrides(pruned, { visibility: layerVisibility, opacity: layerOpacity });
       let frame;
       try {
         frame = renderFrame(pruned, { width: texW, height: texH, background: null });
@@ -649,7 +676,15 @@ export function createSceneGL2Renderer(canvas) {
     }
     const adaptive = Boolean(entry.partPreview || entry.partAdaptive);
     const needsUpgrade = !adaptive && prepared.previewBucket != null;
-    const signature = JSON.stringify(transforms);
+    const appearance = entry.partOverrides || {
+      visibility: entry.object.partVisibility || null,
+      opacity: entry.object.partOpacity || null,
+    };
+    const signature = JSON.stringify([
+      transforms,
+      appearance.visibility || null,
+      appearance.opacity || null,
+    ]);
     if (prepared.partSignature === signature && !needsUpgrade) return true;
     if (needsUpgrade) prepared.previewBucket = null;
     const projected = projectedObjectExtent(entry, camera, width, height);
@@ -691,6 +726,10 @@ export function createSceneGL2Renderer(canvas) {
         width: texWidth,
         height: texHeight,
         background: null,
+        partOverrides: entry.partOverrides || {
+          visibility: entry.object.partVisibility || null,
+          opacity: entry.object.partOpacity || null,
+        },
       });
     } catch {
       return false;
@@ -789,13 +828,21 @@ export function createSceneGL2Renderer(canvas) {
       const prepared = resources.get(entry.object.id);
       if (!prepared) return { ok: false, reason: reasons.get(entry.object.id) || 'pending' };
       if (activePlan?.items?.length) {
-        const opacity = clamp(Number(entry.displayOpacity ?? entry.object.opacity ?? 1), 0, 1);
+        const baseOpacity = clamp(Number(entry.displayOpacity ?? entry.object.opacity ?? 1), 0, 1);
         const displayParts = entry.displayParts && typeof entry.displayParts === 'object'
           ? entry.displayParts
           : {};
+        const partStates = entry.partStates && typeof entry.partStates === 'object'
+          ? entry.partStates
+          : {};
         for (const item of activePlan.items) {
           let model;
+          let opacity = baseOpacity;
           if (item.type === 'part') {
+            const state = partStates[item.key];
+            if (state?.hidden) continue;
+            if (state?.opacity != null) opacity *= clamp(Number(state.opacity), 0, 1);
+            if (opacity <= 0.0001) continue;
             const matrix = displayParts[item.key];
             const deltaParent = matrix ? matrixTo2x3(matrix) : IDENTITY_2X3;
             const parent = item.parentMatrix;

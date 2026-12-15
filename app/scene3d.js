@@ -69,6 +69,8 @@ import {
   objectToDocument,
   normalizeOptionalSections,
   migrateSceneDocument,
+  normalizePartVisibility,
+  normalizePartOpacity,
 } from '../engine/src/scene-schema.js';
 import {
   createEditorState,
@@ -130,7 +132,7 @@ import {
 } from './editor/project-bridge.js';
 import { emptyGraphDoc } from './editor/graph-bridge.js';
 import { createPlayController } from './editor/play-controller.js';
-import { collectParts, partKey, visualNodeBounds, partRestPivot } from '../engine/src/parts.js';
+import { collectParts, partKey, visualNodeBounds, partRestPivot, applyPartOverrides, partStatesForScene } from '../engine/src/parts.js';
 import * as M2 from '../engine/src/matrix.js';
 import {
   sampleClip,
@@ -140,6 +142,7 @@ import {
   objectPartPlaces,
   objectOpacity as animationOpacity,
   objectVisible as animationVisible,
+  objectPartStates,
 } from '../engine/src/animation.js';
 import { buildBoxMesh } from '../engine/src/material.js';
 import {
@@ -446,6 +449,12 @@ function restoreHistorySnapshot(snapshot) {
     partTransforms: object.partTransforms
       ? JSON.parse(JSON.stringify(object.partTransforms))
       : undefined,
+    partVisibility: object.partVisibility
+      ? JSON.parse(JSON.stringify(object.partVisibility))
+      : undefined,
+    partOpacity: object.partOpacity
+      ? JSON.parse(JSON.stringify(object.partOpacity))
+      : undefined,
     faceCamera: { ...(object.faceCamera || { x: false, y: false, z: false, mode: 'active' }) },
   }));
   state.camera = cloneCameraStateFrom(snapshot.camera);
@@ -696,6 +705,66 @@ function objectPartPlacesFor(object) {
   return combinePartPlaces4x4(authored, animated);
 }
 
+function authoredPartVisibility(object) {
+  return normalizePartVisibility(object?.partVisibility);
+}
+
+function authoredPartOpacity(object) {
+  return normalizePartOpacity(object?.partOpacity);
+}
+
+/**
+ * Per-part appearance currently displayed for an object: static authored
+ * overrides multiplied with the sampled Timeline/Play part tracks. Visibility
+ * is ANDed (a static hide always wins). Returns plain maps ready for
+ * applyPartOverrides and partStatesForScene.
+ */
+function combinedPartOverridesFor(object) {
+  const visibility = authoredPartVisibility(object);
+  const opacity = authoredPartOpacity(object);
+  const entry = displayAnimationEntry(object);
+  const animated = entry?.partStates || entry?.animation?.partStates || null;
+  if (animated) {
+    for (const [key, state] of Object.entries(animated)) {
+      if (!state) continue;
+      if (state.visible === false) visibility[key] = false;
+      if (state.opacity != null) {
+        const value = (opacity[key] ?? 1) * Math.max(0, Math.min(1, Number(state.opacity)));
+        if (value < 0.9995) opacity[key] = value;
+        else delete opacity[key];
+      }
+    }
+  }
+  return { visibility, opacity };
+}
+
+function combinedPartStatesFor(object, overrides = null) {
+  const resolved = overrides || combinedPartOverridesFor(object);
+  const scene = object?.scene || object?.renderScene;
+  return partStatesForScene(scene, resolved);
+}
+
+function staticPartOverridesFor(object) {
+  return { visibility: authoredPartVisibility(object), opacity: authoredPartOpacity(object) };
+}
+
+function partStaticHidden(object, partKeyValue, visibility = authoredPartVisibility(object)) {
+  if (visibility[partKeyValue] === false) return true;
+  const tree = object ? vectorPartsFor(object) : null;
+  let node = tree?.nodes.get(partKeyValue);
+  const seen = new Set();
+  while (node?.parentKey && !seen.has(node.parentKey)) {
+    seen.add(node.parentKey);
+    if (visibility[node.parentKey] === false) return true;
+    node = tree.nodes.get(node.parentKey);
+  }
+  return false;
+}
+
+function partVisibleStatic(object, partKeyValue) {
+  return objectVisible(object) && !partStaticHidden(object, partKeyValue);
+}
+
 const PART_SCALE_BUDGET_STEPS = [1, 1.25, 1.5, 2, 3, 4, 6, 8, 12, 16];
 
 function quantizeScaleBudget(value) {
@@ -729,6 +798,9 @@ function objectPartPlanInfo(object, currentParts = null, extraKeys = []) {
   for (const [key, matrix] of Object.entries(authored)) {
     keys.add(key);
     budgets[key] = Math.max(budgets[key] || 1, deltaMaxScale(matrix));
+  }
+  for (const key of [...Object.keys(authoredPartVisibility(object)), ...Object.keys(authoredPartOpacity(object))]) {
+    if (key) keys.add(key);
   }
   for (const clip of state.animations || []) {
     for (const track of clip.tracks || []) {
@@ -820,8 +892,9 @@ function displayNeedsCpuAnimation() {
 }
 
 function sceneNeedsRetainedPartTransforms() {
-  return state.objects.some((object) => object.partTransforms
-    && Object.keys(object.partTransforms).length > 0);
+  return state.objects.some((object) => (object.partTransforms && Object.keys(object.partTransforms).length > 0)
+    || (object.partVisibility && Object.keys(object.partVisibility).length > 0)
+    || (object.partOpacity && Object.keys(object.partOpacity).length > 0));
 }
 
 function objectDisplayMatrix(object, camera = null, baseOverride = null) {
@@ -1736,6 +1809,12 @@ function copySelectionToClipboard() {
       partTransforms: object.partTransforms
         ? JSON.parse(JSON.stringify(object.partTransforms))
         : undefined,
+      partVisibility: object.partVisibility
+        ? JSON.parse(JSON.stringify(object.partVisibility))
+        : undefined,
+      partOpacity: object.partOpacity
+        ? JSON.parse(JSON.stringify(object.partOpacity))
+        : undefined,
       faceCamera: { ...(object.faceCamera || {}) },
     }));
   return objectClipboard.length;
@@ -1755,6 +1834,12 @@ function pasteClipboardObjects() {
       matrix: M4.multiply(M4.translate(step, -step, 0), source.matrix),
       partTransforms: source.partTransforms
         ? JSON.parse(JSON.stringify(source.partTransforms))
+        : undefined,
+      partVisibility: source.partVisibility
+        ? JSON.parse(JSON.stringify(source.partVisibility))
+        : undefined,
+      partOpacity: source.partOpacity
+        ? JSON.parse(JSON.stringify(source.partOpacity))
         : undefined,
       faceCamera: { ...(source.faceCamera || {}) },
       // A copy joins the same group, at the end of it.
@@ -3506,7 +3591,8 @@ function buildTimelinePreviewEntry(object, sample) {
   const matrix = applyObjectTracks(object.matrix, tracks);
   const opacity = animationOpacity(tracks, object.opacity ?? 1);
   const visible = animationVisible(tracks, object.visible !== false);
-  const entry = { objectId: object.id, matrix, parts, opacity, visible, tracks };
+  const partStates = objectPartStates(sample, object.id);
+  const entry = { objectId: object.id, matrix, parts, partStates, opacity, visible, tracks };
   sample.parts.forEach((_tracks, key) => {
     if (key.startsWith(`${object.id}|`)) entry.animated = true;
   });
@@ -6928,6 +7014,36 @@ function setMouseMode(mode) {
   }
 }
 
+let mouseModeWheelAccum = 0;
+
+function cycleMouseMode(direction) {
+  if (!mouseModeButtons.length) return;
+  const index = mouseModeButtons.findIndex((button) => button.dataset.mouseMode === state.mouseMode);
+  const step = direction >= 0 ? 1 : -1;
+  const next = (Math.max(0, index) + step + mouseModeButtons.length) % mouseModeButtons.length;
+  setMouseMode(mouseModeButtons[next].dataset.mouseMode);
+}
+
+/**
+ * Ctrl+wheel cycles the vertical mouse-mode strip. Accumulate small trackpad
+ * deltas and consume one mode per threshold so a single notch or gesture moves
+ * exactly one button; plain wheel keeps zooming/navigating.
+ */
+function handleMouseModeWheel(event) {
+  if (!(event.ctrlKey || event.metaKey)) {
+    mouseModeWheelAccum = 0;
+    return false;
+  }
+  event.preventDefault();
+  const unit = event.deltaMode === 1 ? 16 : (event.deltaMode === 2 ? 400 : 1);
+  mouseModeWheelAccum += (Number(event.deltaY) || 0) * unit;
+  if (Math.abs(mouseModeWheelAccum) < 24) return true;
+  const direction = mouseModeWheelAccum > 0 ? 1 : -1;
+  mouseModeWheelAccum = 0;
+  cycleMouseMode(direction);
+  return true;
+}
+
 function setSidebarCollapsed(collapsed) {
   state.sidebarCollapsed = Boolean(collapsed);
   sidebar.classList.toggle('collapsed', state.sidebarCollapsed);
@@ -7441,6 +7557,47 @@ function makeEyeButton(visible, label, onToggle) {
     onToggle(!visible);
   });
   return button;
+}
+
+function partSubtreeKeys(object, partKeyValue) {
+  const tree = object ? vectorPartsFor(object) : null;
+  const node = tree?.nodes.get(partKeyValue);
+  const keys = new Set([partKeyValue]);
+  if (!node) return keys;
+  const walk = (entry) => {
+    for (const child of entry.children || []) {
+      keys.add(child.key);
+      walk(child);
+    }
+  };
+  walk(node);
+  return keys;
+}
+
+function setPartVisible(objectId, partKeyValue, visible) {
+  const object = state.objects.find((entry) => entry.id === objectId);
+  if (!object || !partKeyValue) return;
+  const map = authoredPartVisibility(object);
+  const currentlyVisible = map[partKeyValue] !== false;
+  if (currentlyVisible === Boolean(visible)) return;
+  const historyBefore = captureHistorySnapshot();
+  if (visible) delete map[partKeyValue];
+  else map[partKeyValue] = false;
+  if (Object.keys(map).length) object.partVisibility = map;
+  else delete object.partVisibility;
+  if (!visible) {
+    const hiddenKeys = partSubtreeKeys(object, partKeyValue);
+    const remaining = partSelectionEntries().filter((entry) => !(
+      entry.objectId === objectId && hiddenKeys.has(entry.part)
+    ));
+    if (remaining.length !== partSelectionEntries().length) {
+      setPartSelection(remaining, { syncObjects: false });
+    }
+  }
+  updateObjectList();
+  updateInspector();
+  pushHistory(historyBefore);
+  requestRender(1);
 }
 
 function selectObjectSet(ids, { additive = false, primary = null } = {}) {
@@ -8131,7 +8288,7 @@ function updateObjectList() {
   objectsEl.appendChild(cameraRow);
   listRows.push({ kind: 'camera' });
 
-  const appendVectorPartRow = (node, object, depth, container) => {
+  const appendVectorPartRow = (node, object, depth, container, partVisibility = authoredPartVisibility(object)) => {
     const hasChildren = node.children.length > 0;
     const selected = isSelectedPart(object.id, node.key);
     const primaryPart = Boolean(state.selectedPart
@@ -8146,10 +8303,13 @@ function updateObjectList() {
     row.draggable = false;
     row.setAttribute('aria-current', String(selected));
     row.classList.toggle('primary', primaryPart);
-    row.classList.toggle('eye-off', !objectVisible(object));
+    const ownVisible = partVisibility[node.key] !== false;
+    const effectiveVisible = partVisibleStatic(object, node.key);
+    row.classList.toggle('eye-off', !effectiveVisible);
     row.title = `${node.tag || node.kind} · ${node.key}`;
-    const eyeSpacer = document.createElement('span');
-    eyeSpacer.className = 'eye-spacer';
+    const eye = makeEyeButton(ownVisible, node.label || node.key, (visible) => {
+      setPartVisible(object.id, node.key, visible);
+    });
     const hit = document.createElement('button');
     hit.type = 'button';
     hit.className = 'row-hit';
@@ -8178,7 +8338,7 @@ function updateObjectList() {
       }
       selectVectorPart(object.id, node.key);
     });
-    row.append(eyeSpacer, hit);
+    row.append(eye, hit);
     let childrenWrap = null;
     if (hasChildren) {
       const collapseKey = `${object.id}|${node.key}`;
@@ -8215,7 +8375,7 @@ function updateObjectList() {
       childrenWrap.appendChild(inner);
       container.appendChild(childrenWrap);
       for (const child of node.children) {
-        appendVectorPartRow(child, object, depth + 1, inner);
+        appendVectorPartRow(child, object, depth + 1, inner, partVisibility);
       }
     }
   };
@@ -8304,8 +8464,9 @@ function updateObjectList() {
       inner.className = 'group-children-inner';
       childrenWrap.appendChild(inner);
       container.appendChild(childrenWrap);
+      const partVisibility = authoredPartVisibility(object);
       for (const part of vectorRoots) {
-        appendVectorPartRow(part, object, depth + 1, inner);
+        appendVectorPartRow(part, object, depth + 1, inner, partVisibility);
       }
     }
   };
@@ -8590,7 +8751,16 @@ function updateInspector() {
   scaleInputs.forEach((input, index) => { input.value = roundText(parts.scale[index]); });
   scaleRow.hidden = camera;
   opacityRow.hidden = camera;
-  const opacityPercent = Math.round(clamp(Number(object ? objectRenderOpacity(object) : 1), 0, 1) * 100);
+  let opacityValue = object ? objectRenderOpacity(object) : 1;
+  if (object && selectedPart) {
+    opacityValue = authoredPartOpacity(object)[selectedPart] ?? 1;
+    if (timelineEditingActive() && preview) {
+      const keyed = preview.partStates?.[selectedPart]?.opacity;
+      if (keyed != null) opacityValue = keyed;
+    }
+  }
+  opacityRow.title = object && selectedPart ? 'Opacity of the selected part' : 'Object opacity';
+  const opacityPercent = Math.round(clamp(Number(opacityValue), 0, 1) * 100);
   opacityRange.value = String(opacityPercent);
   opacityInput.value = String(opacityPercent);
   priorityRow.hidden = camera;
@@ -9008,6 +9178,49 @@ function applyObjectOpacity(value, { commit = false } = {}) {
   if (!opacityHistoryBefore) opacityHistoryBefore = captureHistorySnapshot();
   const preview = previewEntry(object);
   const keyEditing = Boolean(timelineEditingActive() && preview);
+  const selectedPart = selectedPartKey(object);
+  const partEntries = selectedPart
+    ? partSelectionEntries().filter((entry) => entry.objectId === object.id)
+    : [];
+  const partTargets = partEntries.length
+    ? partEntries
+    : (selectedPart ? [{ objectId: object.id, part: selectedPart }] : []);
+  if (partTargets.length) {
+    let currentValue = authoredPartOpacity(object)[selectedPart] ?? 1;
+    if (keyEditing) {
+      const keyed = preview.partStates?.[selectedPart]?.opacity;
+      if (keyed != null) currentValue = keyed;
+    }
+    const current = clamp(Number(currentValue), 0, 1) * 100;
+    const numeric = Number(value);
+    const percent = Number.isFinite(numeric) ? clamp(numeric, 0, 100) : current;
+    if (keyEditing) {
+      const clip = selectedTimelineClip();
+      if (clip) {
+        for (const target of partTargets) {
+          setTimelineKeyValue(clip, target.objectId, target.part, 'opacity', state.timelineTime, percent / 100);
+        }
+        markProjectDirty();
+        applyTimelinePreview();
+      }
+    } else {
+      const opacityMap = authoredPartOpacity(object);
+      for (const target of partTargets) {
+        if (percent >= 99.95) delete opacityMap[target.part];
+        else opacityMap[target.part] = percent / 100;
+      }
+      if (Object.keys(opacityMap).length) object.partOpacity = opacityMap;
+      else delete object.partOpacity;
+      requestRender(1);
+    }
+    opacityRange.value = String(Math.round(percent));
+    opacityInput.value = String(Math.round(percent));
+    if (commit) {
+      pushHistory(opacityHistoryBefore);
+      opacityHistoryBefore = null;
+    }
+    return;
+  }
   const current = clamp(Number(keyEditing ? objectRenderOpacity(object) : (object.opacity ?? 1)), 0, 1) * 100;
   const numeric = Number(value);
   const percent = Number.isFinite(numeric) ? clamp(numeric, 0, 100) : current;
@@ -9855,8 +10068,9 @@ function renderLegacy(quality) {
     const authoredKey = entry.object.partTransforms && Object.keys(entry.object.partTransforms).length
       ? JSON.stringify(entry.object.partTransforms)
       : '';
+    const partStyleKey = JSON.stringify([authoredPartVisibility(entry.object), authoredPartOpacity(entry.object)]);
     const cacheKey = cacheable
-      ? `${state.renderMode}|${width}x${height}|${lensKey}|${camera.view.join(',')}|${entry.object.matrix.join(',')}|${entry.root.join(',')}|${entry.side || ''}|${entry.object.sideColorMode || 'exact'}|${entry.object.sideSolidColor || ''}|${entry.object.materialSideVersion || 0}|parts:${authoredKey}${materialKey}`
+      ? `${state.renderMode}|${width}x${height}|${lensKey}|${camera.view.join(',')}|${entry.object.matrix.join(',')}|${entry.root.join(',')}|${entry.side || ''}|${entry.object.sideColorMode || 'exact'}|${entry.object.sideSolidColor || ''}|${entry.object.materialSideVersion || 0}|parts:${authoredKey}|partstyle:${partStyleKey}${materialKey}`
       : '';
     const cacheStore = cacheable
       ? (entry.object.renderCacheMap || (entry.object.renderCacheMap = new Map()))
@@ -10055,6 +10269,7 @@ function renderLegacy(quality) {
         background: null,
         rootPlacement: entry.root,
         places: objectPartPlacesFor(entry.object) || undefined,
+        partOverrides: combinedPartOverridesFor(entry.object),
       });
       off = document.createElement('canvas');
       off.width = width;
@@ -10255,7 +10470,14 @@ function renderWebGL2Retained(quality) {
     const selectedParts = partSelectionEntries()
       .filter((entryPart) => entryPart.objectId === entry.object.id)
       .map((entryPart) => entryPart.part);
-    const extraParts = [...new Set([...modalParts, ...selectedParts])];
+    // Parts with authored appearance overrides also need their own layer so
+    // opacity can change on the quad without re-baking and a hidden eye can
+    // skip the quad; static segments never absorb an overridden part.
+    const appearanceParts = [
+      ...Object.keys(authoredPartVisibility(entry.object)),
+      ...Object.keys(authoredPartOpacity(entry.object)),
+    ];
+    const extraParts = [...new Set([...modalParts, ...selectedParts, ...appearanceParts])];
     const hasParts = Boolean(displayParts && Object.keys(displayParts).length) || extraParts.length > 0;
     const planInfo = entry.object.kind === 'svg' && hasParts
       ? objectPartPlanInfo(entry.object, displayParts, extraParts)
@@ -10272,6 +10494,10 @@ function renderWebGL2Retained(quality) {
       ...entry,
       displayOpacity: objectRenderOpacity(entry.object),
       displayParts,
+      partOverrides: combinedPartOverridesFor(entry.object),
+      partStates: combinedPartStatesFor(entry.object),
+      partStaticVisibility: authoredPartVisibility(entry.object),
+      partStaticOpacity: authoredPartOpacity(entry.object),
       partPreview: state.modal?.kind === 'part',
       partAdaptive,
       partVectorAnimation: Boolean(planInfo?.keys?.length),
@@ -10313,6 +10539,10 @@ function renderWebGL2Retained(quality) {
       sideFaces: entry.sideFaces,
       displayOpacity: rendered.displayOpacity,
       displayParts: rendered.displayParts,
+      partOverrides: rendered.partOverrides,
+      partStates: rendered.partStates,
+      partStaticVisibility: rendered.partStaticVisibility,
+      partStaticOpacity: rendered.partStaticOpacity,
       partVectorAnimation: rendered.partVectorAnimation,
       partPlanKeys: rendered.partPlanKeys,
       partScaleBudget: rendered.partScaleBudget,
@@ -10736,6 +10966,7 @@ function renderExportCanvas({
         background: null,
         rootPlacement: entry.root,
         places: objectPartPlacesFor(entry.object) || undefined,
+        partOverrides: combinedPartOverridesFor(entry.object),
       });
       const exportContext = off.getContext('2d');
       exportContext.putImageData(new ImageData(result.image.data, w, h), 0, 0);
@@ -10902,9 +11133,10 @@ async function exportAnimatedScene(options) {
         const matrix = applyObjectTracks(clipObject.matrix, tracks);
         const opacity = animationOpacity(tracks, clipObject.opacity ?? 1);
         const visible = animationVisible(tracks, clipObject.visible !== false);
+        const partStates = objectPartStates(sample, clipObject.id);
         state.exportOverride = {
           exclusive: false,
-          entries: new Map([[clipObject.id, { matrix, parts, opacity, visible }]]),
+          entries: new Map([[clipObject.id, { matrix, parts, partStates, opacity, visible }]]),
         };
         return;
       }
@@ -10919,6 +11151,7 @@ async function exportAnimatedScene(options) {
         entries.set(entity.id, {
           matrix: entity.matrix,
           parts: entity.animation?.parts || null,
+          partStates: entity.animation?.partStates || null,
           opacity: entity.opacity,
           visible: entity.visible !== false,
           animation: entity.animation || null,
@@ -12748,7 +12981,9 @@ function drawSelection(camera, region) {
     }
   };
   for (const object of objects) {
-    const entries = partEntries.filter((entry) => entry.objectId === object.id);
+    const partStates = combinedPartStatesFor(object);
+    const entries = partEntries.filter((entry) => entry.objectId === object.id
+      && !partStates[entry.part]?.hidden);
     if (entries.length) {
       for (const entry of entries) {
         const isPrimary = Boolean(primaryPart && samePartEntry(primaryPart, entry));
@@ -12756,6 +12991,7 @@ function drawSelection(camera, region) {
       }
       continue;
     }
+    if (partEntries.some((entry) => entry.objectId === object.id)) continue;
     const corners = objectCorners(object, camera)
       .map((point) => projectWorld(point, M4.identity(), camera))
       .filter(Boolean)
@@ -13183,11 +13419,17 @@ function vectorPartAtUserPoint(object, pointX, pointY, places = null) {
   const tree = object ? vectorPartsFor(object) : null;
   if (!scene || !tree || !tree.nodes.size) return null;
   const deltas = placeMatrices2x3(places);
+  const partStates = combinedPartStatesFor(object);
   let hitPart = null;
   const walk = (node, parentMatrix, parentKey, activePart) => {
     if (!isRenderTreeNode(node)) return;
     const key = partKey(node);
     const keyed = Boolean(key && key !== parentKey);
+    if (keyed) {
+      const state = partStates[key];
+      if (state?.hidden) return;
+      if (state?.opacity != null && state.opacity <= 0.0001) return;
+    }
     const delta = keyed ? deltas[key] : null;
     const local = node.local || M2.identity();
     const matrix = delta
@@ -14960,6 +15202,10 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
   };
   const partTransforms = normalizePartTransforms(entry.partTransforms);
   if (Object.keys(partTransforms).length) base.partTransforms = partTransforms;
+  const partVisibility = normalizePartVisibility(entry.partVisibility);
+  if (Object.keys(partVisibility).length) base.partVisibility = partVisibility;
+  const partOpacity = normalizePartOpacity(entry.partOpacity);
+  if (Object.keys(partOpacity).length) base.partOpacity = partOpacity;
   if (entry.material) base.graph = entry.material;
   if (entry.materialId) base.materialId = entry.materialId;
   if (entry.level) base.level = entry.level;
@@ -16037,6 +16283,11 @@ canvas.addEventListener('pointerdown', (event) => {
   startCameraDragLoop();
 });
 
+window.addEventListener('wheel', (event) => {
+  if (event.defaultPrevented) return;
+  if (event.ctrlKey || event.metaKey) handleMouseModeWheel(event);
+}, { passive: false });
+
 window.addEventListener('pointermove', (event) => {
   state.pointer = { x: event.clientX, y: event.clientY };
   // Modal keyboard transforms must track the pointer even when an orbit leaves
@@ -16151,6 +16402,11 @@ let wheelHistoryBefore = null;
 
 canvas.addEventListener('wheel', (event) => {
   event.preventDefault();
+  if (event.ctrlKey || event.metaKey) {
+    handleMouseModeWheel(event);
+    return;
+  }
+  mouseModeWheelAccum = 0;
   cancelViewSnap();
   if (event.shiftKey) {
     // Shift-wheel translates the view forward/back along its own axis instead
@@ -17267,7 +17523,9 @@ window.__scene3d = {
         kind: object.kind || null,
         planeFill: object.planeFill || null,
         animationPadding: animationPaddingFor(object),
-        partTransforms: object.partTransforms ? JSON.parse(JSON.stringify(object.partTransforms)) : {}, 
+        partTransforms: object.partTransforms ? JSON.parse(JSON.stringify(object.partTransforms)) : {},
+        partVisibility: authoredPartVisibility(object),
+        partOpacity: authoredPartOpacity(object),
         extrusion: object.kind === 'extrusion' ? {
           depth: object.depth,
           contours: object.extrusionContours?.length || 0,
