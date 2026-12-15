@@ -2847,7 +2847,30 @@ function applyModalKeyframes(modal) {
     if (!object) continue;
     const entry = previewEntry(object);
     const pose = entry?.matrix || object.matrix;
-    const value = timelineKeyValueFromPose(object, property, pose);
+    let value;
+    if (property === 'rotation' && modal.kind === 'object' && Number.isFinite(modal.rotationAngle)) {
+      const track = clip.tracks.find((candidate) => candidate.target === id
+        && !candidate.part && candidate.property === 'rotation');
+      const sampled = track ? sampleTrack(track, state.timelineTime) : null;
+      const startKey = Array.isArray(sampled)
+        ? sampled.slice(0, 3).map((entryValue) => Number(entryValue) || 0)
+        : timelineKeyValueFromPose(object, 'rotation', modal.startMatrices?.[id] || object.matrix);
+      const axis = modal.axis ? axisVector(modal.axis) : cameraBasis(state.lastCamera).forward;
+      const baseEuler = decompose(object.matrix).rotation;
+      const startEuler = decompose(modal.startMatrices?.[id] || object.matrix).rotation;
+      const verticalAxis = Math.abs(axis[0]) < 1e-5 && Math.abs(axis[1]) < 1e-5;
+      const planarObject = Math.abs(baseEuler[0]) < 1e-5 && Math.abs(baseEuler[1]) < 1e-5
+        && Math.abs(startEuler[0]) < 1e-5 && Math.abs(startEuler[1]) < 1e-5
+        && Math.abs(startKey[0]) < 1e-5 && Math.abs(startKey[1]) < 1e-5;
+      if (verticalAxis && planarObject) {
+        const sign = axis[2] < 0 ? -1 : 1;
+        value = [0, 0, startKey[2] + sign * modal.rotationAngle];
+      } else {
+        value = timelineKeyValueFromPose(object, 'rotation', pose);
+      }
+    } else {
+      value = timelineKeyValueFromPose(object, property, pose);
+    }
     setTimelineKeyValue(clip, object.id, null, property, state.timelineTime, value);
     changed = true;
   }
@@ -13462,8 +13485,8 @@ function partUserTransformForModal(modal, { dx, dy, snapping, event }) {
   }
   if (modal.action === 'rotate') {
     if (modal.axis === 'x' || modal.axis === 'y') return M2.identity();
-    let angle = -dx * 0.5;
-    if (snapping) angle = snapToStep(angle, SNAP_STEP.rotate);
+    let angle = Number.isFinite(modal.rotationAngle) ? modal.rotationAngle : -dx * 0.5;
+    if (snapping && !Number.isFinite(modal.rotationAngle)) angle = snapToStep(angle, SNAP_STEP.rotate);
     return M2.rotate(angle, cx, cy);
   }
   if (modal.action === 'scale') {
@@ -13534,6 +13557,17 @@ function beginPartModal(action, primaryObject, primaryPartKey, keyMode) {
     const startAnim = keyMode && entry?.parts?.[item.part]
       ? matrixTo2x3Part(entry.parts[item.part])
       : (keyMode ? M2.identity() : null);
+    let startRotation = null;
+    if (keyMode && action === 'rotate') {
+      startRotation = decomposePartAffine(startAnim || M2.identity()).rotation[2];
+      const clip = selectedTimelineClip();
+      const track = clip?.tracks.find((candidate) => candidate.target === object.id
+        && (candidate.part || null) === item.part && candidate.property === 'rotation');
+      const sampled = track ? sampleTrack(track, state.timelineTime) : null;
+      if (Array.isArray(sampled) && Number.isFinite(Number(sampled[2]))) {
+        startRotation = Number(sampled[2]);
+      }
+    }
     targets.push({
       objectId: object.id,
       part: item.part,
@@ -13547,6 +13581,7 @@ function beginPartModal(action, primaryObject, primaryPartKey, keyMode) {
       startAuthoredDelta: authoredTarget,
       startDisplayDelta: startDisplay,
       startAnimDelta: startAnim,
+      startRotation,
       previewEntry: entry,
       lastAnimDelta: null,
       hadAuthored: Boolean(object.partTransforms?.[item.part]),
@@ -13592,6 +13627,10 @@ function beginPartModal(action, primaryObject, primaryPartKey, keyMode) {
     pivot: pivotWorld,
     pivotUser: primary.pivotUser.slice(),
     startUser,
+    rotationRaw: 0,
+    rotationAngle: 0,
+    rotationLastRender: null,
+    rotationLastAngle: null,
     parentMatrix: primary.parentMatrix.slice(),
     startPartDelta: primary.startPartDelta.slice(),
     startAuthoredDelta: primary.startAuthoredDelta.slice(),
@@ -13617,23 +13656,42 @@ function applyPartModalKeyframes(modal) {
     previewEntry: modal.previewEntry,
     lastAnimDelta: modal.lastAnimDelta,
     startAnimDelta: modal.startAnimDelta,
+    startRotation: modal.startRotation,
   }] : []);
+  const appliedRotation = modal.action === 'rotate' && Number.isFinite(modal.rotationAngle)
+    ? modal.rotationAngle
+    : null;
   let changed = false;
   for (const target of targets) {
     const object = target.object || state.objects.find((entry) => entry.id === target.objectId);
     if (!object) continue;
     const entry = target.previewEntry || displayAnimationEntry(object);
+    const start = target.startAnimDelta || M2.identity();
     let finalDelta = target.lastAnimDelta;
     if (!finalDelta && entry?.parts?.[target.part]) {
       finalDelta = matrixTo2x3Part(entry.parts[target.part]);
     }
-    if (!finalDelta) continue;
-    const start = target.startAnimDelta || M2.identity();
-    if (Math.hypot(finalDelta[0] - start[0], finalDelta[1] - start[1],
+    const turned = appliedRotation != null && Math.abs(appliedRotation) > 1e-4;
+    if (!finalDelta && !turned) continue;
+    if (!turned && Math.hypot(finalDelta[0] - start[0], finalDelta[1] - start[1],
       finalDelta[2] - start[2], finalDelta[3] - start[3],
       finalDelta[4] - start[4], finalDelta[5] - start[5]) < 1e-7) continue;
-    const endTrs = decomposePartAffine(finalDelta);
+    let endTrs = decomposePartAffine(finalDelta || start);
     const startTrs = decomposePartAffine(start);
+    let rotationChanged = Math.abs(endTrs.rotation[2] - startTrs.rotation[2]) > 1e-4;
+    if (modal.action === 'rotate') {
+      // Preserve the unwrapped accumulated angle: three full mouse orbits must
+      // record as ~1080 degrees even though the final matrix equals the start
+      // orientation modulo 360.
+      const startRotation = Number.isFinite(target.startRotation)
+        ? target.startRotation
+        : startTrs.rotation[2];
+      endTrs = {
+        ...endTrs,
+        rotation: [endTrs.rotation[0] || 0, endTrs.rotation[1] || 0, startRotation + (appliedRotation || 0)],
+      };
+      rotationChanged = Math.abs(appliedRotation || 0) > 1e-4;
+    }
     const differs = (a, b, tolerance) => a.some((value, index) => Math.abs(value - b[index]) > tolerance);
     const pivot = partPivotForTrack(object, target.part) || [0, 0];
     // Tracks evaluate as T(pos) * T(pivot) * R * S * T(-pivot). Convert the
@@ -13652,7 +13710,7 @@ function applyPartModalKeyframes(modal) {
       setTimelineKeyValue(clip, object.id, target.part, 'position', state.timelineTime, endPosition, 'linear');
       changed = true;
     }
-    if (Math.abs(endTrs.rotation[2] - startTrs.rotation[2]) > 1e-4) {
+    if (rotationChanged) {
       setTimelineKeyValue(clip, object.id, target.part, 'rotation', state.timelineTime, endTrs.rotation, 'linear');
       changed = true;
     }
@@ -13709,10 +13767,84 @@ function startModal(action) {
     startFov: state.camera.fov,
     startPointer: { x: state.pointer.x, y: state.pointer.y },
     pivot,
+    rotationRaw: 0,
+    rotationAngle: 0,
+    rotationLastRender: null,
+    rotationLastAngle: null,
     historyBefore: captureHistorySnapshot(),
   };
   canvas.classList.add('modal');
   updateModalHud();
+}
+
+function pointerToRenderPoint(clientX, clientY, camera, region) {
+  const rect = canvas.getBoundingClientRect();
+  const scale = canvasCssScale();
+  const cssX = (clientX - rect.left) * scale.x;
+  const cssY = (clientY - rect.top) * scale.y;
+  const width = state.last?.width || region.w;
+  const height = state.last?.height || region.h;
+  return [
+    ((cssX - region.x) * width) / Math.max(1, region.w),
+    ((cssY - region.y) * height) / Math.max(1, region.h),
+  ];
+}
+
+/**
+ * Accumulate pointer rotation around the projected pivot. A pointer orbiting
+ * the pivot contributes the unwrapped signed angle (clockwise positive in
+ * screen space), so repeated circles add continuously past +/-180 and beyond
+ * one full turn instead of flipping direction when horizontal movement reverses.
+ * Straight radial drags keep the legacy horizontal-dx rotation behaviour.
+ */
+function updateModalRotation(modal, event, camera, region, snapping) {
+  const start = pointerToRenderPoint(modal.startPointer.x, modal.startPointer.y, camera, region);
+  if (!modal.rotationLastRender) {
+    modal.rotationLastRender = start;
+    const projected = projectWorld(modal.pivot, M4.identity(), camera);
+    modal.rotationPivotRender = projected ? [projected[0], projected[1]] : null;
+    if (modal.rotationPivotRender) {
+      const dx0 = start[0] - modal.rotationPivotRender[0];
+      const dy0 = start[1] - modal.rotationPivotRender[1];
+      modal.rotationLastAngle = Math.hypot(dx0, dy0) > 6 ? Math.atan2(dy0, dx0) : null;
+    }
+  }
+  const current = pointerToRenderPoint(event.clientX, event.clientY, camera, region);
+  const previous = modal.rotationLastRender;
+  const stepDx = current[0] - previous[0];
+  let increment = -0.5 * stepDx;
+  if (modal.rotationPivotRender) {
+    const [px, py] = modal.rotationPivotRender;
+    const prevVx = previous[0] - px;
+    const prevVy = previous[1] - py;
+    const currVx = current[0] - px;
+    const currVy = current[1] - py;
+    const prevRadius = Math.hypot(prevVx, prevVy);
+    const currRadius = Math.hypot(currVx, currVy);
+    const currentAngle = currRadius > 6 ? Math.atan2(currVy, currVx) : null;
+    if (modal.rotationLastAngle != null && prevRadius > 6 && currentAngle != null) {
+      let diff = currentAngle - modal.rotationLastAngle;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      const moveDistance = Math.hypot(current[0] - previous[0], current[1] - previous[1]);
+      const tangential = Math.abs(diff) * (prevRadius + currRadius) * 0.5;
+      const fraction = moveDistance > 0.25 ? tangential / moveDistance : 0;
+      if (fraction > 0.35 && Math.abs(diff) > 1e-5) {
+        const degrees = (diff * 180) / Math.PI;
+        // Part M2 rotates clockwise for positive angle in y-down artwork space;
+        // 3D object/camera axisAngle rotates clockwise for negative angle.
+        increment = modal.kind === 'part' ? degrees : -degrees;
+      }
+      modal.rotationLastAngle = currentAngle;
+    } else if (currentAngle != null) {
+      modal.rotationLastAngle = currentAngle;
+    }
+  }
+  modal.rotationRaw = (Number(modal.rotationRaw) || 0) + increment;
+  modal.rotationAngle = snapping
+    ? snapToStep(modal.rotationRaw, SNAP_STEP.rotate)
+    : modal.rotationRaw;
+  modal.rotationLastRender = current;
 }
 
 function updateModal(event) {
@@ -13723,6 +13855,9 @@ function updateModal(event) {
   const dy = (event.clientY - modal.startPointer.y) * cssScale.y;
   const snapping = Boolean(event.ctrlKey || event.metaKey);
   modal.snapping = snapping;
+  if (modal.action === 'rotate') {
+    updateModalRotation(modal, event, state.lastCamera, state.lastRegion, snapping);
+  }
   if (modal.kind === 'part') {
     const primaryTarget = modal.partTargets?.find((target) => target.objectId === modal.partTarget?.objectId
       && target.part === modal.partTarget?.part) || modal.partTargets?.[modal.partTargets.length - 1];
@@ -13738,7 +13873,9 @@ function updateModal(event) {
           const local = worldVectorToRootUser(target.root, worldDelta) || [0, 0];
           transform = M2.translate(local[0], local[1]);
         } else if (modal.action === 'rotate') {
-          const angle = Math.atan2(userTransform[1], userTransform[0]) * 180 / Math.PI;
+          const angle = Number.isFinite(modal.rotationAngle)
+            ? modal.rotationAngle
+            : Math.atan2(userTransform[1], userTransform[0]) * 180 / Math.PI;
           transform = M2.rotate(angle, target.pivotUser[0], target.pivotUser[1]);
         } else if (modal.action === 'scale') {
           const sx = userTransform[0];
@@ -13956,6 +14093,13 @@ function updateModalHud() {
     axisSpan.className = `axis-${axis}`;
     axisSpan.textContent = ` ${axis.toUpperCase()}`;
     modalHud.appendChild(axisSpan);
+  }
+  if (state.modal.action === 'rotate' && Number.isFinite(state.modal.rotationAngle)) {
+    const angleSpan = document.createElement('span');
+    angleSpan.className = 'modal-angle';
+    angleSpan.style.color = '#8b8d96';
+    angleSpan.textContent = ` ${Math.round(state.modal.rotationAngle)}°`;
+    modalHud.appendChild(angleSpan);
   }
   const hint = document.createElement('span');
   hint.style.color = '#8b8d96';
@@ -15831,6 +15975,9 @@ canvas.addEventListener('pointerdown', (event) => {
 
 window.addEventListener('pointermove', (event) => {
   state.pointer = { x: event.clientX, y: event.clientY };
+  // Modal keyboard transforms must track the pointer even when an orbit leaves
+  // the canvas and crosses a panel; the canvas listener handles in-canvas moves.
+  if (state.modal && event.target !== canvas) updateModal(event);
 });
 
 canvas.addEventListener('pointermove', (event) => {

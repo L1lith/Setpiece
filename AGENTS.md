@@ -1920,6 +1920,40 @@ Each of these was a real bug. Do not reintroduce them.
      on software stays limited by the full-screen fill, while hardware targets
      60+ FPS.
 
+173. **Rotation follows pointer orbits around the pivot and accumulates without
+     wrapping; keyframes record every complete turn.** The modal rotation path
+     used only linear horizontal `-dx * 0.5`; moving the mouse clockwise or
+     counterclockwise around the pivot made rotation reverse when horizontal
+     movement changed direction ("if you reach the top it flips"), and keyframe
+     recording decomposed the matrix back to Euler/atan2 angles at +/-180, losing
+     full turns. `updateModalRotation` now tracks the pointer relative to the
+     projected pivot (`projectWorld(modal.pivot)`), computes the signed angular
+     delta between consecutive pointer vectors, unwraps it across +/-PI, and
+     chooses the angular increment when the movement is mostly tangential
+     (tangential fraction > 0.35); straight radial drags keep the legacy
+     horizontal-dx rotation so existing R-drag tests and behaviour are unchanged.
+     `rotationRaw` accumulates transform degrees continuously and `rotationAngle`
+     applies Ctrl 5-degree snapping to the accumulated total. Part-space rotation
+     is clockwise-positive (`M2.rotate` in y-down artwork space); object/camera
+     `axisAngle` uses the inverse sign. `modalTransform` and
+     `partUserTransformForModal` rebuild from the stored start matrix using
+     `modal.rotationAngle` (AGENTS 32). Pointer moves outside the canvas are
+     forwarded to `updateModal` from the window listener so an orbit that crosses
+     a panel is not dropped, and the HUD shows the accumulated angle (`1080°`).
+     For keyframes, `beginPartModal` samples the raw prior rotation-track value so
+     turns accumulate across edits, and `applyPartModalKeyframes` writes
+     `startRotation + modal.rotationAngle` even when the final matrix equals the
+     start modulo 360; object keyframes write an unwrapped Z key when rotating a
+     planar object around the vertical axis (arbitrary tilted view-axis 3D
+     rotations still fall back to Euler decomposition). `partMatrix` and
+     `M4.composeMatrix` already accept angles beyond 360, so a 0 -> 1080 key
+     interpolates smoothly through three complete turns (`anim-check` asserts
+     270/810 samples and the 270-degree pivot point; `demo-check` orbits the arm
+     pivot 16 steps x 3 clockwise circles and asserts HUD `Key · arm · Rotate
+     1080°`, key ~1080, unchanged position key and undo; a two-circle Z-locked
+     object orbit asserts -720°; existing straight horizontal part R drags still
+     pass).
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
