@@ -1387,7 +1387,81 @@ try {
     && planQuality.second.partUpdates === planQuality.first.partUpdates,
   `animated logo scrub keeps the full texture bucket without per-frame re-raster (${JSON.stringify(planQuality)})`);
 
-  browserReport = { orbit, vectorTree, vectorSelection: { bodySelection, picked, viewportAdded, viewportMulti, collapsed, cleared }, partEditing: { treeEditMode, modalHud, movedPart, undonePart, rotatedPart, scaledPart, inspectorEdit }, multiPart: { multiTree, distCentres, multiUndo, alignAfter, anchorAfter, packed, multiHud, moveState, rotAfter }, selection: playSelection, keyframeOverlay: { arm: armOverlay, scale: scaleOverlay }, timelinePartEdit: { partKeyHud, partKeyResult, partKeyUndo, pivotBefore, pivotAfter, pivotShift, savedRotationPivot, rotationUndone }, orbitNav: { before: orbitBefore, after: orbitAfter }, playNav: { before: playNavBefore, after: playOrbitAfter }, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined }, jump: { ...timeline.jump, pose: undefined } }, closedPreview, playTimeline, autoPreview, planQuality, play };
+  // The Edit pencil tool outside the animation view uses the same retained
+  // full-resolution layer plan: dragging a part stays crisp and does not
+  // re-rasterise the SVG texture through the low-resolution preview bucket.
+  await page.bringToFront();
+  const editStart = await page.evaluate(async () => {
+    const editor = window.__scene3d;
+    if (document.getElementById('workbench').classList.contains('open')) {
+      document.getElementById('workbench-close').click();
+    }
+    editor.clearAnimationPreview();
+    for (const object of editor.measure().objects) editor.remove(object.id);
+    const logo = await editor.addDocument('user/1796378247323-Deepsandlogo.svg');
+    editor.select(logo.id);
+    editor.home();
+    editor.setRendererMode('webgl2');
+    await new Promise((resolve) => setTimeout(resolve, 380));
+    editor.selectPart(logo.id, 'rect3');
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const bounds = editor.partBounds(logo.id, 'rect3');
+    const canvas = document.getElementById('view');
+    const rect = canvas.getBoundingClientRect();
+    const region = editor.measure().region;
+    const measured = editor.measure();
+    return {
+      logoId: logo.id,
+      x: rect.left + (region.x + bounds.centerScreen[0]) * rect.width / canvas.width,
+      y: rect.top + (region.y + bounds.centerScreen[1]) * rect.height / canvas.height,
+      partPlans: measured.renderer.gl?.partPlans || 0,
+      partPlanBakes: measured.renderer.gl?.partPlanBakes || 0,
+      partUpdates: measured.renderer.gl?.partUpdates || 0,
+    };
+  });
+  await page.mouse.move(editStart.x, editStart.y);
+  await page.keyboard.press('g');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await page.mouse.move(editStart.x + 28, editStart.y - 12, { steps: 6 });
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  const editDuring = await page.evaluate(() => {
+    const measured = window.__scene3d.measure();
+    return {
+      hud: document.getElementById('modal-hud').textContent,
+      retained: measured.render?.retained === true,
+      partPlans: measured.renderer.gl?.partPlans || 0,
+      partPlanBakes: measured.renderer.gl?.partPlanBakes || 0,
+      partPlanBucket: measured.renderer.gl?.partPlanBucket || 0,
+      partUpdates: measured.renderer.gl?.partUpdates || 0,
+    };
+  });
+  await page.screenshot({ path: join(OUT, 'edit-tool-full-quality.png'), timeout: 20_000 });
+  await page.keyboard.press('Enter');
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  const editAfter = await page.evaluate((id) => {
+    const measured = window.__scene3d.measure();
+    const object = measured.objects.find((entry) => entry.id === id);
+    return {
+      retained: measured.render?.retained === true,
+      partPlans: measured.renderer.gl?.partPlans || 0,
+      partPlanBakes: measured.renderer.gl?.partPlanBakes || 0,
+      partPlanBucket: measured.renderer.gl?.partPlanBucket || 0,
+      partUpdates: measured.renderer.gl?.partUpdates || 0,
+      transforms: object?.partTransforms || {},
+    };
+  }, editStart.logoId);
+  assert(/rect3 · Move/.test(editDuring.hud) && editDuring.retained
+    && editDuring.partPlans > editStart.partPlans
+    && editDuring.partPlanBakes - editStart.partPlanBakes >= 3
+    && editDuring.partPlanBucket >= 384
+    && editDuring.partUpdates === editStart.partUpdates
+    && editAfter.retained && editAfter.partUpdates === editStart.partUpdates
+    && editAfter.partPlans === editDuring.partPlans
+    && editAfter.partPlanBakes === editDuring.partPlanBakes
+    && Array.isArray(editAfter.transforms.rect3),
+  `Edit-tool part drag keeps full resolution via retained layers (${JSON.stringify({ editStart, editDuring, editAfter })})`);
+
+  browserReport = { orbit, vectorTree, vectorSelection: { bodySelection, picked, viewportAdded, viewportMulti, collapsed, cleared }, partEditing: { treeEditMode, modalHud, movedPart, undonePart, rotatedPart, scaledPart, inspectorEdit }, multiPart: { multiTree, distCentres, multiUndo, alignAfter, anchorAfter, packed, multiHud, moveState, rotAfter }, selection: playSelection, keyframeOverlay: { arm: armOverlay, scale: scaleOverlay }, timelinePartEdit: { partKeyHud, partKeyResult, partKeyUndo, pivotBefore, pivotAfter, pivotShift, savedRotationPivot, rotationUndone }, orbitNav: { before: orbitBefore, after: orbitAfter }, playNav: { before: playNavBefore, after: playOrbitAfter }, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined }, jump: { ...timeline.jump, pose: undefined } }, closedPreview, playTimeline, autoPreview, planQuality, editPlanQuality: { editStart, editDuring, editAfter }, play };
   if (errors.length) failures.push(...errors.map((error) => `page error: ${error}`));
 } finally {
   await browser.close();

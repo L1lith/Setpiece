@@ -721,9 +721,10 @@ function deltaMaxScale(matrix) {
  * each part once at full projected resolution times that budget, so a scale
  * animation stays sharp instead of re-rasterising every frame.
  */
-function objectPartPlanInfo(object, currentParts = null) {
+function objectPartPlanInfo(object, currentParts = null, extraKeys = []) {
   const keys = new Set();
   const budgets = {};
+  for (const key of extraKeys || []) if (key) keys.add(key);
   const authored = authoredPartDeltas(object);
   for (const [key, matrix] of Object.entries(authored)) {
     keys.add(key);
@@ -10192,22 +10193,23 @@ function renderWebGL2Retained(quality) {
     state.glReason = 'intersect';
     return false;
   }
-  // Whole-object animation lives in entry.root/opacity; part animation is a
-  // small SVG texture re-render inside scene-gl2 at projected resolution.
-  // Both keep the retained WebGL2 path active, which is what lets Play and
-  // camera drags hold 60 FPS at DPR 2 instead of falling back to the full-view
-  // CPU compositor.
-  const vectorAnimationActive = Boolean(state.animationPreview
-    || (state.playback?.active && !state.playback.paused)
-    || (state.modal?.kind === 'part' && state.modal.keyMode));
+  // Whole-object animation lives in entry.root/opacity; part transforms and
+  // animation use full-resolution retained layers inside scene-gl2. The same
+  // plan serves static Edit-tool transforms, so the adaptive low-resolution
+  // preview bucket is no longer used whenever parts can move.
   const partAdaptive = Boolean(state.modal?.kind === 'part'
     || state.animationPreview
     || (state.playback?.active && !state.playback.paused));
   const renderEntries = sorted.map((entry) => {
     const displayParts = objectPartPlacesFor(entry.object);
-    const planInfo = vectorAnimationActive && entry.object.kind === 'svg'
-      && displayParts && Object.keys(displayParts).length
-      ? objectPartPlanInfo(entry.object, displayParts)
+    const modalParts = state.modal?.kind === 'part' && state.modal.partTargets
+      ? state.modal.partTargets
+        .filter((target) => target.objectId === entry.object.id)
+        .map((target) => target.part)
+      : [];
+    const hasParts = Boolean(displayParts && Object.keys(displayParts).length) || modalParts.length > 0;
+    const planInfo = entry.object.kind === 'svg' && hasParts
+      ? objectPartPlanInfo(entry.object, displayParts, modalParts)
       : null;
     return {
       ...entry,
@@ -10234,23 +10236,32 @@ function renderWebGL2Retained(quality) {
     return false;
   }
   state.glReason = null;
-  const images = sorted.map((entry) => ({
-    object: entry.object,
-    off: null,
-    depth: entry.depth,
-    root: entry.root,
-    priority: entry.priority,
-    side: entry.side,
-    // Retained picking rebuilds the same objects as the render pass; carry the
-    // voxel/material/mesh markers so the picker uses the real mesh paths
-    // instead of looking for a baked SVG resource that voxels never have.
-    voxelMesh: entry.voxelMesh,
-    meshMaterial: entry.meshMaterial,
-    material: entry.material,
-    // Extrude-mode targeting reads the per-quad records; a retained frame has
-    // no per-object CPU raster, so the side band is found from its geometry.
-    sideFaces: entry.sideFaces,
-  }));
+  const renderedByObject = new Map(renderEntries.map((entry) => [entry.object.id, entry]));
+  const images = sorted.map((entry) => {
+    const rendered = renderedByObject.get(entry.object.id) || entry;
+    return {
+      object: entry.object,
+      off: null,
+      depth: entry.depth,
+      root: entry.root,
+      priority: entry.priority,
+      side: entry.side,
+      // Retained picking rebuilds the same objects as the render pass; carry
+      // the voxel/material/mesh markers and the part layer plan inputs so a
+      // moved part is picked at its rendered position without mutating the
+      // base textures.
+      voxelMesh: entry.voxelMesh,
+      meshMaterial: entry.meshMaterial,
+      material: entry.material,
+      sideFaces: entry.sideFaces,
+      displayOpacity: rendered.displayOpacity,
+      displayParts: rendered.displayParts,
+      partVectorAnimation: rendered.partVectorAnimation,
+      partPlanKeys: rendered.partPlanKeys,
+      partScaleBudget: rendered.partScaleBudget,
+      planOnly: true,
+    };
+  });
   state.last = {
     region,
     camera,

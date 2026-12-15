@@ -730,14 +730,14 @@ export function createSceneGL2Renderer(canvas) {
       let activePlan = null;
       if (entry.object.kind === 'svg') {
         const prepared = resources.get(entry.object.id);
-        if (prepared && entry.displayParts !== undefined) {
+        if (prepared && (entry.displayParts !== undefined || entry.partPlanKeys)) {
           activePlan = ensurePartPlan(entry, prepared, context.camera, context.width, context.height);
         }
         // Pick entries omit displayParts; only render entries may update or
         // restore the animated texture. Otherwise clicking an animated object
         // while Play is paused would reset it to the base pose. A full-quality
         // vector plan replaces this per-frame texture refresh entirely.
-        if (prepared && entry.displayParts !== undefined
+        if (prepared && !entry.planOnly && entry.displayParts !== undefined
           && !activePlan?.items?.length
           && (hasParts || prepared.partSignature != null)) {
           if (!updatePartTexture(entry, prepared, context.camera, context.width, context.height)) {

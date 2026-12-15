@@ -1896,6 +1896,25 @@ Each of these was a real bug. Do not reintroduce them.
 
 171. **Animations keep playing outside the Timeline panel, and default scenes auto-play.** Closing the Timeline (`setWorkbenchPanel(null)`) no longer calls `pauseTimelinePreview`; the preview rAF loop runs independently of the panel, `advanceTimelinePreview` resolves state speed/loop from the preview's own object rather than whichever object is selected, and the Timeline graph/time DOM updates are gated off/throttled while hidden or playing. On scene load (`applySceneDocument`), a scene with exactly one animation clip or a single-state state machine whose state has a clip starts its preview automatically at full retained quality; multi-state demo scenes still require opening Timeline or Play so existing behaviour is unchanged. `sceneSnapshot()` includes all asset bytes (`allAssets: true`) so a loaded scene can be re-created from a snapshot. `demo-check` asserts closing Timeline keeps `playing`/`preview` true and advances time with a retained plan; a single clip and a single-state machine both auto-play after `loadSceneSnapshot` with non-zero time; and Play animates through the retained plan.
 
+172. **The retained part-layer plan also serves static Edit-tool transforms and
+     picking.** Part layer plans are no longer gated on animation preview or
+     Play: `renderWebGL2Retained` builds plan inputs whenever an SVG has
+     display parts, authored `partTransforms`, or a modal part target, so using
+     the Edit pencil tool outside the animation view bakes the same
+     full-resolution layers instead of falling back to the blurry adaptive
+     preview bucket. Translation/rotation drags change only quad models; scale
+     budgets are quantized into plan keys so a scale drag re-bakes only at
+     budget steps. `state.last.entries` now carries the plan inputs with
+     `planOnly: true`, and `scene-gl2.pick` rebuilds the same plan quads and
+     samples each layer texture's alpha: moved parts are picked at their
+     rendered position, transparent areas still fall through, and the base
+     texture is never modified by picking. `demo-check` adds a fresh logo (no
+     prior plan), drags `rect3` with G in the Edit tool, and asserts a 10->11
+     plan build, +3 layer bakes at bucket 640, retained rendering, and 0
+     `partUpdates` during and after the drag; the screenshot shows crisp
+     artwork during the modal drag. A logo with a pre-existing plan reuses it
+     (no extra bake), so editing an animated object is also instant.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
