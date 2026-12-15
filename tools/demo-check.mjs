@@ -798,6 +798,40 @@ try {
   `adjustable transition controls ${JSON.stringify(timeline.controls)}`);
   await page.screenshot({ path: join(OUT, 'timeline.png'), timeout: 20_000 });
 
+  // Closing the animation panel must not stop preview playback; the animation
+  // keeps running in the normal scene view at full retained quality.
+  const closedPreview = await page.evaluate(async () => {
+    const editor = window.__scene3d;
+    editor.setTimelinePreviewPlaying(true);
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    const before = editor.timelineState().time;
+    document.getElementById('workbench-close').click();
+    await new Promise((resolve) => setTimeout(resolve, 420));
+    const state = editor.timelineState();
+    const measured = editor.measure();
+    return {
+      closed: !document.getElementById('workbench').classList.contains('open'),
+      playing: state.playing,
+      preview: Boolean(state.preview),
+      before,
+      after: state.time,
+      retained: measured.render?.retained === true,
+      partPlans: measured.renderer.gl?.partPlans || 0,
+      partPlanBakes: measured.renderer.gl?.partPlanBakes || 0,
+      partUpdates: measured.renderer.gl?.partUpdates || 0,
+    };
+  });
+  assert(closedPreview.closed && closedPreview.playing && closedPreview.preview
+    && closedPreview.after !== closedPreview.before
+    && closedPreview.retained && closedPreview.partPlans > 0
+    && closedPreview.partPlanBakes > 0,
+  `animation preview keeps running after closing Timeline (${JSON.stringify(closedPreview)})`);
+  // Reopen the Timeline for the keyframe editing checks below.
+  await page.evaluate(async () => {
+    document.getElementById('workbench-timeline').click();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+
   // Selecting an arm keyframe draws a box around the arm part and its motion
   // trajectory; selecting the object scale track uses a corner trajectory.
   const armKeyPoint = await page.evaluate(async () => {
@@ -1100,6 +1134,8 @@ try {
       retained: measured.render?.retained === true,
       glReason: measured.renderer.glReason || null,
       partUpdates: measured.renderer.gl?.partUpdates || 0,
+      partPlans: measured.renderer.gl?.partPlans || 0,
+      partPlanBakes: measured.renderer.gl?.partPlanBakes || 0,
     };
     const overlays = {
       axis: editor.measure().axisDebug?.length || 0,
@@ -1122,7 +1158,8 @@ try {
   });
   assert(play.ready.demoPlayReady && !play.ready.error, `auto-play ready (${JSON.stringify(play.ready)})`);
   assert(play.ready.retained && !play.ready.glReason, `Play uses retained WebGL2 (${JSON.stringify(play.ready)})`);
-  assert(play.ready.partUpdates > 0, `Play animates Pip on the retained path (${play.ready.partUpdates})`);
+  assert(play.ready.partUpdates > 0 || play.ready.partPlans > 0,
+    `Play animates Pip on the retained path (${JSON.stringify({ updates: play.ready.partUpdates, plans: play.ready.partPlans, bakes: play.ready.partPlanBakes })})`);
   assert(parseFloat(play.fpsText) >= 30, `auto-play FPS meter reads ${play.fpsText}`);
   assert(play.overlays.axis === 3 && play.overlays.grid,
     `Play camera view draws grid and three axes (${JSON.stringify(play.overlays)})`);
@@ -1208,7 +1245,149 @@ try {
     && JSON.stringify(playTimeline.transition.poses[1]) !== JSON.stringify(playTimeline.transition.poses[2]),
   `paused Play transition interpolates and completes (${JSON.stringify(playTimeline.transition)})`);
 
-  browserReport = { orbit, vectorTree, vectorSelection: { bodySelection, picked, viewportAdded, viewportMulti, collapsed, cleared }, partEditing: { treeEditMode, modalHud, movedPart, undonePart, rotatedPart, scaledPart, inspectorEdit }, multiPart: { multiTree, distCentres, multiUndo, alignAfter, anchorAfter, packed, multiHud, moveState, rotAfter }, selection: playSelection, keyframeOverlay: { arm: armOverlay, scale: scaleOverlay }, timelinePartEdit: { partKeyHud, partKeyResult, partKeyUndo, pivotBefore, pivotAfter, pivotShift, savedRotationPivot, rotationUndone }, orbitNav: { before: orbitBefore, after: orbitAfter }, playNav: { before: playNavBefore, after: playOrbitAfter }, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined }, jump: { ...timeline.jump, pose: undefined } }, playTimeline, play };
+  // A scene with one clip (or a single-state state machine) starts animating by
+  // default on load even when the Timeline panel has never been opened.
+  await page.bringToFront();
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  const autoPreview = await page.evaluate(async () => {
+    const editor = window.__scene3d;
+    if (document.getElementById('workbench').classList.contains('open')) {
+      document.getElementById('workbench-close').click();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const snapshot = await editor.sceneSnapshot();
+    const idleClip = snapshot.doc.animations.find((clip) => clip.id === 'idle');
+    snapshot.doc.animations = [idleClip];
+    snapshot.doc.stateMachines = [];
+    await editor.loadSceneSnapshot(snapshot);
+    await new Promise((resolve) => setTimeout(resolve, 380));
+    const singleClip = editor.timelineState();
+    const singleMeasure = editor.measure();
+    const single = {
+      playing: singleClip.playing,
+      preview: Boolean(singleClip.preview),
+      clipId: singleClip.clipId,
+      time: singleClip.time,
+      partPlans: singleMeasure.renderer.gl?.partPlans || 0,
+      retained: singleMeasure.render?.retained === true,
+    };
+    const snapshot2 = await editor.sceneSnapshot();
+    snapshot2.doc.animations = [idleClip];
+    snapshot2.doc.stateMachines = [{
+      id: 'sm-single',
+      name: 'Single',
+      objectId: 'actor',
+      defaultState: 'idle',
+      defaultBlend: 0.2,
+      parameters: [],
+      states: [{ name: 'idle', clip: 'idle', speed: 1, loop: true }],
+      transitions: [],
+    }];
+    await editor.loadSceneSnapshot(snapshot2);
+    await new Promise((resolve) => setTimeout(resolve, 380));
+    const machineState = editor.timelineState();
+    const machine = {
+      playing: machineState.playing,
+      previewState: machineState.previewState,
+      clipId: machineState.clipId,
+      time: machineState.time,
+      preview: Boolean(machineState.preview),
+    };
+    return { single, machine, workbenchOpen: document.getElementById('workbench').classList.contains('open') };
+  });
+  assert(!autoPreview.workbenchOpen && autoPreview.single.playing && autoPreview.single.preview
+    && autoPreview.single.clipId === 'idle' && autoPreview.single.time > 0
+    && autoPreview.single.retained && autoPreview.single.partPlans > 0,
+  `single-clip scene auto-plays after load (${JSON.stringify(autoPreview.single)})`);
+  assert(autoPreview.machine.playing && autoPreview.machine.preview
+    && autoPreview.machine.previewState === 'idle' && autoPreview.machine.clipId === 'idle'
+    && autoPreview.machine.time > 0,
+  `single-state machine auto-plays after load (${JSON.stringify(autoPreview.machine)})`);
+
+  // Viewing/editing a complex SVG animation must keep the full projected
+  // texture bucket (not the old low-resolution adaptive preview) while
+  // scrubbing changes only quad models, never re-rasterising the CPU texture.
+  const planQuality = await page.evaluate(async () => {
+    const editor = window.__scene3d;
+    if (document.getElementById('workbench').classList.contains('open')) {
+      document.getElementById('workbench-close').click();
+    }
+    for (const object of editor.measure().objects) editor.remove(object.id);
+    const logo = await editor.addDocument('user/1796378247323-Deepsandlogo.svg');
+    editor.select(logo.id);
+    editor.home();
+    editor.setRendererMode('webgl2');
+    await new Promise((resolve) => setTimeout(resolve, 420));
+    const baseline = editor.measure();
+    editor.upsertAnimation({
+      id: 'plan-quality',
+      name: 'Plan quality',
+      duration: 1,
+      loop: true,
+      tracks: [
+        {
+          target: logo.id,
+          part: 'rect3',
+          property: 'position',
+          keys: [
+            { time: 0, value: [0, 0, 0], easing: 'easeInOut' },
+            { time: 0.5, value: [4, -5, 0], easing: 'easeInOut' },
+            { time: 1, value: [0, 0, 0], easing: 'linear' },
+          ],
+        },
+        {
+          target: logo.id,
+          part: 'rect3',
+          property: 'rotation',
+          keys: [
+            { time: 0, value: [0, 0, 0], easing: 'easeInOut' },
+            { time: 0.5, value: [0, 0, 35], easing: 'easeInOut' },
+            { time: 1, value: [0, 0, 0], easing: 'linear' },
+          ],
+        },
+      ],
+    });
+    editor.setTimelineClip('plan-quality');
+    editor.previewAnimation('plan-quality', 0.1);
+    await new Promise((resolve) => setTimeout(resolve, 420));
+    const first = editor.measure();
+    for (const time of [0.2, 0.35, 0.5, 0.65, 0.8]) {
+      editor.previewAnimation('plan-quality', time);
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }
+    const second = editor.measure();
+    return {
+      id: logo.id,
+      baseline: {
+        partPlans: baseline.renderer.gl?.partPlans || 0,
+        partPlanBakes: baseline.renderer.gl?.partPlanBakes || 0,
+      },
+      first: {
+        retained: first.render?.retained === true,
+        partPlans: first.renderer.gl?.partPlans || 0,
+        partPlanBakes: first.renderer.gl?.partPlanBakes || 0,
+        partPlanBucket: first.renderer.gl?.partPlanBucket || 0,
+        partUpdates: first.renderer.gl?.partUpdates || 0,
+      },
+      second: {
+        partPlans: second.renderer.gl?.partPlans || 0,
+        partPlanBakes: second.renderer.gl?.partPlanBakes || 0,
+        partPlanBucket: second.renderer.gl?.partPlanBucket || 0,
+        partUpdates: second.renderer.gl?.partUpdates || 0,
+        draws: second.render?.draws || 0,
+      },
+    };
+  });
+  assert(planQuality.first.retained
+    && planQuality.first.partPlans > planQuality.baseline.partPlans
+    && planQuality.first.partPlanBakes - planQuality.baseline.partPlanBakes >= 3
+    && planQuality.first.partPlanBucket >= 384
+    && planQuality.second.partPlanBakes === planQuality.first.partPlanBakes
+    && planQuality.second.partPlans === planQuality.first.partPlans
+    && planQuality.second.partUpdates === planQuality.first.partUpdates,
+  `animated logo scrub keeps the full texture bucket without per-frame re-raster (${JSON.stringify(planQuality)})`);
+
+  browserReport = { orbit, vectorTree, vectorSelection: { bodySelection, picked, viewportAdded, viewportMulti, collapsed, cleared }, partEditing: { treeEditMode, modalHud, movedPart, undonePart, rotatedPart, scaledPart, inspectorEdit }, multiPart: { multiTree, distCentres, multiUndo, alignAfter, anchorAfter, packed, multiHud, moveState, rotAfter }, selection: playSelection, keyframeOverlay: { arm: armOverlay, scale: scaleOverlay }, timelinePartEdit: { partKeyHud, partKeyResult, partKeyUndo, pivotBefore, pivotAfter, pivotShift, savedRotationPivot, rotationUndone }, orbitNav: { before: orbitBefore, after: orbitAfter }, playNav: { before: playNavBefore, after: playOrbitAfter }, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined }, jump: { ...timeline.jump, pose: undefined } }, closedPreview, playTimeline, autoPreview, planQuality, play };
   if (errors.length) failures.push(...errors.map((error) => `page error: ${error}`));
 } finally {
   await browser.close();

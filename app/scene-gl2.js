@@ -10,12 +10,14 @@
 // only updates uniforms; the mesh is rebuilt when the depth drag replaces
 // `object.faces`, which is also when its contour or side colours can change.
 
-import { buildScene } from '../engine/src/document.js';
+import { buildScene, viewBoxTransform } from '../engine/src/document.js';
 import { renderFrame } from '../engine/src/frame.js';
 import { compileScene } from '../engine/src/compile.js';
 import { userSpaceOf, artworkPlacement } from '../engine/src/camera.js';
 import { MAX_SOURCE_PIXELS, MAX_SOURCE_SIDE } from '../engine/src/resolution.js';
 import * as M4 from '../engine/src/mat4.js';
+import * as M2 from '../engine/src/matrix.js';
+import { analyzePartLayers, buildLayerScene } from '../engine/src/part-layers.js';
 import { createWebGL2Backend } from '../runtime/backend-webgl2.js';
 import { buildBoxMesh } from '../engine/src/material.js';
 import { voxelMesh } from '../engine/src/voxel.js';
@@ -242,6 +244,10 @@ export function createSceneGL2Renderer(canvas) {
   let prepareCount = 0;
   let partUpdates = 0;
   let partUpdateMs = 0;
+  let partPlans = 0;
+  let partPlanBakes = 0;
+  let partPlanMs = 0;
+  let partPlanBucket = 0;
   // Live part edits re-rasterise the SVG through the CPU reference. A complex
   // artwork at 1024 px took ~130-240 ms per pointer move (~4 FPS on the logo),
   // so an active part drag starts at a bounded preview bucket and adapts to a
@@ -459,6 +465,165 @@ export function createSceneGL2Renderer(canvas) {
     return [Math.max(1, maxX - minX), Math.max(1, maxY - minY)];
   }
 
+  function bucketForExtent(projected) {
+    const targetMax = projected
+      ? clamp(Math.max(projected[0], projected[1]), 64, BAKE_TARGET)
+      : 192;
+    return PART_BUCKETS.find((size) => size >= targetMax) || BAKE_TARGET;
+  }
+
+  /** Map a user-space rect of the document into a texture of texW x texH px. */
+  function layerViewMatrix(doc, rect, texW, texH) {
+    const base = viewBoxTransform(doc.viewBox, doc.width, doc.height, doc.preserveAspectRatio);
+    const baseSx = Math.abs(base[0]) || 1;
+    const baseSy = Math.abs(base[3]) || 1;
+    const targetSx = texW / Math.max(1e-6, rect[2] - rect[0]);
+    const targetSy = texH / Math.max(1e-6, rect[3] - rect[1]);
+    const vx = targetSx / baseSx;
+    const vy = targetSy / baseSy;
+    return [
+      vx, 0, 0, vy,
+      -rect[0] * targetSx - vx * base[4],
+      -rect[1] * targetSy - vy * base[5],
+    ];
+  }
+
+  function disposePartPlan(plan) {
+    if (!plan?.items?.length) return;
+    for (const item of plan.items) backend.deleteTexture(item.resource);
+    plan.items = [];
+  }
+
+  const IDENTITY_2X3 = [1, 0, 0, 1, 0, 0];
+
+  /**
+   * Bake the static paint segments and each animated part subtree once at the
+   * full projected bucket. Animation frames then only update quad models; no
+   * per-frame CPU rasterisation and no reduced-resolution preview bucket.
+   */
+  function ensurePartPlan(entry, prepared, camera, width, height) {
+    const object = entry.object;
+    if (!object || object.kind !== 'svg' || object.baked) return null;
+    if (!entry.partVectorAnimation) return null;
+    const displayParts = entry.displayParts && typeof entry.displayParts === 'object'
+      ? entry.displayParts
+      : {};
+    const keys = [...new Set((Array.isArray(entry.partPlanKeys) && entry.partPlanKeys.length
+      ? entry.partPlanKeys
+      : Object.keys(displayParts)).filter(Boolean))];
+    if (!keys.length) return null;
+    const opacity = clamp(Number(entry.displayOpacity ?? object.opacity ?? 1), 0, 1);
+    if (opacity < 0.999) return null;
+    const scene = object.scene || object.renderScene;
+    if (!scene) return null;
+    const projected = projectedObjectExtent(entry, camera, width, height);
+    const bucket = bucketForExtent(projected);
+    const budgets = entry.partScaleBudget && typeof entry.partScaleBudget === 'object'
+      ? entry.partScaleBudget
+      : {};
+    const sortedKeys = keys.slice().sort();
+    const budgetSig = sortedKeys.map((key) => `${key}:${(Math.max(1, Number(budgets[key]) || 1)).toFixed(2)}`).join(',');
+    const planKey = `${bucket}|${sortedKeys.join(',')}|${budgetSig}`;
+    if (prepared.partPlan && prepared.partPlan.key === planKey) {
+      return prepared.partPlan.ok ? prepared.partPlan : null;
+    }
+    disposePartPlan(prepared.partPlan);
+    const started = performance.now();
+    const analysis = analyzePartLayers(scene, keys);
+    if (!analysis.ok) {
+      prepared.partPlan = { key: planKey, ok: false, reason: analysis.reason, items: [] };
+      return null;
+    }
+    const doc = prepared.doc;
+    const decodeImage = prepared.decodeImage || (() => null);
+    const [uw, uh] = userSpaceOf(doc);
+    const pxPerUser = bucket / Math.max(1, Math.max(uw, uh));
+    const marginUser = 2 / Math.max(pxPerUser, 1e-6);
+    const items = [];
+    let failure = null;
+    for (const layer of analysis.items) {
+      const [x0, y0, x1, y1] = layer.bounds;
+      const rect = [x0 - marginUser, y0 - marginUser, x1 + marginUser, y1 + marginUser];
+      const widthUser = rect[2] - rect[0];
+      const heightUser = rect[3] - rect[1];
+      if (!(widthUser > 1e-6) || !(heightUser > 1e-6)) {
+        failure = 'empty-layer-rect';
+        break;
+      }
+      const budget = layer.type === 'part' ? Math.max(1, Number(budgets[layer.key]) || 1) : 1;
+      const desired = pxPerUser * budget;
+      const bounded = Math.min(
+        desired,
+        MAX_SOURCE_SIDE / widthUser,
+        MAX_SOURCE_SIDE / heightUser,
+        Math.sqrt(MAX_SOURCE_PIXELS / (widthUser * heightUser)),
+      );
+      if (!(bounded > 1e-6)) {
+        failure = 'texture-budget';
+        break;
+      }
+      const texW = Math.max(1, Math.min(MAX_SOURCE_SIDE, Math.round(widthUser * bounded)));
+      const texH = Math.max(1, Math.min(MAX_SOURCE_SIDE, Math.round(heightUser * bounded)));
+      let fresh;
+      try {
+        fresh = buildScene(doc, {
+          viewMatrix: layerViewMatrix(doc, rect, texW, texH),
+          decodeImage,
+        });
+      } catch {
+        failure = 'build-layer';
+        break;
+      }
+      const pruned = buildLayerScene(fresh, analysis, layer);
+      if (!pruned) {
+        failure = 'prune-layer';
+        break;
+      }
+      let frame;
+      try {
+        frame = renderFrame(pruned, { width: texW, height: texH, background: null });
+      } catch {
+        failure = 'render-layer';
+        break;
+      }
+      const texture = backend.uploadImage(frame.image);
+      if (!texture) {
+        failure = 'upload-layer';
+        break;
+      }
+      const affine = [widthUser, 0, 0, heightUser, rect[0], rect[1]];
+      items.push({
+        type: layer.type,
+        key: layer.key || null,
+        affine,
+        baseModel: M4.lift(affine),
+        parentMatrix: layer.parentMatrix ? layer.parentMatrix.slice() : null,
+        resource: {
+          texture,
+          image: frame.image,
+          texWidth: texW,
+          texHeight: texH,
+          width: texW,
+          height: texH,
+          mode: 'baked',
+          reasons: [],
+        },
+      });
+    }
+    if (failure) {
+      for (const item of items) backend.deleteTexture(item.resource);
+      prepared.partPlan = { key: planKey, ok: false, reason: failure, items: [] };
+      return null;
+    }
+    const plan = { key: planKey, ok: true, items, bucket, keys };
+    prepared.partPlan = plan;
+    partPlans += 1;
+    partPlanBakes += items.length;
+    partPlanMs += performance.now() - started;
+    partPlanBucket = bucket;
+    return plan;
+  }
+
   /**
    * Re-render one animated SVG document with its current part transforms.
    *
@@ -491,13 +656,10 @@ export function createSceneGL2Renderer(canvas) {
     // 1:1 with projected backing pixels is already bilinear-sharp; 1.25x
     // pushed Pip from 256 to 320/384 buckets at DPR 2 and doubled the CPU
     // re-raster cost (5.4-6.6 ms vs 3.5 ms) without a visible gain.
-    const targetMax = projected
-      ? clamp(Math.max(projected[0], projected[1]), 64, BAKE_TARGET)
-      : 192;
     // Snap the dynamic render resolution to stable buckets so a slowly zooming
     // camera does not rebuild the scene tree every frame.
     const buckets = PART_BUCKETS;
-    const targetBucket = buckets.find((size) => size >= targetMax) || BAKE_TARGET;
+    const targetBucket = bucketForExtent(projected);
     let bucket = targetBucket;
     if (adaptive && targetBucket > PART_PREVIEW_START) {
       const preview = prepared.previewBucket || Math.min(targetBucket, PART_PREVIEW_START);
@@ -565,12 +727,18 @@ export function createSceneGL2Renderer(canvas) {
       if (reason) return { ok: false, reason };
       const hasParts = Boolean(entry.displayParts && Object.keys(entry.displayParts).length);
       if (hasParts && entry.object.kind !== 'svg') return { ok: false, reason: 'animation' };
+      let activePlan = null;
       if (entry.object.kind === 'svg') {
         const prepared = resources.get(entry.object.id);
+        if (prepared && entry.displayParts !== undefined) {
+          activePlan = ensurePartPlan(entry, prepared, context.camera, context.width, context.height);
+        }
         // Pick entries omit displayParts; only render entries may update or
         // restore the animated texture. Otherwise clicking an animated object
-        // while Play is paused would reset it to the base pose.
+        // while Play is paused would reset it to the base pose. A full-quality
+        // vector plan replaces this per-frame texture refresh entirely.
         if (prepared && entry.displayParts !== undefined
+          && !activePlan?.items?.length
           && (hasParts || prepared.partSignature != null)) {
           if (!updatePartTexture(entry, prepared, context.camera, context.width, context.height)) {
             return { ok: false, reason: 'animation' };
@@ -618,6 +786,35 @@ export function createSceneGL2Renderer(canvas) {
       }
       const prepared = resources.get(entry.object.id);
       if (!prepared) return { ok: false, reason: reasons.get(entry.object.id) || 'pending' };
+      if (activePlan?.items?.length) {
+        const opacity = clamp(Number(entry.displayOpacity ?? entry.object.opacity ?? 1), 0, 1);
+        const displayParts = entry.displayParts && typeof entry.displayParts === 'object'
+          ? entry.displayParts
+          : {};
+        for (const item of activePlan.items) {
+          let model;
+          if (item.type === 'part') {
+            const matrix = displayParts[item.key];
+            const deltaParent = matrix ? matrixTo2x3(matrix) : IDENTITY_2X3;
+            const parent = item.parentMatrix;
+            const inverse = parent ? M2.invert(parent) : null;
+            const deltaUser = parent && inverse
+              ? M2.multiply(M2.multiply(parent, deltaParent), inverse)
+              : deltaParent;
+            model = M4.multiply(entry.root, M4.lift(M2.multiply(deltaUser, item.affine)));
+          } else {
+            model = M4.multiply(entry.root, item.baseModel);
+          }
+          objects.push({
+            objectId: entry.object.id,
+            model,
+            opacity,
+            resource: item.resource,
+            entry,
+          });
+        }
+        continue;
+      }
       const padding = normalizePadding(prepared.padding);
       const size = entry.object.size || [100, 100];
       // The baked texture carries margin for part geometry that animates
@@ -744,6 +941,10 @@ export function createSceneGL2Renderer(canvas) {
     return {
       partUpdates,
       partUpdateMs: Math.round(partUpdateMs * 10) / 10,
+      partPlans,
+      partPlanBakes,
+      partPlanMs: Math.round(partPlanMs * 10) / 10,
+      partPlanBucket,
       ...backend.measure(),
       resources: resources.size,
       meshes: meshes.size,

@@ -387,6 +387,18 @@ export function createWebGL2Backend(canvas, options = {}) {
     return texture;
   }
 
+  /** Upload a pre-rasterised image to a fresh texture (retained part layers). */
+  function uploadImage(image) {
+    if (!image?.data) return null;
+    return uploadTexture(image);
+  }
+
+  function deleteTexture(resource) {
+    if (!resource?.texture) return;
+    gl.deleteTexture(resource.texture);
+    resource.texture = null;
+  }
+
   /** Replace an existing texture's pixels (animated parts keep one texture). */
   function updateTexture(resource, raster) {
     if (!resource?.texture || !raster?.data) return false;
@@ -597,6 +609,8 @@ export function createWebGL2Backend(canvas, options = {}) {
     uploadMesh,
     deleteMesh,
     updateTexture,
+    uploadImage,
+    deleteTexture,
     createObject,
     render,
     flush,
