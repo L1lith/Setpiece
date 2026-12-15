@@ -23,6 +23,7 @@ export const OPTIONAL_SECTIONS = [
   'materials',
   'voxel',
   'play',
+  'world',
 ];
 
 // inverse(lookAt([-205.1, 125.8, -460.9], [0, 0, 0], [0, 1, 0])) — the editor's
@@ -72,6 +73,90 @@ export function defaultVoxelSection() {
   };
 }
 
+
+export function defaultWorldLight(index = 0) {
+  return {
+    id: `light${index + 1}`,
+    name: `Light ${index + 1}`,
+    enabled: true,
+    kind: 'directional',
+    color: '#ffffff',
+    intensity: 1,
+    direction: [0.45, 0.82, 0.36],
+    position: [80, 120, 80],
+    target: [0, 0, 0],
+    range: 500,
+    coneAngle: 35,
+    penumbra: 0.45,
+  };
+}
+
+export function defaultWorldSection() {
+  return {
+    hdri: {
+      asset: null,
+      name: null,
+      intensity: 1,
+      rotation: 0,
+      background: true,
+      lighting: true,
+    },
+    lighting: {
+      // Lighting is opt-in. With it off, Rendered mode composes each source
+      // document exactly as authored (unlit) and only exposes material offset/
+      // emission-free graph colours; editor mode additionally hides the HDRI.
+      enabled: false,
+      exposure: 1,
+      ambientColor: '#ffffff',
+      ambientIntensity: 0.15,
+      environmentIntensity: 1,
+      emitterStrength: 4,
+      lights: [],
+    },
+  };
+}
+
+function normalizeWorldSection(world = {}) {
+  const base = defaultWorldSection();
+  const hdri = world && typeof world.hdri === 'object' ? world.hdri : {};
+  const lighting = world && typeof world.lighting === 'object' ? world.lighting : {};
+  const lights = Array.isArray(lighting.lights) ? lighting.lights : [];
+  return {
+    hdri: {
+      asset: typeof hdri.asset === 'string' && hdri.asset ? hdri.asset : null,
+      name: typeof hdri.name === 'string' && hdri.name ? hdri.name : null,
+      intensity: Math.max(0, finiteNumber(hdri.intensity, base.hdri.intensity)),
+      rotation: finiteNumber(hdri.rotation, base.hdri.rotation),
+      background: hdri.background !== false,
+      lighting: hdri.lighting !== false,
+    },
+    lighting: {
+      enabled: Boolean(lighting.enabled),
+      exposure: Math.max(0, finiteNumber(lighting.exposure, base.lighting.exposure)),
+      ambientColor: normalizeHexColor(lighting.ambientColor) || base.lighting.ambientColor,
+      ambientIntensity: Math.max(0, finiteNumber(lighting.ambientIntensity, base.lighting.ambientIntensity)),
+      environmentIntensity: Math.max(0, finiteNumber(lighting.environmentIntensity, base.lighting.environmentIntensity)),
+      emitterStrength: Math.max(0, finiteNumber(lighting.emitterStrength, base.lighting.emitterStrength)),
+      lights: lights
+        .filter((light) => light && typeof light === 'object')
+        .map((light, index) => ({
+          id: String(light.id || `light${index + 1}`),
+          name: String(light.name || `Light ${index + 1}`),
+          enabled: light.enabled !== false,
+          kind: light.kind === 'point' || light.kind === 'spot' ? light.kind : 'directional',
+          color: normalizeHexColor(light.color) || '#ffffff',
+          intensity: Math.max(0, finiteNumber(light.intensity, 1)),
+          direction: vec3(light.direction, base.lighting.lights[0]?.direction || [0.45, 0.82, 0.36]),
+          position: vec3(light.position, [80, 120, 80]),
+          target: vec3(light.target, [0, 0, 0]),
+          range: Math.max(1, finiteNumber(light.range, 500)),
+          coneAngle: Math.max(1, Math.min(89, finiteNumber(light.coneAngle, 35))),
+          penumbra: Math.max(0, Math.min(1, finiteNumber(light.penumbra, 0.45))),
+        })),
+    },
+  };
+}
+
 export function emptyOptionalSections() {
   return {
     colliders: [],
@@ -82,6 +167,7 @@ export function emptyOptionalSections() {
     materials: [],
     voxel: defaultVoxelSection(),
     play: defaultPlaySection(),
+    world: defaultWorldSection(),
   };
 }
 
@@ -513,6 +599,7 @@ export function normalizeOptionalSections(doc = {}) {
         ]))
         : {},
     },
+    world: normalizeWorldSection(doc.world),
     play: {
       ...defaultPlaySection(),
       startLevel: typeof play.startLevel === 'string' && play.startLevel ? play.startLevel : 'main',

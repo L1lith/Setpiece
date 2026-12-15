@@ -1,0 +1,398 @@
+// Scene lighting model shared by the edited WebGL2 shaders, the material graph
+// compiler and the CPU reference.
+//
+// Lighting is opt-in through world.lighting.enabled so the default Rendered
+// style keeps source vectors unlit. The model is deliberately small and
+// deterministic: ambient + spherical-harmonic HDRI irradiance + up to eight
+// directional/point/spot lights (including material-emitter point lights),
+// Lambert diffuse and a Blinn-Phong highlight driven by roughness/metallic.
+
+import { evaluateIrradianceSH } from './hdr.js';
+
+export const MAX_LIGHTS = 8;
+export const DEFAULT_LIGHT_DIRECTION = [0.45, 0.82, 0.36];
+export const DEFAULT_LIGHT_POSITION = [80, 120, 80];
+export const DEFAULT_LIGHT_TARGET = [0, 0, 0];
+
+const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+const finite = (value, fallback) => {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : fallback;
+};
+
+export function hexToLinearRgb(value, fallback = [1, 1, 1]) {
+  const text = String(value || '').trim().toLowerCase();
+  const match = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/.exec(text);
+  if (!match) return fallback.slice();
+  let digits = match[1];
+  if (digits.length === 3) digits = digits.split('').map((part) => part + part).join('');
+  const channels = [0, 2, 4].map((offset) => parseInt(digits.slice(offset, offset + 2), 16) / 255);
+  return channels.map((channel) => (
+    channel <= 0.04045 ? channel / 12.92 : Math.pow((channel + 0.055) / 1.055, 2.4)
+  ));
+}
+
+export function linearRgbToHex(rgb) {
+  return `#${rgb.slice(0, 3).map((value) => {
+    const c = clamp(Number(value) || 0, 0, 1);
+    const srgb = c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+    return Math.round(clamp(srgb, 0, 1) * 255).toString(16).padStart(2, '0');
+  }).join('')}`;
+}
+
+export function normalize3(vector, fallback = [0, 0, 1]) {
+  const x = finite(vector?.[0], fallback[0]);
+  const y = finite(vector?.[1], fallback[1]);
+  const z = finite(vector?.[2], fallback[2]);
+  const length = Math.hypot(x, y, z);
+  if (length < 1e-8) return fallback.slice();
+  return [x / length, y / length, z / length];
+}
+
+export function normalizeWorldLight(light = {}, index = 0) {
+  const kind = light.kind === 'point' || light.kind === 'spot' ? light.kind : 'directional';
+  const direction = normalize3(light.direction || DEFAULT_LIGHT_DIRECTION, DEFAULT_LIGHT_DIRECTION);
+  const position = [
+    finite(light.position?.[0], DEFAULT_LIGHT_POSITION[0]),
+    finite(light.position?.[1], DEFAULT_LIGHT_POSITION[1]),
+    finite(light.position?.[2], DEFAULT_LIGHT_POSITION[2]),
+  ];
+  const target = [
+    finite(light.target?.[0], DEFAULT_LIGHT_TARGET[0]),
+    finite(light.target?.[1], DEFAULT_LIGHT_TARGET[1]),
+    finite(light.target?.[2], DEFAULT_LIGHT_TARGET[2]),
+  ];
+  const coneAngle = clamp(finite(light.coneAngle, 35), 1, 89);
+  const penumbra = clamp(finite(light.penumbra, 0.45), 0, 1);
+  return {
+    id: String(light.id || `light${index + 1}`),
+    name: String(light.name || `Light ${index + 1}`),
+    enabled: light.enabled !== false,
+    kind,
+    color: String(light.color || '#ffffff'),
+    intensity: Math.max(0, finite(light.intensity, 1)),
+    direction,
+    position,
+    target,
+    range: Math.max(1, finite(light.range, 500)),
+    coneAngle,
+    penumbra,
+  };
+}
+
+/**
+ * Build render-ready lighting data. `emitters` is an optional list of
+ * material-driven object lights `{ color:[r,g,b] (linear), intensity, position,
+ * range }` appended after the authored world lights.
+ */
+export function prepareLighting(world = {}, environment = null, options = {}) {
+  const lighting = world?.lighting || {};
+  const hdri = world?.hdri || {};
+  const enabled = Boolean(lighting.enabled);
+  const exposure = Math.max(0, finite(lighting.exposure, 1));
+  const ambient = hexToLinearRgb(lighting.ambientColor || '#ffffff').map(
+    (channel) => channel * Math.max(0, finite(lighting.ambientIntensity, 0.15)),
+  );
+  const envStrength = hdri.lighting === false
+    ? 0
+    : Math.max(0, finite(hdri.intensity, 1)) * Math.max(0, finite(lighting.environmentIntensity, 1));
+  const envSH = environment && envStrength > 0 && options.envSH
+    ? options.envSH.map((entry) => entry.map((channel) => channel * envStrength))
+    : environment && envStrength > 0
+      ? prepareEnvironmentSH(environment, hdri.rotation)
+      : null;
+  const lights = [];
+  for (const raw of Array.isArray(lighting.lights) ? lighting.lights : []) {
+    const light = normalizeWorldLight(raw, lights.length);
+    if (!light.enabled) continue;
+    lights.push(prepareLight(light));
+  }
+  const emitterBoost = Math.max(0, finite(lighting.emitterStrength, 4));
+  for (const emitter of options.emitters || []) {
+    if (!emitter || lights.length >= MAX_LIGHTS) break;
+    const intensity = Math.max(0, finite(emitter.intensity, 1)) * emitterBoost;
+    if (intensity <= 0) continue;
+    const color = (emitter.color || [1, 1, 1]).map((value) => Math.max(0, Number(value) || 0) * intensity);
+    const position = emitter.position || [0, 0, 0];
+    lights.push({
+      kind: 'point',
+      type: 1,
+      color,
+      position: [finite(position[0], 0), finite(position[1], 0), finite(position[2], 0)],
+      direction: [0, 0, 1],
+      range: Math.max(1, finite(emitter.range, 500)),
+      cosOuter: -1,
+      cosInner: -1,
+      source: 'emitter',
+    });
+  }
+  return {
+    enabled,
+    exposure,
+    ambient: enabled ? ambient : [1, 1, 1],
+    envSH: enabled && envSH ? envSH : null,
+    envStrength: enabled ? envStrength : 0,
+    lights: enabled ? lights.slice(0, MAX_LIGHTS) : [],
+    emitterStrength: emitterBoost,
+  };
+}
+
+function prepareEnvironmentSH(environment, rotation) {
+  // Imported lazily avoided; environmentIrradianceSH is tiny and deterministic.
+  return environment ? environmentIrradianceSH(environment, rotation) : null;
+}
+
+import { environmentIrradianceSH } from './hdr.js';
+
+function prepareLight(light) {
+  const color = hexToLinearRgb(light.color, [1, 1, 1]).map((channel) => channel * light.intensity);
+  if (light.kind === 'directional') {
+    return {
+      kind: 'directional', type: 0, color,
+      position: [0, 0, 0],
+      direction: light.direction,
+      range: 0, cosOuter: -1, cosInner: -1,
+      source: 'world',
+    };
+  }
+  const toTarget = [
+    light.target[0] - light.position[0],
+    light.target[1] - light.position[1],
+    light.target[2] - light.position[2],
+  ];
+  const direction = light.kind === 'spot'
+    ? normalize3(light.direction || toTarget, [0, -1, 0])
+    : [0, 0, 1];
+  const outer = light.coneAngle * Math.PI / 180;
+  const inner = outer * (1 - light.penumbra);
+  return {
+    kind: light.kind,
+    type: light.kind === 'spot' ? 2 : 1,
+    color,
+    position: light.position,
+    direction,
+    range: light.range,
+    cosOuter: Math.cos(outer),
+    cosInner: Math.cos(inner),
+    source: 'world',
+  };
+}
+
+/** Uniform arrays consumed by runtime/backend-webgl2.js and the graph shader. */
+export function lightingUniforms(lighting) {
+  const active = lighting?.enabled ? lighting : null;
+  const lights = active?.lights || [];
+  const pos = new Float32Array(MAX_LIGHTS * 3);
+  const dir = new Float32Array(MAX_LIGHTS * 3);
+  const color = new Float32Array(MAX_LIGHTS * 3);
+  const params = new Float32Array(MAX_LIGHTS * 4);
+  lights.forEach((light, index) => {
+    pos.set(light.position, index * 3);
+    dir.set(light.direction, index * 3);
+    color.set(light.color, index * 3);
+    params.set([light.type, light.range, light.cosOuter, light.cosInner], index * 4);
+  });
+  const env = new Float32Array(9 * 3);
+  if (active?.envSH) {
+    active.envSH.forEach((coeff, index) => env.set(coeff, index * 3));
+  }
+  return {
+    enabled: active ? 1 : 0,
+    envEnabled: active?.envSH ? 1 : 0,
+    exposure: Number(active?.exposure ?? 1),
+    ambient: active?.ambient || [1, 1, 1],
+    env,
+    lightCount: lights.length,
+    pos, dir, color, params,
+  };
+}
+
+export function evaluateEnvironmentIrradiance(lighting, normal) {
+  if (!lighting?.enabled || !lighting.envSH) return [0, 0, 0];
+  return evaluateIrradianceSH(lighting.envSH, normal);
+}
+
+/**
+ * CPU reference for the shader lighting equation. Inputs/outputs are linear
+ * RGB; callers convert to/from sRGB. This is the oracle for tools and the
+ * non-GL graph preview.
+ */
+export function evaluateLightingFactor({
+  normal,
+  worldPos = [0, 0, 0],
+  viewDir = [0, 0, 1],
+  roughness = 0.6,
+  metallic = 0,
+  lighting,
+}) {
+  if (!lighting?.enabled) return [1, 1, 1];
+  const n = normalize3(normal, [0, 0, 1]);
+  const v = normalize3(viewDir, [0, 0, 1]);
+  const rough = clamp(Number(roughness) || 0, 0, 1);
+  const metal = clamp(Number(metallic) || 0, 0, 1);
+  const env = evaluateEnvironmentIrradiance(lighting, n);
+  const light = [
+    lighting.ambient[0] + env[0],
+    lighting.ambient[1] + env[1],
+    lighting.ambient[2] + env[2],
+  ];
+  const specular = [0, 0, 0];
+  for (const entry of lighting.lights) {
+    let L;
+    let attenuation = 1;
+    if (entry.kind === 'directional') {
+      L = entry.direction;
+    } else {
+      const dx = entry.position[0] - worldPos[0];
+      const dy = entry.position[1] - worldPos[1];
+      const dz = entry.position[2] - worldPos[2];
+      const distance = Math.hypot(dx, dy, dz);
+      if (distance < 1e-5) continue;
+      L = [dx / distance, dy / distance, dz / distance];
+      const ratio = distance / Math.max(1e-4, entry.range);
+      attenuation = 1 / (1 + ratio * ratio);
+      if (entry.kind === 'spot') {
+        const cosAngle = -(L[0] * entry.direction[0] + L[1] * entry.direction[1] + L[2] * entry.direction[2]);
+        const cone = clamp((cosAngle - entry.cosOuter) / Math.max(1e-5, entry.cosInner - entry.cosOuter), 0, 1);
+        attenuation *= cone * cone;
+      }
+    }
+    const ndotl = Math.max(0, n[0] * L[0] + n[1] * L[1] + n[2] * L[2]);
+    if (ndotl <= 0) continue;
+    light[0] += entry.color[0] * attenuation * ndotl;
+    light[1] += entry.color[1] * attenuation * ndotl;
+    light[2] += entry.color[2] * attenuation * ndotl;
+    const h = normalize3([L[0] + v[0], L[1] + v[1], L[2] + v[2]], [0, 0, 1]);
+    const ndoth = Math.max(0, n[0] * h[0] + n[1] * h[1] + n[2] * h[2]);
+    const shininess = 4 + (1 - rough) * (1 - rough) * 180;
+    const spec = Math.pow(ndoth, shininess) * (0.08 + (1 - rough) * 0.42) * ndotl * attenuation;
+    specular[0] += entry.color[0] * spec;
+    specular[1] += entry.color[1] * spec;
+    specular[2] += entry.color[2] * spec;
+  }
+  const exposure = Math.max(0, Number(lighting.exposure) || 1);
+  const base = 1 - metal * 0.35;
+  return [0, 1, 2].map((channel) => (base * light[channel] + specular[channel]) * exposure);
+}
+
+/**
+ * CPU reference for the shader lighting equation. Inputs/outputs are linear
+ * RGB; callers convert to/from sRGB. This is the oracle for tools and the
+ * non-GL graph preview. The lighting factor is not clamped before multiplying
+ * the albedo, so bright HDRI/lights do not wash dark artwork to white.
+ */
+export function shadeSurface({
+  baseColor,
+  normal,
+  worldPos = [0, 0, 0],
+  viewDir = [0, 0, 1],
+  roughness = 0.6,
+  metallic = 0,
+  emission = [0, 0, 0],
+  lighting,
+}) {
+  const base = baseColor || [0, 0, 0];
+  if (!lighting?.enabled) return base.slice(0, 3);
+  const factor = evaluateLightingFactor({ normal, worldPos, viewDir, roughness, metallic, lighting });
+  const exposure = Math.max(0, Number(lighting.exposure) || 1);
+  return [0, 1, 2].map((channel) => clamp(
+    base[channel] * factor[channel] + (emission?.[channel] || 0) * exposure,
+    0, 1,
+  ));
+}
+
+export function srgbChannelToLinear(value) {
+  // Gamma-2 approximation: matches the lit shaders and avoids expensive pow()
+  // per channel on software GPUs (the lit WebGL2 frame measured 26 FPS with
+  // pow-based sRGB, 60 FPS with this approximation). Unlit rendering never
+  // touches this path, so source-vector pixels stay exact.
+  const c = Number(value) || 0;
+  return c * c;
+}
+
+export function linearChannelToSrgb(value) {
+  const c = clamp(Number(value) || 0, 0, 1);
+  return Math.sqrt(c);
+}
+
+// Shared GLSL lighting block. The shader supplies the uniforms and calls
+// surfaceLighting() in linear RGB, then encodes back to sRGB.
+export const LIGHTING_UNIFORMS_GLSL = `
+uniform int u_lighting_enabled;
+uniform float u_exposure;
+uniform vec3 u_ambient;
+uniform vec3 u_env_sh[9];
+uniform int u_light_count;
+uniform int u_env_enabled;
+uniform vec3 u_light_pos[8];
+uniform vec3 u_light_dir[8];
+uniform vec3 u_light_color[8];
+uniform vec4 u_light_params[8];
+`;
+
+export const LIGHTING_FUNCTIONS_GLSL = `
+vec3 envIrradiance(vec3 n) {
+  if (u_lighting_enabled == 0) return vec3(1.0);
+  if (u_env_enabled == 0) return vec3(0.0);
+  float b0 = 0.282095;
+  float b1 = 0.488603 * n.y;
+  float b2 = 0.488603 * n.z;
+  float b3 = 0.488603 * n.x;
+  float b4 = 1.092548 * n.x * n.y;
+  float b5 = 1.092548 * n.y * n.z;
+  float b6 = 0.315392 * (3.0 * n.z * n.z - 1.0);
+  float b7 = 1.092548 * n.x * n.z;
+  float b8 = 0.546274 * (n.x * n.x - n.y * n.y);
+  return u_env_sh[0] * b0 + u_env_sh[1] * b1 + u_env_sh[2] * b2
+    + u_env_sh[3] * b3 + u_env_sh[4] * b4 + u_env_sh[5] * b5
+    + u_env_sh[6] * b6 + u_env_sh[7] * b7 + u_env_sh[8] * b8;
+}
+vec3 linearToOutput(vec3 c) {
+  return sqrt(clamp(c, 0.0, 1.0));
+}
+vec3 lightingFactor(vec3 worldPos, vec3 normal, vec3 viewDir, float roughness, float metallic) {
+  if (u_lighting_enabled == 0) return vec3(1.0);
+  vec3 N = normalize(normal);
+  vec3 V = normalize(viewDir);
+  float rough = clamp(roughness, 0.0, 1.0);
+  float metal = clamp(metallic, 0.0, 1.0);
+  vec3 light = u_ambient + envIrradiance(N);
+  vec3 specular = vec3(0.0);
+  for (int i = 0; i < u_light_count; i++) {
+    vec4 params = u_light_params[i];
+    vec3 L;
+    float attenuation = 1.0;
+    if (params.x < 0.5) {
+      L = normalize(u_light_dir[i]);
+    } else {
+      vec3 delta = u_light_pos[i] - worldPos;
+      float distance = length(delta);
+      if (distance < 1e-5) continue;
+      L = delta / distance;
+      float ratio = distance / max(params.y, 1e-4);
+      attenuation = 1.0 / (1.0 + ratio * ratio);
+      if (params.x > 1.5) {
+        float cosAngle = -dot(L, normalize(u_light_dir[i]));
+        float cone = clamp((cosAngle - params.z) / max(params.w - params.z, 1e-5), 0.0, 1.0);
+        attenuation *= cone * cone;
+      }
+    }
+    float ndotl = max(dot(N, L), 0.0);
+    if (ndotl <= 0.0) continue;
+    vec3 radiance = u_light_color[i] * attenuation;
+    light += radiance * ndotl;
+    vec3 H = normalize(L + V);
+    float ndoth = max(dot(N, H), 0.0);
+    float shininess = 4.0 + (1.0 - rough) * (1.0 - rough) * 180.0;
+    float spec = pow(ndoth, shininess) * (0.08 + (1.0 - rough) * 0.42) * ndotl * attenuation;
+    specular += u_light_color[i] * spec;
+  }
+  return ((1.0 - metal * 0.35) * light + specular) * u_exposure;
+}
+vec3 surfaceLighting(vec3 albedo, vec3 worldPos, vec3 normal, vec3 viewDir,
+    float roughness, float metallic, vec3 emission) {
+  if (u_lighting_enabled == 0) return albedo;
+  vec3 factor = lightingFactor(worldPos, normal, viewDir, roughness, metallic);
+  return clamp(albedo * factor + emission * u_exposure, 0.0, 1.0);
+}
+`;

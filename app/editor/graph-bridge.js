@@ -5,7 +5,7 @@
 
 export function emptyGraphDoc() {
   return {
-    version: 1,
+    version: 2,
     touched: false,
     nodes: [{
       id: 'output',
@@ -15,6 +15,7 @@ export function emptyGraphDoc() {
       controls: {},
     }],
     connections: [],
+    composites: {},
   };
 }
 

@@ -9,6 +9,7 @@ import {
   defaultCameraDocument,
   defaultPlaySection,
   defaultVoxelSection,
+  defaultWorldSection,
 } from '../../engine/src/scene-schema.js';
 
 export function createEditorState({ initialProjectMode = () => 'folder', cameraMatrix = null } = {}) {
@@ -133,6 +134,13 @@ export function createEditorState({ initialProjectMode = () => 'folder', cameraM
     rig: [],
     voxel: defaultVoxelSection(),
     play: defaultPlaySection(),
+    world: defaultWorldSection(),
+    // Derived HDRI runtime records (bytes/environment/background caches) are
+    // rebuilt from world.hdri.asset and live outside history snapshots.
+    worldHdriAsset: null,
+    worldEnvironment: null,
+    worldCaches: null,
+    lightingFrame: null,
     history: {
       undo: [],
       redo: [],
@@ -203,6 +211,7 @@ export function captureHistorySnapshot(state, includeView = false) {
     rig: cloneSection(state.rig || []),
     voxel: cloneSection(state.voxel || defaultVoxelSection()),
     play: cloneSection(state.play || defaultPlaySection()),
+    world: cloneSection(state.world || defaultWorldSection()),
     ...(includeView ? { view: cloneViewState(state) } : {}),
   };
 }
@@ -259,5 +268,6 @@ export function historySnapshotKey(snapshot) {
     rig: snapshot.rig || [],
     voxel: snapshot.voxel || null,
     play: snapshot.play || null,
+    world: snapshot.world || null,
   });
 }

@@ -70,6 +70,14 @@ export function unsupportedSceneObjectsGL2(objects, style = 'editor') {
   return null;
 }
 
+function objectLighting(object) {
+  return {
+    emission: Array.isArray(object?.materialEmission) ? object.materialEmission : [0, 0, 0],
+    roughness: Number.isFinite(object?.materialRoughness) ? object.materialRoughness : 0.55,
+    metallic: Number.isFinite(object?.materialMetallic) ? object.materialMetallic : 0,
+  };
+}
+
 /** '#rrggbb' -> [r, g, b] in 0..1, or the supplied fallback. */
 function hexChannels(value, fallback = DEFAULT_SIDE) {
   const text = String(value || '').trim().toLowerCase();
@@ -799,6 +807,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
           opacity: clamp(Number(entry.displayOpacity ?? entry.object.opacity ?? 1), 0, 1),
           mesh: mesh.resource,
           record: mesh,
+          lighting: objectLighting(entry.object),
           entry,
         });
         continue;
@@ -812,6 +821,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
           mesh: mesh.resource,
           material: entry.material || null,
           record: mesh,
+          lighting: objectLighting(entry.object),
           entry,
         });
         continue;
@@ -826,6 +836,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
           mesh: mesh.resource,
           material: entry.material || null,
           record: mesh,
+          lighting: objectLighting(entry.object),
           entry,
         });
         continue;
@@ -864,6 +875,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
             model,
             opacity,
             resource: item.resource,
+            lighting: objectLighting(entry.object),
             entry,
           });
         }
@@ -883,13 +895,14 @@ export function createSceneGL2Renderer(canvas, options = {}) {
         model,
         opacity: clamp(Number(entry.displayOpacity ?? entry.object.opacity ?? 1), 0, 1),
         resource: prepared.resource,
+        lighting: objectLighting(entry.object),
         entry,
       });
     }
     return { ok: true, objects };
   }
 
-  function render({ entries, camera, width, height, viewport = null, style = 'editor', clearColor = null }) {
+  function render({ entries, camera, width, height, viewport = null, style = 'editor', clearColor = null, lighting = null }) {
     if (camera.type === 'fisheye' || camera.nearClip === false) {
       return { ok: false, reason: 'fisheye' };
     }
@@ -905,6 +918,10 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     }
     const built = buildObjects(entries || [], style, { camera, width, height });
     if (!built.ok) return built;
+    const inverseView = M4.invert(camera.view);
+    const cameraPos = inverseView
+      ? [inverseView[12], inverseView[13], inverseView[14]]
+      : [0, 0, 0];
     const result = backend.render({
       objects: built.objects,
       view: camera.view,
@@ -914,6 +931,8 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       viewport,
       flipY: true,
       clearColor,
+      lighting,
+      cameraPos,
     });
     return { ok: true, drawCalls: result.drawCalls, frameMs: result.frameMs, objects: built.objects.length };
   }

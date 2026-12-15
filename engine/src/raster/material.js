@@ -6,6 +6,11 @@
 // the general SVG rasterizer.
 import * as M4 from '../mat4.js';
 import { prepareMaterial, evaluatePreparedInto } from '../material.js';
+import {
+  shadeSurface,
+  srgbChannelToLinear,
+  linearChannelToSrgb,
+} from '../lighting.js';
 
 function clipTriangleNear(vertices, near) {
   const out = [];
@@ -48,6 +53,7 @@ export function renderMaterialMesh(mesh, {
   width,
   height,
   background = null,
+  lighting = null,
 }) {
   const w = Math.max(1, Math.round(width));
   const h = Math.max(1, Math.round(height));
@@ -65,6 +71,13 @@ export function renderMaterialMesh(mesh, {
   const scratch = [0, 0, 0];
   const modelView = M4.multiply(camera.view, world);
   const worldMatrix = world;
+  let cameraEye = camera.eye || null;
+  if (!cameraEye) {
+    const inverseView = M4.invert(camera.view);
+    cameraEye = inverseView
+      ? [inverseView[12], inverseView[13], inverseView[14]]
+      : [0, 0, 1000];
+  }
   const positions = mesh.positions;
   const normals = mesh.normals || new Float32Array(positions.length);
   const vertexCount = Math.floor(positions.length / 3);
@@ -167,6 +180,31 @@ export function renderMaterialMesh(mesh, {
             r = c0[0] * wa + c1[0] * wb + c2[0] * wc;
             g = c0[1] * wa + c1[1] * wb + c2[1] * wc;
             bl = c0[2] * wa + c1[2] * wb + c2[2] * wc;
+          }
+          if (lighting?.enabled) {
+            const linear = [
+              srgbChannelToLinear(r),
+              srgbChannelToLinear(g),
+              srgbChannelToLinear(bl),
+            ];
+            const dir = [
+              cameraEye[0] - wx,
+              cameraEye[1] - wy,
+              cameraEye[2] - wz,
+            ];
+            const shaded = shadeSurface({
+              baseColor: linear,
+              normal: [nx, ny, nz],
+              worldPos: [wx, wy, wz],
+              viewDir: dir,
+              roughness: Number(material?.roughness ?? 0.6),
+              metallic: Number(material?.metallic ?? 0),
+              emission: material?.emission || [0, 0, 0],
+              lighting,
+            });
+            r = linearChannelToSrgb(shaded[0]);
+            g = linearChannelToSrgb(shaded[1]);
+            bl = linearChannelToSrgb(shaded[2]);
           }
           depth[pixelIndex] = pixelDepth;
           const offset = pixelIndex * 4;

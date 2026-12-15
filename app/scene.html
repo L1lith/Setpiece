@@ -903,7 +903,19 @@
   .field-row { display: grid; grid-template-columns: 48px 1fr 1fr 1fr; gap: 4px; align-items: center; margin: 0 0 6px; }
   .material-property-row { display: grid; grid-template-columns: 1fr 78px; gap: 6px; align-items: center; margin: 0 0 6px; }
   .material-property-row > span { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .material-property-row input { width: 100%; }
+  .material-property-row input {
+    width: 100%;
+    min-width: 0;
+    background: #1b1d21;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    color: var(--text);
+    font: inherit;
+    font-size: 10.5px;
+    padding: 3px 4px;
+    font-variant-numeric: tabular-nums;
+  }
+  .material-property-row input:focus { border-color: #34446a; outline: none; }
   #material-properties:empty { display: none; }
   .field-row > span { color: var(--muted); font-size: 11px; }
   .field-row input, .field-row select {
@@ -999,6 +1011,98 @@
   .inspector .actions button:disabled { opacity: .4; cursor: default; }
   .inspector .actions button.danger:hover { background: #3a2226; color: #ffc6c6; }
 
+
+  .world-popover {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    width: 336px;
+    max-height: min(680px, calc(100vh - 86px));
+    overflow: auto;
+    padding: 10px 12px 12px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: rgba(20,21,24,.97);
+    box-shadow: 0 12px 32px rgba(0,0,0,.42);
+    backdrop-filter: blur(12px);
+  }
+  .world-popover[hidden] { display: none; }
+  .world-popover .world-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 10px;
+    margin-bottom: 8px;
+    color: var(--text);
+    font-weight: 600;
+    font-size: 12px;
+  }
+  .world-popover .world-note { color: var(--faint); font-size: 10px; font-weight: 400; }
+  .world-popover .world-section-title {
+    margin: 10px 0 5px;
+    color: var(--muted);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: .06em;
+    text-transform: uppercase;
+  }
+  .world-popover .world-sep { height: 1px; background: var(--line); margin: 9px 0; }
+  .world-popover label.world-row {
+    display: grid;
+    grid-template-columns: 1fr 98px;
+    align-items: center;
+    gap: 8px;
+    margin: 0 0 6px;
+    color: var(--muted);
+    font-size: 11.5px;
+  }
+  .world-popover label.world-check { display: flex; align-items: center; gap: 7px; margin: 4px 0; color: var(--muted); font-size: 11.5px; }
+  .world-popover input[type="number"], .world-popover input[type="text"], .world-popover select {
+    width: 100%;
+    min-width: 0;
+    padding: 4px 6px;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    background: #1b1d21;
+    color: var(--text);
+    font: inherit;
+    font-size: 11.5px;
+  }
+  .world-popover input[type="color"] {
+    width: 30px;
+    height: 24px;
+    padding: 0;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    background: transparent;
+  }
+  .world-popover .world-file-row { display: flex; gap: 6px; align-items: center; }
+  .world-popover .world-file-row input[type="file"] { min-width: 0; flex: 1; color: var(--muted); font-size: 11px; }
+  .world-popover .world-btn { padding: 4px 8px; border: 1px solid var(--line); border-radius: 5px; background: #1b1d21; color: var(--text); font: inherit; font-size: 11px; cursor: pointer; }
+  .world-popover .world-btn:hover { background: #252a33; }
+  .world-popover .world-hdri-meta { color: var(--faint); font-size: 10.5px; margin: 4px 0 6px; }
+  .world-popover .world-light-card {
+    margin: 0 0 7px;
+    padding: 7px 8px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: #17191d;
+  }
+  .world-popover .world-light-head { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; }
+  .world-popover .world-light-head input[type="checkbox"] { flex: 0 0 auto; }
+  .world-popover .world-light-head input[type="text"] { flex: 1 1 70px; width: auto; min-width: 40px; }
+  .world-popover .world-light-head select { flex: 0 1 96px; width: auto; }
+  .world-popover .world-light-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
+  .world-popover .world-light-grid label { display: flex; flex-direction: column; gap: 2px; color: var(--faint); font-size: 9.5px; }
+  .world-popover .world-light-grid.wide { grid-template-columns: 1fr 1fr; }
+  .world-popover .world-light-actions { display: flex; align-items: center; gap: 6px; margin-top: 5px; }
+  .world-popover .world-light-actions select { flex: 1; }
+  .world-popover .world-disabled { opacity: .45; pointer-events: none; }
+  .node-mode-btn.node-edit-composite { width: auto; padding: 0 5px; font-size: 9px; letter-spacing: .04em; text-transform: uppercase; }
+  [data-testid="node"].composite-node { box-shadow: 0 0 0 1px #38558c, 0 4px 14px rgba(0,0,0,.35); }
+  [data-testid="node"].composite-port-node { box-shadow: 0 0 0 1px #3a5142; }
+  .graph-actions { flex-wrap: wrap; gap: 4px; }
+  .graph-head button { padding: 4px 7px; font-size: 11px; }
   .settings-popover {
     position: absolute;
     top: 54px;
@@ -1179,7 +1283,7 @@
   .workbench-panel {
     display: none;
     pointer-events: auto;
-    height: min(42vh, 360px);
+    height: min(52vh, 500px);
     overflow: hidden;
     background: rgba(20,21,24,.96);
     border: 1px solid var(--line);
@@ -1990,6 +2094,11 @@
       </button>
     </div>
     <span class="sep"></span>
+    <button id="world-open" class="tool-icon" title="World settings: HDRI and lighting" aria-label="World settings" aria-expanded="false">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="8" cy="8" r="5.4"/><path d="M2.6 8h10.8M8 2.6c1.7 1.7 2.4 3.5 2.4 5.4S9.7 11.7 8 13.4M8 2.6C6.3 4.3 5.6 6.1 5.6 8s.7 3.7 2.4 5.4"/>
+      </svg>
+    </button>
     <div class="project-control">
       <button id="project-menu-button" title="Project" aria-expanded="false">Project</button>
       <div class="project-menu" id="project-menu" hidden>
@@ -2041,6 +2150,39 @@
         <label for="lens-warp">Fisheye</label>
         <input id="lens-warp" type="range" min="0" max="100" step="1" value="50">
         <output id="lens-warp-value">50%</output>
+      </div>
+    </div>
+    <div class="world-popover" id="world-popover" hidden>
+      <div class="world-head"><span>World</span><span class="world-note">HDRI shows in Rendered</span></div>
+      <div class="world-section-title">HDRI Environment</div>
+      <div class="world-file-row">
+        <input type="file" id="world-hdri-file" accept=".hdr,.pic,.png,.jpg,.jpeg,.webp,image/*">
+        <button type="button" class="world-btn" id="world-hdri-clear" title="Remove the HDRI">Clear</button>
+      </div>
+      <div class="world-hdri-meta" id="world-hdri-meta">No HDRI loaded</div>
+      <div id="world-hdri-fields">
+        <label class="world-row"><span>Intensity</span><input id="world-hdri-intensity" type="number" min="0" step="0.1" value="1"></label>
+        <label class="world-row"><span>Rotation</span><input id="world-hdri-rotation" type="number" step="5" value="0" title="Rotate the HDRI around the world Y axis in degrees"></label>
+        <label class="world-check" title="The HDRI sky is only drawn in Rendered mode; Editor keeps the source view."><input id="world-hdri-background" type="checkbox" checked> Show HDRI background in Rendered</label>
+        <label class="world-check" title="Automatic image-based diffuse lighting from the HDRI when Lighting is on."><input id="world-hdri-lighting" type="checkbox" checked> HDRI lights the scene automatically</label>
+      </div>
+      <div class="world-sep"></div>
+      <label class="world-check" title="Lighting is off by default so Rendered mode matches the source vectors."><input id="world-lighting-enabled" type="checkbox"> Enable lighting</label>
+      <div id="world-lighting-fields">
+        <label class="world-row"><span>Exposure</span><input id="world-exposure" type="number" min="0" step="0.1" value="1"></label>
+        <label class="world-row"><span>Ambient colour</span><span style="display:flex;gap:6px;align-items:center;justify-content:flex-end"><input id="world-ambient-color" type="color" value="#ffffff"><input id="world-ambient-intensity" type="number" min="0" step="0.05" value="0.15"></span></label>
+        <label class="world-row" title="Scales the HDRI ambient contribution."><span>HDRI light strength</span><input id="world-environment-intensity" type="number" min="0" step="0.1" value="1"></label>
+        <label class="world-row" title="Scales light emitted by objects whose material graph connects Emission."><span>Emitter strength</span><input id="world-emitter-strength" type="number" min="0" step="0.5" value="4"></label>
+        <div class="world-section-title">Lights</div>
+        <div id="world-lights"></div>
+        <div class="world-light-actions">
+          <select id="world-light-kind" aria-label="New light type">
+            <option value="directional">Directional</option>
+            <option value="point">Point</option>
+            <option value="spot">Spot</option>
+          </select>
+          <button type="button" class="world-btn" id="world-light-add">Add light</button>
+        </div>
       </div>
     </div>
   </div>

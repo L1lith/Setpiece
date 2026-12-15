@@ -71,6 +71,8 @@ import {
   migrateSceneDocument,
   normalizePartVisibility,
   normalizePartOpacity,
+  defaultWorldLight,
+  defaultWorldSection,
 } from '../engine/src/scene-schema.js';
 import {
   createEditorState,
@@ -158,6 +160,25 @@ import { muxWebM } from '../engine/src/webm.js';
 import { muxMp4 } from '../engine/src/mp4.js';
 import { createGame } from '../runtime/game.js';
 import { voxelFromImageData, voxelMesh, voxelRaycast, volumeSize } from '../engine/src/voxel.js';
+import {
+  parseRadianceHdr,
+  isRadianceHdr,
+  createEnvironment,
+  createEnvironmentFromRgba,
+  environmentIrradianceSH,
+  environmentRadianceSH,
+  environmentBackgroundPixels,
+} from '../engine/src/hdr.js';
+import {
+  prepareLighting,
+  lightingUniforms,
+  hexToLinearRgb,
+  linearRgbToHex,
+  srgbChannelToLinear,
+  linearChannelToSrgb,
+  shadeSurface,
+} from '../engine/src/lighting.js';
+
 
 // Headless screenshot/export runs must render on demand, never animate.
 //
@@ -277,6 +298,27 @@ const pickTransparentToggle = document.getElementById('pick-transparent-toggle')
 const rendererModeSelect = document.getElementById('renderer-mode');
 const renderStyleModeSelect = document.getElementById('render-style-mode');
 const rendererStatusEl = document.getElementById('renderer-status');
+const worldOpenButton = document.getElementById('world-open');
+const worldPopover = document.getElementById('world-popover');
+const worldHdriFile = document.getElementById('world-hdri-file');
+const worldHdriClear = document.getElementById('world-hdri-clear');
+const worldHdriMeta = document.getElementById('world-hdri-meta');
+const worldHdriFields = document.getElementById('world-hdri-fields');
+const worldHdriIntensity = document.getElementById('world-hdri-intensity');
+const worldHdriRotation = document.getElementById('world-hdri-rotation');
+const worldHdriBackground = document.getElementById('world-hdri-background');
+const worldHdriLighting = document.getElementById('world-hdri-lighting');
+const worldLightingEnabled = document.getElementById('world-lighting-enabled');
+const worldLightingFields = document.getElementById('world-lighting-fields');
+const worldExposure = document.getElementById('world-exposure');
+const worldAmbientColor = document.getElementById('world-ambient-color');
+const worldAmbientIntensity = document.getElementById('world-ambient-intensity');
+const worldEnvironmentIntensity = document.getElementById('world-environment-intensity');
+const worldEmitterStrength = document.getElementById('world-emitter-strength');
+const worldLightsEl = document.getElementById('world-lights');
+const worldLightKind = document.getElementById('world-light-kind');
+const worldLightAdd = document.getElementById('world-light-add');
+
 const priorityRow = document.getElementById('priority-row');
 const priorityInput = document.getElementById('render-priority');
 const sideColorRow = document.getElementById('side-color-row');
@@ -422,6 +464,634 @@ state.vectorCollapsed = new Set();
 state.vectorPartCollapsed = new Set();
 state.exportOverride = null;
 
+
+// --- world: HDRI environment and lighting ----------------------------------
+
+state.world = state.world || {
+  hdri: { asset: null, name: null, intensity: 1, rotation: 0, background: true, lighting: true },
+  lighting: {
+    enabled: false, exposure: 1, ambientColor: '#ffffff', ambientIntensity: 0.15,
+    environmentIntensity: 1, emitterStrength: 4, lights: [],
+  },
+};
+state.worldHdriAssets = state.worldHdriAssets || new Map();
+
+function cloneWorldSettings(world = state.world) {
+  return JSON.parse(JSON.stringify(world || {}));
+}
+
+function hasMaterialDisplacement(object) {
+  return Boolean(object?.materialOffsetExpression || object?.materialHeightExpression);
+}
+
+function invalidateWorldCaches() {
+  state.worldRevision = (state.worldRevision || 0) + 1;
+  state.worldCaches = null;
+  state.lightingFrame = null;
+  state.backgroundCache = null;
+}
+
+function hdriAssetMap() {
+  if (!state.worldHdriAssets) state.worldHdriAssets = new Map();
+  return state.worldHdriAssets;
+}
+
+function resolveSelectedHdri() {
+  const id = state.world?.hdri?.asset;
+  const record = id ? hdriAssetMap().get(id) : null;
+  state.worldHdriAsset = record?.asset || null;
+  state.worldEnvironment = record?.env || null;
+  state.worldHdriMeta = record?.meta || null;
+  return record;
+}
+
+async function decodeHdriBytes(bytes, { name = 'HDRI', mime = '' } = {}) {
+  if (isRadianceHdr(bytes)) {
+    const parsed = parseRadianceHdr(bytes);
+    return {
+      env: createEnvironment({ ...parsed, name }),
+      meta: { width: parsed.width, height: parsed.height, format: 'Radiance HDR' },
+    };
+  }
+  const blob = new Blob([bytes], { type: mime || 'image/png' });
+  const bitmap = await createImageBitmap(blob);
+  const sourceW = bitmap.width || 1;
+  const sourceH = bitmap.height || 1;
+  const scale = Math.min(1, 2048 / sourceW, 1024 / sourceH);
+  const width = Math.max(2, Math.round(sourceW * scale));
+  const height = Math.max(1, Math.round(sourceH * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(bitmap, 0, 0, width, height);
+  bitmap.close?.();
+  const pixels = ctx.getImageData(0, 0, width, height);
+  return {
+    env: createEnvironmentFromRgba(width, height, pixels.data, name),
+    meta: { width, height, format: 'Equirectangular image' },
+  };
+}
+
+function registerHdriAsset(asset, env, meta) {
+  hdriAssetMap().set(asset.id, { asset, env, meta });
+  state.world = state.world || {};
+  state.world.hdri = state.world.hdri || {};
+  state.world.hdri.asset = asset.id;
+  state.world.hdri.name = asset.name || null;
+  resolveSelectedHdri();
+  invalidateWorldCaches();
+}
+
+async function loadHdriFile(file) {
+  if (!file) return null;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const name = file.name || 'environment.hdr';
+  const mime = file.type || (/\.hdr$/i.test(name) ? 'image/vnd.radiance' : 'image/png');
+  const decoded = await decodeHdriBytes(bytes, { name, mime });
+  const asset = {
+    id: `asset${++state.assetSeq}`,
+    name,
+    mime,
+    bytes,
+    text: null,
+    blob: null,
+    src: null,
+    persisted: false,
+  };
+  const before = captureHistorySnapshot();
+  registerHdriAsset(asset, decoded.env, decoded.meta);
+  syncWorldUI();
+  refreshGraphLightingContext();
+  pushHistory(before);
+  markProjectDirty();
+  requestRender(1);
+  return asset;
+}
+
+function clearWorldHdri() {
+  if (!state.world?.hdri?.asset) return;
+  const before = captureHistorySnapshot();
+  state.world.hdri.asset = null;
+  state.world.hdri.name = null;
+  resolveSelectedHdri();
+  invalidateWorldCaches();
+  syncWorldUI();
+  refreshGraphLightingContext();
+  pushHistory(before);
+  markProjectDirty();
+  requestRender(1);
+}
+
+function ensureWorldCaches() {
+  const world = state.world || {};
+  const hdri = world.hdri || {};
+  const env = state.worldEnvironment || null;
+  const key = [
+    env ? `${env.name || 'env'}:${env.width}x${env.height}:${env.data?.length || 0}` : 'none',
+    Number(hdri.rotation) || 0,
+    Number(hdri.intensity) || 0,
+    Number(world.lighting?.exposure) || 1,
+    Number(hdri.lighting) === 0 ? 0 : 1,
+  ].join('|');
+  if (state.worldCaches?.key === key) return state.worldCaches;
+  const rotation = Number(hdri.rotation) || 0;
+  const envSH = env ? environmentIrradianceSH(env, rotation) : null;
+  const radianceSH = env ? environmentRadianceSH(env, rotation) : null;
+  let background = null;
+  if (env) {
+    const pixels = environmentBackgroundPixels(env, {
+      width: 1024,
+      height: 512,
+      rotation,
+      intensity: hdri.intensity == null ? 1 : Number(hdri.intensity),
+      exposure: Math.max(0.01, Number(world.lighting?.exposure) || 1),
+    });
+    background = document.createElement('canvas');
+    background.width = pixels.width;
+    background.height = pixels.height;
+    background.getContext('2d').putImageData(
+      new ImageData(pixels.data, pixels.width, pixels.height), 0, 0,
+    );
+  }
+  state.worldCaches = { key, envSH, radianceSH, background };
+  state.lightingFrame = null;
+  return state.worldCaches;
+}
+
+function worldLightingActive() {
+  return state.renderMode === 'rendered' && Boolean(state.world?.lighting?.enabled);
+}
+
+function worldHdriVisibleInViewport() {
+  return state.renderMode === 'rendered'
+    && Boolean(state.world?.hdri?.background)
+    && Boolean(state.worldEnvironment);
+}
+
+function collectMaterialEmitters(excludeObjectId = null) {
+  const emitters = [];
+  for (const object of state.objects) {
+    if (excludeObjectId && object.id === excludeObjectId) continue;
+    if (!objectVisible(object)) continue;
+    const emission = object.materialEmission;
+    if (!Array.isArray(emission) || emission.length < 3) continue;
+    const peak = Math.max(emission[0], emission[1], emission[2]);
+    if (!(peak > 0.02)) continue;
+    const color = emission.slice(0, 3).map((channel) => (
+      srgbChannelToLinear(clamp(Number(channel) || 0, 0, 1))
+    ));
+    let center;
+    try {
+      center = objectWorldBounds(object).center;
+    } catch {
+      center = [object.matrix[12] || 0, object.matrix[13] || 0, object.matrix[14] || 0];
+    }
+    emitters.push({
+      position: center,
+      color,
+      intensity: Math.max(0.25, peak),
+      range: Math.max(120, Number(state.sceneRadius) * 4 || 400),
+    });
+  }
+  return emitters;
+}
+
+function currentLightingFrame({ rendered = state.renderMode === 'rendered', excludeObjectId = null } = {}) {
+  const caches = ensureWorldCaches();
+  const prepared = prepareLighting(state.world, state.worldEnvironment, {
+    envSH: caches.envSH,
+    emitters: collectMaterialEmitters(excludeObjectId),
+  });
+  if (!rendered || !state.world?.lighting?.enabled) {
+    return { ...prepared, enabled: false };
+  }
+  return prepared;
+}
+
+function previewSurfaceContext(object) {
+  const base = object ? objectDisplayMatrix(object) : M4.identity();
+  const size = Array.isArray(object?.size) ? object.size : [100, 100];
+  let matrix = base;
+  let surfaceSize = [Number(size[0]) || 100, Number(size[1]) || 100];
+  let normal = normalize3([base[8], base[9], base[10]], [0, 0, 1]);
+  if (object?.kind === 'cube') {
+    // The graph material is sampled on the cube's top face: local +Z in the
+    // shader is the cube's local +Y.
+    const xAxis = normalize3([base[0], base[1], base[2]], [1, 0, 0]);
+    const topNormal = normalize3([base[4], base[5], base[6]], [0, 1, 0]);
+    const yAxis = normalize3([
+      topNormal[1] * xAxis[2] - topNormal[2] * xAxis[1],
+      topNormal[2] * xAxis[0] - topNormal[0] * xAxis[2],
+      topNormal[0] * xAxis[1] - topNormal[1] * xAxis[0],
+    ], [0, 0, 1]);
+    const t = [base[12], base[13], base[14]];
+    matrix = [
+      xAxis[0], xAxis[1], xAxis[2], 0,
+      yAxis[0], yAxis[1], yAxis[2], 0,
+      topNormal[0], topNormal[1], topNormal[2], 0,
+      t[0], t[1], t[2], 1,
+    ];
+    surfaceSize = [Number(size[0]) || 100, Number(size[2]) || 100];
+    normal = topNormal;
+  }
+  const worldPos = M4.transformPoint(matrix, surfaceSize[0] / 2, surfaceSize[1] / 2, 0);
+  const cameraPos = state.last?.camera?.eye || [0, 0, 500];
+  const viewDir = normalize3([
+    cameraPos[0] - worldPos[0], cameraPos[1] - worldPos[1], cameraPos[2] - worldPos[2],
+  ], [0, 0, 1]);
+  return {
+    matrix,
+    size: surfaceSize,
+    normal,
+    worldPos,
+    viewDir,
+    cameraPos,
+  };
+}
+
+function graphPreviewContext() {
+  const object = state.objects.find((entry) => entry.id === state.graphTargetId);
+  const caches = ensureWorldCaches();
+  const lighting = currentLightingFrame({ excludeObjectId: state.graphTargetId });
+  const surface = previewSurfaceContext(object);
+  return {
+    world: state.world,
+    environment: state.worldEnvironment,
+    envSH: caches.envSH,
+    radianceSH: caches.radianceSH,
+    lighting,
+    surfaceMatrix: surface.matrix,
+    surfaceSize: surface.size,
+    cameraPos: surface.cameraPos,
+    surface: {
+      worldPos: surface.worldPos,
+      normal: surface.normal,
+      viewDir: surface.viewDir,
+    },
+  };
+}
+
+function lightingCacheKey(lighting) {
+  if (!lighting?.enabled) return '0';
+  const round = (values, digits) => (values || []).map((value) => Number(Number(value).toFixed(digits)));
+  return JSON.stringify({
+    exposure: Number(Number(lighting.exposure || 1).toFixed(4)),
+    ambient: round(lighting.ambient, 4),
+    env: lighting.envSH ? lighting.envSH.map((entry) => round(entry, 3)) : null,
+    lights: lighting.lights.map((light) => [
+      light.kind,
+      round(light.color, 4),
+      round(light.position, 2),
+      round(light.direction, 3),
+      Number((light.range || 0).toFixed(2)),
+      Number((light.cosOuter ?? -1).toFixed(4)),
+      Number((light.cosInner ?? -1).toFixed(4)),
+    ]),
+  });
+}
+
+function rotateDirection(matrix, x, y, z) {
+  return [
+    matrix[0] * x + matrix[4] * y + matrix[8] * z,
+    matrix[1] * x + matrix[5] * y + matrix[9] * z,
+    matrix[2] * x + matrix[6] * y + matrix[10] * z,
+  ];
+}
+
+function objectUsesGraphLighting(object) {
+  return Boolean(object?.materialScene || object?.materialFlatScene || object?.materialSideScene
+    || object?.materialRaster || hasMaterialDisplacement(object));
+}
+
+/**
+ * CPU lighting oracle for the legacy compositor: shade one flat-plane entry
+ * canvas by intersecting each visible pixel ray with the entry plane. The
+ * retained WebGL2 path does the same equation in its fragment shaders; this
+ * keeps CPU mode and export fallbacks visually consistent.
+ */
+function shadeCanvasPlane(canvas, entry, camera, lighting, bounds = null) {
+  if (!lighting?.enabled || !canvas || !camera) return;
+  if (!entry?.root || objectUsesGraphLighting(entry.object)) return;
+  if (entry.side === 'sides' || entry.voxelMesh || entry.meshMaterial) return;
+  const width = canvas.width;
+  const height = canvas.height;
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+  const image = context.getImageData(0, 0, width, height);
+  const data = image.data;
+  const root = entry.root;
+  const normal = normalize3([root[8], root[9], root[10]], [0, 0, 1]);
+  const planeOrigin = [root[12], root[13], root[14]];
+  const invView = M4.invert(camera.view);
+  if (!invView) return;
+  const cameraEye = [invView[12], invView[13], invView[14]];
+  const ray = { origin: [0, 0, 0], direction: [0, 0, 0] };
+  const boundWidth = bounds ? (bounds.width ?? bounds.w ?? 0) : width;
+  const boundHeight = bounds ? (bounds.height ?? bounds.h ?? 0) : height;
+  const minX = Math.max(0, Math.floor(bounds ? bounds.x : 0));
+  const minY = Math.max(0, Math.floor(bounds ? bounds.y : 0));
+  const maxX = Math.min(width - 1, Math.ceil((bounds ? bounds.x : 0) + boundWidth));
+  const maxY = Math.min(height - 1, Math.ceil((bounds ? bounds.y : 0) + boundHeight));
+  for (let y = minY; y <= maxY; y++) {
+    for (let x = minX; x <= maxX; x++) {
+      const index = (y * width + x) * 4;
+      if (data[index + 3] <= 1) continue;
+      camera.rayFromScreenInto(x + 0.5, y + 0.5, ray);
+      const worldRayDirection = rotateDirection(invView, ray.direction[0], ray.direction[1], ray.direction[2]);
+      const denominator = dot3(normal, worldRayDirection);
+      if (Math.abs(denominator) < 1e-9) continue;
+      const worldOrigin = M4.transformPoint(invView, ray.origin[0], ray.origin[1], ray.origin[2]);
+      const toPlane = [
+        planeOrigin[0] - worldOrigin[0],
+        planeOrigin[1] - worldOrigin[1],
+        planeOrigin[2] - worldOrigin[2],
+      ];
+      const t = dot3(normal, toPlane) / denominator;
+      if (t <= 0) continue;
+      const worldPos = [
+        worldOrigin[0] + worldRayDirection[0] * t,
+        worldOrigin[1] + worldRayDirection[1] * t,
+        worldOrigin[2] + worldRayDirection[2] * t,
+      ];
+      const viewDir = camera.type === 'orthographic'
+        ? [-worldRayDirection[0], -worldRayDirection[1], -worldRayDirection[2]]
+        : [cameraEye[0] - worldPos[0], cameraEye[1] - worldPos[1], cameraEye[2] - worldPos[2]];
+      const base = [
+        srgbChannelToLinear(data[index] / 255),
+        srgbChannelToLinear(data[index + 1] / 255),
+        srgbChannelToLinear(data[index + 2] / 255),
+      ];
+      const shaded = shadeSurface({
+        baseColor: base,
+        normal,
+        worldPos,
+        viewDir,
+        roughness: 0.6,
+        metallic: 0,
+        emission: entry.object.materialEmission || [0, 0, 0],
+        lighting,
+      });
+      data[index] = Math.round(linearChannelToSrgb(shaded[0]) * 255);
+      data[index + 1] = Math.round(linearChannelToSrgb(shaded[1]) * 255);
+      data[index + 2] = Math.round(linearChannelToSrgb(shaded[2]) * 255);
+    }
+  }
+  context.putImageData(image, 0, 0);
+}
+
+function refreshGraphLightingContext() {
+  if (state.graphEditor?.refresh) {
+    try {
+      state.graphEditor.refresh();
+    } catch (error) {
+      console.warn('graph lighting refresh failed', error);
+    }
+  }
+}
+
+function hdriBackgroundCanvas() {
+  const caches = ensureWorldCaches();
+  return caches.background || null;
+}
+
+function drawHdriBackground(context, width, height, camera = null, { rendered = state.renderMode === 'rendered' } = {}) {
+  if (!rendered || !state.world?.hdri?.background || !state.worldEnvironment) return false;
+  const pano = hdriBackgroundCanvas();
+  if (!pano) return false;
+  const cam = camera || state.last?.camera || null;
+  let forward = [0, 0, -1];
+  if (cam?.view) {
+    const inverse = M4.invert(cam.view);
+    if (inverse) {
+      const dir = M4.transform(inverse, 0, 0, 1, 0);
+      forward = normalize3([dir[0], dir[1], dir[2]], [0, 0, 1]);
+    }
+  } else if (cam?.eye && state.view?.target) {
+    forward = normalize3([
+      state.view.target[0] - cam.eye[0],
+      state.view.target[1] - cam.eye[1],
+      state.view.target[2] - cam.eye[2],
+    ], [0, 0, 1]);
+  } else {
+    const yaw = rad(state.view?.yaw || 0);
+    const pitch = rad(state.view?.pitch || 0);
+    forward = [-Math.sin(yaw) * Math.cos(pitch), -Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch)];
+  }
+  const yaw = Math.atan2(forward[0], -forward[2]);
+  const pitch = Math.asin(clamp(forward[1], -1, 1));
+  const lens = cam?.type || state.view?.lens || 'perspective';
+  const fovDeg = lens === 'fisheye'
+    ? 180
+    : (cam?.fov || (lens === 'orthographic' ? 45 : state.view?.fov) || 45);
+  const fovH = clamp(fovDeg, 10, 340) * Math.PI / 180;
+  const aspect = width / Math.max(1, height);
+  const fovV = 2 * Math.atan(Math.tan(fovH / 2) / Math.max(0.05, aspect));
+  const spanU = clamp((fovH / (Math.PI * 2)), 0.015, 1);
+  const spanV = clamp((fovV / Math.PI), 0.015, 1);
+  const sw = spanU * pano.width;
+  const sh = spanV * pano.height;
+  const centerU = (0.5 + yaw / (Math.PI * 2)) % 1;
+  const centerV = 0.5 - pitch / Math.PI;
+  const sx = centerU * pano.width - sw / 2;
+  const sy = clamp(centerV * pano.height - sh / 2, 0, Math.max(0, pano.height - sh));
+  const scaleX = width / sw;
+  const scaleY = height / sh;
+  const destW = pano.width * scaleX;
+  const destH = pano.height * scaleY;
+  const destY = -sy * scaleY;
+  context.save();
+  context.beginPath();
+  context.rect(0, 0, width, height);
+  context.clip();
+  // Fill the vertical poles with the nearest edge colour when pitch reaches
+  // the zenith/nadir, then tile the equirect strip horizontally around the seam.
+  const kStart = Math.floor(sx / pano.width) - 1;
+  const kEnd = Math.floor((sx + sw) / pano.width) + 1;
+  for (let k = kStart; k <= kEnd; k++) {
+    const destX = (k * pano.width - sx) * scaleX;
+    context.drawImage(pano, destX, destY, destW, destH);
+  }
+  context.restore();
+  return true;
+}
+
+function syncWorldLightCard(card, light, index) {
+  const set = (selector, value) => {
+    const input = card.querySelector(selector);
+    if (input && input.type !== 'checkbox' && document.activeElement !== input) input.value = String(value ?? '');
+    if (input && input.type === 'checkbox') input.checked = Boolean(value);
+  };
+  set('[data-world-field="enabled"]', light.enabled !== false);
+  set('[data-world-field="name"]', light.name || `Light ${index + 1}`);
+  set('[data-world-field="kind"]', light.kind || 'directional');
+  set('[data-world-field="color"]', light.color || '#ffffff');
+  set('[data-world-field="intensity"]', light.intensity ?? 1);
+  for (const axis of ['x', 'y', 'z']) {
+    set(`[data-world-field="direction-${axis}"]`, (light.direction || [0.45, 0.82, 0.36])[['x', 'y', 'z'].indexOf(axis)]);
+    set(`[data-world-field="position-${axis}"]`, (light.position || [80, 120, 80])[['x', 'y', 'z'].indexOf(axis)]);
+    set(`[data-world-field="target-${axis}"]`, (light.target || [0, 0, 0])[['x', 'y', 'z'].indexOf(axis)]);
+  }
+  set('[data-world-field="range"]', light.range ?? 500);
+  set('[data-world-field="coneAngle"]', light.coneAngle ?? 35);
+  set('[data-world-field="penumbra"]', light.penumbra ?? 0.45);
+}
+
+function buildWorldLightCard(light, index) {
+  const card = document.createElement('div');
+  card.className = 'world-light-card';
+  card.dataset.worldLight = String(index);
+  const head = document.createElement('div');
+  head.className = 'world-light-head';
+  head.innerHTML = `
+    <input type="checkbox" data-world-field="enabled" title="Enable light" aria-label="Enable light">
+    <input type="text" data-world-field="name" aria-label="Light name" title="Light name">
+    <select data-world-field="kind" aria-label="Light type" title="Light type">
+      <option value="directional">Directional</option>
+      <option value="point">Point</option>
+      <option value="spot">Spot</option>
+    </select>
+    <button type="button" class="world-btn" data-world-remove title="Remove light" aria-label="Remove light">&times;</button>
+  `;
+  const body = document.createElement('div');
+  body.innerHTML = `
+    <div class="world-light-grid">
+      <label>Colour<input type="color" data-world-field="color"></label>
+      <label>Intensity<input type="number" data-world-field="intensity" min="0" step="0.1"></label>
+      <label data-world-row="range">Range<input type="number" data-world-field="range" min="1" step="10"></label>
+    </div>
+    <div class="world-light-grid" data-world-row="direction">
+      <label>Dir X<input type="number" data-world-field="direction-x" step="0.1"></label>
+      <label>Dir Y<input type="number" data-world-field="direction-y" step="0.1"></label>
+      <label>Dir Z<input type="number" data-world-field="direction-z" step="0.1"></label>
+    </div>
+    <div class="world-light-grid" data-world-row="position">
+      <label>Pos X<input type="number" data-world-field="position-x" step="10"></label>
+      <label>Pos Y<input type="number" data-world-field="position-y" step="10"></label>
+      <label>Pos Z<input type="number" data-world-field="position-z" step="10"></label>
+    </div>
+    <div class="world-light-grid" data-world-row="target">
+      <label>Target X<input type="number" data-world-field="target-x" step="10"></label>
+      <label>Target Y<input type="number" data-world-field="target-y" step="10"></label>
+      <label>Target Z<input type="number" data-world-field="target-z" step="10"></label>
+    </div>
+    <div class="world-light-grid" data-world-row="cone">
+      <label>Cone°<input type="number" data-world-field="coneAngle" min="1" max="89" step="1"></label>
+      <label>Softness<input type="number" data-world-field="penumbra" min="0" max="1" step="0.05"></label>
+    </div>
+  `;
+  card.append(head, body);
+  syncWorldLightCard(card, light, index);
+  const updateLight = (mutate, { history = true } = {}) => {
+    const before = history ? captureHistorySnapshot() : null;
+    mutate();
+    invalidateWorldCaches();
+    state.lightingFrame = null;
+    syncWorldLightCard(card, light, index);
+    refreshGraphLightingContext();
+    if (history) pushHistory(before);
+    markProjectDirty();
+    requestRender(1);
+  };
+  card.addEventListener('change', (event) => {
+    const field = event.target?.dataset?.worldField;
+    if (!field) return;
+    updateLight(() => {
+      if (field === 'enabled') light.enabled = event.target.checked;
+      else if (field === 'name') light.name = event.target.value;
+      else if (field === 'kind') light.kind = event.target.value;
+      else if (field === 'color') light.color = event.target.value;
+      else if (['intensity', 'range', 'coneAngle', 'penumbra'].includes(field)) {
+        light[field] = Math.max(field === 'intensity' || field === 'range' ? 0 : -1, Number(event.target.value) || 0);
+      } else if (field.startsWith('direction-')) {
+        light.direction = light.direction || [0.45, 0.82, 0.36];
+        light.direction[['x', 'y', 'z'].indexOf(field.slice(-1))] = Number(event.target.value) || 0;
+      } else if (field.startsWith('position-')) {
+        light.position = light.position || [80, 120, 80];
+        light.position[['x', 'y', 'z'].indexOf(field.slice(-1))] = Number(event.target.value) || 0;
+      } else if (field.startsWith('target-')) {
+        light.target = light.target || [0, 0, 0];
+        light.target[['x', 'y', 'z'].indexOf(field.slice(-1))] = Number(event.target.value) || 0;
+      }
+      syncWorldLightRows(card, light);
+    });
+  });
+  card.querySelector('[data-world-remove]')?.addEventListener('click', () => {
+    const before = captureHistorySnapshot();
+    state.world.lighting.lights.splice(index, 1);
+    invalidateWorldCaches();
+    syncWorldUI();
+    refreshGraphLightingContext();
+    pushHistory(before);
+    markProjectDirty();
+    requestRender(1);
+  });
+  syncWorldLightRows(card, light);
+  return card;
+}
+
+function syncWorldLightRows(card, light) {
+  const kind = light.kind || 'directional';
+  const show = (row, visible) => {
+    const el = card.querySelector(`[data-world-row="${row}"]`);
+    if (el) el.hidden = !visible;
+  };
+  show('direction', kind !== 'point');
+  show('position', kind === 'point' || kind === 'spot');
+  show('target', kind === 'spot');
+  show('cone', kind === 'spot');
+  show('range', kind !== 'directional');
+}
+
+function syncWorldUI() {
+  if (!worldPopover) return;
+  const world = state.world || {};
+  const hdri = world.hdri || {};
+  const lighting = world.lighting || {};
+  const record = resolveSelectedHdri();
+  if (worldHdriMeta) {
+    worldHdriMeta.textContent = record
+      ? `${record.asset.name || 'HDRI'} · ${record.meta.width}×${record.meta.height} · ${record.meta.format}`
+      : 'No HDRI loaded';
+  }
+  if (worldHdriClear) worldHdriClear.disabled = !hdri.asset;
+  if (worldHdriFields) worldHdriFields.classList.toggle('world-disabled', !hdri.asset);
+  if (worldHdriIntensity) worldHdriIntensity.value = String(hdri.intensity ?? 1);
+  if (worldHdriRotation) worldHdriRotation.value = String(hdri.rotation ?? 0);
+  if (worldHdriBackground) worldHdriBackground.checked = hdri.background !== false;
+  if (worldHdriLighting) worldHdriLighting.checked = hdri.lighting !== false;
+  if (worldLightingEnabled) worldLightingEnabled.checked = Boolean(lighting.enabled);
+  if (worldLightingFields) worldLightingFields.classList.toggle('world-disabled', !lighting.enabled);
+  if (worldExposure) worldExposure.value = String(lighting.exposure ?? 1);
+  if (worldAmbientColor) worldAmbientColor.value = lighting.ambientColor || '#ffffff';
+  if (worldAmbientIntensity) worldAmbientIntensity.value = String(lighting.ambientIntensity ?? 0.15);
+  if (worldEnvironmentIntensity) worldEnvironmentIntensity.value = String(lighting.environmentIntensity ?? 1);
+  if (worldEmitterStrength) worldEmitterStrength.value = String(lighting.emitterStrength ?? 4);
+  if (worldLightsEl) {
+    worldLightsEl.replaceChildren();
+    (lighting.lights || []).forEach((light, index) => {
+      worldLightsEl.appendChild(buildWorldLightCard(light, index));
+    });
+    if (!(lighting.lights || []).length) {
+      const empty = document.createElement('div');
+      empty.className = 'world-hdri-meta';
+      empty.textContent = 'No world lights yet.';
+      worldLightsEl.appendChild(empty);
+    }
+  }
+}
+
+function mutateWorldSettings(mutator, { history = true, caches = true } = {}) {
+  const before = history ? captureHistorySnapshot() : null;
+  mutator(state.world);
+  if (caches) invalidateWorldCaches();
+  state.lightingFrame = null;
+  syncWorldUI();
+  refreshGraphLightingContext();
+  if (history) pushHistory(before);
+  markProjectDirty();
+  requestRender(1);
+}
+
 // History snapshots store logical state; object records keep their parsed
 // scene/texture references so undoing a delete stays cheap.
 const captureHistorySnapshot = (includeView = false) => captureSnapshot(state, includeView);
@@ -470,6 +1140,12 @@ function restoreHistorySnapshot(snapshot) {
   if (snapshot.rig) state.rig = JSON.parse(JSON.stringify(snapshot.rig));
   if (snapshot.voxel) state.voxel = JSON.parse(JSON.stringify(snapshot.voxel));
   if (snapshot.play) state.play = JSON.parse(JSON.stringify(snapshot.play));
+  if (snapshot.world) {
+    state.world = cloneWorldSettings(snapshot.world);
+    resolveSelectedHdri();
+    invalidateWorldCaches();
+    syncWorldUI();
+  }
   state.cameraInSelection = Boolean(snapshot.cameraInSelection);
   state.objectSeq = snapshot.objectSeq;
   state.groupSeq = snapshot.groupSeq || state.groupSeq;
@@ -4772,7 +5448,7 @@ function applyRendererEffective(mode) {
     // style use the flat CPU material raster instead.
     state.waterRenderActive = false;
   } else if (state.renderMode === 'rendered'
-    && state.objects.some((object) => object.materialHeightExpression || object.materialTopTexture)) {
+    && state.objects.some((object) => hasMaterialDisplacement(object) || object.materialTopTexture)) {
     state.waterRenderActive = true;
     startWaterFrameLoop();
   }
@@ -4984,7 +5660,7 @@ function hasMaterialObjects() {
     || object.materialFlatScene
     || object.materialRaster
     || object.materialSideScene
-    || object.materialHeightExpression
+    || hasMaterialDisplacement(object)
   ));
 }
 
@@ -5076,6 +5752,7 @@ function applyRenderMode(mode, { request = true } = {}) {
   }
   if (state.renderMode === "rendered") ensureSelectedMaterial();
   scheduleMaterialResolutionSync();
+  refreshGraphLightingContext();
   if (request) requestRender(1);
   updateRendererStatus();
 }
@@ -5101,6 +5778,11 @@ function clearMaterialFromObject(object) {
   delete object.materialSideScene;
   delete object.materialRaster;
   delete object.materialFlatScene;
+  delete object.materialOffsetExpression;
+  delete object.materialHeightExpression;
+  delete object.materialEmission;
+  delete object.materialRoughness;
+  delete object.materialMetallic;
 }
 
 function averageRasterColor(raster) {
@@ -5234,26 +5916,34 @@ function createTexturedMeshRenderer(targetCanvas = null) {
   let locations = null;
   let lastTextureVersion = -1;
 
-  const buildProgram = (heightExpression) => {
-    const expression = heightExpression || "0.5";
+  const buildProgram = (offsetExpression, heightExpression) => {
+    const legacy = heightExpression || "0.5";
+    const positionCode = offsetExpression
+      ? `vec3 offset = (${offsetExpression}) * vec3(100.0);
+        offset.z *= mix(1.0, edge, u_edge_fade);
+        vec2 position = a_position + a_dx * offset.x + a_dy * offset.y + a_dz * offset.z;`
+      : `float height = clamp(${legacy}, 0.0, 1.0);
+        height = mix(0.5, height, edge);
+        vec2 position = a_position + a_dz * ((height - 0.5) * u_amplitude);`;
     const vertex = compile(gl.VERTEX_SHADER, `#version 300 es
       in vec2 a_position;
       in vec2 a_uv;
-      in vec2 a_displacement;
+      in vec2 a_dx;
+      in vec2 a_dy;
+      in vec2 a_dz;
       uniform vec2 u_resolution;
       uniform vec2 u_offset;
       uniform vec2 u_uv_scale;
       uniform float u_time;
       uniform float u_amplitude;
+      uniform float u_edge_fade;
       out vec2 v_uv;
       void main() {
         vec2 rawUv = a_uv;
         vec2 uv = rawUv * u_uv_scale;
-        float height = clamp(${expression}, 0.0, 1.0);
         float edge = smoothstep(0.0, 0.15, rawUv.x) * smoothstep(0.0, 0.15, rawUv.y)
           * smoothstep(0.0, 0.15, 1.0 - rawUv.x) * smoothstep(0.0, 0.15, 1.0 - rawUv.y);
-        height = mix(0.5, height, edge);
-        vec2 position = a_position + a_displacement * ((height - 0.5) * u_amplitude);
+        ${positionCode}
         v_uv = vec2(rawUv.x, 1.0 - rawUv.y);
         vec2 local = position - u_offset;
         vec2 clip = vec2(local.x / u_resolution.x * 2.0 - 1.0, 1.0 - local.y / u_resolution.y * 2.0);
@@ -5273,22 +5963,26 @@ function createTexturedMeshRenderer(targetCanvas = null) {
     locations = {
       position: gl.getAttribLocation(program, "a_position"),
       uv: gl.getAttribLocation(program, "a_uv"),
-      displacement: gl.getAttribLocation(program, "a_displacement"),
+      dx: gl.getAttribLocation(program, "a_dx"),
+      dy: gl.getAttribLocation(program, "a_dy"),
+      dz: gl.getAttribLocation(program, "a_dz"),
       resolution: gl.getUniformLocation(program, "u_resolution"),
       offset: gl.getUniformLocation(program, "u_offset"),
       uvScale: gl.getUniformLocation(program, "u_uv_scale"),
       time: gl.getUniformLocation(program, "u_time"),
       amplitude: gl.getUniformLocation(program, "u_amplitude"),
+      edgeFade: gl.getUniformLocation(program, "u_edge_fade"),
       sampler: gl.getUniformLocation(program, "u_texture"),
     };
     return true;
   };
 
   return {
-    render(triangles, source, width, height, heightExpression, time, amplitude, offsetX, offsetY, textureVersion, uvScaleX, uvScaleY, clear = true) {
-      if (programKey !== heightExpression) {
-        if (!buildProgram(heightExpression)) return null;
-        programKey = heightExpression || "";
+    render(triangles, source, width, height, offsetExpression, heightExpression, time, amplitude, offsetX, offsetY, textureVersion, uvScaleX, uvScaleY, clear = true, edgeFade = 0) {
+      const key = `${offsetExpression || ""}|${heightExpression || ""}`;
+      if (programKey !== key) {
+        if (!buildProgram(offsetExpression, heightExpression)) return null;
+        programKey = key;
       }
       if (canvas.width !== width || canvas.height !== height) {
         canvas.width = width;
@@ -5299,7 +5993,7 @@ function createTexturedMeshRenderer(targetCanvas = null) {
         gl.clearColor(0, 0, 0, 0);
         gl.clear(gl.COLOR_BUFFER_BIT);
       }
-      const data = new Float32Array(triangles.length * 18);
+      const data = new Float32Array(triangles.length * 30);
       let offset = 0;
       for (const triangle of triangles) {
         for (const point of triangle.points) {
@@ -5307,24 +6001,33 @@ function createTexturedMeshRenderer(targetCanvas = null) {
           data[offset++] = point.y;
           data[offset++] = point.u;
           data[offset++] = point.v;
-          data[offset++] = point.dx;
-          data[offset++] = point.dy;
+          data[offset++] = point.dx[0];
+          data[offset++] = point.dx[1];
+          data[offset++] = point.dy[0];
+          data[offset++] = point.dy[1];
+          data[offset++] = point.dz[0];
+          data[offset++] = point.dz[1];
         }
       }
       gl.useProgram(program);
       gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
       gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
       gl.enableVertexAttribArray(locations.position);
-      gl.vertexAttribPointer(locations.position, 2, gl.FLOAT, false, 24, 0);
+      gl.vertexAttribPointer(locations.position, 2, gl.FLOAT, false, 40, 0);
       gl.enableVertexAttribArray(locations.uv);
-      gl.vertexAttribPointer(locations.uv, 2, gl.FLOAT, false, 24, 8);
-      gl.enableVertexAttribArray(locations.displacement);
-      gl.vertexAttribPointer(locations.displacement, 2, gl.FLOAT, false, 24, 16);
+      gl.vertexAttribPointer(locations.uv, 2, gl.FLOAT, false, 40, 8);
+      gl.enableVertexAttribArray(locations.dx);
+      gl.vertexAttribPointer(locations.dx, 2, gl.FLOAT, false, 40, 16);
+      gl.enableVertexAttribArray(locations.dy);
+      gl.vertexAttribPointer(locations.dy, 2, gl.FLOAT, false, 40, 24);
+      gl.enableVertexAttribArray(locations.dz);
+      gl.vertexAttribPointer(locations.dz, 2, gl.FLOAT, false, 40, 32);
       gl.uniform2f(locations.resolution, width, height);
       gl.uniform2f(locations.offset, offsetX, offsetY);
       gl.uniform2f(locations.uvScale, uvScaleX, uvScaleY);
       gl.uniform1f(locations.time, time);
       gl.uniform1f(locations.amplitude, amplitude);
+      gl.uniform1f(locations.edgeFade, edgeFade);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, texture);
       if (textureVersion !== lastTextureVersion) {
@@ -5450,8 +6153,8 @@ function drawTexturedTopQuad(context, object, entry, camera, raster) {
   return true;
 }
 
-function drawTexturedTopMesh(context, object, entry, camera, raster, heightExpression, quality = 1, options = {}) {
-  if (!heightExpression) return;
+function drawTexturedTopMesh(context, object, entry, camera, raster, offsetExpression, heightExpression, quality = 1, options = {}) {
+  if (!offsetExpression && !heightExpression) return;
   const texture = object.materialTopTexture || (() => {
     const canvas = document.createElement("canvas");
     canvas.width = raster.width;
@@ -5465,26 +6168,32 @@ function drawTexturedTopMesh(context, object, entry, camera, raster, heightExpre
   const objectScale = decompose(entry.object.matrix).scale;
   const heightScale = Math.abs(entry.object.kind === 'cube' ? objectScale[1] : objectScale[2]) || 1;
   const amplitude = (object.materialWaveHeight || 20) / heightScale;
+  const edgeFade = entry.object.kind === 'cube' ? 1 : 0;
+  const projectLocal = (x, y, z) => {
+    const world = M4.transformPoint(entry.root, x, y, z);
+    const view = M4.transform(camera.view, world[0], world[1], world[2]);
+    const projected = camera.projectView(view[0], view[1], view[2]);
+    return { projected, z: view[2] };
+  };
   const points = [];
   for (let iy = 0; iy <= segments; iy++) {
     points[iy] = [];
     for (let ix = 0; ix <= segments; ix++) {
       const x = (ix / segments) * size;
       const y = (iy / segments) * size;
-      const baseWorld = M4.transformPoint(entry.root, x, y, 0);
-      const baseView = M4.transform(camera.view, baseWorld[0], baseWorld[1], baseWorld[2]);
-      const baseProjected = camera.projectView(baseView[0], baseView[1], baseView[2]);
-      const upWorld = M4.transformPoint(entry.root, x, y, 1);
-      const upView = M4.transform(camera.view, upWorld[0], upWorld[1], upWorld[2]);
-      const upProjected = camera.projectView(upView[0], upView[1], upView[2]);
+      const base = projectLocal(x, y, 0);
+      const px = projectLocal(x + 1, y, 0);
+      const py = projectLocal(x, y + 1, 0);
+      const pz = projectLocal(x, y, 1);
       points[iy][ix] = {
-        x: baseProjected[0],
-        y: baseProjected[1],
-        z: baseView[2],
+        x: base.projected[0],
+        y: base.projected[1],
+        z: base.z,
         u: ix / segments,
         v: iy / segments,
-        dx: upProjected[0] - baseProjected[0],
-        dy: upProjected[1] - baseProjected[1],
+        dx: [px.projected[0] - base.projected[0], px.projected[1] - base.projected[1]],
+        dy: [py.projected[0] - base.projected[0], py.projected[1] - base.projected[1]],
+        dz: [pz.projected[0] - base.projected[0], pz.projected[1] - base.projected[1]],
       };
     }
   }
@@ -5511,6 +6220,7 @@ function drawTexturedTopMesh(context, object, entry, camera, raster, heightExpre
         texture,
         options.width || context.canvas.width,
         options.height || context.canvas.height,
+        offsetExpression,
         heightExpression,
         performance.now() / 1000,
         amplitude,
@@ -5519,6 +6229,7 @@ function drawTexturedTopMesh(context, object, entry, camera, raster, heightExpre
         object.materialTextureVersion || 0,
         ...decompose(entry.object.matrix).scale.slice(0, 2),
         options.clear !== false,
+        edgeFade,
       );
     }
     let minX = Infinity;
@@ -5565,8 +6276,9 @@ function drawTexturedTopMesh(context, object, entry, camera, raster, heightExpre
         ...point,
         x: (point.x - x) * meshScale,
         y: (point.y - y) * meshScale,
-        dx: point.dx * meshScale,
-        dy: point.dy * meshScale,
+        dx: [point.dx[0] * meshScale, point.dx[1] * meshScale],
+        dy: [point.dy[0] * meshScale, point.dy[1] * meshScale],
+        dz: [point.dz[0] * meshScale, point.dz[1] * meshScale],
       })),
     }));
     const surface = meshRenderer.render(
@@ -5574,6 +6286,7 @@ function drawTexturedTopMesh(context, object, entry, camera, raster, heightExpre
       texture,
       meshWidth,
       meshHeight,
+      offsetExpression,
       heightExpression,
       performance.now() / 1000,
       amplitude * meshScale,
@@ -5581,6 +6294,8 @@ function drawTexturedTopMesh(context, object, entry, camera, raster, heightExpre
       meshScale === 1 ? y : 0,
       object.materialTextureVersion || 0,
       ...decompose(entry.object.matrix).scale.slice(0, 2),
+      true,
+      edgeFade,
     );
     if (surface) {
       context.drawImage(surface, x, y, width, height);
@@ -5642,10 +6357,17 @@ function queueMaterialPreview(raster, { initial = false, active = false } = {}) 
     const relief = image;
     const hadMaterial = Boolean(object.materialRaster);
     const nextHeightExpression = image.heightExpression || null;
-    const heightChanged = object.materialHeightExpression !== nextHeightExpression;
+    const nextOffsetExpression = image.offsetExpression || null;
+    const heightChanged = object.materialHeightExpression !== nextHeightExpression
+      || object.materialOffsetExpression !== nextOffsetExpression;
+    const displaced = Boolean(nextHeightExpression || nextOffsetExpression);
     object.materialRaster = image;
     object.materialHeight = null;
     object.materialHeightExpression = nextHeightExpression;
+    object.materialOffsetExpression = nextOffsetExpression;
+    object.materialEmission = Array.isArray(image.emissionColor)
+      ? image.emissionColor.slice(0, 3)
+      : [0, 0, 0];
     if (!hadMaterial || heightChanged) {
       // A new graph or a newly displaced surface needs its full mesh again;
       // animated raster ticks keep the adaptive resolution chosen below.
@@ -5687,8 +6409,16 @@ function queueMaterialPreview(raster, { initial = false, active = false } = {}) 
           // second (hundreds of ms under software WebGL) just to average it.
           const rgb = parseColor(image.waterColor);
           sampledSide = { color: rgb ? rgb.slice(0, 3).map((value) => Math.round(value * 255)) : [0, 147, 255], alpha: 1 };
+        } else if (image.flatData?.data) {
+          sampledSide = averageRasterColor(image.flatData);
         } else if (image.data) {
           sampledSide = averageRasterColor(image);
+        } else if (image.centerColor) {
+          const rgb = parseColor(image.centerColor);
+          sampledSide = {
+            color: rgb ? rgb.slice(0, 3).map((value) => Math.round(value * 255)) : [78, 163, 224],
+            alpha: Number.isFinite(image.centerAlpha) ? image.centerAlpha : 0.6,
+          };
         } else {
           sampledSide = { color: [0, 147, 255], alpha: 0.6 };
         }
@@ -5704,9 +6434,19 @@ function queueMaterialPreview(raster, { initial = false, active = false } = {}) 
         object.materialSideSignature = sideSignature;
         object.materialSideVersion = (object.materialSideVersion || 0) + 1;
       }
-      if (!image.heightExpression) {
+      if (!displaced) {
+        let sceneRaster = relief;
+        if (!sceneRaster?.data && sceneRaster?.canvas) {
+          const snap = document.createElement('canvas');
+          snap.width = sceneRaster.canvas.width;
+          snap.height = sceneRaster.canvas.height;
+          const snapCtx = snap.getContext('2d', { willReadFrequently: true });
+          snapCtx.drawImage(sceneRaster.canvas, 0, 0);
+          const pixels = snapCtx.getImageData(0, 0, snap.width, snap.height);
+          sceneRaster = { width: snap.width, height: snap.height, data: pixels.data };
+        }
         object.materialDoc = parseSvg(`<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><image href="graph-material" x="0" y="0" width="100" height="100" preserveAspectRatio="none"/></svg>`);
-        object.materialScene = buildGraphSurfaceScene(relief);
+        object.materialScene = buildGraphSurfaceScene(sceneRaster);
         object.materialFlatScene = null;
       } else {
         object.materialScene = null;
@@ -5726,7 +6466,7 @@ function queueMaterialPreview(raster, { initial = false, active = false } = {}) 
     } else {
       delete object.materialSideScene;
     }
-    state.waterRenderActive = Boolean(image.heightExpression);
+    state.waterRenderActive = displaced;
     if (state.waterRenderActive) startWaterFrameLoop();
     scheduleMaterialResolutionSync();
     // Material ticks are 10 Hz. They must not enqueue a full-resolution frame
@@ -7100,7 +7840,7 @@ function mountGraphEditor() {
   if (state.graphEditorMounted) return Promise.resolve();
   if (!graphEditorPromise) {
     graphEditorPromise = import('./graph-editor.bundle.js')
-      .then((module) => module.mountGraph(graphSurface, { onPreview: queueMaterialPreview }))
+      .then((module) => module.mountGraph(graphSurface, { onPreview: queueMaterialPreview, getContext: graphPreviewContext }))
       .then(async (graph) => {
         state.graphEditor = graph;
         state.graphEditorMounted = true;
@@ -9361,7 +10101,7 @@ let waterQualityCheckedAt = 0;
 let waterQualityGraceUntil = 0;
 function resetWaterMeshForDrag() {
   for (const object of state.objects) {
-    if (!object.materialHeightExpression) continue;
+    if (!hasMaterialDisplacement(object)) continue;
     object.materialMeshMaxSide = 512;
     object.materialMeshFastCount = 0;
     object.materialMeshSlowCount = 0;
@@ -10017,6 +10757,8 @@ function renderLegacy(quality) {
   if (gpuCanvas && state.rendererEffective === 'webgpu') gpuCanvas.hidden = true;
   if (glCanvas) glCanvas.hidden = true;
   const { region, width, height, camera } = frameContext(quality);
+  const lighting = state.renderMode === 'rendered' ? currentLightingFrame() : null;
+  const lightingKey = lightingCacheKey(lighting);
   // A baked clip/mask/filter plane is a fixed-resolution texture. Raise it
   // only on full-quality frames, so dragging stays responsive.
   if (quality >= 0.99) syncBakedResolutions(MAX_VIEW_TEXTURE_SIDE, { camera });
@@ -10034,19 +10776,19 @@ function renderLegacy(quality) {
     const waterQuad = state.renderMode === 'rendered' && !state.cpuRenderer
       && state.waterQuadFallback
       && entry.object.kind === 'cube' && entry.side === 'top'
-      && entry.object.materialHeightExpression && entry.object.materialRaster
+      && hasMaterialDisplacement(entry.object) && entry.object.materialRaster
       && Boolean(entry.object.materialQuadTexture || entry.object.materialRaster?.data);
     const topMesh = state.renderMode === 'rendered' && !state.cpuRenderer
       && !waterQuad
       && !entry.object.materialTopMeshDisabled
-      && entry.object.materialHeightExpression && entry.object.materialRaster
+      && hasMaterialDisplacement(entry.object) && entry.object.materialRaster
       && ((entry.object.kind === 'cube' && entry.side === 'top')
         || (entry.object.kind === 'shape' && entry.object.materialRaster));
     const sideCacheable = entry.object.kind === 'cube' && entry.side !== 'top' && entry.object.materialSideScene;
     const flatTopCacheable = entry.object.kind === 'cube' && entry.side === 'top'
       && !waterQuad && entry.object.materialTopMeshDisabled && entry.object.materialSideScene;
     const plainCacheable = !entry.object.materialScene && !entry.object.materialRaster
-      && !entry.object.materialHeight && !entry.object.materialHeightExpression && entry.object.kind !== 'cube';
+      && !entry.object.materialHeight && !hasMaterialDisplacement(entry.object) && entry.object.kind !== 'cube';
     const meshMaterialCacheable = Boolean(entry.meshMaterial && entry.material);
     const animationEntry = displayAnimationEntry(entry.object);
     // The cache key carries the entry root but not part matrices or animated
@@ -10072,7 +10814,7 @@ function renderLegacy(quality) {
       : '';
     const partStyleKey = JSON.stringify([authoredPartVisibility(entry.object), authoredPartOpacity(entry.object)]);
     const cacheKey = cacheable
-      ? `${state.renderMode}|${width}x${height}|${lensKey}|${camera.view.join(',')}|${entry.object.matrix.join(',')}|${entry.root.join(',')}|${entry.side || ''}|${entry.object.sideColorMode || 'exact'}|${entry.object.sideSolidColor || ''}|${entry.object.materialSideVersion || 0}|parts:${authoredKey}|partstyle:${partStyleKey}${materialKey}`
+      ? `${state.renderMode}|${width}x${height}|${lensKey}|${camera.view.join(',')}|${entry.object.matrix.join(',')}|${entry.root.join(',')}|${entry.side || ''}|${entry.object.sideColorMode || 'exact'}|${entry.object.sideSolidColor || ''}|${entry.object.materialSideVersion || 0}|parts:${authoredKey}|partstyle:${partStyleKey}${materialKey}|light:${lightingKey}`
       : '';
     const cacheStore = cacheable
       ? (entry.object.renderCacheMap || (entry.object.renderCacheMap = new Map()))
@@ -10127,6 +10869,7 @@ function renderLegacy(quality) {
           entry,
           camera,
           raster: entry.object.materialRaster,
+          offsetExpression: entry.object.materialOffsetExpression,
           heightExpression: entry.object.materialHeightExpression,
           quality,
           version: entry.object.materialTextureVersion || 0,
@@ -10156,7 +10899,7 @@ function renderLegacy(quality) {
       if (viewChanged || (!cooldownActive && entry.object.materialTopMeshKey !== viewKey)) {
         const meshContext = off.getContext('2d');
         meshContext.clearRect(0, 0, width, height);
-        drawTexturedTopMesh(meshContext, entry.object, entry, camera, entry.object.materialRaster, entry.object.materialHeightExpression, quality);
+        drawTexturedTopMesh(meshContext, entry.object, entry, camera, entry.object.materialRaster, entry.object.materialOffsetExpression, entry.object.materialHeightExpression, quality);
         const meshCost = performance.now() - meshStarted;
         entryRaster += meshCost;
         entry.object.materialTopMeshCameraKey = cameraKey;
@@ -10233,6 +10976,7 @@ function renderLegacy(quality) {
         width,
         height,
         background: null,
+        lighting,
       });
       off = document.createElement('canvas');
       off.width = width;
@@ -10250,6 +10994,7 @@ function renderLegacy(quality) {
         width,
         height,
         background: null,
+        lighting,
       });
       off = document.createElement('canvas');
       off.width = width;
@@ -10287,6 +11032,12 @@ function renderLegacy(quality) {
         if (entry.object.kind !== 'shape' && entry.object.kind !== 'cube' && entry.object.materialRaster) {
           applyMaterialTint(off, entry.object.materialRaster, width, height);
         }
+      }
+      if (lighting?.enabled) {
+        shadeCanvasPlane(
+          off, entry, camera, lighting,
+          entryCropRect(entry, camera, width, height),
+        );
       }
       if (entry.sideFaces?.length) {
         // Draw the side quads behind the textured end face: the end face must
@@ -10362,6 +11113,11 @@ function renderLegacy(quality) {
 
 function renderWebGPU(quality) {
   if (!state.sceneGPU) return false;
+  if (worldLightingActive()) {
+    // The WebGPU quad shader is unlit; lighting uses the lit WebGL2 programs.
+    state.gpuReason = 'lighting';
+    return false;
+  }
   if (displayNeedsCpuAnimation()) {
     state.gpuReason = 'animation';
     return false;
@@ -10399,6 +11155,8 @@ function renderWebGPU(quality) {
   }
   const hadGpuReason = Boolean(state.gpuReason);
   state.gpuReason = null;
+  if (gpuCanvas) gpuCanvas.hidden = false;
+  if (glCanvas) glCanvas.hidden = true;
   if (hadGpuReason) updateRendererStatus();
   const images = sorted.map((entry) => ({
     object: entry.object,
@@ -10542,6 +11300,13 @@ function renderWebGL2Retained(quality) {
     includeModal: true,
     preview: state.modal?.kind === 'part',
   });
+  const lighting = state.renderMode === 'rendered' ? currentLightingFrame() : null;
+  state.lastLightingDebug = {
+    style: state.renderMode,
+    enabled: Boolean(lighting?.enabled),
+    lights: lighting?.lights?.length || 0,
+    key: lightingCacheKey(lighting),
+  };
   const result = state.sceneGL2.render({
     entries: renderEntries,
     camera,
@@ -10549,6 +11314,7 @@ function renderWebGL2Retained(quality) {
     height,
     viewport: region,
     style: state.renderMode,
+    lighting,
   });
   if (!result.ok) {
     state.glReason = result.reason || 'unsupported';
@@ -10639,10 +11405,49 @@ function adaptWebGPUScene() {
   return true;
 }
 
+function syncGraphPreviewContext() {
+  if (!state.graphEditor || !state.graphTargetId) return;
+  const object = state.objects.find((entry) => entry.id === state.graphTargetId);
+  if (!object) return;
+  const signature = [
+    state.renderMode,
+    state.worldRevision || 0,
+    object.kind,
+    object.matrix.map((value) => Number(value).toFixed(4)).join(','),
+  ].join('|');
+  if (state.graphContextSignature === signature) return;
+  state.graphContextSignature = signature;
+  refreshGraphLightingContext();
+}
+
 function render(quality) {
   state.renderCount = (state.renderCount || 0) + 1;
+  syncGraphPreviewContext();
   if (adaptWebGPUScene()) return;
-  if (state.rendererEffective === 'webgpu' && renderWebGPU(quality)) return;
+  if (state.rendererEffective === 'webgpu') {
+    if (!worldLightingActive() && renderWebGPU(quality)) return;
+    if (worldLightingActive() && hasWebGL2()) {
+      if (!state.sceneGL2) ensureSceneGL2();
+      if (state.sceneGL2) {
+        const previousEffective = state.rendererEffective;
+        const previousCpu = state.cpuRenderer;
+        state.rendererEffective = 'webgl2';
+        if (gpuCanvas) gpuCanvas.hidden = true;
+        if (glCanvas) glCanvas.hidden = false;
+        let rendered = false;
+        try {
+          rendered = renderWebGL2Retained(quality);
+        } finally {
+          state.rendererEffective = previousEffective;
+          state.cpuRenderer = previousCpu;
+        }
+        if (rendered) {
+          state.glReason = state.glReason ? `${state.glReason} (lit WebGL2)` : null;
+          return;
+        }
+      }
+    }
+  }
   if (state.rendererEffective === 'webgl2' && renderWebGL2Retained(quality)) return;
   renderLegacy(quality);
 }
@@ -10686,6 +11491,7 @@ function drawWaterOverlay(records, width, height, region) {
         record.entry,
         record.camera,
         record.raster,
+        record.offsetExpression,
         record.heightExpression,
         record.quality,
         {
@@ -10715,6 +11521,9 @@ function underlayCacheKey(w, h, gpu, camera, region, playing) {
     region.x, region.y, region.w, region.h,
     camera.view.join(','), camera.type, camera.fov, camera.warp, camera.nearClip ? 1 : 0,
     state.gridFloor ? 1 : 0, state.gridBackdrop ? 1 : 0, state.gridSide ? 1 : 0,
+    state.renderMode, state.world?.hdri?.asset || '', state.world?.hdri?.background ? 1 : 0,
+    state.world?.hdri?.rotation || 0, state.world?.hdri?.intensity ?? 1,
+    state.world?.lighting?.exposure ?? 1, state.worldCaches?.key || '',
     playing ? 1 : 0, selected, objects,
   ].join('|');
 }
@@ -10752,7 +11561,7 @@ function paint() {
   ctx2d.setTransform(1, 0, 0, 1, 0, 0);
   overlayCtx.setTransform(1, 0, 0, 1, 0, 0);
   if (!state.last) {
-    drawBackground(w, h);
+    drawBackground(w, h, null);
     overlayCtx.clearRect(0, 0, w, h);
     state.underlayKey = null;
     state.overlayKey = null;
@@ -10766,7 +11575,7 @@ function paint() {
   // camera, grid, selection or page-outline input changes.
   const key = gpu ? underlayCacheKey(w, h, gpu, camera, region, playing) : null;
   if (!gpu || state.underlayKey !== key) {
-    drawBackground(w, h);
+    drawBackground(w, h, camera);
     if (state.view.mode === 'orbit') {
       // Grid and axes are navigation overlays and stay visible in Orbit view
       // during Play too; page outlines are authoring-only.
@@ -10860,7 +11669,10 @@ function fillViewportBackground(context, w, h) {
   context.fillRect(0, 0, w, h);
 }
 
-function drawBackground(w, h) {
+function drawBackground(w, h, camera = null) {
+  // The HDRI sky is a Rendered-mode feature; Editor mode keeps the neutral
+  // workspace gradient so vectors are judged against the same backdrop.
+  if (worldHdriVisibleInViewport() && drawHdriBackground(ctx2d, w, h, camera)) return;
   if (!state.backgroundCache
     || state.backgroundCache.width !== w
     || state.backgroundCache.height !== h) {
@@ -10896,9 +11708,10 @@ function validExportSize(value) {
   return Number.isFinite(size) && size >= 1 && size <= MAX_EXPORT_SIZE ? size : null;
 }
 
-function paintExportBackground(context, width, height, background) {
+function paintExportBackground(context, width, height, background, { camera = null, rendered = state.renderMode === 'rendered' } = {}) {
   if (background === 'transparent') return;
   if (background === 'viewport') {
+    if (rendered && drawHdriBackground(context, width, height, camera, { rendered: true })) return;
     fillViewportBackground(context, width, height);
     return;
   }
@@ -11029,6 +11842,7 @@ async function createGpuExportSession({ style = 'editor', width, height, camera 
         viewport: null,
         style: renderMode,
         clearColor: exportClearColorFor(background),
+        lighting: renderMode === 'rendered' ? currentLightingFrame({ rendered: true }) : null,
       });
       if (!result.ok) return { ok: false, reason: result.reason || 'render' };
       let outputCanvas = canvas;
@@ -11040,7 +11854,7 @@ async function createGpuExportSession({ style = 'editor', width, height, camera 
         }
         const context = viewportCanvas.getContext('2d');
         context.clearRect(0, 0, width, height);
-        paintExportBackground(context, width, height, 'viewport');
+        paintExportBackground(context, width, height, 'viewport', { camera: frameCamera, rendered: renderMode === 'rendered' });
         context.drawImage(canvas, 0, 0);
         outputCanvas = viewportCanvas;
       }
@@ -11096,7 +11910,8 @@ function renderExportCanvas({
   out.width = w;
   out.height = h;
   const context = out.getContext('2d');
-  paintExportBackground(context, w, h, background);
+  paintExportBackground(context, w, h, background, { camera, rendered: renderMode === 'rendered' });
+  const lighting = renderMode === 'rendered' ? currentLightingFrame({ rendered: true }) : null;
 
   const images = [];
   let compileMs = 0;
@@ -11107,7 +11922,7 @@ function renderExportCanvas({
     // what the editor shows. In particular a water material has a
     // materialHeightExpression and therefore no materialScene: the cube sides
     // still need materialSideScene, and the top is only the displaced mesh.
-    const topMesh = renderMode === 'rendered' && entry.object.materialHeightExpression && entry.object.materialRaster
+    const topMesh = renderMode === 'rendered' && hasMaterialDisplacement(entry.object) && entry.object.materialRaster
       && ((entry.object.kind === 'cube' && entry.side === 'top')
         || (entry.object.kind === 'shape' && entry.object.materialRaster));
     const off = document.createElement('canvas');
@@ -11130,6 +11945,7 @@ function renderExportCanvas({
         entry,
         camera,
         entry.object.materialRaster,
+        entry.object.materialOffsetExpression,
         entry.object.materialHeightExpression,
         1,
       );
@@ -11141,6 +11957,7 @@ function renderExportCanvas({
         width: w,
         height: h,
         background: null,
+        lighting,
       });
       off.getContext('2d').putImageData(new ImageData(result.data, w, h), 0, 0);
       entryDraws = 1;
@@ -11153,6 +11970,7 @@ function renderExportCanvas({
         width: w,
         height: h,
         background: null,
+        lighting,
       });
       off.getContext('2d').putImageData(new ImageData(result.data, w, h), 0, 0);
       entryDraws = 1;
@@ -11185,6 +12003,9 @@ function renderExportCanvas({
       if (entry.object.kind !== 'shape' && entry.object.kind !== 'cube' && entry.object.materialRaster) {
         applyMaterialTint(off, entry.object.materialRaster, w, h);
       }
+    }
+    if (lighting?.enabled) {
+      shadeCanvasPlane(off, entry, camera, lighting);
     }
     if (entry.sideFaces?.length) {
       const exportContext = off.getContext('2d');
@@ -15505,8 +16326,12 @@ async function collectSceneAssets({ all = false } = {}) {
   const files = [];
   const usedSrc = new Set();
   const written = new Set();
+  const assetsToCollect = [];
   for (const object of state.objects) {
-    const asset = object.asset;
+    if (object.asset) assetsToCollect.push(object.asset);
+  }
+  if (state.worldHdriAsset) assetsToCollect.push(state.worldHdriAsset);
+  for (const asset of assetsToCollect) {
     if (!asset) continue;
     if (!asset.src) {
       const base = sanitizeAssetFileName(asset.name || asset.id);
@@ -15761,7 +16586,7 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
 async function waitForObjectMaterial(object, timeout = 1000) {
   const deadline = performance.now() + timeout;
   while (performance.now() < deadline) {
-    if (object.materialRaster || object.materialScene || object.materialHeightExpression) return true;
+    if (object.materialRaster || object.materialScene || hasMaterialDisplacement(object)) return true;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   return false;
@@ -15806,6 +16631,39 @@ async function applySceneDocument(input, sources = {}) {
   for (const entry of doc.objects || []) {
     builtObjects.push(await objectFromDocument(entry, manifest, sources, assetCache));
   }
+  const sections = normalizeOptionalSections(doc);
+  let loadedHdri = null;
+  if (sections.world.hdri.asset) {
+    const hdriMeta = manifest[sections.world.hdri.asset];
+    if (!hdriMeta?.src) {
+      throw new Error(`missing manifest entry for ${sections.world.hdri.asset}`);
+    }
+    let cached = assetCache.get(sections.world.hdri.asset);
+    if (!cached) {
+      cached = {
+        meta: hdriMeta,
+        bytes: await readAssetBytes(hdriMeta, sources, normalizeProjectPath),
+      };
+      assetCache.set(sections.world.hdri.asset, cached);
+    }
+    const name = cached.meta.name || assetBaseName(cached.meta.src);
+    const mime = cached.meta.type || (/\.hdr$/i.test(name) ? 'image/vnd.radiance' : 'image/png');
+    const decoded = await decodeHdriBytes(cached.bytes, { name, mime });
+    loadedHdri = {
+      asset: {
+        id: sections.world.hdri.asset,
+        name,
+        mime,
+        bytes: cached.bytes,
+        text: null,
+        blob: null,
+        src: cached.meta.src,
+        persisted: true,
+      },
+      env: decoded.env,
+      meta: decoded.meta,
+    };
+  }
 
   if (state.graphEditor) {
     state.graphTargetId = null;
@@ -15840,7 +16698,6 @@ async function applySceneDocument(input, sources = {}) {
     }
   }
   state.objects = builtObjects;
-  const sections = normalizeOptionalSections(doc);
   state.materials = sections.materials;
   state.colliders = sections.colliders;
   state.triggers = sections.triggers;
@@ -15850,6 +16707,11 @@ async function applySceneDocument(input, sources = {}) {
   state.rig = sections.rig;
   state.voxel = sections.voxel;
   state.play = sections.play;
+  state.world = sections.world;
+  state.worldHdriAssets = new Map();
+  if (loadedHdri) state.worldHdriAssets.set(loadedHdri.asset.id, loadedHdri);
+  resolveSelectedHdri();
+  invalidateWorldCaches();
   state.objectSeq = 0;
   state.groupSeq = 0;
   state.assetSeq = 0;
@@ -15857,6 +16719,9 @@ async function applySceneDocument(input, sources = {}) {
     state.objectSeq = Math.max(state.objectSeq, sequenceFromId(object.id));
     if (object.asset) state.assetSeq = Math.max(state.assetSeq, sequenceFromId(object.asset.id));
     if (object.groupId) state.groupSeq = Math.max(state.groupSeq, sequenceFromId(object.groupId));
+  }
+  if (state.worldHdriAsset) {
+    state.assetSeq = Math.max(state.assetSeq, sequenceFromId(state.worldHdriAsset.id));
   }
   for (const group of state.groups) {
     state.groupSeq = Math.max(state.groupSeq, sequenceFromId(group.id));
@@ -15906,6 +16771,7 @@ async function applySceneDocument(input, sources = {}) {
     fitScene();
   }
   syncToolbar();
+  syncWorldUI();
   updateObjectList();
   updateInspector();
   updateSceneMeta();
@@ -16303,6 +17169,12 @@ function newProject() {
   state.camera = defaultCameraState();
   state.view = defaultViewState();
   state.sceneRadius = 120;
+  state.world = defaultWorldSection();
+  state.worldHdriAssets = new Map();
+  state.worldHdriAsset = null;
+  state.worldEnvironment = null;
+  invalidateWorldCaches();
+  syncWorldUI();
   state.history.undo = [];
   state.history.redo = [];
   state.waterRenderActive = false;
@@ -16607,7 +17479,7 @@ function startCameraDragLoop() {
     if (state.waterSlowFrames >= 2) {
       state.waterQuadFallback = true;
       for (const object of state.objects) {
-        if (object.materialHeightExpression && object.materialTopTexture) {
+        if (hasMaterialDisplacement(object) && object.materialTopTexture) {
           updateMaterialQuadTexture(object, {
             width: object.materialTopTexture.width,
             height: object.materialTopTexture.height,
@@ -17140,6 +18012,95 @@ window.addEventListener('resize', resize);
 window.__scene3d = {
   newProject() {
     newProject();
+  },
+  worldState() {
+    const caches = ensureWorldCaches();
+    return {
+      settings: cloneWorldSettings(state.world),
+      hdriLoaded: Boolean(state.worldEnvironment),
+      hdriMeta: state.worldHdriMeta ? { ...state.worldHdriMeta } : null,
+      backgroundVisible: worldHdriVisibleInViewport(),
+      lightingActive: worldLightingActive(),
+      emitters: collectMaterialEmitters().length,
+      envSH: caches.envSH ? caches.envSH.map((entry) => entry.slice()) : null,
+    };
+  },
+  async loadWorldHdriFromUrl(url, name = null) {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`HDRI ${url}: ${response.status}`);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const fileName = name || assetBaseName(url);
+    const mime = /\.hdr$/i.test(fileName) ? 'image/vnd.radiance' : 'image/png';
+    const decoded = await decodeHdriBytes(bytes, { name: fileName, mime });
+    const before = captureHistorySnapshot();
+    const asset = {
+      id: `asset${++state.assetSeq}`, name: fileName, mime, bytes,
+      text: null, blob: null, src: null, persisted: false,
+    };
+    registerHdriAsset(asset, decoded.env, decoded.meta);
+    syncWorldUI();
+    refreshGraphLightingContext();
+    pushHistory(before);
+    markProjectDirty();
+    requestRender(1);
+    return { asset: asset.id, meta: { ...decoded.meta } };
+  },
+  setWorldLighting(enabled) {
+    mutateWorldSettings((world) => {
+      world.lighting.enabled = Boolean(enabled);
+    });
+    return state.world.lighting.enabled;
+  },
+  addWorldLight(kind = 'directional', spec = {}) {
+    let added = null;
+    mutateWorldSettings((world) => {
+      world.lighting.lights = Array.isArray(world.lighting.lights) ? world.lighting.lights : [];
+      const index = world.lighting.lights.length;
+      const light = { ...defaultWorldLight(index), ...spec, kind };
+      const used = new Set(world.lighting.lights.map((entry) => entry.id));
+      let seq = index + 1;
+      if (!spec.id) {
+        while (used.has(`light${seq}`)) seq += 1;
+        light.id = `light${seq}`;
+      }
+      if (!spec.name) light.name = `${kind === 'point' ? 'Point' : kind === 'spot' ? 'Spot' : 'Key'} light ${index + 1}`;
+      world.lighting.lights.push(light);
+      added = JSON.parse(JSON.stringify(light));
+    });
+    return added;
+  },
+  updateWorldLight(id, patch = {}) {
+    const light = (state.world.lighting?.lights || []).find((entry) => entry.id === id);
+    if (!light) return null;
+    mutateWorldSettings((world) => {
+      const target = (world.lighting.lights || []).find((entry) => entry.id === id);
+      if (!target) return;
+      for (const key of ['name', 'enabled', 'kind', 'color', 'intensity', 'range', 'coneAngle', 'penumbra']) {
+        if (patch[key] !== undefined) target[key] = patch[key];
+      }
+      for (const key of ['direction', 'position', 'target']) {
+        if (Array.isArray(patch[key])) target[key] = patch[key].slice(0, 3).map(Number);
+      }
+    });
+    return JSON.parse(JSON.stringify(light));
+  },
+  removeWorldLight(id) {
+    const index = (state.world.lighting?.lights || []).findIndex((entry) => entry.id === id);
+    if (index < 0) return false;
+    mutateWorldSettings((world) => {
+      world.lighting.lights.splice(index, 1);
+    });
+    return true;
+  },
+  updateHdriSettings(patch = {}) {
+    mutateWorldSettings((world) => {
+      for (const key of ['intensity', 'rotation', 'background', 'lighting']) {
+        if (patch[key] === undefined) continue;
+        if (key === 'background' || key === 'lighting') world.hdri[key] = Boolean(patch[key]);
+        else world.hdri[key] = Number(patch[key]) || 0;
+      }
+    });
+    return cloneWorldSettings(state.world.hdri);
   },
   addDocument(path, options) {
     // Return a small serializable summary, not the full object: the object
@@ -17907,6 +18868,16 @@ window.__scene3d = {
       selectedParts: partSelectionEntries().map((entry) => ({ ...entry })),
       graphTargetId: state.graphTargetId,
       graphLoading: state.graphLoading,
+      lightingDebug: state.lastLightingDebug || null,
+      world: {
+        settings: cloneWorldSettings(state.world),
+        hdriLoaded: Boolean(state.worldEnvironment),
+        hdriMeta: state.worldHdriMeta ? { ...state.worldHdriMeta } : null,
+        backgroundVisible: worldHdriVisibleInViewport(),
+        lightingActive: worldLightingActive(),
+        emitters: collectMaterialEmitters().length,
+        lightingKey: lightingCacheKey(currentLightingFrame()),
+      },
       objects: state.objects.map((object) => ({
         id: object.id,
         name: object.name,
@@ -17977,6 +18948,9 @@ window.__scene3d = {
         baked: object.baked,
         material: Boolean(object.materialScene || object.materialRaster),
         materialFlat: Boolean(object.materialFlatScene),
+        materialEmission: Array.isArray(object.materialEmission) ? object.materialEmission.slice() : null,
+        materialDisplacement: hasMaterialDisplacement(object),
+        materialOffset: Boolean(object.materialOffsetExpression),
         topMeshDisabled: Boolean(object.materialTopMeshDisabled),
         meshMaxSide: object.materialMeshMaxSide || null,
         materialResolution: object.materialRaster?.width || object.materialRaster?.canvas?.width || null,
@@ -18239,6 +19213,99 @@ document.addEventListener('pointerdown', (event) => {
   settingsPopover.hidden = true;
   settingsOpenButton?.setAttribute('aria-expanded', 'false');
 });
+worldOpenButton?.addEventListener('click', (event) => {
+  event.stopPropagation();
+  syncWorldUI();
+  worldPopover.hidden = !worldPopover.hidden;
+  worldOpenButton.setAttribute('aria-expanded', String(!worldPopover.hidden));
+});
+document.addEventListener('pointerdown', (event) => {
+  if (!worldPopover || worldPopover.hidden) return;
+  if (worldPopover.contains(event.target) || worldOpenButton?.contains(event.target)) return;
+  worldPopover.hidden = true;
+  worldOpenButton?.setAttribute('aria-expanded', 'false');
+});
+worldHdriFile?.addEventListener('change', async () => {
+  const file = worldHdriFile.files?.[0];
+  worldHdriFile.value = '';
+  if (!file) return;
+  try {
+    badgeEl.textContent = `loading HDRI ${file.name}`;
+    await loadHdriFile(file);
+    badgeEl.textContent = `loaded ${file.name}`;
+  } catch (error) {
+    console.error('HDRI load failed', error);
+    badgeEl.textContent = `HDRI failed: ${error.message}`;
+  }
+});
+worldHdriClear?.addEventListener('click', () => clearWorldHdri());
+worldHdriIntensity?.addEventListener('change', () => {
+  mutateWorldSettings((world) => {
+    world.hdri.intensity = Math.max(0, Number(worldHdriIntensity.value) || 0);
+  });
+});
+worldHdriRotation?.addEventListener('change', () => {
+  mutateWorldSettings((world) => {
+    world.hdri.rotation = Number(worldHdriRotation.value) || 0;
+  });
+});
+worldHdriBackground?.addEventListener('change', () => {
+  mutateWorldSettings((world) => {
+    world.hdri.background = worldHdriBackground.checked;
+  });
+});
+worldHdriLighting?.addEventListener('change', () => {
+  mutateWorldSettings((world) => {
+    world.hdri.lighting = worldHdriLighting.checked;
+  });
+});
+worldLightingEnabled?.addEventListener('change', () => {
+  mutateWorldSettings((world) => {
+    world.lighting.enabled = worldLightingEnabled.checked;
+  });
+});
+worldExposure?.addEventListener('change', () => {
+  mutateWorldSettings((world) => {
+    world.lighting.exposure = Math.max(0, Number(worldExposure.value) || 0);
+  });
+});
+worldAmbientColor?.addEventListener('change', () => {
+  mutateWorldSettings((world) => {
+    world.lighting.ambientColor = worldAmbientColor.value || '#ffffff';
+  });
+});
+worldAmbientIntensity?.addEventListener('change', () => {
+  mutateWorldSettings((world) => {
+    world.lighting.ambientIntensity = Math.max(0, Number(worldAmbientIntensity.value) || 0);
+  });
+});
+worldEnvironmentIntensity?.addEventListener('change', () => {
+  mutateWorldSettings((world) => {
+    world.lighting.environmentIntensity = Math.max(0, Number(worldEnvironmentIntensity.value) || 0);
+  });
+});
+worldEmitterStrength?.addEventListener('change', () => {
+  mutateWorldSettings((world) => {
+    world.lighting.emitterStrength = Math.max(0, Number(worldEmitterStrength.value) || 0);
+  });
+});
+worldLightAdd?.addEventListener('click', () => {
+  const kind = worldLightKind?.value || 'directional';
+  mutateWorldSettings((world) => {
+    world.lighting.lights = Array.isArray(world.lighting.lights) ? world.lighting.lights : [];
+    const index = world.lighting.lights.length;
+    const light = defaultWorldLight(index);
+    const used = new Set(world.lighting.lights.map((entry) => entry.id));
+    let seq = index + 1;
+    while (used.has(`light${seq}`)) seq += 1;
+    light.id = `light${seq}`;
+    light.name = `${kind === 'point' ? 'Point' : kind === 'spot' ? 'Spot' : 'Key'} light ${index + 1}`;
+    light.kind = kind;
+    world.lighting.lights.push(light);
+  });
+});
+syncWorldUI();
+
 
 function updateProjectMenu() {
   refreshProjectModeUI();

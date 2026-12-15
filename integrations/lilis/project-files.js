@@ -18,6 +18,8 @@ export const SETPIECE_VENDOR_FILES = [
   'engine/src/css.js',
   'engine/src/document.js',
   'engine/src/frame.js',
+  'engine/src/hdr.js',
+  'engine/src/lighting.js',
   'engine/src/mat4.js',
   'engine/src/material.js',
   'engine/src/matrix.js',

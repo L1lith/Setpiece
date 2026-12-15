@@ -16,6 +16,15 @@ import { createImageDecoder } from '../app/svg-images.js';
 import * as M4 from '../engine/src/mat4.js';
 import { migrateSceneDocument } from '../engine/src/scene-schema.js';
 import { createWebGL2Backend } from './backend-webgl2.js';
+import {
+  createEnvironment,
+  createEnvironmentFromRgba,
+  isRadianceHdr,
+  parseRadianceHdr,
+  environmentIrradianceSH,
+} from '../engine/src/hdr.js';
+import { defaultWorldSection, normalizeOptionalSections } from '../engine/src/scene-schema.js';
+import { prepareLighting } from '../engine/src/lighting.js';
 import { createWebGPUBackend } from '../backends/webgpu/backend.js';
 
 const canvas = document.getElementById('stage');
@@ -43,6 +52,29 @@ async function readAsset(asset, baseUrl) {
     type: asset.type || response.headers.get('content-type') || '',
     bytes: new Uint8Array(await response.arrayBuffer()),
   };
+}
+
+async function readWorldEnvironment(worldSection, manifest, baseUrl) {
+  const hdri = worldSection?.hdri;
+  if (!worldSection?.lighting?.enabled || !hdri?.asset || hdri.lighting === false) return null;
+  const meta = manifest?.[hdri.asset];
+  if (!meta?.src) throw new Error(`missing HDRI asset ${hdri.asset}`);
+  const asset = await readAsset(meta, baseUrl);
+  if (isRadianceHdr(asset.bytes)) {
+    const parsed = parseRadianceHdr(asset.bytes);
+    return createEnvironment({ ...parsed, name: meta.name || meta.src });
+  }
+  const bitmap = await createImageBitmap(new Blob([asset.bytes], { type: meta.type || asset.type || 'image/png' }));
+  const width = Math.max(2, Math.min(2048, bitmap.width || 2));
+  const height = Math.max(1, Math.round(width * (bitmap.height || 1) / Math.max(1, bitmap.width || 1)));
+  const snapshot = document.createElement('canvas');
+  snapshot.width = width;
+  snapshot.height = height;
+  const context = snapshot.getContext('2d');
+  context.drawImage(bitmap, 0, 0, width, height);
+  bitmap.close?.();
+  const pixels = context.getImageData(0, 0, width, height);
+  return createEnvironmentFromRgba(width, height, pixels.data, meta.name || meta.src);
 }
 
 async function prepareSvgSource(bytes, url, target, needCommands, overrides = null) {
@@ -262,6 +294,9 @@ function createCameraState(doc, objects) {
 
 let scene = null;
 let resources = null;
+let world = null;
+let worldEnvironment = null;
+let worldEnvSH = null;
 let camera = null;
 let width = 1;
 let height = 1;
@@ -324,6 +359,9 @@ function render() {
   const started = performance.now();
   resizeIfNeeded();
   const view = viewMatrix();
+  const lighting = world?.lighting?.enabled
+    ? prepareLighting(world, worldEnvironment, { envSH: worldEnvSH })
+    : null;
   const rendered = backend.render({
     objects: orderedObjects(view),
     view,
@@ -331,6 +369,8 @@ function render() {
     width,
     height,
     flipY: true,
+    lighting,
+    cameraPos: cameraEye(),
   });
   drawCalls = rendered.drawCalls;
   frameMs = performance.now() - started;
@@ -452,6 +492,11 @@ function measure() {
     vectorSegments: stats.vectorSegments,
     fallbackReasons: stats.fallbackReasons,
     lost: stats.lost,
+    world: {
+      lightingActive: Boolean(world?.lighting?.enabled),
+      hdriLoaded: Boolean(worldEnvironment),
+      lights: world?.lighting?.lights?.length || 0,
+    },
     startedAt,
     camera: camera ? {
       eye,
@@ -484,6 +529,15 @@ async function boot() {
   const response = await fetch(url);
   if (!response.ok) throw new Error(`scene ${url} failed: HTTP ${response.status}`);
   scene = migrateSceneDocument(await response.json());
+  world = normalizeOptionalSections(scene).world || defaultWorldSection();
+  worldEnvironment = await readWorldEnvironment(world, scene.assets, url.href)
+    .catch((error) => {
+      console.warn('world HDRI unavailable in runtime', error);
+      return null;
+    });
+  worldEnvSH = worldEnvironment && world?.hdri?.lighting !== false
+    ? environmentIrradianceSH(worldEnvironment, world?.hdri?.rotation || 0)
+    : null;
   resources = await createSceneResources(scene, url.href, backend);
   camera = createCameraState(scene, resources.objects);
   resizeIfNeeded();

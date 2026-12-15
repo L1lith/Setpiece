@@ -43,6 +43,8 @@ engine/src/            shared core, plain ESM, zero dependencies
   resolution.js        DPR, raster and texture pixel budgets for view/export
   project.js           object -> screen: chord refinement, near clip, lines
   frame.js             browser-safe per-frame loop (parts -> compile -> raster)
+  hdr.js               Radiance HDR decode, equirect sampling, SH irradiance, sky raster
+  lighting.js          shared lighting oracle + GLSL; lights, HDRI SH, emitters
   pick.js              screen -> part picking and projected selection bounds
   compile.js           render tree -> flat display list
   raster/cpu.js        reference rasterizer (AET scanline, analytic coverage)
@@ -55,6 +57,7 @@ engine/src/            shared core, plain ESM, zero dependencies
   material.js          world-space checker/grid/triplanar + box/plane meshes
   voxel.js             palette voxels: image import, face-culled mesh, DDA raycast
   webm.js              EBML/WebM muxer for WebCodecs chunks
+  mp4.js               ISO BMFF/MP4 muxer for WebCodecs H.264 chunks
   png.js / png-decode.js
 backends/webgpu/       retained-geometry WebGPU backend
   rasterizer.wgsl      banded analytic-winding coverage (ProGPU reference)
@@ -70,7 +73,10 @@ app/                   2D viewer (index.html + viewer.js), part editor
                        (project.js), browser SVG image decoding
                        (svg-images.js), vendored zip codec
                        (vendor/fflate.js), and Rete graph source
-                       (graph/editor.jsx + built graph-editor.bundle.js)
+                       (graph/editor.jsx + built graph-editor.bundle.js), with the
+                       generalized node catalogue (graph/nodes.js), built-in
+                       composites (graph/composites.js), templates, CPU
+                       evaluator and GLSL compiler
 runtime/               retained textured-plane game runtime: shared boot,
                        camera and input in runtime.js; fixed-step shared
                        simulation in game.js; playable WebGL2 default in
@@ -93,7 +99,8 @@ tools/                 render, batch, parity, compare, isolate, sheet, shot, ser
                        checks), schema-check, play-check, collision-check,
                        anim-check, material-check, lilis-check, video-check,
                        video-encode (external ffmpeg fallback), voxel-check,
-                       image (Node embedded-PNG decode hook), inkscape
+                       world-check (HDRI/lighting/graph composites), image
+                       (Node embedded-PNG decode hook), inkscape
                        (reference build selection)
 vendor/ProGPU-main     read-only reference checkout
 vendor/ink14           Inkscape 1.4.2 AppImage + library shim
@@ -160,7 +167,8 @@ node tools/collision-check.mjs                 # pure deterministic collision an
 node tools/anim-check.mjs                      # clips, part tracks, state machines, timeline UI
 node tools/material-check.mjs                  # world-space material + CPU/WebGL2 cube parity
 node tools/lilis-check.mjs                     # Lili plugin stack + exported project parity
-node tools/video-check.mjs                     # deterministic PNG-ZIP, Play parity, WebM
+node tools/video-check.mjs                     # deterministic PNG-ZIP, Play parity, WebM/MP4
+node tools/world-check.mjs                     # HDRI, world lights, emitters, graph composites
 node tools/voxel-check.mjs                     # voxel import, mesh, pick, collision, parity
 node tools/demo-check.mjs                      # /demo and /play startup paths, slice gameplay
 node tools/video-encode.mjs clip.zip out.webm --fps=30  # external ffmpeg encode fallback
@@ -2139,6 +2147,94 @@ Each of these was a real bug. Do not reintroduce them.
      `video-check` drives the real fields and lock through `input`/click events
      and asserts the default/on/off/relock transitions.
 
+180. **HDRI is a cached Rendered-mode sky, never an Editor backdrop, and its
+     environment light is spherical-harmonic.** `engine/src/hdr.js` parses
+     Radiance RGBE (flat and RLE scanlines), converts LDR equirectangular
+     images to linear float RGB, samples equirect directions, projects 9 real
+     SH coefficients (raw radiance and Lambert-convolved irradiance/π), and
+     rasterizes an ACES-tonemapped sRGB sky. The editor caches one 1024x512 sky
+     per asset/rotation/intensity/exposure and draws it with tiled `drawImage`
+     calls; camera orbit never samples the HDR per frame. Editor mode draws no
+     sky (0 px change before/after loading); Rendered mode draws it behind the
+     grid/artwork (98.92 % of a background patch changed, rotation 98.86 %).
+     `world.hdri.background` only affects Rendered; `world.hdri.lighting`
+     controls automatic image-based lighting, while material Environment nodes
+     still sample the environment when it is off. Continuous rendering measured
+     60 FPS editor, 60 FPS Rendered HDRI, 59 FPS lit. The HDRI is a normal
+     manifest asset (`assets/...hdr`) whose bytes round-trip through scene
+     snapshots and project bundles.
+181. **World lighting is opt-in, CPU/GPU-consistent, and vertex-lit on retained
+     WebGL2 to hold 60 FPS.** `engine/src/lighting.js` is the shared model:
+     ambient + HDRI SH irradiance + up to eight directional/point/spot lights
+     (direction, position/target, range, cone angle/penumbra) plus material
+     emitters. Directional/point/spot cards are authored in the World popover
+     and serialized under `scene.world.lighting.lights`; `enabled` defaults
+     false so Rendered mode stays unlit and pixel-identical to Editor (0 px),
+     and disabling lighting restores unlit pixels exactly (0 px). Lighting
+     factors are not clamped before multiplying texture albedo; gamma-2
+     encode/decode is shared by CPU and GPU. Retained WebGL2 compiles separate
+     unlit and lit programs: unlit keeps the original fast shader; lit
+     evaluates `lightingFactor` per vertex and leaves only
+     `sqrt(texture² * v_light + emission²)` in the fragment shader (per-fragment
+     lighting dropped the 1280x800 logo to 26-29 FPS on SwiftShader; vertex
+     lighting restored 60 FPS lit). Lit programs compile lazily on the first
+     lighting-enabled frame, so unlit/editor pages pay no extra shader compile
+     or GPU-process memory. CPU legacy fallback shades per visible pixel
+     by ray/plane intersection and the material mesh CPU oracle shades in its
+     loop; CPU vs retained lit measured 2.23 % changed pixels, mean 7.76 levels.
+     WebGPU has no lit shader and falls back to lit WebGL2 when lighting is on.
+     `world-check` measured 157,415 px changed by lighting, 157,454 px by
+     direction, 157,465 px by automatic HDRI light, and 59 FPS lit.
+182. **Material output exposes generalized shape and surface channels; height is
+     legacy-only.** The output node has Surface, Alpha, Emission, Offset
+     (vec3), Normal, Roughness and Metallic. Offset is in normalized local
+     object extents (0 = unchanged, ±1 = one primitive extent), compiled to a
+     vec3 GLSL expression and consumed by the displaced-surface mesh; X/Y/Z
+     are independently evaluated and the vertex shader projects all three
+     axes through per-vertex Jacobians. Old documents with a `height` wire load
+     a hidden legacy socket mapped to Offset Z `(v-0.5)*2`, so they keep
+     rendering without the old primitive node becoming a menu item. The
+     Surface Wave composite's Offset drives the Wind Waker water cube.
+183. **Task-specific water nodes are editable composites over generalized
+     primitives.** `Surface Wave` and `Water Surface` are stored subgraphs
+     composed only of Math/Noise/Map range/Mix color/Combine/Split primitives
+     and explicit typed Input/Output port nodes; the only task-shaped code left
+     is the hidden legacy evaluator for old projects. Add → Composites lists
+     built-ins, document composites and New composite (empty). Group wraps
+     selected primitives into a stored definition, automatically exposing
+     typed boundary ports and reconnecting external wires (material output and
+     composite wrappers are excluded to avoid silent nesting); Edit composite
+     (button, node Edit badge, double-click) opens the subgraph with a
+     breadcrumb, Back, and port primitives in the Add menu. Editing a built-in
+     stores an override in `graph.composites`, serialized with the object graph
+     and restored by snapshots/projects. The Surface Wave expansion matches the
+     closed-form sine formula to 1e-5; the water graph survives snapshot load
+     with offset displacement intact.
+184. **HDRI can light automatically or be controlled by material nodes; emissive
+     materials become world lights.** `world.hdri.lighting` and
+     `lighting.environmentIntensity` drive the automatic SH environment
+     irradiance. The generalized Environment (HDRI) node exposes Radiance and
+     Irradiance outputs sampled from raw SH scaled by `hdri.intensity`,
+     independent of the automatic lighting flag and world lighting enabled
+     state, so graphs can turn HDRI into colour/emission. A connected Emission
+     output is shaded into the surface and also averaged into a point light for
+     the rest of the scene, scaled by `lighting.emitterStrength`; the graph
+     preview excludes its own emitter. `world-check` verified Environment-node
+     emission [1,1,1], `emitters >= 1`, and 37,982 px changed when moving an
+     emissive plane in front of the logo with emitter strength 4 vs 0 (with
+     ambient/HDRI auto off).
+185. **Runtime and Lili plugins consume the same world lighting contract.**
+     `runtime/runtime.js` reads the migrated `world` section, loads the HDRI
+     manifest asset (Radiance or bitmap) before first render, computes SH once,
+     prepares lighting per frame and passes `lighting` + `cameraPos` to the
+     WebGL2 backend; `integrations/lilis/renderer.js` does the same for the
+     exported game plugin. `integrations/lilis/project-files.js` vendors
+     `engine/src/hdr.js` and `engine/src/lighting.js` alongside the runtime
+     backend. `world-check`'s runtime lit scene reports `lightingActive` and
+     `hdriLoaded` and differs from the unlit twin by 84,955 px; the Lili export
+     (56 files) builds and runs with the new modules. Runtime/Lili do not draw
+     the HDRI background and still fall back to unlit when lighting is off.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
@@ -2978,6 +3074,156 @@ the internal result). `tools/shot.mjs` drives it with `--export-open`,
 `--export-source`, `--export-size`, `--export-format`, `--export-quality`,
 `--export-background` and `--export-file`.
 
+## World settings: HDRI and lighting
+
+The toolbar **World** button opens a popover that owns two optional parts of
+the scene document (`world` in `scene.json`, normalized by
+`engine/src/scene-schema.js`):
+
+- **HDRI Environment**: an equirectangular `.hdr` (Radiance RGBE, flat or
+  scanline RLE) or ordinary equirectangular PNG/JPEG/WebP image, stored as a
+  normal project asset (`world.hdri.asset`). Controls: asset Clear, Intensity,
+  Rotation in degrees, Show HDRI background in Rendered, and HDRI lights the
+  scene automatically. The environment is kept only as derived data
+  (`worldEnvironment`, SH caches, background canvas); the document stores the
+  asset reference and the authored controls. `hdri.lighting` switches only the
+  automatic image-based lighting; material-graph **Environment (HDRI)** nodes
+  still sample the same environment independently.
+- **Lighting**: off by default, so Rendered mode is unlit and matches the
+  source vectors exactly. When on it has Exposure, Ambient colour/intensity,
+  HDRI light strength, Emitter strength, and a list of world lights. Add
+  Directional, Point or Spot lights from the panel; each card edits enabled,
+  name, type, colour, intensity, direction (`x/y/z` for directional and spot),
+  position, target, range, cone angle and softness. Up to eight world + emitter
+  lights are packed into the shared uniform block. `window.__scene3d`
+  exposes `worldState()`, `loadWorldHdriFromUrl()`, `setWorldLighting()`,
+  `addWorldLight()`, `updateWorldLight()`, `removeWorldLight()` and
+  `updateHdriSettings()` for checks and scripted setup.
+
+### HDRI sky
+
+`engine/src/hdr.js` decodes Radiance RGBE into linear float RGB and exposes
+equirectangular bilinear sampling, 9-coefficient real spherical harmonics
+(raw radiance and Lambert-convolved irradiance) and an ACES-tonemapped sRGB sky
+raster. The editor requests a 1024x512 canvas once per asset/rotation/intensity/
+exposure and caches it in `state.worldCaches`; `drawHdriBackground` draws that
+cached panorama with two tiled `drawImage` calls, so camera orbit only transforms
+a cached bitmap. **The editor backdrop stays the neutral workspace gradient.** In
+Rendered mode the sky is drawn underneath the grid/page outlines/artwork and in
+Rendered viewport exports (`background: viewport`); Editor mode and explicit
+transparent/white/black exports never draw it. Rotating the HDRI shifts the
+sampled direction and the cached sky together so environment lighting and the
+visible sky agree.
+
+### Lighting model
+
+`engine/src/lighting.js` is the single model used by the CPU oracle, the
+WebGL2 vertex/fragment shaders, the material graph compiler and export:
+
+- ambient + HDRI spherical-harmonic irradiance + up to eight
+  directional/point/spot lights; point/spot use inverse-square attenuation over
+  `range`, spot uses `coneAngle`/`penumbra`; material emitters append point
+  lights derived from the graph's Emission output and `emitterStrength`.
+- diffuse Lambert + Blinn-Phong specular driven by roughness/metallic. The
+  lighting factor is **not** clamped before multiplying the albedo, so a bright
+  HDRI or key light raises a dark surface instead of washing it to white;
+  exposure is applied at the end.
+- Lighting math uses a gamma-2 approximation (`c*c` decode, `sqrt` encode)
+  consistently in CPU and GPU. Exact sRGB `pow` per channel measured 26 FPS on
+  SwiftShader; sqrt/c*c keeps lit retained frames at 59-60 FPS and makes CPU
+  and GPU agree closely.
+- Retained WebGL2 has **separate unlit and lit programs**. Unlit uses the
+  original shader unchanged (source vectors stay exact and fast). Lit quads and
+  meshes evaluate `lightingFactor` in the **vertex shader** (tiny vertex counts)
+  and perform only `sqrt(texture^2 * v_light + emission^2)` in the fragment
+  shader. Per-fragment lighting was 29 FPS on SwiftShader for the 1280x800 logo;
+  vertex lighting measured 60 FPS. Quads use the model's +Z normal, meshes use
+  vertex normals (voxel/extrusion/map-material paths all work).
+- Scenes with graph materials or other CPU-only effects keep the legacy
+  compositor; `shadeCanvasPlane` ray-casts each visible pixel onto the entry
+  plane and applies the same CPU oracle, and the CPU material mesh rasterizer
+  shades in its pixel loop. CPU vs retained lit rendering measured 2.23 % of
+  pixels changed, mean 7.76 levels on the logo probe.
+- WebGPU retained has no lit shader; when lighting is enabled an Auto/WebGPU
+  editor session falls back to the lit retained WebGL2 path. CPU mode, the
+  scene editor, image export, `runtime/runtime.js` and the Lili renderer plugin
+  all consume the same prepared lighting data.
+
+World snapshots/undo include `world`; HDRI asset bytes enter the project
+manifest/files and load back before the live scene is replaced. `world-check`
+measures: Editor/HDRI-hidden equality 0 px; Rendered HDRI background 98.92 % of
+a background patch changed; rotation pans 98.86 %; lighting changes 157,415 px
+(mean 37.1); direction changes 157,454 px (mean 66); disabling lighting restores
+0 px difference; automatic HDRI lighting changes 157,465 px (mean 82.8);
+emitter strength 4 vs 0 changes 37,982 px; Rendered viewport export includes the
+HDRI (100 % of the background patch vs Editor export); runtime lit vs unlit
+changes 84,955 px; continuous rendering measured 60 editor / 60 Rendered HDRI /
+59 lit FPS.
+
+## Material graph v2: generalized outputs and composites
+
+The original graph exposed one task-shaped Surface wave/Water surface node and
+a Material output with only Color, Alpha and Height. It is now a small general
+catalogue (`app/graph/nodes.js`) over generalized primitives:
+
+- Inputs: Texture coordinates, Surface position, Surface normal, Environment
+  (HDRI) (Radiance/Irradiance outputs), Time, Value, Object property, Color,
+  Vector.
+- Patterns: Perlin noise (1-4 dimensions, Scale/Detail sockets and controls),
+  Voronoi, Voronoi edges, Checker, Linear gradient.
+- Math/colour/vector: Math (add/subtract/multiply/divide/min/max/pow/mod/sin/
+  cos/abs/sqrt/floor/fract/clamp), Map range (all bounds sockets), Mix value,
+  Vector math (add/subtract/multiply/divide/cross/dot/normalize/scale), Color
+  ramp, Mix color, Brightness/contrast, Hue/saturation, Invert, Combine vector,
+  Split vector, Vector to color.
+- Material output sockets: **Surface** (colour), **Alpha**, **Emission**
+  (colour), **Offset** (vec3, normalized local object extents; zero = unchanged,
+  ±1 = one primitive extent along that local axis), **Normal**, **Roughness**
+  and **Metallic**. The old scalar `height` input exists only when loading an
+  old document (hidden legacy socket; scalar height maps to `(v-0.5)*2` on
+  Offset Z), so existing scenes still render. There is no Height button in the
+  new output node. Offset is compiled to a vec3 GLSL expression and consumed by
+  the displaced-surface mesh; X/Y/Z are all evaluated (tested exactly).
+- Emission drives both the emissive surface colour and a world point emitter
+  from the graph's average Emission sample; the object's own graph preview
+  excludes its own emitter to avoid feedback. An Environment node samples the
+  world HDRI regardless of the automatic-lighting toggle, so HDRI light can be
+  shaped by nodes (tested via `env-glow` + an emissive plane).
+
+### Composite nodes
+
+Task-shaped wrappers are now ordinary editable subgraphs: `Surface Wave`
+(crossing sine waves built from Math/Combine/Split primitives; outputs Height
+and Offset) and `Water Surface` (flowing noise/colour built from Noise, Map
+range, Mix color and Math primitives). Each definition stores only
+generalized primitives plus explicit `inputFloat/inputVector/inputColor` and
+`outputFloat/outputVector/outputColor` port nodes. The old `wave` and `water`
+primitive kinds are hidden legacy evaluators for old projects only.
+
+- **Add menu → Composites** lists built-ins and document composites plus
+  **New composite (empty)**. Creating one adds a wrapper over an editable
+  input→output subgraph.
+- **Group** wraps selected primitive nodes into a new composite: boundary
+  connections become typed input/output ports, internal nodes/connections move
+  into the definition, and external wires reconnect to the wrapper. Material
+  output and existing composite wrapper nodes are excluded so nesting stays
+  explicit rather than silently unsupported.
+- **Edit composite** (toolbar button, node Edit button, or double-click on a
+  composite node) opens its primitive subgraph with a `Material graph / Name`
+  breadcrumb and Back button. Primitive Input/Output port nodes are available
+  in the Add menu while editing; editing a built-in stores an override in
+  `graph.composites` on the document, serialized with the object graph and
+  preserved by scene snapshots/projects. Templates use composites but contain
+  no legacy wave/water nodes. `Cartoon Water Simulator` drives its top-surface
+  displacement through `Surface Wave.offset → Material output.Offset`;
+  `Environment Glow` uses `Environment (HDRI)` to produce emission.
+- Graph previews compile with `compileGraphOutputs`/`compileGraphShader` and
+  receive a lighting/surface context from the target object; CPU fallback uses
+  the same evaluator/composite expansion. `world-check` pins the Surface Wave
+  expansion to the closed-form primitive formula, composite editing/override,
+  grouping, empty-composite creation and snapshot persistence.
+
+
 ## Render priority
 
 Every scene object has an integer `renderPriority`, default 0, edited through
@@ -3404,6 +3650,18 @@ interpretable.
   produced fills, bands and segments; the browser then compares SSIM, MAE,
   % > 48 and alpha error. Current worst: donut SSIM 0.9971, MAE 0.0834, and all
   error is edge coverage. GPU bake time is reported beside CPU time.
+
+- World/graph checks: `node tools/world-check.mjs` (105 assertions) pins HDR
+  flat/RLE parsing, SH normalisation, world schema defaults/round-trip,
+  generalized Material output/offset, Surface Wave composite expansion,
+  Environment-node HDRI sampling, directional/point/spot/HDRI/emitter shading,
+  Editor-vs-Rendered HDRI visibility (0 px in Editor, 98.9 % background in
+  Rendered), light direction response, unlit restore (0 px), automatic HDRI vs
+  node-controlled HDRI, CPU/retained lighting parity, continuous-render FPS
+  (60/60/60), Rendered viewport export with the sky, HDRI project asset
+  round-trip, composite edit/group/new/snapshot flows, object-emitter lighting,
+  and runtime lit-vs-unlit frames. It writes `out/world-check/report.json` and
+  screenshots.
 
 - Hardware performance: `node tools/gpu-parity.mjs --hardware` runs the same
   parity scenes through a hardware-first browser. It reports the WebGL renderer
@@ -4014,6 +4272,32 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
     or a browser without WebCodecs, export a PNG sequence ZIP and run
     `tools/video-encode.mjs`, which prints the exact ffmpeg command when ffmpeg
     is not installed. WebM has no audio track yet.
+
+
+25. World lighting is diffuse SH + direct lights only: no shadows, area lights,
+    prefiltered specular environment map/reflection probe, or light cookies.
+    The eight-light cap covers world lights plus material emitters. HDRI sky
+    drawing is a cached equirectangular crop/panned bitmap rather than a
+    per-pixel lens-correct skybox, so extreme pitch and fisheye views are
+    approximate. All lit math uses gamma-2 approximation for software-GPU
+    speed; unlit rendering remains exact.
+26. Retained WebGL2 supports plain SVG/raster/plane/cube faces, voxel meshes,
+    procedurally mapped cubes and extrusion bands under lighting. Objects with
+    material graphs (materialScene/materialRaster/materialFlatScene, displaced
+    surfaces) still use the legacy CPU compositor in Rendered mode, where
+    `shadeCanvasPlane` shades flat pixels and graph shaders bake lighting into
+    the material texture; there is no retained lit graph-material path yet.
+27. Composite definitions are per-graph documents (serialized and snapshotted),
+    not a cross-project global library. Grouping refuses existing composite
+    wrappers and Material output nodes rather than silently creating nested
+    composite definitions; nested composite resolution is not implemented.
+    Editing a composite can add/remove primitive input/output port nodes and
+    edit internal primitives, but there is no dedicated port-type inspector.
+28. The runtime and Lili renderer load world lighting/HDRI for shading but do
+    not render the HDRI sky backdrop; the editor's Rendered mode and Rendered
+    viewport exports are the only places the sky is drawn. Environment lighting
+    on WebGPU falls back to lit WebGL2 in the editor rather than running lit
+    WGSL shaders.
 
 ## Conventions
 
