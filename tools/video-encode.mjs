@@ -5,6 +5,7 @@
 // export the PNG sequence and run this tool:
 //
 //   node tools/video-encode.mjs out/clip.zip out/clip.webm --fps=30
+//   node tools/video-encode.mjs out/clip.zip out/clip.mp4 --fps=30
 //
 // It unpacks the frames to out/video-encode/frames and invokes ffmpeg if it is
 // installed; otherwise it prints the exact command to run on a machine with
@@ -24,7 +25,7 @@ const option = (name, fallback) => {
 const input = positional[0];
 const output = positional[1] || 'out/video-encode/clip.webm';
 if (!input) {
-  console.error('usage: node tools/video-encode.mjs <frames.zip|frames-dir> <out.webm> [--fps=30]');
+  console.error('usage: node tools/video-encode.mjs <frames.zip|frames-dir> <out.webm|out.mp4> [--fps=30]');
   process.exit(1);
 }
 const fps = Math.max(1, Math.round(Number(option('fps', 30)) || 30));
@@ -55,15 +56,27 @@ if (!frames.length) {
 
 const outPath = resolve(output);
 await mkdir(join(outPath, '..'), { recursive: true });
-const command = [
-  'ffmpeg', '-y',
-  '-framerate', String(fps),
-  '-i', join(frameDir, 'frame-%04d.png'),
-  '-c:v', 'libvpx-vp9',
-  '-pix_fmt', 'yuva420p',
-  '-b:v', '0', '-crf', '30',
-  outPath,
-];
+const wantsMp4 = /\.mp4$/i.test(outPath) || option('format', '').toLowerCase() === 'mp4';
+const command = wantsMp4
+  ? [
+    'ffmpeg', '-y',
+    '-framerate', String(fps),
+    '-i', join(frameDir, 'frame-%04d.png'),
+    '-c:v', 'libx264',
+    '-pix_fmt', 'yuv420p',
+    '-crf', '20',
+    '-movflags', '+faststart',
+    outPath,
+  ]
+  : [
+    'ffmpeg', '-y',
+    '-framerate', String(fps),
+    '-i', join(frameDir, 'frame-%04d.png'),
+    '-c:v', 'libvpx-vp9',
+    '-pix_fmt', 'yuva420p',
+    '-b:v', '0', '-crf', '30',
+    outPath,
+  ];
 const probe = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' });
 if (probe.status !== 0) {
   console.log(JSON.stringify({

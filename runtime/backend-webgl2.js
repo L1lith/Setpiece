@@ -233,7 +233,7 @@ export function createWebGL2Backend(canvas, options = {}) {
     alpha: options.alpha === true,
     antialias: false,
     premultipliedAlpha: false,
-    preserveDrawingBuffer: false,
+    preserveDrawingBuffer: Boolean(options.preserveDrawingBuffer),
     powerPreference: 'high-performance',
   });
   if (!gl) throw new Error('WebGL2 is required by the runtime');
@@ -475,8 +475,11 @@ export function createWebGL2Backend(canvas, options = {}) {
     return null;
   }
 
-  function render({ objects, view, camera, width, height, viewport = null, flipY = false }) {
+  function render({ objects, view, camera, width, height, viewport = null, flipY = false, clearColor = null }) {
     const started = performance.now();
+    if (Array.isArray(clearColor) && clearColor.length >= 4) {
+      gl.clearColor(Number(clearColor[0]) || 0, Number(clearColor[1]) || 0, Number(clearColor[2]) || 0, Number(clearColor[3]) || 0);
+    }
     if (viewport) {
       gl.viewport(viewport.x ?? 0, viewport.y ?? 0, viewport.width ?? viewport.w, viewport.height ?? viewport.h);
     } else {
@@ -600,6 +603,15 @@ export function createWebGL2Backend(canvas, options = {}) {
     };
   }
 
+  function dispose() {
+    try {
+      const lose = gl.getExtension('WEBGL_lose_context');
+      if (lose) lose.loseContext();
+    } catch {
+      // Context may already be gone.
+    }
+  }
+
   return {
     kind: 'webgl2',
     prepareSvg,
@@ -615,5 +627,6 @@ export function createWebGL2Backend(canvas, options = {}) {
     render,
     flush,
     measure,
+    dispose,
   };
 }

@@ -228,11 +228,17 @@ function rayMeshHit(positions, modelView, ray) {
   return best;
 }
 
-export function createSceneGL2Renderer(canvas) {
+export function createSceneGL2Renderer(canvas, options = {}) {
   const backend = createWebGL2Backend(canvas, {
     alpha: true,
     clearColor: [0, 0, 0, 0],
+    preserveDrawingBuffer: Boolean(options.preserveDrawingBuffer),
   });
+  const bakeTarget = Math.max(64, Math.min(MAX_SOURCE_SIDE, Number(options.bakeTarget) || BAKE_TARGET));
+  const partBucketCap = Math.max(64, Math.min(MAX_SOURCE_SIDE, Number(options.partBucketCap) || bakeTarget));
+  const partBuckets = Array.isArray(options.partBuckets) && options.partBuckets.length
+    ? [...new Set(options.partBuckets.map(Number).filter((size) => Number.isFinite(size) && size >= 64 && size <= MAX_SOURCE_SIDE))].sort((a, b) => a - b)
+    : [64, 80, 96, 128, 160, 192, 256, 320, 384, 512, 640, 768, 1024];
   const resources = new Map();
   const pending = new Map();
   const reasons = new Map();
@@ -253,7 +259,6 @@ export function createSceneGL2Renderer(canvas) {
   // artwork at 1024 px took ~130-240 ms per pointer move (~4 FPS on the logo),
   // so an active part drag starts at a bounded preview bucket and adapts to a
   // ~7 ms CPU budget; releasing the drag renders the projected full bucket.
-  const PART_BUCKETS = [64, 80, 96, 128, 160, 192, 256, 320, 384, 512, 640, 768, 1024];
   const PART_PREVIEW_START = 128;
   const PART_PREVIEW_BUDGET_MS = 5.5;
 
@@ -299,7 +304,7 @@ export function createSceneGL2Renderer(canvas) {
       const [width, height] = userSpaceOf(doc);
       const longest = Math.max(doc.width, doc.height, 1);
       const scale = Math.min(
-        BAKE_TARGET / longest,
+        bakeTarget / longest,
         Math.sqrt(MAX_SOURCE_PIXELS / Math.max(1, doc.width * doc.height)),
         MAX_SOURCE_SIDE / longest,
       );
@@ -472,9 +477,9 @@ export function createSceneGL2Renderer(canvas) {
 
   function bucketForExtent(projected) {
     const targetMax = projected
-      ? clamp(Math.max(projected[0], projected[1]), 64, BAKE_TARGET)
+      ? clamp(Math.max(projected[0], projected[1]), 64, partBucketCap)
       : 192;
-    return PART_BUCKETS.find((size) => size >= targetMax) || BAKE_TARGET;
+    return partBuckets.find((size) => size >= targetMax) || partBucketCap;
   }
 
   /** Map a user-space rect of the document into a texture of texW x texH px. */
@@ -693,7 +698,7 @@ export function createSceneGL2Renderer(canvas) {
     // re-raster cost (5.4-6.6 ms vs 3.5 ms) without a visible gain.
     // Snap the dynamic render resolution to stable buckets so a slowly zooming
     // camera does not rebuild the scene tree every frame.
-    const buckets = PART_BUCKETS;
+    const buckets = partBuckets;
     const targetBucket = bucketForExtent(projected);
     let bucket = targetBucket;
     if (adaptive && targetBucket > PART_PREVIEW_START) {
@@ -884,7 +889,7 @@ export function createSceneGL2Renderer(canvas) {
     return { ok: true, objects };
   }
 
-  function render({ entries, camera, width, height, viewport = null, style = 'editor' }) {
+  function render({ entries, camera, width, height, viewport = null, style = 'editor', clearColor = null }) {
     if (camera.type === 'fisheye' || camera.nearClip === false) {
       return { ok: false, reason: 'fisheye' };
     }
@@ -908,6 +913,7 @@ export function createSceneGL2Renderer(canvas) {
       height,
       viewport,
       flipY: true,
+      clearColor,
     });
     return { ok: true, drawCalls: result.drawCalls, frameMs: result.frameMs, objects: built.objects.length };
   }
@@ -986,8 +992,25 @@ export function createSceneGL2Renderer(canvas) {
     return best?.objectId || null;
   }
 
+  function dispose() {
+    for (const prepared of resources.values()) {
+      disposePartPlan(prepared.partPlan);
+      if (prepared.resource) backend.deleteTexture(prepared.resource);
+    }
+    resources.clear();
+    for (const record of meshes.values()) backend.deleteMesh(record.resource);
+    meshes.clear();
+    for (const record of boxMeshes.values()) backend.deleteMesh(record.resource);
+    boxMeshes.clear();
+    for (const record of voxelMeshes.values()) backend.deleteMesh(record.resource);
+    voxelMeshes.clear();
+    backend.dispose?.();
+  }
+
   function measure() {
     return {
+      bakeTarget,
+      partBucketCap,
       partUpdates,
       partUpdateMs: Math.round(partUpdateMs * 10) / 10,
       partPlans,
@@ -1009,6 +1032,7 @@ export function createSceneGL2Renderer(canvas) {
     render,
     pick,
     flush: backend.flush,
+    dispose,
     measure,
   };
 }

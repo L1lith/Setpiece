@@ -54,7 +54,7 @@ import {
   supportsFsa,
   writeSceneFile,
 } from './project.js';
-import { zipSync, strToU8 } from './vendor/fflate.js';
+import { zipSync, zip as zipAsync, strToU8 } from './vendor/fflate.js';
 import {
   SETPIECE_VENDOR_FILES,
   setpieceVendorUrl,
@@ -155,6 +155,7 @@ import {
 } from '../engine/src/animation-bounds.js';
 import { renderMaterialMesh } from '../engine/src/raster/material.js';
 import { muxWebM } from '../engine/src/webm.js';
+import { muxMp4 } from '../engine/src/mp4.js';
 import { createGame } from '../runtime/game.js';
 import { voxelFromImageData, voxelMesh, voxelRaycast, volumeSize } from '../engine/src/voxel.js';
 
@@ -371,6 +372,7 @@ const exportSource = document.getElementById('export-source');
 const exportStyle = document.getElementById('export-style');
 const exportWidth = document.getElementById('export-width');
 const exportHeight = document.getElementById('export-height');
+const exportAspectLock = document.getElementById('export-aspect-lock');
 const exportFormat = document.getElementById('export-format');
 const exportQualityRow = document.getElementById('export-quality-row');
 const exportQuality = document.getElementById('export-quality');
@@ -10429,6 +10431,80 @@ function renderWebGPU(quality) {
   return true;
 }
 
+const EXPORT_PART_BUCKETS = [
+  64, 80, 96, 128, 160, 192, 256, 320, 384, 512, 640, 768, 1024,
+  1280, 1536, 2048, 2560, 3072, 4096, 6144, 8192,
+];
+
+/**
+ * Build the per-entry retained WebGL2 inputs shared by the viewport and the
+ * offscreen export renderer: current part places, appearance states and layer
+ * plan keys/budgets. Export disables selection pre-warming and adaptive
+ * preview buckets so every frame renders at full export resolution.
+ */
+function retainedRenderEntries(sorted, {
+  camera = null,
+  width = 0,
+  height = 0,
+  partAdaptive = false,
+  includeSelection = true,
+  includeModal = true,
+  preview = false,
+} = {}) {
+  return sorted.map((entry) => {
+    const displayParts = objectPartPlacesFor(entry.object);
+    const modalParts = includeModal && state.modal?.kind === 'part' && state.modal.partTargets
+      ? state.modal.partTargets
+        .filter((target) => target.objectId === entry.object.id)
+        .map((target) => target.part)
+      : [];
+    // Include the currently selected parts so selecting a part in the Edit tool
+    // pre-warms the same full-resolution layer plan that the coming R/G/S modal
+    // will use; otherwise the first rotation frame would bake it as a hitch.
+    const selectedParts = includeSelection
+      ? partSelectionEntries()
+        .filter((entryPart) => entryPart.objectId === entry.object.id)
+        .map((entryPart) => entryPart.part)
+      : [];
+    // Parts with authored appearance overrides also need their own layer so
+    // opacity can change on the quad without re-baking and a hidden eye can
+    // skip the quad; static segments never absorb an overridden part.
+    const appearanceParts = [
+      ...Object.keys(authoredPartVisibility(entry.object)),
+      ...Object.keys(authoredPartOpacity(entry.object)),
+    ];
+    const extraParts = [...new Set([...modalParts, ...selectedParts, ...appearanceParts])];
+    const hasParts = Boolean(displayParts && Object.keys(displayParts).length) || extraParts.length > 0;
+    const planInfo = camera !== null && entry.object.kind === 'svg' && hasParts
+      ? objectPartPlanInfo(entry.object, displayParts, extraParts)
+      : (entry.object.kind === 'svg' && hasParts
+        ? objectPartPlanInfo(entry.object, displayParts, extraParts)
+        : null);
+    if (planInfo && includeModal && state.modal?.kind === 'part' && state.modal.planBudgetsByObject) {
+      const locked = state.modal.planBudgetsByObject[entry.object.id];
+      if (locked) {
+        for (const key of planInfo.keys) {
+          planInfo.budgets[key] = Math.max(1, Number(locked[key]) || 1);
+        }
+      }
+    }
+    return {
+      ...entry,
+      displayOpacity: objectRenderOpacity(entry.object),
+      displayParts,
+      partOverrides: combinedPartOverridesFor(entry.object),
+      partStates: combinedPartStatesFor(entry.object),
+      partStaticVisibility: authoredPartVisibility(entry.object),
+      partStaticOpacity: authoredPartOpacity(entry.object),
+      partPreview: preview,
+      partAdaptive,
+      partVectorAnimation: Boolean(planInfo?.keys?.length),
+      partPlanKeys: planInfo?.keys || null,
+      partScaleBudget: planInfo?.budgets || null,
+    };
+  });
+}
+
 function renderWebGL2Retained(quality) {
   // No headless guard here. `navigator.webdriver` is also true in the operator's
   // embedded preview, and the guard made every such session fall back to the
@@ -10457,53 +10533,14 @@ function renderWebGL2Retained(quality) {
   const partAdaptive = Boolean(state.modal?.kind === 'part'
     || state.animationPreview
     || (state.playback?.active && !state.playback.paused));
-  const renderEntries = sorted.map((entry) => {
-    const displayParts = objectPartPlacesFor(entry.object);
-    const modalParts = state.modal?.kind === 'part' && state.modal.partTargets
-      ? state.modal.partTargets
-        .filter((target) => target.objectId === entry.object.id)
-        .map((target) => target.part)
-      : [];
-    // Include the currently selected parts so selecting a part in the Edit tool
-    // pre-warms the same full-resolution layer plan that the coming R/G/S modal
-    // will use; otherwise the first rotation frame would bake it as a hitch.
-    const selectedParts = partSelectionEntries()
-      .filter((entryPart) => entryPart.objectId === entry.object.id)
-      .map((entryPart) => entryPart.part);
-    // Parts with authored appearance overrides also need their own layer so
-    // opacity can change on the quad without re-baking and a hidden eye can
-    // skip the quad; static segments never absorb an overridden part.
-    const appearanceParts = [
-      ...Object.keys(authoredPartVisibility(entry.object)),
-      ...Object.keys(authoredPartOpacity(entry.object)),
-    ];
-    const extraParts = [...new Set([...modalParts, ...selectedParts, ...appearanceParts])];
-    const hasParts = Boolean(displayParts && Object.keys(displayParts).length) || extraParts.length > 0;
-    const planInfo = entry.object.kind === 'svg' && hasParts
-      ? objectPartPlanInfo(entry.object, displayParts, extraParts)
-      : null;
-    if (planInfo && state.modal?.kind === 'part' && state.modal.planBudgetsByObject) {
-      const locked = state.modal.planBudgetsByObject[entry.object.id];
-      if (locked) {
-        for (const key of planInfo.keys) {
-          planInfo.budgets[key] = Math.max(1, Number(locked[key]) || 1);
-        }
-      }
-    }
-    return {
-      ...entry,
-      displayOpacity: objectRenderOpacity(entry.object),
-      displayParts,
-      partOverrides: combinedPartOverridesFor(entry.object),
-      partStates: combinedPartStatesFor(entry.object),
-      partStaticVisibility: authoredPartVisibility(entry.object),
-      partStaticOpacity: authoredPartOpacity(entry.object),
-      partPreview: state.modal?.kind === 'part',
-      partAdaptive,
-      partVectorAnimation: Boolean(planInfo?.keys?.length),
-      partPlanKeys: planInfo?.keys || null,
-      partScaleBudget: planInfo?.budgets || null,
-    };
+  const renderEntries = retainedRenderEntries(sorted, {
+    camera,
+    width,
+    height,
+    partAdaptive,
+    includeSelection: true,
+    includeModal: true,
+    preview: state.modal?.kind === 'part',
   });
   const result = state.sceneGL2.render({
     entries: renderEntries,
@@ -10846,6 +10883,7 @@ const EXPORT_FORMATS = {
     mime: 'application/zip', extension: 'zip', label: 'PNG sequence', lossless: true, animated: true,
   },
   webm: { mime: 'video/webm', extension: 'webm', label: 'WebM', lossless: false, animated: true },
+  mp4: { mime: 'video/mp4', extension: 'mp4', label: 'MP4', lossless: false, animated: true },
 };
 const MAX_EXPORT_SIZE = MAX_EXPORT_SIDE;
 
@@ -10866,6 +10904,176 @@ function paintExportBackground(context, width, height, background) {
   }
   context.fillStyle = background === 'black' ? '#000000' : '#ffffff';
   context.fillRect(0, 0, width, height);
+}
+
+function yieldToMain() {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(finish);
+      // Background tabs can throttle rAF; never stall an export forever.
+      setTimeout(finish, 20);
+    } else {
+      setTimeout(finish, 0);
+    }
+  });
+}
+
+function exportClearColorFor(background) {
+  if (background === 'white') return [1, 1, 1, 1];
+  if (background === 'black') return [0, 0, 0, 1];
+  return [0, 0, 0, 0];
+}
+
+function zipArchive(entries, level = 6) {
+  return new Promise((resolve, reject) => {
+    try {
+      zipAsync(entries, { level }, (error, data) => {
+        if (error) reject(error);
+        else resolve(data);
+      });
+    } catch (error) {
+      reject(error);
+    }
+  }).catch(() => zipSync(entries, { level }));
+}
+
+/**
+ * Offscreen retained WebGL2 export renderer.
+ *
+ * The legacy export compositor rasterises every SVG display list on the CPU
+ * for every frame at the output size (300 frames of a 1720x1960 10 s clip was
+ * minutes of blocked main thread). This session bakes each object's texture
+ * and part layers once at the export pixel budget, then draws only retained
+ * quads/meshes per frame on WebGL2. Unsupported scenes (filters/clips that
+ * need CPU baking, fisheye, intersecting planes, material graphs in Rendered
+ * style) return null so the caller falls back to the exact CPU compositor.
+ */
+async function createGpuExportSession({ style = 'editor', width, height, camera }) {
+  if (!camera || camera.type === 'fisheye' || camera.nearClip === false) return null;
+  const renderMode = style === 'editor' ? 'editor' : 'rendered';
+  const visible = state.objects.filter(objectVisible);
+  const reason = unsupportedSceneObjectsGL2(visible, renderMode);
+  if (reason) return null;
+  // Baked clip/mask/filter documents are represented by a CPU-baked image
+  // scene, which the retained SVG bake path does not rebuild.
+  if (visible.some((object) => object.baked)) return null;
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  // Bake to the largest object's projected pixel size (not blindly the whole
+  // canvas): a small prop in a 4K export should not pay a full-frame CPU
+  // raster, while a full-frame artwork still gets the export resolution.
+  let projectedMax = 1024;
+  for (const object of visible) {
+    if (!['svg', 'raster', 'shape', 'extrusion'].includes(object.kind)) continue;
+    const projected = projectedPlaneSize(object, camera);
+    if (projected > 0) projectedMax = Math.max(projectedMax, projected * 1.1);
+  }
+  const bakeTarget = Math.max(1024, Math.min(MAX_SOURCE_SIDE, Math.ceil(projectedMax)));
+  let renderer = null;
+  try {
+    renderer = createSceneGL2Renderer(canvas, {
+      preserveDrawingBuffer: true,
+      bakeTarget,
+      partBucketCap: bakeTarget,
+      partBuckets: EXPORT_PART_BUCKETS,
+    });
+  } catch {
+    canvas.width = 0;
+    canvas.height = 0;
+    return null;
+  }
+  const preparedStarted = performance.now();
+  let viewportCanvas = null;
+  const session = {
+    canvas,
+    renderer,
+    prepareMs: 0,
+    dispose() {
+      try { renderer?.dispose?.(); } catch {}
+      renderer = null;
+      canvas.width = 0;
+      canvas.height = 0;
+      if (viewportCanvas) {
+        viewportCanvas.width = 0;
+        viewportCanvas.height = 0;
+        viewportCanvas = null;
+      }
+    },
+    renderFrame(frameCamera, background = 'transparent') {
+      const sorted = sceneEntriesForCamera(frameCamera);
+      if (sorted.length > 1 && compositeProblemRects(sorted, width, height, frameCamera).length) {
+        return { ok: false, reason: 'intersect' };
+      }
+      const entries = retainedRenderEntries(sorted, {
+        camera: frameCamera,
+        width,
+        height,
+        partAdaptive: false,
+        includeSelection: false,
+        includeModal: false,
+        preview: false,
+      });
+      const result = renderer.render({
+        entries,
+        camera: frameCamera,
+        width,
+        height,
+        viewport: null,
+        style: renderMode,
+        clearColor: exportClearColorFor(background),
+      });
+      if (!result.ok) return { ok: false, reason: result.reason || 'render' };
+      let outputCanvas = canvas;
+      if (background === 'viewport') {
+        if (!viewportCanvas) {
+          viewportCanvas = document.createElement('canvas');
+          viewportCanvas.width = width;
+          viewportCanvas.height = height;
+        }
+        const context = viewportCanvas.getContext('2d');
+        context.clearRect(0, 0, width, height);
+        paintExportBackground(context, width, height, 'viewport');
+        context.drawImage(canvas, 0, 0);
+        outputCanvas = viewportCanvas;
+      }
+      return {
+        ok: true,
+        canvas: outputCanvas,
+        renderCanvas: canvas,
+        timings: { compile: 0, raster: result.frameMs || 0, composite: 0 },
+        drawCalls: result.drawCalls || 0,
+        acceleration: 'webgl2',
+      };
+    },
+  };
+  try {
+    for (const object of visible) {
+      // Cube material meshes and voxels use the mesh path and need no
+      // prepared document texture.
+      if (object.kind === 'voxel') continue;
+      if (object.kind === 'cube' && object.materialId) continue;
+      object.animationPadding = animationPaddingFor(object);
+      const prepared = await renderer.prepareObject(object, renderMode, { padding: object.animationPadding });
+      if (!prepared) {
+        session.dispose();
+        return null;
+      }
+      await yieldToMain();
+    }
+    session.prepareMs = performance.now() - preparedStarted;
+    return session;
+  } catch {
+    session.dispose();
+    return null;
+  }
 }
 
 function renderExportCanvas({
@@ -11061,6 +11269,25 @@ async function supportedVideoCodec(width, height, fps) {
   return null;
 }
 
+async function supportedMp4Codec(width, height, fps) {
+  if (typeof VideoEncoder === 'undefined') return null;
+  const bitrate = Math.max(200000, Math.round(width * height * fps * 0.18));
+  // H.264 level 5.1 handles 1720x1960@30; Chrome normalises the codec string
+  // and rejects levels too low for the requested dimensions.
+  const codecs = ['avc1.640033', 'avc1.4d4033', 'avc1.42003e', 'avc1.64002a', 'avc1.4d402a', 'avc1.42001f'];
+  for (const codec of codecs) {
+    try {
+      const support = await VideoEncoder.isConfigSupported({
+        codec, width, height, bitrate, framerate: fps, avc: { format: 'avc' },
+      });
+      if (support?.supported) return { codec, bitrate };
+    } catch {
+      // Try the next profile/level.
+    }
+  }
+  return null;
+}
+
 function animationMotionValue(options) {
   const motion = String(options.motion || 'play');
   if (motion === 'play') return { mode: 'play', clip: null };
@@ -11089,6 +11316,7 @@ async function exportAnimatedScene(options) {
   const source = options.source === 'camera' ? 'camera' : 'orbit';
   const style = options.style === 'editor' ? 'editor' : 'rendered';
   let background = options.background || 'transparent';
+  if (formatKey === 'mp4' && background === 'transparent') background = 'white';
   const camera = source === 'camera' ? buildCameraObjectCamera(w, h) : buildOrbitCamera(w, h);
   const motion = animationMotionValue(options);
 
@@ -11109,9 +11337,14 @@ async function exportAnimatedScene(options) {
         : []);
     playGame = createGame({ scene: doc, input: { keys: new Set(keys) } });
   }
-  const codecInfo = formatKey === 'webm' ? await supportedVideoCodec(w, h, fps) : null;
+  const codecInfo = formatKey === 'webm'
+    ? await supportedVideoCodec(w, h, fps)
+    : (formatKey === 'mp4' ? await supportedMp4Codec(w, h, fps) : null);
   if (formatKey === 'webm' && !codecInfo) {
     throw new Error('WebCodecs VideoEncoder is unavailable; export a PNG sequence and run tools/video-encode.mjs to encode externally');
+  }
+  if (formatKey === 'mp4' && !codecInfo) {
+    throw new Error('WebCodecs H.264 encoding is unavailable; export a PNG sequence and run tools/video-encode.mjs with an .mp4 output to encode externally');
   }
   const material = style === 'editor'
     ? null
@@ -11123,7 +11356,9 @@ async function exportAnimatedScene(options) {
     materialMs = performance.now() - materialStarted;
   }
   const bakePrep = prepareBakedForExport(camera, MAX_EXPORT_TEXTURE_SIDE);
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
   let result = null;
+  let gpuSession = null;
   try {
     const sampleFrame = (time) => {
       if (motion.mode === 'clip') {
@@ -11159,9 +11394,18 @@ async function exportAnimatedScene(options) {
       }
       state.exportOverride = { exclusive: true, entries };
     };
-    const renderAt = (time) => {
+    const renderAt = (time, session) => {
       sampleFrame(time);
-      return renderExportCanvas({
+      if (session) {
+        const frame = session.renderFrame(camera, background);
+        if (!frame.ok) {
+          const error = new Error(`retained export unavailable: ${frame.reason || 'render'}`);
+          error.gpuFallback = true;
+          throw error;
+        }
+        return { canvas: frame.canvas, timings: frame.timings, acceleration: 'webgl2' };
+      }
+      const rendered = renderExportCanvas({
         source,
         style,
         width: w,
@@ -11169,120 +11413,184 @@ async function exportAnimatedScene(options) {
         background,
         camera,
       });
+      return { canvas: rendered.canvas, timings: rendered.timings, acceleration: 'cpu' };
     };
 
-    if (formatKey === 'png-sequence') {
-      const zipEntries = {};
-      let compileMs = 0;
-      let rasterMs = 0;
-      let compositeMs = 0;
-      for (let index = 0; index < frameCount; index++) {
-        const time = rangeStart + index / fps;
-        const rendered = renderAt(time);
-        const blob = await canvasToBlob(rendered.canvas, 'image/png');
-        zipEntries[`frame-${String(index).padStart(4, '0')}.png`] = new Uint8Array(await blob.arrayBuffer());
-        compileMs += rendered.timings.compile;
-        rasterMs += rendered.timings.raster;
-        compositeMs += rendered.timings.composite;
+    const encodeWith = async (session) => {
+      const acceleration = session ? 'webgl2' : 'cpu';
+      const prepareMs = session?.prepareMs || 0;
+      if (formatKey === 'png-sequence') {
+        const zipEntries = {};
+        let compileMs = 0;
+        let rasterMs = 0;
+        let compositeMs = 0;
+        for (let index = 0; index < frameCount; index++) {
+          const time = rangeStart + index / fps;
+          const rendered = renderAt(time, session);
+          const blob = await canvasToBlob(rendered.canvas, 'image/png');
+          zipEntries[`frame-${String(index).padStart(4, '0')}.png`] = new Uint8Array(await blob.arrayBuffer());
+          compileMs += rendered.timings.compile || 0;
+          rasterMs += rendered.timings.raster || 0;
+          compositeMs += rendered.timings.composite || 0;
+          onProgress?.({ index: index + 1, total: frameCount, phase: 'rendering' });
+          await yieldToMain();
+        }
+        onProgress?.({ index: frameCount, total: frameCount, phase: 'packaging' });
+        await yieldToMain();
+        const zipped = await zipArchive(zipEntries, 6);
+        const blob = new Blob([zipped], { type: 'application/zip' });
+        return {
+          blob,
+          width: w,
+          height: h,
+          format: formatKey,
+          mime: format.mime,
+          bytes: blob.size,
+          background,
+          frames: frameCount,
+          fps,
+          range: [rangeStart, rangeEnd],
+          motion: motion.mode === 'clip' ? `clip:${motion.clip.id}` : 'play',
+          acceleration,
+          timings: {
+            compile: compileMs,
+            raster: rasterMs,
+            composite: compositeMs,
+            material: materialMs,
+            prepare: prepareMs,
+          },
+          materialTarget: material?.target || null,
+          bakeTargets: bakePrep.targets,
+          elapsedMs: performance.now() - started,
+          fileName: exportFileName({ ...options, width: w, height: h }, formatKey),
+        };
       }
-      const zipped = zipSync(zipEntries, { level: 6 });
-      const blob = new Blob([zipped], { type: 'application/zip' });
-      result = {
-        blob,
-        width: w,
-        height: h,
-        format: formatKey,
-        mime: format.mime,
-        bytes: blob.size,
-        background,
-        frames: frameCount,
-        fps,
-        range: [rangeStart, rangeEnd],
-        motion: motion.mode === 'clip' ? `clip:${motion.clip.id}` : 'play',
-        timings: {
-          compile: compileMs,
-          raster: rasterMs,
-          composite: compositeMs,
-          material: materialMs,
-        },
-        materialTarget: material?.target || null,
-        bakeTargets: bakePrep.targets,
-        elapsedMs: performance.now() - started,
-        fileName: exportFileName({ ...options, width: w, height: h }, formatKey),
-      };
-    } else {
       const chunks = [];
       let encoderError = null;
-      const encoder = new VideoEncoder({
-        output(chunk) {
-          const data = new Uint8Array(chunk.byteLength);
-          chunk.copyTo(data);
-          chunks.push({
-            data,
-            timestamp: chunk.timestamp,
-            duration: chunk.duration ?? undefined,
-            type: chunk.type,
-          });
-        },
-        error(error) { encoderError = error; },
-      });
-      encoder.configure({
-        codec: codecInfo.codec,
-        width: w,
-        height: h,
-        bitrate: codecInfo.bitrate,
-        framerate: fps,
-      });
-      const keyEvery = Math.max(1, Math.round(fps));
-      let compileMs = 0;
-      let rasterMs = 0;
-      for (let index = 0; index < frameCount; index++) {
-        if (encoderError) throw encoderError;
-        const time = rangeStart + index / fps;
-        const rendered = renderAt(time);
-        compileMs += rendered.timings.compile;
-        rasterMs += rendered.timings.raster;
-        const frame = new VideoFrame(rendered.canvas, {
-          timestamp: Math.round(index * 1_000_000 / fps),
-          duration: Math.round(1_000_000 / fps),
+      let decoderDescription = null;
+      let encoder = null;
+      try {
+        encoder = new VideoEncoder({
+          output(chunk, metadata) {
+            if (!decoderDescription && metadata?.decoderConfig?.description) {
+              const description = metadata.decoderConfig.description;
+              decoderDescription = description instanceof ArrayBuffer
+                ? new Uint8Array(description)
+                : new Uint8Array(description.buffer, description.byteOffset ?? 0, description.byteLength);
+            }
+            const data = new Uint8Array(chunk.byteLength);
+            chunk.copyTo(data);
+            chunks.push({
+              data,
+              timestamp: chunk.timestamp,
+              duration: chunk.duration ?? undefined,
+              type: chunk.type,
+            });
+          },
+          error(error) { encoderError = error; },
         });
-        encoder.encode(frame, { keyFrame: index % keyEvery === 0 });
-        frame.close();
-        if (encoder.encodeQueueSize > 16) {
-          await new Promise((resolve) => setTimeout(resolve, 0));
+        encoder.configure({
+          codec: codecInfo.codec,
+          width: w,
+          height: h,
+          bitrate: codecInfo.bitrate,
+          framerate: fps,
+          ...(formatKey === 'mp4' ? { avc: { format: 'avc' } } : {}),
+        });
+        const keyEvery = Math.max(1, Math.round(fps));
+        let compileMs = 0;
+        let rasterMs = 0;
+        let compositeMs = 0;
+        for (let index = 0; index < frameCount; index++) {
+          if (encoderError) throw encoderError;
+          const time = rangeStart + index / fps;
+          const rendered = renderAt(time, session);
+          compileMs += rendered.timings.compile || 0;
+          rasterMs += rendered.timings.raster || 0;
+          compositeMs += rendered.timings.composite || 0;
+          const frame = new VideoFrame(rendered.canvas, {
+            timestamp: Math.round(index * 1_000_000 / fps),
+            duration: Math.round(1_000_000 / fps),
+          });
+          encoder.encode(frame, { keyFrame: index % keyEvery === 0 });
+          frame.close();
+          onProgress?.({ index: index + 1, total: frameCount, phase: 'rendering' });
+          await yieldToMain();
+          if (encoder.encodeQueueSize > 16) {
+            await new Promise((resolve) => setTimeout(resolve, 0));
+          }
+        }
+        onProgress?.({ index: frameCount, total: frameCount, phase: 'packaging' });
+        await encoder.flush();
+        encoder.close();
+        encoder = null;
+        if (encoderError) throw encoderError;
+        let bytes;
+        if (formatKey === 'mp4') {
+          bytes = muxMp4({
+            chunks,
+            width: w,
+            height: h,
+            fps,
+            description: decoderDescription,
+          });
+        } else {
+          bytes = muxWebM({ chunks, width: w, height: h, fps, codec: codecInfo.codec });
+        }
+        const blob = new Blob([bytes], { type: format.mime });
+        return {
+          blob,
+          width: w,
+          height: h,
+          format: formatKey,
+          mime: format.mime,
+          bytes: blob.size,
+          background,
+          frames: frameCount,
+          fps,
+          range: [rangeStart, rangeEnd],
+          motion: motion.mode === 'clip' ? `clip:${motion.clip.id}` : 'play',
+          codec: codecInfo.codec,
+          acceleration,
+          timings: {
+            compile: compileMs,
+            raster: rasterMs,
+            composite: compositeMs,
+            material: materialMs,
+            prepare: prepareMs,
+          },
+          materialTarget: material?.target || null,
+          bakeTargets: bakePrep.targets,
+          elapsedMs: performance.now() - started,
+          fileName: exportFileName({ ...options, width: w, height: h }, formatKey),
+        };
+      } finally {
+        if (encoder) {
+          try { encoder.close(); } catch {}
         }
       }
-      await encoder.flush();
-      encoder.close();
-      if (encoderError) throw encoderError;
-      const bytes = muxWebM({ chunks, width: w, height: h, fps, codec: codecInfo.codec });
-      const blob = new Blob([bytes], { type: 'video/webm' });
-      result = {
-        blob,
-        width: w,
-        height: h,
-        format: formatKey,
-        mime: format.mime,
-        bytes: blob.size,
-        background,
-        frames: frameCount,
-        fps,
-        range: [rangeStart, rangeEnd],
-        motion: motion.mode === 'clip' ? `clip:${motion.clip.id}` : 'play',
-        codec: codecInfo.codec,
-        timings: {
-          compile: compileMs,
-          raster: rasterMs,
-          composite: 0,
-          material: materialMs,
-        },
-        materialTarget: material?.target || null,
-        bakeTargets: bakePrep.targets,
-        elapsedMs: performance.now() - started,
-        fileName: exportFileName({ ...options, width: w, height: h }, formatKey),
-      };
+    };
+
+    onProgress?.({ index: 0, total: frameCount, phase: 'preparing' });
+    await yieldToMain();
+    gpuSession = await createGpuExportSession({ style, width: w, height: h, camera });
+    if (gpuSession) {
+      try {
+        result = await encodeWith(gpuSession);
+      } catch (error) {
+        if (error?.gpuFallback) {
+          gpuSession.dispose();
+          gpuSession = null;
+          result = await encodeWith(null);
+        } else {
+          throw error;
+        }
+      }
+    } else {
+      result = await encodeWith(null);
     }
   } finally {
+    gpuSession?.dispose();
     state.exportOverride = null;
     bakePrep.restore();
     scheduleMaterialResolutionSync();
@@ -11304,7 +11612,8 @@ async function exportScene(options) {
   // Export may request a texture larger than the viewport. The graph editor
   // renders the active material at the requested square size; wait for the
   // preview callback to publish it before rasterising the scene.
-  const material = options.style === 'editor'
+  const style = options.style === 'editor' ? 'editor' : 'rendered';
+  const material = style === 'editor'
     ? null
     : syncMaterialTextureResolution(MAX_EXPORT_TEXTURE_SIDE, { camera, force: true });
   let materialMs = 0;
@@ -11315,15 +11624,40 @@ async function exportScene(options) {
   }
   const bakePrep = prepareBakedForExport(camera, MAX_EXPORT_TEXTURE_SIDE);
   let rendered;
+  let blob = null;
+  let gpuSession = null;
+  const quality = format.lossless ? undefined : clamp(Number(options.quality) || 0.92, 0.01, 1);
   try {
-    rendered = renderExportCanvas({ ...options, source, background, camera });
+    gpuSession = await createGpuExportSession({ style, width: w, height: h, camera });
+    if (gpuSession) {
+      const frame = gpuSession.renderFrame(camera, background);
+      if (frame.ok) {
+        rendered = {
+          canvas: frame.canvas,
+          width: w,
+          height: h,
+          timings: { ...frame.timings, prepare: gpuSession.prepareMs },
+          acceleration: 'webgl2',
+        };
+        // Encode before disposing the WebGL context: losing the context clears
+        // its drawing buffer and toBlob would return null.
+        blob = await canvasToBlob(rendered.canvas, format.mime, quality);
+      } else {
+        gpuSession.dispose();
+        gpuSession = null;
+      }
+    }
+    if (!rendered) {
+      rendered = renderExportCanvas({ ...options, style, source, background, camera });
+      rendered.acceleration = 'cpu';
+      blob = await canvasToBlob(rendered.canvas, format.mime, quality);
+    }
   } finally {
+    gpuSession?.dispose();
     bakePrep.restore();
     // Return the graph preview to the viewport budget after the export.
     scheduleMaterialResolutionSync();
   }
-  const quality = format.lossless ? undefined : clamp(Number(options.quality) || 0.92, 0.01, 1);
-  const blob = await canvasToBlob(rendered.canvas, format.mime, quality);
   const elapsed = performance.now() - started;
   return {
     blob,
@@ -11333,6 +11667,7 @@ async function exportScene(options) {
     mime: format.mime,
     bytes: blob.size,
     background,
+    acceleration: rendered.acceleration || 'cpu',
     timings: { ...rendered.timings, material: materialMs },
     materialTarget: material?.target || null,
     bakeTargets: bakePrep.targets,
@@ -11401,7 +11736,7 @@ function exportOptionsFromUI() {
   const height = validExportSize(exportHeight.value);
   if (!width || !height) throw new Error(`size must be 1-${MAX_EXPORT_SIZE} px`);
   let background = exportBackground.value;
-  if (format === 'jpeg' && background === 'transparent') background = 'white';
+  if ((format === 'jpeg' || format === 'mp4') && background === 'transparent') background = 'white';
   // Older cached pages and test fixtures may not carry the style select; fall
   // back to the current viewport mode rather than throwing on a missing node.
   const style = exportStyle ? exportStyle.value : state.renderMode;
@@ -11434,12 +11769,54 @@ function exportDefaultSize(source = 'orbit') {
   return [canvas.width, canvas.height];
 }
 
+let exportAspectRatio = null;
+let exportAspectLocked = true;
+
+function syncExportAspectLockUI() {
+  if (!exportAspectLock) return;
+  exportAspectLock.setAttribute('aria-pressed', String(exportAspectLocked));
+  const label = exportAspectLocked ? 'Unlock aspect ratio' : 'Lock aspect ratio';
+  exportAspectLock.title = label;
+  exportAspectLock.setAttribute('aria-label', label);
+}
+
+function syncExportAspectRatioFromFields() {
+  const width = validExportSize(exportWidth.value);
+  const height = validExportSize(exportHeight.value);
+  if (width && height) exportAspectRatio = width / height;
+}
+
+function syncExportAspectRatioFromPair(edited) {
+  if (!exportAspectLocked || !exportWidth || !exportHeight) return;
+  if (!exportAspectRatio || !(exportAspectRatio > 0)) syncExportAspectRatioFromFields();
+  if (!exportAspectRatio) return;
+  if (edited === 'width') {
+    const width = validExportSize(exportWidth.value);
+    if (!width) return;
+    let height = Math.max(1, Math.min(MAX_EXPORT_SIZE, Math.round(width / exportAspectRatio)));
+    if (Math.round(width / exportAspectRatio) > MAX_EXPORT_SIZE) {
+      const adjusted = Math.max(1, Math.min(MAX_EXPORT_SIZE, Math.round(height * exportAspectRatio)));
+      exportWidth.value = String(adjusted);
+    }
+    exportHeight.value = String(height);
+  } else {
+    const height = validExportSize(exportHeight.value);
+    if (!height) return;
+    let width = Math.max(1, Math.min(MAX_EXPORT_SIZE, Math.round(height * exportAspectRatio)));
+    if (Math.round(height * exportAspectRatio) > MAX_EXPORT_SIZE) {
+      const adjusted = Math.max(1, Math.min(MAX_EXPORT_SIZE, Math.round(width / exportAspectRatio)));
+      exportHeight.value = String(adjusted);
+    }
+    exportWidth.value = String(width);
+  }
+}
+
 function syncExportSettings({ resetSize = false, sourceChanged = false } = {}) {
   const format = EXPORT_FORMATS[exportFormat.value] ? exportFormat.value : 'png';
   const formatInfo = EXPORT_FORMATS[format];
   const animated = Boolean(formatInfo.animated);
   if (exportTitle) exportTitle.textContent = animated ? 'Export animation' : 'Export image';
-  const supportsAlpha = format !== 'jpeg';
+  const supportsAlpha = format !== 'jpeg' && format !== 'mp4';
   const transparentOption = exportBackground.querySelector('option[value="transparent"]');
   if (transparentOption) transparentOption.disabled = !supportsAlpha;
   if (!supportsAlpha && exportBackground.value === 'transparent') exportBackground.value = 'white';
@@ -11455,6 +11832,7 @@ function syncExportSettings({ resetSize = false, sourceChanged = false } = {}) {
     );
     exportWidth.value = String(defaultWidth);
     exportHeight.value = String(defaultHeight);
+    exportAspectRatio = defaultWidth / Math.max(1, defaultHeight);
   }
   const width = validExportSize(exportWidth.value);
   const height = validExportSize(exportHeight.value);
@@ -11474,6 +11852,7 @@ function syncExportSettings({ resetSize = false, sourceChanged = false } = {}) {
 
 function openExportPanel() {
   if (state.modal) confirmModal();
+  syncExportAspectLockUI();
   exportSource.value = state.view.mode === 'camera' ? 'camera' : 'orbit';
   if (exportStyle) exportStyle.value = state.renderMode;
   const hadMotion = Boolean(exportMotion?.value);
@@ -11519,7 +11898,15 @@ async function runExportFromUI() {
   }
   await nextFrame();
   try {
-    const result = await exportScene(options);
+    const result = await exportScene({
+      ...options,
+      onProgress: ({ index, total, phase }) => {
+        const prefix = phase === 'packaging'
+          ? 'Packaging'
+          : (phase === 'preparing' ? 'Preparing' : 'Rendering');
+        exportMeta.textContent = `${prefix} ${index} / ${total} frame${total === 1 ? '' : 's'} at ${options.width} × ${options.height}…`;
+      },
+    });
     downloadBlob(result.blob, result.fileName);
     badgeEl.textContent = `exported ${result.width}×${result.height} ` +
       `${EXPORT_FORMATS[result.format].label} · ${formatBytes(result.bytes)}` +
@@ -17406,6 +17793,7 @@ window.__scene3d = {
       rangeEnd: options.rangeEnd,
       fps: options.fps,
       input: options.input,
+      onProgress: options.onProgress,
     });
     return {
       ...result,
@@ -17413,8 +17801,10 @@ window.__scene3d = {
       dataUrl: await blobToDataUrl(result.blob),
     };
   },
-  async videoSupport() {
-    const codec = await supportedVideoCodec(640, 360, 30);
+  async videoSupport(format = 'webm') {
+    const codec = format === 'mp4'
+      ? await supportedMp4Codec(640, 360, 30)
+      : await supportedVideoCodec(640, 360, 30);
     return codec || null;
   },
   saveProject(options) {
@@ -17769,8 +18159,19 @@ exportRangeStart?.addEventListener('input', () => syncExportSettings());
 exportRangeEnd?.addEventListener('input', () => syncExportSettings());
 exportFps?.addEventListener('input', () => syncExportSettings());
 exportQuality.addEventListener('input', () => syncExportSettings());
-exportWidth.addEventListener('input', () => syncExportSettings());
-exportHeight.addEventListener('input', () => syncExportSettings());
+exportWidth.addEventListener('input', () => {
+  syncExportAspectRatioFromPair('width');
+  syncExportSettings();
+});
+exportHeight.addEventListener('input', () => {
+  syncExportAspectRatioFromPair('height');
+  syncExportSettings();
+});
+exportAspectLock?.addEventListener('click', () => {
+  exportAspectLocked = !exportAspectLocked;
+  if (exportAspectLocked) syncExportAspectRatioFromFields();
+  syncExportAspectLockUI();
+});
 exportRunButton.addEventListener('click', runExportFromUI);
 window.addEventListener('keydown', (event) => {
   if (!exportBackdrop.hidden && event.key === 'Escape') {
