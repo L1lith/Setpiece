@@ -13,6 +13,7 @@ import { parseSvg, buildScene } from '../engine/src/document.js';
 import { sampleClip, blendSamples, applyObjectTracks, partMatrix, objectPartPlaces } from '../engine/src/animation.js';
 import { contentPaddingForAnimations, paddingPixels } from '../engine/src/animation-bounds.js';
 import { renderFrame } from '../engine/src/frame.js';
+import { analyzePartLayers, buildLayerScene } from '../engine/src/part-layers.js';
 import { createStateMachine } from '../engine/src/state-machine.js';
 import { createGame } from '../runtime/game.js';
 import * as M4 from '../engine/src/mat4.js';
@@ -205,6 +206,33 @@ for (let y = 0; y < strokeH; y++) {
   }
 }
 assert(strokeEdgeAlpha === 0, `expanded stroke stays inside padded texture (edge alpha=${strokeEdgeAlpha})`);
+
+// Retained part-layer plans: static artwork is segmented around animated
+// parts so only quad models move per frame at full resolution.
+const heroDoc = parseSvg(await readFile('demos/slice/assets/hero.svg', 'utf8'));
+const heroScene = buildScene(heroDoc, { viewMatrix: [1, 0, 0, 1, 0, 0], space: 'user' });
+const heroPlan = analyzePartLayers(heroScene, ['arm', 'head', 'leg-left', 'leg-right']);
+assert(heroPlan.ok, `hero layer plan builds (${heroPlan.reason || 'ok'})`);
+assert(heroPlan.items.map((item) => item.type).join(',') === 'part,part,static,part,part',
+  `hero layer order ${heroPlan.items.map((item) => item.type).join(',')}`);
+assert(heroPlan.parts.arm.parentMatrix && heroPlan.parts.arm.bounds[0] <= 29
+  && heroPlan.parts.arm.bounds[2] >= 34,
+  `hero part bounds and parent frame ${JSON.stringify(heroPlan.parts.arm.parentMatrix)}`);
+const nestedPlan = analyzePartLayers(heroScene, ['legs', 'leg-left']);
+assert(!nestedPlan.ok && nestedPlan.reason === 'nested-parts',
+  `nested animated parts fall back (${nestedPlan.reason})`);
+const heroFresh = buildScene(heroDoc, { viewMatrix: [4, 0, 0, 4, 0, 0], space: 'user' });
+const heroStatic = heroPlan.items.find((item) => item.type === 'static');
+const heroArm = heroPlan.items.find((item) => item.key === 'arm');
+assert(buildLayerScene(heroFresh, heroPlan, heroStatic)?.children?.length === 1,
+  'static layer prune keeps only static content');
+assert(buildLayerScene(heroFresh, heroPlan, heroArm)?.children?.length === 1,
+  'part layer prune isolates the part subtree');
+const layeredDoc = parseSvg('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40"><g style="opacity:0.5"><g id="a"><rect x="2" y="2" width="10" height="10" fill="#fff"/></g></g><g id="b"><rect x="20" y="2" width="10" height="10" fill="#fff"/></g></svg>');
+const layeredScene = buildScene(layeredDoc, { viewMatrix: [1, 0, 0, 1, 0, 0], space: 'user' });
+const layerPlan = analyzePartLayers(layeredScene, ['a']);
+assert(!layerPlan.ok && layerPlan.reason.startsWith('part-in-layer:'),
+  `animated part inside an effect layer falls back (${layerPlan.reason})`);
 
 // A state machine cross-fades and consumes trigger parameters.
 const walkClip = {

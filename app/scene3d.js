@@ -696,6 +696,63 @@ function objectPartPlacesFor(object) {
   return combinePartPlaces4x4(authored, animated);
 }
 
+const PART_SCALE_BUDGET_STEPS = [1, 1.25, 1.5, 2, 3, 4, 6, 8, 12, 16];
+
+function quantizeScaleBudget(value) {
+  const target = Math.max(1, Number(value) || 1);
+  for (const step of PART_SCALE_BUDGET_STEPS) {
+    if (target <= step + 1e-4) return step;
+  }
+  return PART_SCALE_BUDGET_STEPS[PART_SCALE_BUDGET_STEPS.length - 1];
+}
+
+function deltaMaxScale(matrix) {
+  if (!Array.isArray(matrix) || matrix.length < 4) return 1;
+  return Math.max(
+    1,
+    Math.hypot(Number(matrix[0]) || 0, Number(matrix[1]) || 0),
+    Math.hypot(Number(matrix[2]) || 0, Number(matrix[3]) || 0),
+  );
+}
+
+/**
+ * Union of parts that any clip or authored transform can move for this object,
+ * plus the largest scale they animate to. The retained WebGL2 layer plan bakes
+ * each part once at full projected resolution times that budget, so a scale
+ * animation stays sharp instead of re-rasterising every frame.
+ */
+function objectPartPlanInfo(object, currentParts = null) {
+  const keys = new Set();
+  const budgets = {};
+  const authored = authoredPartDeltas(object);
+  for (const [key, matrix] of Object.entries(authored)) {
+    keys.add(key);
+    budgets[key] = Math.max(budgets[key] || 1, deltaMaxScale(matrix));
+  }
+  for (const clip of state.animations || []) {
+    for (const track of clip.tracks || []) {
+      if (track.target !== object.id || !track.part) continue;
+      keys.add(track.part);
+      if (track.property !== 'scale' && track.property !== 'transform') continue;
+      for (const key of track.keys || []) {
+        const value = key?.value;
+        if (track.property === 'scale' && Array.isArray(value)) {
+          const scale = Math.max(Math.abs(Number(value[0]) || 0), Math.abs(Number(value[1]) || 0));
+          budgets[track.part] = Math.max(budgets[track.part] || 1, scale);
+        } else if (track.property === 'transform' && value && Array.isArray(value.scale)) {
+          const scale = Math.max(Math.abs(Number(value.scale[0]) || 0), Math.abs(Number(value.scale[1]) || 0));
+          budgets[track.part] = Math.max(budgets[track.part] || 1, scale);
+        }
+      }
+    }
+  }
+  for (const key of Object.keys(currentParts || {})) keys.add(key);
+  const keyList = [...keys].sort();
+  const quantized = {};
+  for (const key of keyList) quantized[key] = quantizeScaleBudget(budgets[key] || 1);
+  return { keys: keyList, budgets: quantized };
+}
+
 function objectRenderOpacity(object) {
   const entry = displayAnimationEntry(object);
   if (entry?.opacity != null) return Math.max(0, Math.min(1, Number(entry.opacity)));
@@ -2559,6 +2616,7 @@ function ensureTimelineEditable() {
 
 let timelinePreviewRaf = 0;
 let timelinePreviewLast = 0;
+let timelineTimeUiLast = 0;
 
 function timelineMachineFor(object) {
   if (!object) return null;
@@ -2615,13 +2673,14 @@ function startTimelinePreviewLoop() {
     syncTimelinePreviewButton();
     return;
   }
-  if (state.workbenchPanel !== 'timeline') return;
+  // Preview playback is not tied to the animation panel: leaving the Timeline
+  // keeps the authored animation running in the normal scene view.
   if (state.playback?.active && !state.playback.paused) return;
   if (!selectedTimelineClip()) return;
   timelinePreviewLast = performance.now();
   const tick = (now) => {
     timelinePreviewRaf = 0;
-    if (!state.timelinePreviewPlaying || state.workbenchPanel !== 'timeline') return;
+    if (!state.timelinePreviewPlaying) return;
     if (state.playback?.active && !state.playback.paused) return;
     const dt = Math.min(0.1, Math.max(0, (now - timelinePreviewLast) / 1000));
     timelinePreviewLast = now;
@@ -2676,7 +2735,9 @@ function advanceTimelinePreview(dt) {
     transition.fromTime += step;
     if (transition.elapsed >= transition.duration - 1e-9) state.timelineTransition = null;
   }
-  const object = selectedObject();
+  const previewObjectId = state.animationPreview?.objectId;
+  const object = (previewObjectId && state.objects.find((entry) => entry.id === previewObjectId))
+    || selectedObject();
   const machine = timelineMachineFor(object);
   const mapping = machine && state.timelineStateName
     ? (machine.states || []).find((entry) => entry.name === state.timelineStateName)
@@ -2694,7 +2755,15 @@ function advanceTimelinePreview(dt) {
     }
   }
   state.timelineTime = Math.max(0, Math.min(duration, next));
-  updateTimelineTimeInputs();
+  // Keep the numeric scrubber/time label in sync without mutating visible DOM
+  // inputs every 60 Hz frame; the animation time itself stays exact.
+  if (state.workbenchPanel === 'timeline') {
+    const now = performance.now();
+    if (now - timelineTimeUiLast >= 32) {
+      timelineTimeUiLast = now;
+      updateTimelineTimeInputs();
+    }
+  }
   applyTimelinePreview();
   return timelineStateSnapshot();
 }
@@ -3502,18 +3571,75 @@ function clearTimelinePreview() {
   requestRender(1);
 }
 
+// A single-clip scene, or a state machine with exactly one state, has a natural
+// default pose: start looping it in the scene view as soon as the document is
+// available, even when the Timeline panel has never been opened.
+function autoStartDefaultAnimationPreview() {
+  if (state.playback?.active || state.animationPreview || state.timelinePreviewPlaying) return false;
+  if (state.workbenchPanel === 'timeline') return false;
+  if (!(state.animations || []).length) return false;
+  let clip = null;
+  let stateName = null;
+  let objectId = null;
+  for (const machine of state.stateMachines || []) {
+    const states = machine.states || [];
+    if (states.length !== 1) continue;
+    const mapping = states[0];
+    const candidate = state.animations.find((entry) => entry.id === mapping.clip);
+    if (!candidate) continue;
+    const object = state.objects.find((entry) => entry.id === machine.objectId);
+    if (!object) continue;
+    clip = candidate;
+    stateName = mapping.name;
+    objectId = object.id;
+    break;
+  }
+  if (!clip && state.animations.length === 1) {
+    clip = state.animations[0];
+    const target = (clip.tracks || []).find((track) => track.target)?.target || null;
+    objectId = target && state.objects.some((entry) => entry.id === target) ? target : null;
+  }
+  if (!clip) return false;
+  state.animationClipId = clip.id;
+  state.timelineStateName = stateName;
+  state.timelineTime = 0;
+  state.timelineKey = null;
+  state.timelineTransition = null;
+  state.timelinePreviewPlaying = true;
+  const preview = applyTimelinePreview();
+  if (!preview) {
+    state.timelinePreviewPlaying = false;
+    return false;
+  }
+  startTimelinePreviewLoop();
+  syncTimelinePreviewButton();
+  requestFullRender();
+  return true;
+}
+
 // --- timeline graph over time ----------------------------------------------
 
 const TIMELINE_GRAPH_RULER = 24;
 const TIMELINE_GRAPH_ROW = 38;
 let timelineGraphLayout = null;
 let timelineGraphRaf = 0;
+let timelineGraphLastDraw = 0;
 
 function scheduleTimelineGraph() {
   if (!timelineGraphCanvas) return;
+  if (state.workbenchPanel !== 'timeline') return;
   if (timelineGraphRaf) return;
   timelineGraphRaf = requestAnimationFrame(() => {
     timelineGraphRaf = 0;
+    const now = performance.now();
+    // The graph is a secondary readout; redrawing its full Canvas2D surface at
+    // 60 Hz while the retained viewport is animating stole frame time on
+    // software GL. Keep in sync when paused, cap to ~30 Hz during playback.
+    if (state.timelinePreviewPlaying && now - timelineGraphLastDraw < 32) {
+      scheduleTimelineGraph();
+      return;
+    }
+    timelineGraphLastDraw = now;
     drawTimelineGraph();
   });
 }
@@ -6859,8 +6985,11 @@ function setWorkbenchPanel(panel) {
     syncTimelineUI();
     applyTimelinePreview();
     startTimelinePreviewLoop();
-  } else if (state.timelinePreviewPlaying || timelinePreviewRaf) {
-    pauseTimelinePreview();
+  } else if (state.timelinePreviewPlaying) {
+    // Closing the animation panel must not stop a playing animation; keep the
+    // preview loop and its full-resolution retained frame updates running.
+    syncTimelinePreviewButton();
+    startTimelinePreviewLoop();
   }
 }
 
@@ -10068,16 +10197,29 @@ function renderWebGL2Retained(quality) {
   // Both keep the retained WebGL2 path active, which is what lets Play and
   // camera drags hold 60 FPS at DPR 2 instead of falling back to the full-view
   // CPU compositor.
+  const vectorAnimationActive = Boolean(state.animationPreview
+    || (state.playback?.active && !state.playback.paused)
+    || (state.modal?.kind === 'part' && state.modal.keyMode));
   const partAdaptive = Boolean(state.modal?.kind === 'part'
     || state.animationPreview
     || (state.playback?.active && !state.playback.paused));
-  const renderEntries = sorted.map((entry) => ({
-    ...entry,
-    displayOpacity: objectRenderOpacity(entry.object),
-    displayParts: objectPartPlacesFor(entry.object),
-    partPreview: state.modal?.kind === 'part',
-    partAdaptive,
-  }));
+  const renderEntries = sorted.map((entry) => {
+    const displayParts = objectPartPlacesFor(entry.object);
+    const planInfo = vectorAnimationActive && entry.object.kind === 'svg'
+      && displayParts && Object.keys(displayParts).length
+      ? objectPartPlanInfo(entry.object, displayParts)
+      : null;
+    return {
+      ...entry,
+      displayOpacity: objectRenderOpacity(entry.object),
+      displayParts,
+      partPreview: state.modal?.kind === 'part',
+      partAdaptive,
+      partVectorAnimation: Boolean(planInfo?.keys?.length),
+      partPlanKeys: planInfo?.keys || null,
+      partScaleBudget: planInfo?.budgets || null,
+    };
+  });
   const result = state.sceneGL2.render({
     entries: renderEntries,
     camera,
@@ -10227,6 +10369,45 @@ function drawWaterOverlay(records, width, height, region) {
   return true;
 }
 
+function underlayCacheKey(w, h, gpu, camera, region, playing) {
+  const selected = state.selectedIds.join(',');
+  const objects = playing ? '' : state.objects.map((object) => {
+    const matrix = objectDisplayMatrix(object, camera);
+    return `${object.id}:${object.visible !== false ? 1 : 0}:${matrix.map((value) => value.toFixed(4)).join(',')}`;
+  }).join(';');
+  return [
+    w, h, gpu ? 1 : 0, state.rendererEffective, state.view.mode,
+    region.x, region.y, region.w, region.h,
+    camera.view.join(','), camera.type, camera.fov, camera.warp, camera.nearClip ? 1 : 0,
+    state.gridFloor ? 1 : 0, state.gridBackdrop ? 1 : 0, state.gridSide ? 1 : 0,
+    playing ? 1 : 0, selected, objects,
+  ].join('|');
+}
+
+function retainedOverlayCacheKey(w, h, gpu, camera, region, playing, waterVisible) {
+  if (!gpu) return null;
+  if (state.modal || state.dragging) return null;
+  if (state.selectedPart || partSelectionEntries().length) return null;
+  if (state.workbenchPanel === 'timeline' && state.timelineKey) return null;
+  const objects = state.objects.map((object) => {
+    const matrix = objectDisplayMatrix(object, camera);
+    return `${object.id}:${object.visible !== false ? 1 : 0}:${matrix.map((value) => value.toFixed(4)).join(',')}`;
+  }).join(';');
+  const selected = state.selectedIds.join(',');
+  const cameraMask = cameraSelected() ? 1 : 0;
+  return [
+    w, h, state.rendererEffective, state.view.mode,
+    region.x, region.y, region.w, region.h,
+    camera.view.join(','), camera.type, camera.fov, camera.warp, camera.nearClip ? 1 : 0,
+    state.playback?.active ? 1 : 0, state.playback?.paused ? 1 : 0,
+    state.selected?.kind || '', state.selected?.id || '', selected,
+    state.cameraInSelection ? 1 : 0, cameraMask,
+    state.camera.matrix.join(','), state.camera.fov, state.camera.resolution.join(','),
+    state.sceneRadius, state.gridFloor ? 1 : 0, state.gridBackdrop ? 1 : 0, state.gridSide ? 1 : 0,
+    state.editRevision, state.history.undo.length, waterVisible ? 1 : 0, objects,
+  ].join('|');
+}
+
 function paint() {
   const w = canvas.width;
   const h = canvas.height;
@@ -10234,34 +10415,47 @@ function paint() {
     && (state.rendererEffective === 'webgpu' || state.last?.retained === true);
   ctx2d = underlayCtx;
   ctx2d.setTransform(1, 0, 0, 1, 0, 0);
-  drawBackground(w, h);
   overlayCtx.setTransform(1, 0, 0, 1, 0, 0);
-  overlayCtx.clearRect(0, 0, w, h);
-  if (!state.last) return;
+  if (!state.last) {
+    drawBackground(w, h);
+    overlayCtx.clearRect(0, 0, w, h);
+    state.underlayKey = null;
+    state.overlayKey = null;
+    return;
+  }
   const { region, camera, composite } = state.last;
   const playing = Boolean(state.playback?.active);
-  if (state.view.mode === 'orbit') {
-    // Grid and axes are navigation overlays and stay visible in Orbit view
-    // during Play too; page outlines are authoring-only.
-    drawWorldGrid(camera, region);
-    if (!playing) drawPageOutlines(camera, region);
-    drawAxisGuides(camera, region);
-    drawAxisGuideMarkers();
-  } else {
-    drawCameraMask(region);
-    // The grid and world axes are navigation references, not scene artwork.
-    // Keep them under the camera image in camera view and editor Play so the
-    // floor and world origin stay readable while playing; exported frames skip
-    // paint() entirely and remain clean. Clip to the camera rectangle so the
-    // letterbox mask is not crossed.
-    ctx2d.save();
-    ctx2d.beginPath();
-    ctx2d.rect(region.x, region.y, region.w, region.h);
-    ctx2d.clip();
-    drawWorldGrid(camera, region);
-    drawAxisGuides(camera, region);
-    drawAxisGuideMarkers();
-    ctx2d.restore();
+  // In retained mode the underlay holds only background, grid, page outlines
+  // and axes. Animation playback leaves those untouched, so redrawing the full
+  // Canvas2D layer every frame wasted the frame budget; keep it cached until a
+  // camera, grid, selection or page-outline input changes.
+  const key = gpu ? underlayCacheKey(w, h, gpu, camera, region, playing) : null;
+  if (!gpu || state.underlayKey !== key) {
+    drawBackground(w, h);
+    if (state.view.mode === 'orbit') {
+      // Grid and axes are navigation overlays and stay visible in Orbit view
+      // during Play too; page outlines are authoring-only.
+      drawWorldGrid(camera, region);
+      if (!playing) drawPageOutlines(camera, region);
+      drawAxisGuides(camera, region);
+      drawAxisGuideMarkers();
+    } else {
+      drawCameraMask(region);
+      // The grid and world axes are navigation references, not scene artwork.
+      // Keep them under the camera image in camera view and editor Play so the
+      // floor and world origin stay readable while playing; exported frames skip
+      // paint() entirely and remain clean. Clip to the camera rectangle so the
+      // letterbox mask is not crossed.
+      ctx2d.save();
+      ctx2d.beginPath();
+      ctx2d.rect(region.x, region.y, region.w, region.h);
+      ctx2d.clip();
+      drawWorldGrid(camera, region);
+      drawAxisGuides(camera, region);
+      drawAxisGuideMarkers();
+      ctx2d.restore();
+    }
+    state.underlayKey = gpu ? key : null;
   }
   if (!gpu && composite) {
     // Preview animation renders below the backing resolution and scales up.
@@ -10286,12 +10480,20 @@ function paint() {
   // scene canvases. Otherwise the overlay layer stays hidden. Play keeps the
   // same selection overlay so clicking an entity (or a scene-list row) still
   // selects and outlines it while the simulation runs.
-  if (gpu || waterVisible) {
+  const overlayTarget = gpu || waterVisible;
+  if (overlayTarget) {
     if (overlayCanvas) overlayCanvas.hidden = false;
     ctx2d = overlayCtx;
   } else if (overlayCanvas) {
     overlayCanvas.hidden = true;
+    ctx2d = underlayCtx;
   }
+  const overlayKey = retainedOverlayCacheKey(w, h, gpu, camera, region, playing, waterVisible);
+  if (gpu && overlayKey && state.overlayKey === overlayKey) {
+    ctx2d = underlayCtx;
+    return;
+  }
+  if (overlayTarget || gpu) overlayCtx.clearRect(0, 0, w, h);
   if (state.view.mode === 'camera') {
     ctx2d.save();
     ctx2d.beginPath();
@@ -10306,6 +10508,7 @@ function paint() {
   drawAxisConstraint(camera, region);
   if (state.view.mode === 'camera') ctx2d.restore();
   drawAxisGizmo(camera);
+  state.overlayKey = gpu ? overlayKey : null;
   ctx2d = underlayCtx;
 }
 
@@ -14826,6 +15029,13 @@ async function applySceneDocument(input, sources = {}) {
   state.materialPreviewTargetId = null;
   state.materialGraphActive = false;
 
+  pauseTimelinePreview();
+  state.animationPreview = null;
+  state.timelineTransition = null;
+  state.timelineKey = null;
+  state.timelineStateName = null;
+  state.animationClipId = null;
+  state.timelineTime = 0;
   state.camera = cameraFromDocument(doc.camera);
   const editor = doc.editor || {};
   if (editor.grid) {
@@ -14850,6 +15060,15 @@ async function applySceneDocument(input, sources = {}) {
   syncHistoryButtons();
   applyRenderMode(editor.renderMode === 'rendered' ? 'rendered' : 'editor');
   await refreshLoadedMaterials();
+  if (state.workbenchPanel === 'timeline') {
+    state.timelinePreviewPlaying = Boolean(selectedTimelineClip());
+    if (state.timelinePreviewPlaying) {
+      applyTimelinePreview();
+      startTimelinePreviewLoop();
+    }
+  } else {
+    autoStartDefaultAnimationPreview();
+  }
   state.projectDirty = false;
   updateSceneMeta();
   requestRender(1);
@@ -16339,7 +16558,7 @@ window.__scene3d = {
     return true;
   },
   async sceneSnapshot() {
-    const { doc, files } = await serializeSceneDocument();
+    const { doc, files } = await serializeSceneDocument({ allAssets: true });
     return {
       doc,
       files: files.map((file) => ({ src: file.src, bytes: Array.from(file.bytes) })),
