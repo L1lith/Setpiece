@@ -1663,6 +1663,48 @@ Each of these was a real bug. Do not reintroduce them.
      half-blend midpoint, that paused-Play transitions honour walk->jump 0.18 s,
      and that the transition/default blend controls write back to the machine.
 
+
+160. **Animated SVG parts are baked with enough margin to never clip.** Retained
+     backends baked a document into a texture sized to the viewBox (and the CPU
+     compositor blitted only the projected object rectangle), so a part moved
+     outside [0, width] x [0, height] — Pip's head lifting during Jump, the arm
+     swinging right during Walk — was cut off at an invisible rectangle. The
+     new `engine/src/animation-bounds.js` samples every part-track key time
+     against a temporary user-space scene (`applyPartTransforms` + `partBounds`)
+     and computes directional margins from the real geometry bounds plus a small
+     antialias safety. For the demo character the result is `{left:1.54,
+     top:3.54, right:3.54, bottom:4.54}` user units. Retained SVG textures in
+     `scene-gl2.js` and `integrations/lilis/renderer.js` bake with the padded
+     view offset, and the quad model shifts by `-padding` and scales by
+     `size + padding` so the original document rect stays in the same world
+     position; pick sampling maps the full padded texture, so transparent margin
+     clicks through. `scene3d` stores the padding on `object.animationPadding`
+     (signature-cached so key edits invalidate it), pads CPU blit `entryCropRect`
+     and compositor overlap rects, and reports it in `measure().objects[].animationPadding`.
+     `animation-bounds.js` is in the Lili vendor bundle list. The padded quad
+     keeps Lili parity unchanged (0.99868 / 0.1339) and the Jump head renders
+     round rather than flat-topped.
+161. **Selecting a keyframe boxes its target part and draws its trajectory.**
+     `drawKeyframeOverlay` runs after the normal blue selection outline whenever
+     Timeline is open and Play is not running. It walks the object's user-space
+     tree read-only (local matrices + the entry's 2x3 part deltas, never mutating
+     `object.scene`), computes the targeted part's user-space bounds for the
+     current preview pose, maps that quad through `objectDisplayMatrix(override)`
+     + `artworkPlacement`, and draws an amber box with corner ticks and a compact
+     `part · property` label; object-level keys box the whole object. The motion
+     trajectory samples the selected clip at 48 intervals plus every key time:
+     position tracks trace the shape centre, while rotation/scale tracks trace
+     the bounds corner farthest from the user origin so arcs and expansion are
+     visible even when the pivot is stationary. It draws a dark-outlined amber
+     polyline with a midpoint direction arrow, keyframe diamonds (selected key
+     white), and a white current-playhead marker; the path respects near
+     clipping and the camera-view region clip. `measure().keyframeOverlay`
+     exposes target/part/property/box/boxSize/current/trajectory for checks.
+     `demo-check` clicks the Jump arm key and asserts an arm-only box
+     (14 x 59 px) with a >20 px trajectory and >8 points, then clicks the scale
+     key and asserts the corner trajectory mode; `anim-check` verifies the
+     padding calculation. The overlay also works on the CPU compositor.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the

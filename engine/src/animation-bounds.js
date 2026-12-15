@@ -1,0 +1,152 @@
+// Content bounds for animated SVG parts.
+//
+// A part transform moves SVG geometry in the document's user space. Retained
+// backends bake a document into a texture sized to the viewBox, and the CPU
+// compositor blits only a projected object rectangle; geometry that swings
+// outside [0, width] x [0, height] was clipped by that invisible texture or
+// blit boundary. This module samples every key time of an object's part tracks
+// against a temporary user-space scene and returns the extra margin needed on
+// each side. The offsets are stable for a set of clips, so the quad mapping and
+// texture layout stay fixed while the animation plays.
+import { buildScene } from './document.js';
+import { userSpaceOf } from './camera.js';
+import { applyPartTransforms, partBounds } from './parts.js';
+import { partMatrix, sampleClip } from './animation.js';
+
+export const ZERO_PADDING = Object.freeze({ left: 0, top: 0, right: 0, bottom: 0 });
+
+export function normalizePadding(padding) {
+  if (!padding || typeof padding !== 'object') return ZERO_PADDING;
+  const read = (value) => (Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0);
+  const next = {
+    left: read(padding.left),
+    top: read(padding.top),
+    right: read(padding.right),
+    bottom: read(padding.bottom),
+  };
+  if (next.left === 0 && next.top === 0 && next.right === 0 && next.bottom === 0) return ZERO_PADDING;
+  return next;
+}
+
+export function samePadding(a, b) {
+  const na = normalizePadding(a);
+  const nb = normalizePadding(b);
+  return Math.abs(na.left - nb.left) < 1e-4
+    && Math.abs(na.top - nb.top) < 1e-4
+    && Math.abs(na.right - nb.right) < 1e-4
+    && Math.abs(na.bottom - nb.bottom) < 1e-4;
+}
+
+/** Convert a padding expressed in viewBox user units to document pixels. */
+export function paddingPixels(doc, padding) {
+  const pad = normalizePadding(padding);
+  const [uw, uh] = userSpaceOf(doc || { width: 1, height: 1, viewBox: null });
+  const sx = (Number(doc?.width) || uw || 1) / Math.max(1e-6, uw || 1);
+  const sy = (Number(doc?.height) || uh || 1) / Math.max(1e-6, uh || 1);
+  return {
+    left: pad.left * sx,
+    top: pad.top * sy,
+    right: pad.right * sx,
+    bottom: pad.bottom * sy,
+  };
+}
+
+function matrixTo2x3(matrix) {
+  return [matrix[0], matrix[1], matrix[4], matrix[5], matrix[12], matrix[13]];
+}
+
+function placesFromSample(sample, objectId) {
+  const places = {};
+  for (const [key, tracks] of sample.parts || []) {
+    const separator = key.indexOf('|');
+    if (separator <= 0) continue;
+    if (key.slice(0, separator) !== objectId) continue;
+    const part = key.slice(separator + 1);
+    if (!part) continue;
+    places[part] = matrixTo2x3(partMatrix(tracks));
+  }
+  return places;
+}
+
+/**
+ * Extra user-space margin required around a document so every animated part
+ * stays inside the baked texture / projected blit rectangle across all clips.
+ * Part rotation and scale are sampled at every key time, which bounds the
+ * interpolated poses for normal animation curves.
+ */
+export function contentPaddingForAnimations({
+  doc,
+  decodeImage = null,
+  objectId,
+  animations = [],
+} = {}) {
+  if (!doc || !objectId) return ZERO_PADDING;
+  const [uw, uh] = userSpaceOf(doc);
+  const relevantTracks = [];
+  const times = new Set([0]);
+  for (const clip of animations || []) {
+    for (const track of clip.tracks || []) {
+      if (track.target !== objectId || !track.part) continue;
+      relevantTracks.push(track);
+      for (const key of track.keys || []) times.add(Math.max(0, Number(key.time) || 0));
+    }
+  }
+  if (!relevantTracks.length) return ZERO_PADDING;
+
+  let scene;
+  try {
+    scene = buildScene(doc, {
+      viewMatrix: [1, 0, 0, 1, 0, 0],
+      space: 'user',
+      decodeImage: decodeImage || (() => null),
+    });
+  } catch {
+    return ZERO_PADDING;
+  }
+
+  let minX = 0;
+  let minY = 0;
+  let maxX = uw;
+  let maxY = uh;
+  const sortedTimes = [...times].sort((a, b) => a - b);
+  for (const time of sortedTimes) {
+    // Sampling every clip at every relevant key time is cheap (a handful of
+    // keys) and catches a part whose extreme comes from a different clip.
+    for (const clip of animations || []) {
+      let hasPartTrack = false;
+      for (const track of clip.tracks || []) {
+        if (track.target === objectId && track.part) {
+          hasPartTrack = true;
+          break;
+        }
+      }
+      if (!hasPartTrack) continue;
+      const clipDuration = Math.max(1e-6, Number(clip.duration) || 1);
+      // A looping clip wraps exactly at its duration; sample the final key at
+      // duration - epsilon so the extreme pose at the loop seam is included.
+      const sampleTime = clip.loop === false
+        ? Math.min(time, clipDuration)
+        : Math.min(time, clipDuration - 1e-6);
+      const sample = sampleClip(clip, sampleTime);
+      const places = placesFromSample(sample, objectId);
+      if (!Object.keys(places).length) continue;
+      applyPartTransforms(scene, places);
+      for (const part of Object.keys(places)) {
+        const box = partBounds(scene, part);
+        if (!box) continue;
+        if (box[0] < minX) minX = box[0];
+        if (box[1] < minY) minY = box[1];
+        if (box[2] > maxX) maxX = box[2];
+        if (box[3] > maxY) maxY = box[3];
+      }
+    }
+  }
+
+  const safety = Math.max(1.5, Math.min(6, Math.max(uw, uh) * 0.035));
+  return {
+    left: Math.max(0, -minX) + safety,
+    top: Math.max(0, -minY) + safety,
+    right: Math.max(0, maxX - uw) + safety,
+    bottom: Math.max(0, maxY - uh) + safety,
+  };
+}

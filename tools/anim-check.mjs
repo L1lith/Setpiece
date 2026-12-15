@@ -9,7 +9,9 @@ import puppeteer from 'puppeteer';
 import { mkdir, readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import { createSceneDocument } from '../engine/src/scene-schema.js';
+import { parseSvg } from '../engine/src/document.js';
 import { sampleClip, blendSamples, applyObjectTracks, partMatrix } from '../engine/src/animation.js';
+import { contentPaddingForAnimations } from '../engine/src/animation-bounds.js';
 import { createStateMachine } from '../engine/src/state-machine.js';
 import { createGame } from '../runtime/game.js';
 import * as M4 from '../engine/src/mat4.js';
@@ -102,6 +104,23 @@ const base = M4.translate(0, 20, 0);
 const animated = applyObjectTracks(base, { position: [10, -5, 3], scale: [2, 2, 2] });
 assert(near(animated[12], 10) && near(animated[13], 15) && near(animated[14], 3),
   'object tracks are offsets from the simulated pose');
+
+// Animated parts that swing outside the SVG viewBox request extra baked
+// texture margin so retained backends and CPU blit rects never clip them.
+const paddingDoc = parseSvg('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40"><g id="arm"><rect x="30" y="10" width="8" height="8" fill="#ff9f43"/></g></svg>');
+const padding = contentPaddingForAnimations({
+  doc: paddingDoc,
+  objectId: 'actor',
+  animations: [{
+    id: 'reach', duration: 1, loop: true,
+    tracks: [{
+      target: 'actor', part: 'arm', property: 'position',
+      keys: [{ time: 0, value: [0, 0, 0] }, { time: 1, value: [12, -16, 0] }],
+    }],
+  }],
+});
+assert(padding.right >= 10 && padding.top >= 6 && padding.left > 0 && padding.bottom > 0,
+  `animated part padding ${JSON.stringify(padding)}`);
 
 // A state machine cross-fades and consumes trigger parameters.
 const walkClip = {

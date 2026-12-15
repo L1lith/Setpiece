@@ -19,6 +19,12 @@ import * as M4 from '../engine/src/mat4.js';
 import { createWebGL2Backend } from '../runtime/backend-webgl2.js';
 import { buildBoxMesh } from '../engine/src/material.js';
 import { voxelMesh } from '../engine/src/voxel.js';
+import {
+  ZERO_PADDING,
+  normalizePadding,
+  samePadding,
+  paddingPixels,
+} from '../engine/src/animation-bounds.js';
 
 const BAKE_TARGET = 1024;
 // Same neutral as scene3d.js EXTRUSION_SIDE_FILL: an unreadable side sample
@@ -241,7 +247,19 @@ export function createSceneGL2Renderer(canvas) {
     return reason ? { ok: false, reason } : { ok: true };
   }
 
-  async function prepareObject(object, style = 'editor') {
+  function paddedTextureLayout(doc, scale, padding) {
+    const px = paddingPixels(doc, padding);
+    return {
+      pad: normalizePadding(padding),
+      px,
+      offsetX: px.left * scale,
+      offsetY: px.top * scale,
+      texWidth: Math.max(1, Math.round(((Number(doc.width) || 1) + px.left + px.right) * scale)),
+      texHeight: Math.max(1, Math.round(((Number(doc.height) || 1) + px.top + px.bottom) * scale)),
+    };
+  }
+
+  async function prepareObject(object, style = 'editor', options = {}) {
     if (resources.has(object.id)) return resources.get(object.id);
     const reason = unsupportedReason(object, style);
     if (reason) {
@@ -258,11 +276,13 @@ export function createSceneGL2Renderer(canvas) {
         Math.sqrt(MAX_SOURCE_PIXELS / Math.max(1, doc.width * doc.height)),
         MAX_SOURCE_SIDE / longest,
       );
-      const texWidth = Math.max(1, Math.round(doc.width * scale));
-      const texHeight = Math.max(1, Math.round(doc.height * scale));
+      const padding = normalizePadding(options.padding || object.animationPadding || ZERO_PADDING);
+      const layout = paddedTextureLayout(doc, scale, padding);
+      const texWidth = layout.texWidth;
+      const texHeight = layout.texHeight;
       const decodeImage = object.imageDecoder || (() => null);
       const flat = buildScene(doc, {
-        viewMatrix: [scale, 0, 0, scale, 0, 0],
+        viewMatrix: [scale, 0, 0, scale, layout.offsetX, layout.offsetY],
         decodeImage,
       });
       const commands = compileScene(flat).commands;
@@ -278,6 +298,7 @@ export function createSceneGL2Renderer(canvas) {
         resource,
         doc,
         decodeImage,
+        padding,
         flat,
         renderFlat: flat,
         renderScale: scale,
@@ -432,6 +453,12 @@ export function createSceneGL2Renderer(canvas) {
     for (const [part, matrix] of Object.entries(parts)) {
       if (matrix) transforms[part] = matrixTo2x3(matrix);
     }
+    const desiredPadding = normalizePadding(entry.object.animationPadding || prepared.padding);
+    if (!samePadding(prepared.padding, desiredPadding)) {
+      prepared.padding = desiredPadding;
+      prepared.partSignature = null;
+      prepared.renderScale = null;
+    }
     const signature = JSON.stringify(transforms);
     if (prepared.partSignature === signature) return true;
     const projected = projectedObjectExtent(entry, camera, width, height);
@@ -448,12 +475,13 @@ export function createSceneGL2Renderer(canvas) {
     const doc = prepared.doc;
     const longest = Math.max(doc.width || 1, doc.height || 1);
     const scale = clamp(bucket / longest, 1e-3, 64);
-    const texWidth = Math.max(1, Math.round((doc.width || 1) * scale));
-    const texHeight = Math.max(1, Math.round((doc.height || 1) * scale));
+    const layout = paddedTextureLayout(doc, scale, prepared.padding);
+    const texWidth = layout.texWidth;
+    const texHeight = layout.texHeight;
     if (prepared.renderScale !== scale) {
       try {
         prepared.renderFlat = buildScene(doc, {
-          viewMatrix: [scale, 0, 0, scale, 0, 0],
+          viewMatrix: [scale, 0, 0, scale, layout.offsetX, layout.offsetY],
           decodeImage: prepared.decodeImage || (() => null),
         });
         prepared.renderScale = scale;
@@ -547,7 +575,15 @@ export function createSceneGL2Renderer(canvas) {
       }
       const prepared = resources.get(entry.object.id);
       if (!prepared) return { ok: false, reason: reasons.get(entry.object.id) || 'pending' };
-      const model = M4.multiply(entry.root, M4.scale(entry.object.size[0], entry.object.size[1], 1));
+      const padding = normalizePadding(prepared.padding);
+      const size = entry.object.size || [100, 100];
+      // The baked texture carries margin for part geometry that animates
+      // outside the viewBox; expand the quad by that same margin and shift it
+      // so the original document rect stays in the same world position.
+      const model = M4.multiply(
+        M4.multiply(entry.root, M4.translate(-padding.left, -padding.top, 0)),
+        M4.scale(size[0] + padding.left + padding.right, size[1] + padding.top + padding.bottom, 1),
+      );
       objects.push({
         objectId: entry.object.id,
         model,
