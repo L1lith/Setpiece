@@ -1030,10 +1030,10 @@ Each of these was a real bug. Do not reintroduce them.
 125. **The mouse-mode strip has fixed geometry and a sliding highlight.** It
      lives at `left: 12px` inside `main`, 12 px from the sidebar; every 32 x 32 px
      button shares one left edge with a 6 px vertical gap. Normal Select is the
-     default and keeps the existing mouse behavior; the second mode is Extrude.
-     The Extrude icon's 16 px viewBox centre is exactly `(8, 8)`. A separate
-     indicator box glides between buttons over 180 ms. Modes after Extrude are
-     placeholders and only change the pressed state.
+     default; the second mode is Edit (pencil) and the third is Extrude, followed
+     by two placeholders that only change the pressed state. Both the pencil and
+     Extrude icons have their 16 px viewBox centres at exactly `(8, 8)`. A
+     separate indicator box glides between buttons over 180 ms.
 
 126. **Extrusion is a set of textured end faces plus edge-coloured side quads.** A
      single vector fill or disjoint fills use their exact flattened path
@@ -1736,6 +1736,41 @@ Each of these was a real bug. Do not reintroduce them.
      derived keys/depths, part-row selection, viewport head/arm/body picking,
      nested group collapse/expand, object-row reset, and arm -> Timeline Part
      sync.
+
+
+163. **Viewport part editing is the Edit mouse tool; tree part editing works in
+     every mode, and G/R/S/inspector affect only that part.** `selectPickedObject`
+     runs the SVG part hit test only when `mouseMode === 'edit'`; Select, Extrude
+     and placeholders always select the whole object in the viewport. Outliner
+     part rows still select parts in any mode. Authored per-part transforms are a
+     `partTransforms` map on the object (key -> 2x3 affine in the part's parent
+     space), merged with animation places as `animation * authored` for
+     rendering, picking, padding, bounds and Lili export, and serialized in
+     `scene.json` (normalizeObject + objectToDocument + objectFromDocument) and
+     history snapshots. `beginPartModal` / `partUserTransformForModal` implement
+     G/R/S in the part's document plane: G unprojects the pointer onto the object
+     plane and converts world deltas into the parent frame, R composes an
+     in-plane rotation around the part bounds centre, S composes axis/uniform
+     scale around that centre, and the delta becomes `parent⁻¹ * G * parent *
+     start`. Ctrl snapping uses the normal 1 / 5° / 0.1 steps; X/Y axes constrain
+     plane axes, Z (or no axis) rotates in the artwork plane, and out-of-plane
+     rotation is not representable in a flat SVG part. The WebGPU renderer
+     rejects frames with authored part transforms (`part-transform`) and adapts
+     to retained WebGL2 when available, else the CPU compositor. While Timeline preview is paused
+     the same gesture edits the preview part matrix and confirm writes `position`,
+     `rotation` and/or `scale` part keyframes at the playhead (pivot compensation
+     included) without touching authored `partTransforms`; Esc/cancel restores
+     the start matrix or preview. The inspector shows the selected part's affine
+     TRS and writes back to `partTransforms`; Reset transform clears that part's
+     authored delta. Animating parts outside the viewBox expands retained/CPU
+     texture padding automatically (`animationPaddingFor` signature includes
+     authored transforms). Retained pick entries now carry `voxelMesh`,
+     `meshMaterial` and `material` markers from the render entries, fixing a
+     latent pick failure in scenes with the voxel railing that had been masked by
+     the rectangular fallback and made moved parts unpickable. `demo-check`
+     covers Select-vs-Edit picking, tree editing in Select mode, move/rotate/
+     scale isolation, undo, inspector edit and Timeline part keyframe editing;
+     `schema-check` covers partTransforms persistence.
 
 ## Retained textured-plane runtime
 

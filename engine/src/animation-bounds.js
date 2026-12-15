@@ -12,6 +12,8 @@ import { buildScene } from './document.js';
 import { userSpaceOf } from './camera.js';
 import { applyPartTransforms, partBounds } from './parts.js';
 import { partMatrix, sampleClip } from './animation.js';
+import * as M2 from './matrix.js';
+import * as M4 from './mat4.js';
 
 export const ZERO_PADDING = Object.freeze({ left: 0, top: 0, right: 0, bottom: 0 });
 
@@ -37,6 +39,42 @@ export function samePadding(a, b) {
     && Math.abs(na.bottom - nb.bottom) < 1e-4;
 }
 
+/**
+ * Authored per-part deltas: a map of part key -> 2x3 affine matrix in the
+ * part's parent space (the same delta frame part animation tracks use).
+ */
+export function normalizePartTransforms(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const out = {};
+  for (const [key, matrix] of Object.entries(value)) {
+    if (!key || !Array.isArray(matrix) || matrix.length < 6) continue;
+    const values = matrix.slice(0, 6).map((entry) => Number(entry));
+    if (values.some((entry) => !Number.isFinite(entry))) continue;
+    out[key] = values;
+  }
+  return out;
+}
+
+/**
+ * Combine authored part deltas (2x3) with animation places (4x4). Animation is
+ * applied after the authored rest pose: parent * animation * authored * local.
+ */
+export function combinePartPlaces4x4(authored, animationPlaces) {
+  const authoredMap = normalizePartTransforms(authored);
+  const animation = animationPlaces || {};
+  const keys = new Set([...Object.keys(authoredMap), ...Object.keys(animation)]);
+  if (!keys.size) return null;
+  const out = {};
+  for (const key of keys) {
+    const base = authoredMap[key] ? M4.lift(authoredMap[key]) : null;
+    const animated = animation[key] || null;
+    if (base && animated) out[key] = M4.multiply(animated, base);
+    else if (animated) out[key] = animated;
+    else if (base) out[key] = base;
+  }
+  return out;
+}
+
 /** Convert a padding expressed in viewBox user units to document pixels. */
 export function paddingPixels(doc, padding) {
   const pad = normalizePadding(padding);
@@ -51,7 +89,7 @@ export function paddingPixels(doc, padding) {
   };
 }
 
-function matrixTo2x3(matrix) {
+export function matrixTo2x3(matrix) {
   return [matrix[0], matrix[1], matrix[4], matrix[5], matrix[12], matrix[13]];
 }
 
@@ -79,9 +117,11 @@ export function contentPaddingForAnimations({
   decodeImage = null,
   objectId,
   animations = [],
+  partTransforms = null,
 } = {}) {
   if (!doc || !objectId) return ZERO_PADDING;
   const [uw, uh] = userSpaceOf(doc);
+  const authored = normalizePartTransforms(partTransforms);
   const relevantTracks = [];
   const times = new Set([0]);
   for (const clip of animations || []) {
@@ -91,7 +131,7 @@ export function contentPaddingForAnimations({
       for (const key of track.keys || []) times.add(Math.max(0, Number(key.time) || 0));
     }
   }
-  if (!relevantTracks.length) return ZERO_PADDING;
+  if (!relevantTracks.length && !Object.keys(authored).length) return ZERO_PADDING;
 
   let scene;
   try {
@@ -108,6 +148,27 @@ export function contentPaddingForAnimations({
   let minY = 0;
   let maxX = uw;
   let maxY = uh;
+  const collectBounds = (places) => {
+    if (!Object.keys(places).length) return;
+    applyPartTransforms(scene, places);
+    for (const part of Object.keys(places)) {
+      const box = partBounds(scene, part);
+      if (!box) continue;
+      if (box[0] < minX) minX = box[0];
+      if (box[1] < minY) minY = box[1];
+      if (box[2] > maxX) maxX = box[2];
+      if (box[3] > maxY) maxY = box[3];
+    }
+  };
+  const withAuthored = (places) => {
+    const combined = { ...authored };
+    for (const [part, matrix] of Object.entries(places || {})) {
+      combined[part] = authored[part] ? M2.multiply(matrix, authored[part]) : matrix;
+    }
+    return combined;
+  };
+  // Static authored part transforms apply even when a part has no clip track.
+  collectBounds(authored);
   const sortedTimes = [...times].sort((a, b) => a - b);
   for (const time of sortedTimes) {
     // Sampling every clip at every relevant key time is cheap (a handful of
@@ -128,17 +189,8 @@ export function contentPaddingForAnimations({
         ? Math.min(time, clipDuration)
         : Math.min(time, clipDuration - 1e-6);
       const sample = sampleClip(clip, sampleTime);
-      const places = placesFromSample(sample, objectId);
-      if (!Object.keys(places).length) continue;
-      applyPartTransforms(scene, places);
-      for (const part of Object.keys(places)) {
-        const box = partBounds(scene, part);
-        if (!box) continue;
-        if (box[0] < minX) minX = box[0];
-        if (box[1] < minY) minY = box[1];
-        if (box[2] > maxX) maxX = box[2];
-        if (box[3] > maxY) maxY = box[3];
-      }
+      const places = withAuthored(placesFromSample(sample, objectId));
+      collectBounds(places);
     }
   }
 

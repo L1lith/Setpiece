@@ -11,8 +11,10 @@ import { userSpaceOf, artworkPlacement } from '../../engine/src/camera.js';
 import { renderFrame } from '../../engine/src/frame.js';
 import {
   normalizePadding,
+  normalizePartTransforms,
   paddingPixels,
   contentPaddingForAnimations,
+  matrixTo2x3 as matrixTo2x3Part,
 } from '../../engine/src/animation-bounds.js';
 import { MAX_SOURCE_PIXELS, MAX_SOURCE_SIDE } from '../../engine/src/resolution.js';
 import { createImageDecoder } from '../../app/svg-images.js';
@@ -30,6 +32,7 @@ import {
 import { createStateMachine } from '../../engine/src/state-machine.js';
 import { createWebGL2Backend } from '../../runtime/backend-webgl2.js';
 import * as M4 from '../../engine/src/mat4.js';
+import * as M2 from '../../engine/src/matrix.js';
 import { entityPosition, entityRotation, entityScale } from './coordinates.js';
 
 const FALLBACK_MATERIAL = {
@@ -198,11 +201,13 @@ export function createSetpiecePlugin(entities, options = {}) {
         MAX_SOURCE_SIDE / longest,
       );
       const decodeImage = await createImageDecoder(doc, { baseUrl: url });
+      const authored = normalizePartTransforms(object.partTransforms);
       const padding = normalizePadding(contentPaddingForAnimations({
         doc,
         decodeImage,
         objectId: id,
         animations: scene.animations || [],
+        partTransforms: authored,
       }));
       const px = paddingPixels(doc, padding);
       const flat = buildScene(doc, {
@@ -211,7 +216,14 @@ export function createSetpiecePlugin(entities, options = {}) {
       });
       const texWidth = Math.max(1, Math.round(((Number(doc.width) || 1) + px.left + px.right) * scale));
       const texHeight = Math.max(1, Math.round(((Number(doc.height) || 1) + px.top + px.bottom) * scale));
-      const resource = await backend.prepareSvg({ flat, texWidth, texHeight, width: uw, height: uh });
+      const resource = await backend.prepareSvg({
+        flat,
+        transforms: Object.keys(authored).length ? authored : undefined,
+        texWidth,
+        texHeight,
+        width: uw,
+        height: uh,
+      });
       records.set(id, {
         object,
         kind: 'quad',
@@ -312,8 +324,15 @@ export function createSetpiecePlugin(entities, options = {}) {
 
   const updatePartTexture = (record, objectId, parts) => {
     if (!record.flat || !record.resource || parts == null) return false;
+    const authored = normalizePartTransforms(record.object?.partTransforms);
     const transforms = {};
-    for (const [part, matrix] of Object.entries(parts)) transforms[part] = matrixTo2x3(matrix);
+    for (const [part, matrix] of Object.entries(parts)) {
+      const animated = matrixTo2x3Part(matrix);
+      transforms[part] = authored[part] ? M2.multiply(animated, authored[part]) : animated;
+    }
+    for (const [part, matrix] of Object.entries(authored)) {
+      if (!transforms[part]) transforms[part] = matrix;
+    }
     const signature = JSON.stringify(transforms);
     if (partSignatures.get(objectId) === signature) return false;
     partSignatures.set(objectId, signature);
