@@ -161,9 +161,7 @@ import { muxMp4 } from '../engine/src/mp4.js';
 import { createGame } from '../runtime/game.js';
 import { voxelFromImageData, voxelMesh, voxelRaycast, volumeSize } from '../engine/src/voxel.js';
 import {
-  parseRadianceHdr,
-  isRadianceHdr,
-  createEnvironment,
+  decodeHdrEnvironment,
   createEnvironmentFromRgba,
   environmentIrradianceSH,
   environmentRadianceSH,
@@ -304,7 +302,8 @@ const worldHdriFile = document.getElementById('world-hdri-file');
 const worldHdriClear = document.getElementById('world-hdri-clear');
 const worldHdriMeta = document.getElementById('world-hdri-meta');
 const worldHdriFields = document.getElementById('world-hdri-fields');
-const worldHdriIntensity = document.getElementById('world-hdri-intensity');
+const worldHdriLightingIntensity = document.getElementById('world-hdri-lighting-intensity');
+const worldHdriBackgroundOpacity = document.getElementById('world-hdri-background-opacity');
 const worldHdriRotation = document.getElementById('world-hdri-rotation');
 const worldHdriBackground = document.getElementById('world-hdri-background');
 const worldHdriLighting = document.getElementById('world-hdri-lighting');
@@ -506,13 +505,8 @@ function resolveSelectedHdri() {
 }
 
 async function decodeHdriBytes(bytes, { name = 'HDRI', mime = '' } = {}) {
-  if (isRadianceHdr(bytes)) {
-    const parsed = parseRadianceHdr(bytes);
-    return {
-      env: createEnvironment({ ...parsed, name }),
-      meta: { width: parsed.width, height: parsed.height, format: 'Radiance HDR' },
-    };
-  }
+  const hdr = await decodeHdrEnvironment(bytes, { name });
+  if (hdr) return hdr;
   const blob = new Blob([bytes], { type: mime || 'image/png' });
   const bitmap = await createImageBitmap(blob);
   const sourceW = bitmap.width || 1;
@@ -533,12 +527,27 @@ async function decodeHdriBytes(bytes, { name = 'HDRI', mime = '' } = {}) {
   };
 }
 
+function hdriLightingIntensityValue(hdri = state.world?.hdri) {
+  const value = Number(hdri?.lightingIntensity ?? hdri?.intensity);
+  return Number.isFinite(value) ? Math.max(0, value) : 1;
+}
+
+function hdriBackgroundOpacityValue(hdri = state.world?.hdri) {
+  const value = Number(hdri?.backgroundOpacity);
+  return Number.isFinite(value) ? Math.max(0, value) : 1;
+}
+
 function registerHdriAsset(asset, env, meta) {
   hdriAssetMap().set(asset.id, { asset, env, meta });
   state.world = state.world || {};
   state.world.hdri = state.world.hdri || {};
   state.world.hdri.asset = asset.id;
   state.world.hdri.name = asset.name || null;
+  if (state.world.hdri.lightingIntensity == null) {
+    state.world.hdri.lightingIntensity = hdriLightingIntensityValue(state.world.hdri);
+  }
+  state.world.hdri.intensity = hdriLightingIntensityValue(state.world.hdri);
+  if (state.world.hdri.backgroundOpacity == null) state.world.hdri.backgroundOpacity = 1;
   resolveSelectedHdri();
   invalidateWorldCaches();
 }
@@ -547,7 +556,7 @@ async function loadHdriFile(file) {
   if (!file) return null;
   const bytes = new Uint8Array(await file.arrayBuffer());
   const name = file.name || 'environment.hdr';
-  const mime = file.type || (/\.hdr$/i.test(name) ? 'image/vnd.radiance' : 'image/png');
+  const mime = file.type || (/\.hdr$/i.test(name) ? 'image/vnd.radiance' : /\.exr$/i.test(name) ? 'image/x-exr' : 'image/png');
   const decoded = await decodeHdriBytes(bytes, { name, mime });
   const asset = {
     id: `asset${++state.assetSeq}`,
@@ -587,10 +596,14 @@ function ensureWorldCaches() {
   const world = state.world || {};
   const hdri = world.hdri || {};
   const env = state.worldEnvironment || null;
+  const lightingIntensity = hdriLightingIntensityValue(hdri);
+  const backgroundOpacity = hdriBackgroundOpacityValue(hdri);
+  const backgroundGain = backgroundOpacity > 1 ? backgroundOpacity : 1;
   const key = [
     env ? `${env.name || 'env'}:${env.width}x${env.height}:${env.data?.length || 0}` : 'none',
     Number(hdri.rotation) || 0,
-    Number(hdri.intensity) || 0,
+    lightingIntensity,
+    backgroundOpacity,
     Number(world.lighting?.exposure) || 1,
     Number(hdri.lighting) === 0 ? 0 : 1,
   ].join('|');
@@ -600,11 +613,14 @@ function ensureWorldCaches() {
   const radianceSH = env ? environmentRadianceSH(env, rotation) : null;
   let background = null;
   if (env) {
+    // Background opacity is independent from HDRI lighting intensity: <=100%
+    // blends the sky over the normal viewport gradient (0% hides it entirely);
+    // >100% boosts the cached sky brightness before tonemapping.
     const pixels = environmentBackgroundPixels(env, {
       width: 1024,
       height: 512,
       rotation,
-      intensity: hdri.intensity == null ? 1 : Number(hdri.intensity),
+      intensity: backgroundGain,
       exposure: Math.max(0.01, Number(world.lighting?.exposure) || 1),
     });
     background = document.createElement('canvas');
@@ -626,7 +642,8 @@ function worldLightingActive() {
 function worldHdriVisibleInViewport() {
   return state.renderMode === 'rendered'
     && Boolean(state.world?.hdri?.background)
-    && Boolean(state.worldEnvironment);
+    && Boolean(state.worldEnvironment)
+    && hdriBackgroundOpacityValue() > 0;
 }
 
 function collectMaterialEmitters(excludeObjectId = null) {
@@ -856,6 +873,7 @@ function hdriBackgroundCanvas() {
 
 function drawHdriBackground(context, width, height, camera = null, { rendered = state.renderMode === 'rendered' } = {}) {
   if (!rendered || !state.world?.hdri?.background || !state.worldEnvironment) return false;
+  if (hdriBackgroundOpacityValue() <= 0) return false;
   const pano = hdriBackgroundCanvas();
   if (!pano) return false;
   const cam = camera || state.last?.camera || null;
@@ -1055,7 +1073,13 @@ function syncWorldUI() {
   }
   if (worldHdriClear) worldHdriClear.disabled = !hdri.asset;
   if (worldHdriFields) worldHdriFields.classList.toggle('world-disabled', !hdri.asset);
-  if (worldHdriIntensity) worldHdriIntensity.value = String(hdri.intensity ?? 1);
+  const formatPercent = (value) => String(Math.round(value * 1000) / 10);
+  if (worldHdriLightingIntensity) {
+    worldHdriLightingIntensity.value = formatPercent(hdriLightingIntensityValue(hdri));
+  }
+  if (worldHdriBackgroundOpacity) {
+    worldHdriBackgroundOpacity.value = formatPercent(hdriBackgroundOpacityValue(hdri));
+  }
   if (worldHdriRotation) worldHdriRotation.value = String(hdri.rotation ?? 0);
   if (worldHdriBackground) worldHdriBackground.checked = hdri.background !== false;
   if (worldHdriLighting) worldHdriLighting.checked = hdri.lighting !== false;
@@ -11669,10 +11693,7 @@ function fillViewportBackground(context, w, h) {
   context.fillRect(0, 0, w, h);
 }
 
-function drawBackground(w, h, camera = null) {
-  // The HDRI sky is a Rendered-mode feature; Editor mode keeps the neutral
-  // workspace gradient so vectors are judged against the same backdrop.
-  if (worldHdriVisibleInViewport() && drawHdriBackground(ctx2d, w, h, camera)) return;
+function gradientBackgroundCanvas(w, h) {
   if (!state.backgroundCache
     || state.backgroundCache.width !== w
     || state.backgroundCache.height !== h) {
@@ -11682,7 +11703,26 @@ function drawBackground(w, h, camera = null) {
     fillViewportBackground(cache.getContext('2d'), w, h);
     state.backgroundCache = cache;
   }
-  ctx2d.drawImage(state.backgroundCache, 0, 0);
+  return state.backgroundCache;
+}
+
+function drawBackground(w, h, camera = null) {
+  // The HDRI sky is a Rendered-mode feature; Editor mode keeps the neutral
+  // workspace gradient so vectors are judged against the same backdrop.
+  const opacity = hdriBackgroundOpacityValue();
+  if (worldHdriVisibleInViewport()) {
+    if (opacity < 1) {
+      ctx2d.drawImage(gradientBackgroundCanvas(w, h), 0, 0);
+      ctx2d.save();
+      ctx2d.globalAlpha = clamp(opacity, 0, 1);
+      const drawn = drawHdriBackground(ctx2d, w, h, camera);
+      ctx2d.restore();
+      if (drawn) return;
+    } else if (drawHdriBackground(ctx2d, w, h, camera)) {
+      return;
+    }
+  }
+  ctx2d.drawImage(gradientBackgroundCanvas(w, h), 0, 0);
 }
 
 // --- image export -----------------------------------------------------------
@@ -11711,7 +11751,18 @@ function validExportSize(value) {
 function paintExportBackground(context, width, height, background, { camera = null, rendered = state.renderMode === 'rendered' } = {}) {
   if (background === 'transparent') return;
   if (background === 'viewport') {
-    if (rendered && drawHdriBackground(context, width, height, camera, { rendered: true })) return;
+    const opacity = hdriBackgroundOpacityValue();
+    if (rendered && opacity > 0 && drawHdriBackground(context, width, height, camera, { rendered: true })) {
+      if (opacity >= 1) return;
+      // Redraw with the normal gradient showing through for sub-100% opacity.
+      context.clearRect(0, 0, width, height);
+      fillViewportBackground(context, width, height);
+      context.save();
+      context.globalAlpha = clamp(opacity, 0, 1);
+      drawHdriBackground(context, width, height, camera, { rendered: true });
+      context.restore();
+      return;
+    }
     fillViewportBackground(context, width, height);
     return;
   }
@@ -16647,7 +16698,7 @@ async function applySceneDocument(input, sources = {}) {
       assetCache.set(sections.world.hdri.asset, cached);
     }
     const name = cached.meta.name || assetBaseName(cached.meta.src);
-    const mime = cached.meta.type || (/\.hdr$/i.test(name) ? 'image/vnd.radiance' : 'image/png');
+    const mime = cached.meta.type || (/\.hdr$/i.test(name) ? 'image/vnd.radiance' : /\.exr$/i.test(name) ? 'image/x-exr' : 'image/png');
     const decoded = await decodeHdriBytes(cached.bytes, { name, mime });
     loadedHdri = {
       asset: {
@@ -18030,7 +18081,7 @@ window.__scene3d = {
     if (!response.ok) throw new Error(`HDRI ${url}: ${response.status}`);
     const bytes = new Uint8Array(await response.arrayBuffer());
     const fileName = name || assetBaseName(url);
-    const mime = /\.hdr$/i.test(fileName) ? 'image/vnd.radiance' : 'image/png';
+    const mime = /\.hdr$/i.test(fileName) ? 'image/vnd.radiance' : /\.exr$/i.test(fileName) ? 'image/x-exr' : 'image/png';
     const decoded = await decodeHdriBytes(bytes, { name: fileName, mime });
     const before = captureHistorySnapshot();
     const asset = {
@@ -18094,10 +18145,21 @@ window.__scene3d = {
   },
   updateHdriSettings(patch = {}) {
     mutateWorldSettings((world) => {
-      for (const key of ['intensity', 'rotation', 'background', 'lighting']) {
+      for (const key of ['rotation', 'background', 'lighting']) {
         if (patch[key] === undefined) continue;
         if (key === 'background' || key === 'lighting') world.hdri[key] = Boolean(patch[key]);
         else world.hdri[key] = Number(patch[key]) || 0;
+      }
+      if (patch.lightingIntensity !== undefined || patch.intensity !== undefined) {
+        const raw = patch.lightingIntensity !== undefined ? patch.lightingIntensity : patch.intensity;
+        const value = Number(raw);
+        const intensity = Number.isFinite(value) ? Math.max(0, value) : 1;
+        world.hdri.lightingIntensity = intensity;
+        world.hdri.intensity = intensity;
+      }
+      if (patch.backgroundOpacity !== undefined) {
+        const value = Number(patch.backgroundOpacity);
+        world.hdri.backgroundOpacity = Number.isFinite(value) ? Math.max(0, value) : 1;
       }
     });
     return cloneWorldSettings(state.world.hdri);
@@ -19239,9 +19301,18 @@ worldHdriFile?.addEventListener('change', async () => {
   }
 });
 worldHdriClear?.addEventListener('click', () => clearWorldHdri());
-worldHdriIntensity?.addEventListener('change', () => {
+worldHdriLightingIntensity?.addEventListener('change', () => {
   mutateWorldSettings((world) => {
-    world.hdri.intensity = Math.max(0, Number(worldHdriIntensity.value) || 0);
+    const value = Number(worldHdriLightingIntensity.value);
+    const intensity = Number.isFinite(value) ? Math.max(0, value / 100) : 1;
+    world.hdri.lightingIntensity = intensity;
+    world.hdri.intensity = intensity;
+  });
+});
+worldHdriBackgroundOpacity?.addEventListener('change', () => {
+  mutateWorldSettings((world) => {
+    const value = Number(worldHdriBackgroundOpacity.value);
+    world.hdri.backgroundOpacity = Number.isFinite(value) ? Math.max(0, value / 100) : 1;
   });
 });
 worldHdriRotation?.addEventListener('change', () => {

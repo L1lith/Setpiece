@@ -93,9 +93,10 @@ export function prepareLighting(world = {}, environment = null, options = {}) {
   const ambient = hexToLinearRgb(lighting.ambientColor || '#ffffff').map(
     (channel) => channel * Math.max(0, finite(lighting.ambientIntensity, 0.15)),
   );
+  const hdriLightingIntensity = Math.max(0, finite(hdri.lightingIntensity ?? hdri.intensity, 1));
   const envStrength = hdri.lighting === false
     ? 0
-    : Math.max(0, finite(hdri.intensity, 1)) * Math.max(0, finite(lighting.environmentIntensity, 1));
+    : hdriLightingIntensity * Math.max(0, finite(lighting.environmentIntensity, 1));
   const envSH = environment && envStrength > 0 && options.envSH
     ? options.envSH.map((entry) => entry.map((channel) => channel * envStrength))
     : environment && envStrength > 0

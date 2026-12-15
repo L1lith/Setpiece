@@ -567,7 +567,7 @@ void main() {
 function shaderContext(frame = {}) {
   const lighting = frame.lighting || null;
   const uniforms = lightingUniforms(lighting);
-  const intensity = Math.max(0, Number(frame.world?.hdri?.intensity ?? 1) || 0);
+  const intensity = Math.max(0, Number(frame.world?.hdri?.lightingIntensity ?? frame.world?.hdri?.intensity ?? 1) || 0);
   const rawIrradiance = frame.envSH || null;
   const radiance = frame.radianceSH
     || (frame.environment

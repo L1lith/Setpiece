@@ -11,12 +11,16 @@
 import puppeteer from 'puppeteer';
 import { mkdirSync, writeFileSync, readFileSync, copyFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { deflateSync } from 'node:zlib';
 import { decodePNG } from '../engine/src/png-decode.js';
 import { startWorkspaceServer } from './gpu-harness.mjs';
 import {
   encodeRadianceHdr,
   parseRadianceHdr,
   isRadianceHdr,
+  isOpenExr,
+  parseOpenExr,
+  decodeHdrEnvironment,
   createEnvironment,
   environmentIrradianceSH,
   environmentRadianceSH,
@@ -94,6 +98,154 @@ function makeSkyHdr(width = 128, height = 64) {
 const hdrBytes = makeSkyHdr();
 const hdrPath = join(OUT, 'hdri-sky.hdr');
 writeFileSync(hdrPath, hdrBytes);
+const exrBytes = makeOpenExr(64, 32, 3);
+const exrPath = join(OUT, 'hdri-sky.exr');
+writeFileSync(exrPath, exrBytes);
+// Minimal OpenEXR scanline writer for fixtures (float32 B/G/R, compression
+// 0 none / 1 RLE / 2 ZIPS / 3 ZIP). Mirrors the OpenEXR scanline layout.
+function makeOpenExr(width, height, compression = 3) {
+  const cstr = (text) => new TextEncoder().encode(`${text}\0`);
+  const attr = (name, type, data) => {
+    const n = cstr(name);
+    const t = cstr(type);
+    const head = new Uint8Array(n.length + t.length + 4);
+    head.set(n, 0);
+    head.set(t, n.length);
+    new DataView(head.buffer).setUint32(n.length + t.length, data.length, true);
+    const out = new Uint8Array(head.length + data.length);
+    out.set(head, 0);
+    out.set(data, head.length);
+    return out;
+  };
+  const names = ['B', 'G', 'R'];
+  const chParts = names.map((name) => {
+    const n = cstr(name);
+    const part = new Uint8Array(n.length + 16);
+    part.set(n, 0);
+    const view = new DataView(part.buffer);
+    let at = n.length;
+    view.setInt32(at, 2, true); at += 4; // FLOAT
+    view.setUint8(at, 0); at += 4; // pLinear + reserved
+    view.setInt32(at, 1, true); at += 4;
+    view.setInt32(at, 1, true);
+    return part;
+  });
+  const chlistSize = chParts.reduce((sum, part) => sum + part.length, 0) + 1;
+  const chlist = new Uint8Array(chlistSize);
+  let cho = 0;
+  for (const part of chParts) { chlist.set(part, cho); cho += part.length; }
+  chlist[cho] = 0;
+  const box = new Uint8Array(16);
+  const bdv = new DataView(box.buffer);
+  bdv.setInt32(0, 0, true); bdv.setInt32(4, 0, true);
+  bdv.setInt32(8, width - 1, true); bdv.setInt32(12, height - 1, true);
+  const floatOne = new Uint8Array(4);
+  new DataView(floatOne.buffer).setFloat32(0, 1, true);
+  const headerParts = [
+    new Uint8Array([0x76, 0x2f, 0x31, 0x01, 0x02, 0, 0, 0]),
+    attr('channels', 'chlist', chlist),
+    attr('compression', 'compression', new Uint8Array([compression])),
+    attr('dataWindow', 'box2i', box),
+    attr('displayWindow', 'box2i', box.slice()),
+    attr('lineOrder', 'lineOrder', new Uint8Array([0])),
+    attr('pixelAspectRatio', 'float', floatOne),
+    attr('screenWindowCenter', 'v2f', new Uint8Array(8)),
+    attr('screenWindowWidth', 'float', floatOne),
+    new Uint8Array([0]),
+  ];
+  const predictorReorder = (raw) => {
+    const half = (raw.length + 1) >> 1;
+    const tmp = new Uint8Array(raw.length);
+    for (let i = 0; i < half; i++) tmp[i] = raw[i * 2];
+    for (let i = 0; i < raw.length - half; i++) tmp[half + i] = raw[i * 2 + 1];
+    let previous = tmp[0];
+    for (let i = 1; i < tmp.length; i++) {
+      const current = tmp[i];
+      tmp[i] = (current - previous + 128 + 256) & 255;
+      previous = current;
+    }
+    return tmp;
+  };
+  const rle = (raw) => {
+    const out = [];
+    let i = 0;
+    while (i < raw.length) {
+      let run = 1;
+      while (i + run < raw.length && raw[i + run] === raw[i] && run < 127) run += 1;
+      if (run >= 3) {
+        out.push(run - 1, raw[i]);
+        i += run;
+      } else {
+        const start = i;
+        let len = 0;
+        while (i < raw.length && len < 127) {
+          if (i + 2 < raw.length && raw[i] === raw[i + 1] && raw[i + 1] === raw[i + 2]) break;
+          i += 1;
+          len += 1;
+        }
+        out.push((-len) & 255);
+        for (let k = 0; k < len; k++) out.push(raw[start + k]);
+      }
+    }
+    return new Uint8Array(out);
+  };
+  const linesPerBlock = compression === 3 ? 16 : 1;
+  const blockCount = Math.ceil(height / linesPerBlock);
+  const headerLen = headerParts.reduce((sum, part) => sum + part.length, 0);
+  let payloadOffset = headerLen + blockCount * 8;
+  const blocks = [];
+  const offsets = [];
+  for (let block = 0; block < blockCount; block++) {
+    const y0 = block * linesPerBlock;
+    const lines = Math.min(linesPerBlock, height - y0);
+    const raw = new Uint8Array(lines * width * 3 * 4);
+    const dv = new DataView(raw.buffer);
+    let at = 0;
+    for (let line = 0; line < lines; line++) {
+      const y = y0 + line;
+      for (const name of names) {
+        for (let x = 0; x < width; x++) {
+          const u = (x + 0.5) / width;
+          const v = (y + 0.5) / height;
+          const sun = Math.exp(-Math.pow((u - 0.7) * 7, 2) - Math.pow((v - 0.3) * 9, 2));
+          const sky = Math.pow(1 - v, 1.3);
+          let value = 0.25;
+          if (name === 'R') value = 0.06 + 0.5 * sky + 2 * sun;
+          else if (name === 'G') value = 0.1 + 0.65 * sky + 1.6 * sun;
+          else value = 0.2 + 0.95 * sky + 1.1 * sun;
+          dv.setFloat32(at, value, true);
+          at += 4;
+        }
+      }
+    }
+    let data;
+    if (compression === 0) data = raw;
+    else if (compression === 1) data = rle(raw);
+    else data = deflateSync(predictorReorder(raw));
+    if ((compression === 2 || compression === 3) && data.length >= raw.length) data = raw;
+    const head = new Uint8Array(8);
+    new DataView(head.buffer).setInt32(0, y0, true);
+    new DataView(head.buffer).setInt32(4, data.length, true);
+    offsets.push(payloadOffset);
+    blocks.push([head, data]);
+    payloadOffset += 8 + data.length;
+  }
+  const out = new Uint8Array(payloadOffset);
+  let at = 0;
+  for (const part of headerParts) { out.set(part, at); at += part.length; }
+  const table = new DataView(out.buffer);
+  for (const offset of offsets) {
+    table.setUint32(at, offset, true);
+    table.setUint32(at + 4, 0, true);
+    at += 8;
+  }
+  for (const [head, data] of blocks) {
+    out.set(head, at); at += 8;
+    out.set(data, at); at += data.length;
+  }
+  return out;
+}
+
 
 // --- Node preflight ---------------------------------------------------------
 console.log('node preflight');
@@ -120,6 +272,31 @@ assert(malformedRejected, 'malformed HDR input rejected');
   assert(rle.width === 8 && rle.height === 1, 'RLE HDR resolution parsed');
   close(rle.data[0], 0.5, 1e-6, 'RLE run first red value');
   close(rle.data[4 * 3], 0.25, 1e-6, 'RLE run second red value');
+}
+
+// OpenEXR decoding across all supported scanline compressions.
+{
+  for (const compression of [0, 1, 2, 3]) {
+    const bytes = makeOpenExr(19, 23, compression);
+    assert(isOpenExr(bytes), `EXR compression ${compression} magic detected`);
+    const decoded = await parseOpenExr(bytes);
+    assert(decoded.width === 19 && decoded.height === 23,
+      `EXR compression ${compression} dimensions decode`);
+    const expectedR = 0.06 + 0.5 * Math.pow(1 - (10.5 / 23), 1.3)
+      + 2 * Math.exp(-Math.pow(((6.5 / 19) - 0.7) * 7, 2) - Math.pow(((10.5 / 23) - 0.3) * 9, 2));
+    close(decoded.data[(10 * 19 + 6) * 3], expectedR, 1e-5,
+      `EXR compression ${compression} red sample`);
+  }
+  let pizRejected = false;
+  try { await parseOpenExr(makeOpenExr(4, 4, 4)); } catch (error) {
+    pizRejected = /PIZ compression is not supported/.test(String(error.message));
+  }
+  assert(pizRejected, 'unsupported PIZ EXR reports a readable error');
+  const exrEnv = await decodeHdrEnvironment(exrBytes, { name: 'sky.exr' });
+  const hdrEnv = await decodeHdrEnvironment(hdrBytes, { name: 'sky.hdr' });
+  assert(exrEnv?.meta?.format === 'OpenEXR' && exrEnv.env.width === 64 && exrEnv.env.height === 32,
+    'EXR fixture decodes to an OpenEXR environment');
+  assert(hdrEnv?.meta?.format === 'Radiance HDR', 'Radiance fixture still decodes through the unified helper');
 }
 
 // Uniform sky SH normalisation: diffuse radiance equals sky radiance.
@@ -151,11 +328,13 @@ assert(malformedRejected, 'malformed HDR input rejected');
   });
   assert(migrated.world.hdri.asset === null && migrated.world.hdri.background === true,
     'default world has no HDRI and background enabled');
+  assert(migrated.world.hdri.lightingIntensity === 1 && migrated.world.hdri.backgroundOpacity === 1,
+    'default HDRI lighting intensity and background opacity are both 100%');
   assert(migrated.world.lighting.enabled === false, 'lighting is opt-in (unlit default)');
   const withWorld = createSceneDocument({
     name: 'World roundtrip',
     world: {
-      hdri: { asset: 'asset7', name: 'sky.hdr', intensity: 1.4, rotation: 35, background: true, lighting: false },
+      hdri: { asset: 'asset7', name: 'sky.hdr', intensity: 1.4, lightingIntensity: 1.4, backgroundOpacity: 0.5, rotation: 35, background: true, lighting: false },
       lighting: {
         enabled: true, exposure: 0.8, ambientColor: '#334455', ambientIntensity: 0.2,
         environmentIntensity: 0.7, emitterStrength: 2.5,
@@ -168,8 +347,9 @@ assert(malformedRejected, 'malformed HDR input rejected');
     },
   });
   const reloaded = migrateSceneDocument(JSON.parse(JSON.stringify(withWorld)));
-  assert(reloaded.world.hdri.asset === 'asset7' && reloaded.world.hdri.rotation === 35,
-    'HDRI reference and controls round-trip');
+  assert(reloaded.world.hdri.asset === 'asset7' && reloaded.world.hdri.rotation === 35
+    && reloaded.world.hdri.lightingIntensity === 1.4 && reloaded.world.hdri.backgroundOpacity === 0.5,
+  'HDRI reference, lighting intensity and background opacity round-trip');
   assert(reloaded.world.lighting.enabled === true && reloaded.world.lighting.exposure === 0.8,
     'lighting settings round-trip');
   assert(reloaded.world.lighting.lights[0].id === 'sun'
@@ -463,6 +643,84 @@ try {
   assert(rotationDiff.pct > 10, `HDRI rotation pans the sky (${rotationDiff.pct}% background changed)`);
   await page.evaluate(() => window.__scene3d.updateHdriSettings({ rotation: 0 }));
 
+  // Separate HDRI lighting intensity and background opacity. Background
+  // opacity 0 hides the sky while the HDRI can still light the world; 50%
+  // blends over the normal viewport gradient; 200% brightens the sky.
+  const patchLuma = (img, patch) => {
+    let sum = 0;
+    let count = 0;
+    for (let y = patch.y; y < patch.y1; y++) {
+      for (let x = patch.x; x < patch.x1; x++) {
+        const index = (y * img.width + x) * 4;
+        sum += img.data[index] * 0.2126 + img.data[index + 1] * 0.7152 + img.data[index + 2] * 0.0722;
+        count += 1;
+      }
+    }
+    return sum / Math.max(1, count);
+  };
+  await page.evaluate(() => window.__scene3d.updateHdriSettings({ backgroundOpacity: 0 }));
+  const hiddenSky = await screenshot(page, 'rendered-hdri-bg-hidden');
+  const hiddenDiff = diffRegion(baseRendered, hiddenSky, region);
+  assert(hiddenDiff.changed === 0, 'background opacity 0% hides the HDRI completely in Rendered');
+  assert((await page.evaluate(() => window.__scene3d.worldState().backgroundVisible)) === false,
+    'world reports the background hidden at 0% opacity');
+  await page.evaluate(() => window.__scene3d.updateHdriSettings({ backgroundOpacity: 0.5 }));
+  const halfSky = await screenshot(page, 'rendered-hdri-bg-50');
+  const halfVsBase = diffRegion(baseRendered, halfSky, backgroundPatch);
+  assert(halfVsBase.pct > 30 && halfVsBase.mean < 166,
+    `background opacity 50% blends the HDRI over the viewport gradient (${halfVsBase.pct}%, mean ${halfVsBase.mean})`);
+  await page.evaluate(() => window.__scene3d.updateHdriSettings({ backgroundOpacity: 2 }));
+  const brightSky = await screenshot(page, 'rendered-hdri-bg-200');
+  const luma100 = patchLuma(renderedHdri, backgroundPatch);
+  const luma200 = patchLuma(brightSky, backgroundPatch);
+  assert(luma200 > luma100 * 1.05,
+    `background opacity 200% brightens the sky (${luma100.toFixed(1)} -> ${luma200.toFixed(1)})`);
+  await page.evaluate(() => window.__scene3d.updateHdriSettings({ backgroundOpacity: 1 }));
+
+  // HDRI lighting intensity is independent from the background. With ambient 0
+  // and no world lights, HDRI lighting lights the logo at 100% and leaves the
+  // sky unchanged; 0% turns the logo black while the sky stays identical.
+  await page.evaluate(() => {
+    const ed = window.__scene3d;
+    ed.setWorldLighting(true);
+    document.getElementById('world-open').click();
+    const ambient = document.getElementById('world-ambient-intensity');
+    ambient.value = '0';
+    ambient.dispatchEvent(new Event('change', { bubbles: true }));
+    const lightingIntensity = document.getElementById('world-hdri-lighting-intensity');
+    lightingIntensity.value = '100';
+    lightingIntensity.dispatchEvent(new Event('change', { bubbles: true }));
+    const backgroundOpacity = document.getElementById('world-hdri-background-opacity');
+    backgroundOpacity.value = '100';
+    backgroundOpacity.dispatchEvent(new Event('change', { bubbles: true }));
+    document.getElementById('world-open').click();
+  });
+  const hdriLight100 = await screenshot(page, 'hdri-light-intensity-100');
+  await page.evaluate(() => window.__scene3d.updateHdriSettings({ lightingIntensity: 0 }));
+  const hdriLight0 = await screenshot(page, 'hdri-light-intensity-0');
+  const lightIntensityBgDiff = diffRegion(hdriLight100, hdriLight0, backgroundPatch);
+  const lightIntensityLogoDiff = diffRegion(hdriLight100, hdriLight0, region);
+  assert(lightIntensityBgDiff.changed === 0,
+    'HDRI lighting intensity does not change the background sky');
+  assert(lightIntensityLogoDiff.changed > 5000,
+    `HDRI lighting intensity 0% stops lighting the world (${lightIntensityLogoDiff.changed} px)`);
+  await page.evaluate(() => window.__scene3d.updateHdriSettings({ lightingIntensity: 1 }));
+
+  // Hidden background + HDRI lighting still works: auto HDRI light is visible
+  // on the artwork while the backdrop stays the normal viewport gradient.
+  await page.evaluate(() => window.__scene3d.updateHdriSettings({ backgroundOpacity: 0 }));
+  const autoHiddenOn = await screenshot(page, 'hdri-auto-light-hidden-bg-on');
+  await page.evaluate(() => window.__scene3d.updateHdriSettings({ lighting: false }));
+  const autoHiddenOff = await screenshot(page, 'hdri-auto-light-hidden-bg-off');
+  const hiddenLightDiff = diffRegion(autoHiddenOn, autoHiddenOff, region);
+  const hiddenLightBg = diffRegion(autoHiddenOn, autoHiddenOff, backgroundPatch);
+  assert(hiddenLightDiff.changed > 5000 && hiddenLightBg.changed === 0,
+    'HDRI still lights the scene with a 0% background while the backdrop stays hidden');
+  await page.evaluate(() => {
+    window.__scene3d.updateHdriSettings({ lighting: true, backgroundOpacity: 1 });
+    window.__scene3d.setWorldLighting(false);
+  });
+
   // Real World UI: enable lighting, add a light, edit its name/direction.
   await page.evaluate(() => document.getElementById('world-open').click());
   await page.evaluate(() => {
@@ -489,6 +747,25 @@ try {
   assert(uiLight.enabled && uiLight.lights.length === 1 && uiLight.lights[0].name === 'Key light'
     && Math.abs(uiLight.lights[0].direction[2] - 0.84) < 1e-6,
   'World UI enables lighting and edits light name/direction/intensity');
+  const uiHdriFields = await page.evaluate(() => {
+    const lightField = document.getElementById('world-hdri-lighting-intensity');
+    const bgField = document.getElementById('world-hdri-background-opacity');
+    const before = [lightField?.value, bgField?.value];
+    lightField.value = '150';
+    lightField.dispatchEvent(new Event('change', { bubbles: true }));
+    bgField.value = '40';
+    bgField.dispatchEvent(new Event('change', { bubbles: true }));
+    const state = window.__scene3d.worldState().settings.hdri;
+    lightField.value = '100';
+    lightField.dispatchEvent(new Event('change', { bubbles: true }));
+    bgField.value = '100';
+    bgField.dispatchEvent(new Event('change', { bubbles: true }));
+    return { before, lightingIntensity: state.lightingIntensity, backgroundOpacity: state.backgroundOpacity };
+  });
+  assert(uiHdriFields.before[0] === '100' && uiHdriFields.before[1] === '100'
+    && Math.abs(uiHdriFields.lightingIntensity - 1.5) < 1e-6
+    && Math.abs(uiHdriFields.backgroundOpacity - 0.4) < 1e-6,
+  'World UI edits HDRI lighting intensity and background opacity as percentages');
   await page.evaluate(() => document.getElementById('world-open').click());
   const litFront = await screenshot(page, 'rendered-lit-front');
   const litVsUnlit = diffRegion(renderedHdri, litFront, region);
@@ -658,7 +935,7 @@ try {
     const hdriAsset = snap.doc.world.hdri.asset;
     const manifestEntry = snap.doc.assets[hdriAsset];
     const fileEntry = snap.files.find((entry) => entry.src === manifestEntry?.src);
-    ed.updateHdriSettings({ intensity: 0.25, rotation: 45 });
+    ed.updateHdriSettings({ lightingIntensity: 0.25, backgroundOpacity: 0.4, rotation: 45 });
     ed.addWorldLight('point', { name: 'Temp point', position: [10, 20, 30] });
     await ed.loadSceneSnapshot(snap);
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 500))));
@@ -681,10 +958,28 @@ try {
   assert(snapshot.fileBytes === hdrBytes.length, 'HDRI asset bytes are bundled in the snapshot files');
   assert(snapshot.world.hdriLoaded && snapshot.world.hdriMeta?.format === 'Radiance HDR',
     'loading the snapshot restores the HDRI environment');
-  assert(Math.abs(snapshot.world.settings.hdri.intensity - 1) < 1e-6
+  assert(Math.abs(snapshot.world.settings.hdri.lightingIntensity - 1) < 1e-6
+    && Math.abs(snapshot.world.settings.hdri.backgroundOpacity - 1) < 1e-6
     && snapshot.world.settings.lighting.lights.length >= 1,
   'loading the snapshot restores authored world settings and lights');
 
+  // EXR upload through the real World panel file input (ZIP-compressed EXR).
+  await page.evaluate(() => document.getElementById('world-open').click());
+  const exrInput = await page.$('#world-hdri-file');
+  await exrInput.uploadFile(exrPath);
+  await page.waitForFunction(() => document.getElementById('world-hdri-meta')?.textContent?.includes('OpenEXR'),
+    { timeout: 10_000 });
+  const exrWorld = await page.evaluate(() => {
+    document.querySelector('#render-mode button[data-render="rendered"]').click();
+    return window.__scene3d.worldState();
+  });
+  assert(exrWorld.hdriLoaded && exrWorld.hdriMeta?.format === 'OpenEXR'
+    && exrWorld.hdriMeta?.width === 64 && exrWorld.hdriMeta?.height === 32,
+  'World UI uploads and decodes ZIP OpenEXR');
+  await page.evaluate(() => document.getElementById('world-open').click());
+  const renderedExr = await screenshot(page, 'rendered-exr');
+  const exrBgDiff = diffRegion(renderedExr, baseRendered, backgroundPatch);
+  assert(exrBgDiff.pct > 50, `OpenEXR background renders in Rendered mode (${exrBgDiff.pct}%)`);
   await page.close();
 
   // --- Water graph: composites, editing, grouping, new composite -----------
@@ -982,6 +1277,12 @@ try {
     editorHdriDiff,
     hdriBackgroundDiff,
     rotationDiff,
+    hiddenDiff,
+    halfVsBase,
+    lightIntensityBgDiff,
+    lightIntensityLogoDiff,
+    hiddenLightDiff,
+    exrBgDiff,
     litVsUnlit,
     directionDiff,
     restoredDiff,
@@ -999,6 +1300,7 @@ try {
     fileBytes: snapshot.fileBytes,
     hdriLoaded: snapshot.world.hdriLoaded,
   };
+  reports.hdriLuma = { luma100, luma200 };
   reports.menu = menu;
   reports.composites = {
     editing: compositeFlow.internal,

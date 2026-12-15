@@ -96,7 +96,11 @@ export function defaultWorldSection() {
     hdri: {
       asset: null,
       name: null,
+      // Legacy alias kept in sync with lightingIntensity so older documents
+      // and APIs using hdri.intensity keep working.
       intensity: 1,
+      lightingIntensity: 1,
+      backgroundOpacity: 1,
       rotation: 0,
       background: true,
       lighting: true,
@@ -121,11 +125,17 @@ function normalizeWorldSection(world = {}) {
   const hdri = world && typeof world.hdri === 'object' ? world.hdri : {};
   const lighting = world && typeof world.lighting === 'object' ? world.lighting : {};
   const lights = Array.isArray(lighting.lights) ? lighting.lights : [];
+  const legacyIntensity = Math.max(0, finiteNumber(hdri.intensity, base.hdri.intensity));
+  const lightingIntensity = hdri.lightingIntensity == null
+    ? legacyIntensity
+    : Math.max(0, finiteNumber(hdri.lightingIntensity, legacyIntensity));
   return {
     hdri: {
       asset: typeof hdri.asset === 'string' && hdri.asset ? hdri.asset : null,
       name: typeof hdri.name === 'string' && hdri.name ? hdri.name : null,
-      intensity: Math.max(0, finiteNumber(hdri.intensity, base.hdri.intensity)),
+      intensity: lightingIntensity,
+      lightingIntensity,
+      backgroundOpacity: Math.max(0, finiteNumber(hdri.backgroundOpacity, base.hdri.backgroundOpacity)),
       rotation: finiteNumber(hdri.rotation, base.hdri.rotation),
       background: hdri.background !== false,
       lighting: hdri.lighting !== false,
