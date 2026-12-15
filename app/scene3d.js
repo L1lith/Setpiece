@@ -408,6 +408,9 @@ state.timelineDrag = null;
 state.timelinePreviewPlaying = false;
 state.timelineTransition = null;
 state.keyframeOverlayDebug = null;
+state.selectedPart = null; // { objectId, part } virtual SVG component selection
+state.vectorCollapsed = new Set();
+state.vectorPartCollapsed = new Set();
 state.exportOverride = null;
 
 // History snapshots store logical state; object records keep their parsed
@@ -453,6 +456,7 @@ function restoreHistorySnapshot(snapshot) {
   state.groupSeq = snapshot.groupSeq || state.groupSeq;
   state.sceneRadius = snapshot.sceneRadius;
   if (snapshot.view) state.view = { ...snapshot.view, target: [...snapshot.view.target] };
+  state.selectedPart = null;
   const selected = snapshot.selected;
   const selectedIds = (snapshot.selectedIds || (selected?.kind === 'object' ? [selected.id] : []))
     .filter((id) => state.objects.some((object) => object.id === id));
@@ -2606,6 +2610,26 @@ function syncTimelineStateSwitch() {
   }
 }
 
+function syncPartSelectionForTrack(track) {
+  if (!track) return;
+  const object = state.objects.find((entry) => entry.id === track.target);
+  if (!object) return;
+  const previous = state.selectedPart;
+  if (track.part && vectorPartsFor(object)?.nodes.has(track.part)) {
+    state.selectedPart = { objectId: object.id, part: track.part };
+  } else if (state.selectedPart?.objectId === object.id) {
+    state.selectedPart = null;
+  }
+  const changed = Boolean(previous !== state.selectedPart
+    && (!previous || !state.selectedPart
+      || previous.objectId !== state.selectedPart.objectId
+      || previous.part !== state.selectedPart.part));
+  if (changed) {
+    syncOutlinerPartSelection();
+    updateInspector();
+  }
+}
+
 function syncTimelineTracks(clip) {
   if (!timelineTracksEl) return;
   const selection = selectedTimelineKey();
@@ -2661,6 +2685,7 @@ function syncTimelineTracks(clip) {
           property: track.property,
           time: nearest.time,
         };
+        syncPartSelectionForTrack(track);
         state.timelineTime = nearest.time;
         state.timelineStateName = null;
         setTimelineValueInputs(track.property, nearest.value);
@@ -3062,8 +3087,13 @@ function syncTimelineUI() {
         timelinePartSelect.appendChild(option);
       }
     }
-    timelinePartSelect.value = [...timelinePartSelect.options].some((option) => option.value === previous)
-      ? previous : '';
+    const selectedPart = object ? selectedPartKey(object) : null;
+    if (selectedPart && [...timelinePartSelect.options].some((option) => option.value === selectedPart)) {
+      timelinePartSelect.value = selectedPart;
+    } else {
+      timelinePartSelect.value = [...timelinePartSelect.options].some((option) => option.value === previous)
+        ? previous : '';
+    }
     timelinePartSelect.disabled = !object;
   }
   const duration = Math.max(0.01, Number(clip?.duration) || 1);
@@ -3141,6 +3171,7 @@ function addTimelineKey() {
   const result = setTimelineKeyValue(clip, object.id, part, property, time, value, 'linear');
   if (!result) return null;
   state.timelineKey = { target: object.id, part: part || null, property, time };
+  syncPartSelectionForTrack(result.track);
   pushHistory(historyBefore);
   markProjectDirty();
   syncTimelineUI();
@@ -3603,6 +3634,7 @@ function onTimelineGraphPointerDown(event) {
       property: track.property,
       time: key.time,
     };
+    syncPartSelectionForTrack(track);
     state.timelineTime = key.time;
     state.timelineStateName = null;
     if (timelinePartSelect) timelinePartSelect.value = track.part || '';
@@ -3811,6 +3843,18 @@ timelinePropertySelect?.addEventListener('change', () => {
   }
 });
 timelinePartSelect?.addEventListener('change', () => {
+  const object = selectedObject();
+  const part = timelinePartSelect.value || null;
+  if (object) {
+    if (part && vectorPartsFor(object)?.nodes.has(part)) {
+      state.selectedPart = { objectId: object.id, part };
+    } else if (state.selectedPart?.objectId === object.id) {
+      state.selectedPart = null;
+    }
+    syncOutlinerPartSelection();
+    updateInspector();
+    requestRender(1);
+  }
   if (selectedTimelineKey()) {
     state.timelineKey = null;
     syncTimelineTracks(selectedTimelineClip());
@@ -6204,6 +6248,7 @@ function deleteSelectedObject() {
   pruneEmptyGroups();
   state.selected = null;
   state.selectedIds = [];
+  state.selectedPart = null;
   updateObjectList();
   updateSceneMeta();
   updateInspector();
@@ -6849,7 +6894,32 @@ function dismissInspector() {
   syncInspectorPin();
 }
 
+function selectVectorPart(objectId, partKey, { additive = false } = {}) {
+  const object = state.objects.find((entry) => entry.id === objectId);
+  if (!object) return null;
+  if (additive) {
+    selectObject(objectId, { additive: true });
+    return state.selectedPart ? { ...state.selectedPart } : null;
+  }
+  const tree = vectorPartsFor(object);
+  if (!partKey || !tree?.nodes?.has(partKey)) {
+    selectObject(objectId);
+    return null;
+  }
+  selectObjectInState(state, objectId, {
+    additive: false,
+    pinned: Boolean(pinnedCardFor({ kind: 'object', id: objectId })),
+  });
+  state.selectedPart = { objectId, part: partKey };
+  updateObjectList();
+  updateInspector();
+  syncTimelineForSelection();
+  requestRender(1);
+  return { ...state.selectedPart };
+}
+
 function selectObject(id, { additive = false } = {}) {
+  state.selectedPart = null;
   if (!id) {
     clearSelection();
     return;
@@ -6865,6 +6935,7 @@ function selectObject(id, { additive = false } = {}) {
 }
 
 function selectCamera({ additive = false } = {}) {
+  state.selectedPart = null;
   selectCameraInState(state, {
     additive,
     pinned: Boolean(pinnedCardFor({ kind: 'camera' })),
@@ -6876,6 +6947,7 @@ function selectCamera({ additive = false } = {}) {
 }
 
 function clearSelection() {
+  state.selectedPart = null;
   clearSelectionInState(state);
   updateObjectList();
   updateInspector();
@@ -6908,6 +6980,7 @@ function makeEyeButton(visible, label, onToggle) {
 
 function selectObjectSet(ids, { additive = false, primary = null } = {}) {
   const validIds = state.objects.map((object) => object.id);
+  state.selectedPart = null;
   if (!selectObjectSetInState(state, ids, { additive, primary, validIds })) return;
   updateObjectList();
   updateInspector();
@@ -7024,6 +7097,7 @@ function findListRow(entry) {
 }
 
 function finishListSelection(entries, primary) {
+  state.selectedPart = null;
   const ids = entries.flatMap(listEntryIds);
   state.selectedIds = [...new Set(ids)];
   state.cameraInSelection = entries.some((entry) => entry.kind === 'camera');
@@ -7051,6 +7125,7 @@ function finishListSelection(entries, primary) {
 }
 
 function toggleListEntry(entry) {
+  state.selectedPart = null;
   if (entry.kind === 'camera') {
     state.cameraInSelection = !state.cameraInSelection;
     if (!state.cameraInSelection) {
@@ -7295,6 +7370,115 @@ function entryKey(entry) {
 const orderedEntryIndex = (parentId, kind, id) =>
   outlinerOrderedEntryIndex(state, parentId, kind, id);
 
+const vectorPartsCache = new WeakMap();
+
+/**
+ * Derived SVG part tree for the outliner. Vector assets render as an automatic,
+ * non-document group whose rows mirror nested <g>/shape parts with ids or
+ * labels; rows are backed by the same keys animation tracks address.
+ */
+function vectorPartsFor(object) {
+  const scene = object?.scene || object?.renderScene;
+  if (!scene) return null;
+  const cached = vectorPartsCache.get(scene);
+  if (cached) return cached;
+  const flat = collectParts(scene).filter((part) => part.key);
+  if (!flat.length) {
+    const empty = { roots: [], nodes: new Map(), flat: [] };
+    vectorPartsCache.set(scene, empty);
+    return empty;
+  }
+  const nodes = new Map();
+  for (const part of flat) {
+    nodes.set(part.key, {
+      key: part.key,
+      label: part.label || part.key,
+      tag: part.tag || '',
+      kind: part.kind || 'shape',
+      parentKey: part.parentKey || null,
+      children: [],
+      descendantCount: 0,
+    });
+  }
+  const roots = [];
+  for (const node of nodes.values()) {
+    const parent = node.parentKey && node.parentKey !== node.key ? nodes.get(node.parentKey) : null;
+    if (parent) parent.children.push(node);
+    else roots.push(node);
+  }
+  const countDescendants = (node) => {
+    let count = 0;
+    for (const child of node.children) count += 1 + countDescendants(child);
+    node.descendantCount = count;
+    return count;
+  };
+  roots.forEach(countDescendants);
+  const result = { roots, nodes, flat };
+  vectorPartsCache.set(scene, result);
+  return result;
+}
+
+function selectedPartKey(object = selectedObject()) {
+  const selection = state.selectedPart;
+  if (!selection || !object || selection.objectId !== object.id) return null;
+  if (state.selectedIds.length !== 1) return null;
+  const tree = vectorPartsFor(object);
+  if (!tree || !tree.nodes.has(selection.part)) return null;
+  return selection.part;
+}
+
+function vectorPartLabel(object, partKey) {
+  const tree = object ? vectorPartsFor(object) : null;
+  const node = tree?.nodes?.get(partKey);
+  return node?.label || partKey;
+}
+
+function syncOutlinerPartSelection() {
+  if (!objectsEl) return;
+  const partObjectId = selectedPartKey() ? state.selectedPart.objectId : null;
+  const partKey = selectedPartKey();
+  for (const row of objectsEl.querySelectorAll('.object[data-id]')) {
+    const id = row.dataset.id;
+    if (id === 'camera') continue;
+    const partSelected = Boolean(partObjectId && partObjectId === id);
+    row.setAttribute('aria-current', String(!partSelected && state.selectedIds.includes(id)));
+    row.classList.toggle('primary', !partSelected
+      && state.selected?.kind === 'object' && state.selected.id === id);
+  }
+  for (const row of objectsEl.querySelectorAll('.vector-part, .vector-part-group')) {
+    const selected = Boolean(partKey && row.dataset.objectId === partObjectId && row.dataset.part === partKey);
+    row.setAttribute('aria-current', String(selected));
+    row.classList.toggle('primary', selected);
+  }
+}
+
+function makeDisclosureButton(collapsed, onToggle) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'disclosure';
+  button.innerHTML = '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2.5 4.5 3.5 3 3.5-3"/></svg>';
+  button.title = collapsed ? 'Expand group' : 'Collapse group';
+  button.setAttribute('aria-label', button.title);
+  button.setAttribute('aria-expanded', String(!collapsed));
+  button.addEventListener('click', (event) => {
+    event.stopPropagation();
+    onToggle();
+  });
+  return button;
+}
+
+function toggleDisclosureState(set, key, row, wrap, button) {
+  const collapsed = !set.has(key);
+  if (collapsed) set.add(key);
+  else set.delete(key);
+  row.classList.toggle('collapsed', collapsed);
+  wrap?.classList.toggle('collapsed', collapsed);
+  const title = collapsed ? 'Expand group' : 'Collapse group';
+  button.title = title;
+  button.setAttribute('aria-label', title);
+  button.setAttribute('aria-expanded', String(!collapsed));
+}
+
 function rowDropPosition(event, row, entry) {
   const depth = Number(row.dataset.depth) || 0;
   const rect = row.getBoundingClientRect();
@@ -7478,9 +7662,92 @@ function updateObjectList() {
   objectsEl.appendChild(cameraRow);
   listRows.push({ kind: 'camera' });
 
-  const appendObjectRow = (object, { inGroup = false, depth = 0, container = objectsEl } = {}) => {
+  const appendVectorPartRow = (node, object, depth, container) => {
+    const hasChildren = node.children.length > 0;
+    const selected = Boolean(state.selectedPart
+      && state.selectedPart.objectId === object.id
+      && state.selectedPart.part === node.key);
     const row = document.createElement('div');
-    row.className = `object${inGroup ? ' child' : ''}`;
+    row.className = hasChildren ? 'object vector-part-group' : 'object vector-part';
+    row.dataset.objectId = object.id;
+    row.dataset.part = node.key;
+    row.dataset.depth = String(depth);
+    row.style.paddingLeft = `${depth * 14}px`;
+    row.draggable = false;
+    row.setAttribute('aria-current', String(selected));
+    row.classList.toggle('primary', selected);
+    row.classList.toggle('eye-off', !objectVisible(object));
+    row.title = `${node.tag || node.kind} · ${node.key}`;
+    const eyeSpacer = document.createElement('span');
+    eyeSpacer.className = 'eye-spacer';
+    const hit = document.createElement('button');
+    hit.type = 'button';
+    hit.className = 'row-hit';
+    const swatch = document.createElement('span');
+    swatch.className = 'swatch';
+    const name = document.createElement('span');
+    name.className = 'key';
+    name.textContent = node.label || node.key;
+    hit.append(swatch, name);
+    if (!hasChildren) {
+      const kind = document.createElement('span');
+      kind.className = 'kind';
+      kind.textContent = node.kind === 'shape'
+        ? String(node.tag || 'shape').toUpperCase()
+        : (node.kind === 'image' ? 'IMG' : 'PART');
+      hit.append(kind);
+    }
+    hit.addEventListener('click', (event) => {
+      if (event.shiftKey || event.metaKey || event.ctrlKey) {
+        selectObject(object.id, { additive: true });
+        return;
+      }
+      selectVectorPart(object.id, node.key);
+    });
+    row.append(eyeSpacer, hit);
+    let childrenWrap = null;
+    if (hasChildren) {
+      const collapseKey = `${object.id}|${node.key}`;
+      const collapsed = state.vectorPartCollapsed.has(collapseKey);
+      const disclosure = makeDisclosureButton(collapsed, () => {
+        toggleDisclosureState(state.vectorPartCollapsed, collapseKey, row, childrenWrap, disclosure);
+      });
+      const spacer = document.createElement('span');
+      spacer.className = 'row-spacer';
+      const count = document.createElement('span');
+      count.className = 'kind row-count';
+      count.textContent = `${node.descendantCount} ${node.descendantCount === 1 ? 'item' : 'items'}`;
+      row.append(disclosure, spacer, count);
+      row.classList.toggle('collapsed', collapsed);
+      row.addEventListener('click', (event) => {
+        if (event.target.closest('.row-hit, .disclosure, button, input, select')) return;
+        if (!event.shiftKey && !event.metaKey && !event.ctrlKey) selectVectorPart(object.id, node.key);
+      });
+    }
+    container.appendChild(row);
+    if (hasChildren) {
+      const collapseKey = `${object.id}|${node.key}`;
+      childrenWrap = document.createElement('div');
+      childrenWrap.className = 'group-children';
+      childrenWrap.classList.toggle('collapsed', state.vectorPartCollapsed.has(collapseKey));
+      const inner = document.createElement('div');
+      inner.className = 'group-children-inner';
+      childrenWrap.appendChild(inner);
+      container.appendChild(childrenWrap);
+      for (const child of node.children) {
+        appendVectorPartRow(child, object, depth + 1, inner);
+      }
+    }
+  };
+
+  const appendObjectRow = (object, { inGroup = false, depth = 0, container = objectsEl } = {}) => {
+    const vectorTree = object.kind === 'svg' ? vectorPartsFor(object) : null;
+    const vectorRoots = vectorTree?.roots || [];
+    const hasParts = vectorRoots.length > 0;
+    const partSelected = Boolean(selectedPartKey(object));
+    const objectCurrent = !partSelected && state.selectedIds.includes(object.id);
+    const row = document.createElement('div');
+    row.className = `object${inGroup ? ' child' : ''}${hasParts ? ' vector-group' : ''}`;
     row.dataset.id = object.id;
     row.dataset.depth = String(depth);
     row.style.paddingLeft = `${depth * 14}px`;
@@ -7498,8 +7765,9 @@ function updateObjectList() {
     });
     row.addEventListener('dragend', clearDragState);
     attachRowDropTarget(row, { kind: 'object', node: object });
-    row.setAttribute('aria-current', String(state.selectedIds.includes(object.id)));
-    row.classList.toggle('primary', state.selected?.kind === 'object' && state.selected.id === object.id);
+    row.setAttribute('aria-current', String(objectCurrent));
+    row.classList.toggle('primary', !partSelected
+      && state.selected?.kind === 'object' && state.selected.id === object.id);
     row.classList.toggle('eye-off', !objectVisible(object));
     row.append(makeEyeButton(object.visible !== false, object.name, (visible) => setObjectVisible(object.id, visible)));
     const hit = document.createElement('button');
@@ -7513,7 +7781,8 @@ function updateObjectList() {
     const kind = document.createElement('span');
     kind.className = 'kind';
     kind.textContent = object.kindLabel || 'SVG';
-    hit.append(swatch, name, kind);
+    hit.append(swatch, name);
+    if (!hasParts) hit.append(kind);
     hit.addEventListener('click', (event) => {
       if (!event.shiftKey && !event.metaKey && !event.ctrlKey && listClickIsDouble('object', object.id)) {
         beginRowRename('object', object.id);
@@ -7522,8 +7791,43 @@ function updateObjectList() {
       selectListEntry({ kind: 'object', id: object.id }, event);
     });
     row.append(hit);
+    let childrenWrap = null;
+    if (hasParts) {
+      const collapsed = state.vectorCollapsed.has(object.id);
+      const disclosure = makeDisclosureButton(collapsed, () => {
+        toggleDisclosureState(state.vectorCollapsed, object.id, row, childrenWrap, disclosure);
+      });
+      const spacer = document.createElement('span');
+      spacer.className = 'row-spacer';
+      const outerKind = document.createElement('span');
+      outerKind.className = 'kind';
+      outerKind.textContent = object.kindLabel || 'SVG';
+      row.append(disclosure, spacer, outerKind);
+      row.classList.toggle('collapsed', collapsed);
+      row.addEventListener('click', (event) => {
+        if (event.target.closest('.row-hit, .eye, .disclosure, button, input, select')) return;
+        if (!event.shiftKey && !event.metaKey && !event.ctrlKey && listClickIsDouble('object', object.id)) {
+          beginRowRename('object', object.id);
+          return;
+        }
+        selectListEntry({ kind: 'object', id: object.id }, event);
+      });
+    }
     container.appendChild(row);
     listRows.push({ kind: 'object', id: object.id });
+    if (hasParts) {
+      const collapsed = state.vectorCollapsed.has(object.id);
+      childrenWrap = document.createElement('div');
+      childrenWrap.className = 'group-children';
+      childrenWrap.classList.toggle('collapsed', collapsed);
+      const inner = document.createElement('div');
+      inner.className = 'group-children-inner';
+      childrenWrap.appendChild(inner);
+      container.appendChild(childrenWrap);
+      for (const part of vectorRoots) {
+        appendVectorPartRow(part, object, depth + 1, inner);
+      }
+    }
   };
 
   const appendGroup = (group, depth = 0, container = objectsEl) => {
@@ -7786,8 +8090,11 @@ function updateInspector() {
   const matrix = object ? (preview?.matrix || object.matrix) : state.camera.matrix;
   const parts = decompose(matrix);
   state.syncingInspector = true;
-  selName.textContent = object ? object.name : 'Camera';
-  selKind.textContent = object ? (object.kindLabel || 'SVG') : 'CAM';
+  const selectedPart = object ? selectedPartKey(object) : null;
+  selName.textContent = object
+    ? (selectedPart ? `${object.name} · ${vectorPartLabel(object, selectedPart)}` : object.name)
+    : 'Camera';
+  selKind.textContent = object ? (selectedPart ? 'PART' : (object.kindLabel || 'SVG')) : 'CAM';
   posInputs.forEach((input, index) => { input.value = roundText(parts.position[index]); });
   rotInputs.forEach((input, index) => { input.value = roundText(parts.rotation[index]); });
   scaleInputs.forEach((input, index) => { input.value = roundText(parts.scale[index]); });
@@ -11759,10 +12066,25 @@ function drawSelection(camera, region) {
   const objects = selectedObjects().filter(objectVisible);
   const primary = selectedObject();
   for (const object of objects) {
-    const corners = objectCorners(object, camera)
-      .map((point) => projectWorld(point, M4.identity(), camera))
-      .filter(Boolean)
-      .map((point) => toScreen(point, region, camera));
+    const partKey = selectedPartKey(object);
+    let corners;
+    if (partKey) {
+      const bounds = partUserBoundsAt(object, partKey, objectPartPlacesFor(object));
+      if (!bounds) continue;
+      const entry = displayAnimationEntry(object);
+      const pose = entry?.matrix || object.matrix;
+      const root = M4.multiply(objectDisplayMatrix(object, camera, pose), artworkPlacement(object.doc));
+      const [x0, y0, x1, y1] = bounds;
+      corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+        .map(([x, y]) => projectWorld([x, y, 0], root, camera))
+        .filter(Boolean)
+        .map((point) => toScreen(point, region, camera));
+    } else {
+      corners = objectCorners(object, camera)
+        .map((point) => projectWorld(point, M4.identity(), camera))
+        .filter(Boolean)
+        .map((point) => toScreen(point, region, camera));
+    }
     if (corners.length < 3) continue;
     const xs = corners.map((point) => point[0]);
     const ys = corners.map((point) => point[1]);
@@ -12139,6 +12461,111 @@ function cancelExtrudeDrag() {
   requestFullRender();
 }
 
+
+const shapePolygonCache = new WeakMap();
+
+function shapeFillPolygons(node) {
+  if (shapePolygonCache.has(node)) return shapePolygonCache.get(node);
+  let polygons = [];
+  try {
+    polygons = flattenSubpaths(node.segments || [], node.subpaths || [], 0.6)
+      .map((entry) => entry.points)
+      .filter((points) => points && points.length >= 3);
+  } catch {
+    polygons = [];
+  }
+  shapePolygonCache.set(node, polygons);
+  return polygons;
+}
+
+function pointInShapePolygons(polygons, fillRule, point) {
+  let crossings = 0;
+  let winding = 0;
+  for (const points of polygons) {
+    for (let index = 0, previous = points.length - 1; index < points.length; previous = index++) {
+      const a = points[previous];
+      const b = points[index];
+      const ay = a[1];
+      const by = b[1];
+      if ((ay > point[1]) === (by > point[1])) continue;
+      const x = a[0] + ((point[1] - ay) * (b[0] - a[0])) / (by - ay);
+      if (x <= point[0]) continue;
+      crossings += 1;
+      winding += by > ay ? 1 : -1;
+    }
+  }
+  return fillRule === 'evenodd' ? (crossings % 2 === 1) : winding !== 0;
+}
+
+/**
+ * Deepest/latest-painted addressable SVG part whose filled geometry contains a
+ * document user-space point. Part deltas from the current animation preview or
+ * Play frame are applied during the read-only tree walk, so clicking a moving
+ * arm selects the arm where it is drawn, not where it was authored.
+ */
+function vectorPartAtUserPoint(object, pointX, pointY, places = null) {
+  const scene = object?.scene || object?.renderScene;
+  const tree = object ? vectorPartsFor(object) : null;
+  if (!scene || !tree || !tree.nodes.size) return null;
+  const deltas = placeMatrices2x3(places);
+  let hitPart = null;
+  const walk = (node, parentMatrix, parentKey, activePart) => {
+    if (!isRenderTreeNode(node)) return;
+    const key = partKey(node);
+    const keyed = Boolean(key && key !== parentKey);
+    const delta = keyed ? deltas[key] : null;
+    const local = node.local || M2.identity();
+    const matrix = delta
+      ? M2.multiply(M2.multiply(parentMatrix, delta), local)
+      : M2.multiply(parentMatrix, local);
+    const nextPart = keyed && tree.nodes.has(key) ? key : activePart;
+    if (node.kind === 'shape' && Array.isArray(node.segments)) {
+      const polygons = shapeFillPolygons(node);
+      if (polygons.length) {
+        const transformed = polygons.map((points) => points.map(([x, y]) => M2.apply(matrix, x, y)));
+        if (pointInShapePolygons(transformed, node.fillRule || 'nonzero', [pointX, pointY])) {
+          hitPart = nextPart;
+        }
+      }
+    }
+    for (const child of node.children || []) {
+      walk(child, matrix, key || parentKey, nextPart);
+    }
+  };
+  const root = scene.rootMatrix || scene.matrix || M2.identity();
+  for (const child of scene.children || []) walk(child, root, null, null);
+  return hitPart;
+}
+
+function vectorPartAtScreenPoint(object, camera, renderX, renderY) {
+  if (!object || object.kind !== 'svg' || !camera) return null;
+  const root = objectRoot(object, camera);
+  const unproject = planeUnprojector(camera, root);
+  const point = unproject ? unproject(renderX, renderY) : null;
+  if (!point) return null;
+  const entry = displayAnimationEntry(object);
+  const places = entry?.parts || entry?.animation?.parts || null;
+  return vectorPartAtUserPoint(object, point[0], point[1], places);
+}
+
+function selectPickedObject(objectId, { additive = false, camera = null, renderX = null, renderY = null } = {}) {
+  if (!objectId) {
+    if (!additive) clearSelection();
+    return;
+  }
+  if (!additive && camera && Number.isFinite(renderX) && Number.isFinite(renderY)) {
+    const object = state.objects.find((entry) => entry.id === objectId);
+    if (object && object.kind === 'svg') {
+      const part = vectorPartAtScreenPoint(object, camera, renderX, renderY);
+      if (part) {
+        selectVectorPart(objectId, part);
+        return;
+      }
+    }
+  }
+  selectObject(objectId, { additive });
+}
+
 async function pickAt(event) {
   if (!state.lastCamera || !state.last) return;
   const rect = canvas.getBoundingClientRect();
@@ -12174,7 +12601,7 @@ async function pickAt(event) {
   if (!state.pickThroughTransparent) {
     const bounds = pickByBounds(camera, renderX, renderY);
     if (bounds) {
-      selectObject(bounds.object.id, { additive });
+      selectPickedObject(bounds.object.id, { additive, camera, renderX, renderY });
       return;
     }
   }
@@ -12197,7 +12624,7 @@ async function pickAt(event) {
       state.lastPick = objectId
         ? [{ id: objectId, side: null, alpha: 255, t: 0, priority: 0 }]
         : [];
-      if (objectId) selectObject(objectId, { additive });
+      if (objectId) selectPickedObject(objectId, { additive, camera, renderX, renderY });
       else if (!additive) clearSelection();
       return;
     } catch (error) {
@@ -12217,12 +12644,12 @@ async function pickAt(event) {
       y: renderY,
     });
     if (objectId) {
-      selectObject(objectId, { additive });
+      selectPickedObject(objectId, { additive, camera, renderX, renderY });
     } else {
       // Shape primitives have their own local quad origin; use the plane-bounds
       // fallback when the retained texture mapping cannot produce a sample.
       const bounds = pickByBounds(camera, renderX, renderY);
-      if (bounds) selectObject(bounds.object.id, { additive });
+      if (bounds) selectPickedObject(bounds.object.id, { additive, camera, renderX, renderY });
       else if (!additive) clearSelection();
     }
     return;
@@ -12268,7 +12695,7 @@ async function pickAt(event) {
   }
   state.lastPick = candidates;
 
-  if (best) selectObject(best.object.id, { additive });
+  if (best) selectPickedObject(best.object.id, { additive, camera, renderX, renderY });
   else if (!additive) clearSelection();
 }
 
@@ -13492,6 +13919,9 @@ async function applySceneDocument(input, sources = {}) {
   ensureNodeOrders();
   state.selected = null;
   state.selectedIds = [];
+  state.selectedPart = null;
+  state.vectorCollapsed.clear();
+  state.vectorPartCollapsed.clear();
   state.cameraInSelection = false;
   state.history.undo = [];
   state.history.redo = [];
@@ -13899,6 +14329,9 @@ function newProject() {
   state.cameraInSelection = false;
   state.selected = null;
   state.selectedIds = [];
+  state.selectedPart = null;
+  state.vectorCollapsed.clear();
+  state.vectorPartCollapsed.clear();
   state.project = null;
   state.projectRecord = null;
   state.projectDirty = false;
@@ -15088,12 +15521,36 @@ window.__scene3d = {
     if (id === 'camera') selectCamera({ additive: Boolean(additive) });
     else selectObject(id, { additive: Boolean(additive) });
   },
+  selectPart(objectId, partKey, additive = false) {
+    return selectVectorPart(objectId, partKey, { additive: Boolean(additive) });
+  },
+  clearPartSelection() {
+    if (!state.selectedPart) return null;
+    state.selectedPart = null;
+    updateObjectList();
+    updateInspector();
+    requestRender(1);
+    return null;
+  },
+  vectorParts(objectId) {
+    const object = state.objects.find((entry) => entry.id === objectId);
+    const tree = object ? vectorPartsFor(object) : null;
+    if (!tree) return [];
+    return tree.flat.map((part) => ({
+      key: part.key,
+      label: part.label || part.key,
+      parentKey: part.parentKey || null,
+      kind: part.kind || null,
+      tag: part.tag || null,
+    }));
+  },
   fitCameraToSelection({ aim = false, distance = null, margin = null } = {}) {
     return fitCameraToSelection({ aim, distance, margin });
   },
   selectMany(ids) {
     const list = Array.isArray(ids) ? ids : String(ids || '').split(',');
     const names = list.map((id) => String(id).trim()).filter(Boolean);
+    state.selectedPart = null;
     selectObjectIdsExact(state, names, names.includes('camera'));
     updateObjectList();
     updateInspector();
@@ -15433,6 +15890,7 @@ window.__scene3d = {
       keyframeOverlay: state.keyframeOverlayDebug || null,
       selected: state.selected,
       selectedIds: [...state.selectedIds],
+      selectedPart: state.selectedPart && selectedPartKey() ? { ...state.selectedPart } : null,
       graphTargetId: state.graphTargetId,
       graphLoading: state.graphLoading,
       objects: state.objects.map((object) => ({

@@ -126,6 +126,121 @@ try {
   assert(orbit.actorAsset === 'assets/hero.svg', `demo SVG asset ${orbit.actorAsset}`);
   await page.screenshot({ path: join(OUT, 'demo-orbit.png'), timeout: 20_000 });
 
+  // Vectors are automatic outliner groups exposing their nested SVG parts;
+  // selecting a part outlines only that part and is also pickable in the world.
+  const vectorTree = await page.evaluate(() => {
+    const pip = document.querySelector('.object[data-id="actor"]');
+    return {
+      parts: window.__scene3d.vectorParts('actor').map((part) => [part.key, part.parentKey]),
+      pipClass: pip?.className,
+      hasDisclosure: Boolean(pip?.querySelector(':scope > .disclosure')),
+      rows: [...document.querySelectorAll('.vector-part, .vector-part-group')]
+        .filter((row) => row.dataset.objectId === 'actor')
+        .map((row) => ({
+          part: row.dataset.part,
+          label: row.querySelector('.key')?.textContent,
+          depth: Number(row.dataset.depth),
+          group: row.classList.contains('vector-part-group'),
+        })),
+    };
+  });
+  assert(JSON.stringify(vectorTree.parts) === JSON.stringify([
+    ['legs', null], ['leg-left', 'legs'], ['leg-right', 'legs'], ['body', null], ['arm', null], ['head', null],
+  ]), `vector parts tree (${JSON.stringify(vectorTree.parts)})`);
+  assert(vectorTree.pipClass.includes('vector-group') && vectorTree.hasDisclosure,
+    `vector object renders as an automatic group (${JSON.stringify(vectorTree)})`);
+  assert(vectorTree.rows.length === 6 && vectorTree.rows[0].group
+    && vectorTree.rows[0].depth === 1 && vectorTree.rows[1].depth === 2
+    && vectorTree.rows[1].part === 'leg-left' && vectorTree.rows[1].label === 'leg-left',
+  `vector part rows mirror nested SVG groups (${JSON.stringify(vectorTree.rows)})`);
+
+  const clickPartRow = async (part, selector = '.row-hit') => {
+    const pt = await page.evaluate(({ partName, childSelector }) => {
+      const row = [...document.querySelectorAll('.vector-part, .vector-part-group')]
+        .find((entry) => entry.dataset.objectId === 'actor' && entry.dataset.part === partName);
+      const target = childSelector ? row.querySelector(childSelector) : row;
+      const rect = target.getBoundingClientRect();
+      return { x: rect.left + Math.min(60, rect.width / 2), y: rect.top + rect.height / 2 };
+    }, { partName: part, childSelector: selector });
+    await page.mouse.click(pt.x, pt.y);
+    await new Promise((resolve) => setTimeout(resolve, 180));
+  };
+  await clickPartRow('body');
+  const bodySelection = await page.evaluate(() => {
+    const measured = window.__scene3d.measure();
+    return {
+      selected: measured.selected,
+      selectedPart: measured.selectedPart,
+      name: document.getElementById('sel-name')?.textContent,
+      kind: document.getElementById('sel-kind')?.textContent,
+      pipCurrent: document.querySelector('.object[data-id="actor"]')?.getAttribute('aria-current'),
+      bodyCurrent: [...document.querySelectorAll('.vector-part')]
+        .find((row) => row.dataset.objectId === 'actor' && row.dataset.part === 'body')?.getAttribute('aria-current'),
+    };
+  });
+  assert(bodySelection.selected?.id === 'actor' && bodySelection.selectedPart?.part === 'body'
+    && bodySelection.name === 'Pip · body' && bodySelection.kind === 'PART'
+    && bodySelection.pipCurrent === 'false' && bodySelection.bodyCurrent === 'true',
+  `selecting a vector part highlights only that part (${JSON.stringify(bodySelection)})`);
+  await page.screenshot({ path: join(OUT, 'vector-outliner.png'), timeout: 20_000 });
+
+  const pickPartAt = async (ux, uy) => {
+    const point = await page.evaluate(({ ux: localX, uy: localY }) => {
+      const editor = window.__scene3d;
+      const measured = editor.measure();
+      const actor = measured.objects.find((object) => object.id === 'actor');
+      const matrix = actor.displayMatrix;
+      const worldX = matrix[12] + (localX - 20) * actor.size[0] / 40;
+      const worldY = matrix[13] + (22 - localY) * actor.size[1] / 44;
+      const projected = editor.project(worldX, worldY, 0);
+      const canvas = document.getElementById('view');
+      const rect = canvas.getBoundingClientRect();
+      const region = measured.region;
+      return {
+        x: rect.left + (region.x + projected[0]) * rect.width / canvas.width,
+        y: rect.top + (region.y + projected[1]) * rect.height / canvas.height,
+      };
+    }, { ux, uy });
+    await page.mouse.click(point.x, point.y);
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    return page.evaluate(() => window.__scene3d.measure().selectedPart?.part || null);
+  };
+  const picked = {
+    head: await pickPartAt(20, 11),
+    arm: await pickPartAt(31.5, 25),
+    body: await pickPartAt(20, 27),
+  };
+  assert(picked.head === 'head' && picked.arm === 'arm' && picked.body === 'body',
+    `viewport click picks the individual vector part (${JSON.stringify(picked)})`);
+
+  const collapsed = await page.evaluate(async () => {
+    const legs = [...document.querySelectorAll('.vector-part-group')]
+      .find((row) => row.dataset.objectId === 'actor' && row.dataset.part === 'legs');
+    const wrap = legs.nextElementSibling;
+    legs.querySelector('.disclosure').click();
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    const closedHeight = wrap.getBoundingClientRect().height;
+    legs.querySelector('.disclosure').click();
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    const openHeight = wrap.getBoundingClientRect().height;
+    return { closedHeight, openHeight };
+  });
+  assert(collapsed.closedHeight < 1 && collapsed.openHeight > 10,
+    `nested vector group collapses and expands (${JSON.stringify(collapsed)})`);
+  const cleared = await page.evaluate(async () => {
+    document.querySelector('.object[data-id="actor"] .row-hit').click();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const measured = window.__scene3d.measure();
+    return {
+      selectedPart: measured.selectedPart,
+      pipCurrent: document.querySelector('.object[data-id="actor"]')?.getAttribute('aria-current'),
+      bodyCurrent: [...document.querySelectorAll('.vector-part')]
+        .find((row) => row.dataset.objectId === 'actor' && row.dataset.part === 'body')?.getAttribute('aria-current'),
+    };
+  });
+  assert(cleared.selectedPart === null && cleared.pipCurrent === 'true' && cleared.bodyCurrent === 'false',
+    `object group row restores whole-object selection (${JSON.stringify(cleared)})`);
+
   const orbitBefore = await page.evaluate(() => {
     const measured = window.__scene3d.measure();
     return {
@@ -154,6 +269,18 @@ try {
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     const labels = [...document.querySelectorAll('#timeline-state-switch .timeline-state-btn')]
       .map((button) => button.textContent);
+    // Selecting a vector part row mirrors into the Timeline Part selector, and
+    // clicking the object row clears the part selection again.
+    const armPartRow = [...document.querySelectorAll('.vector-part, .vector-part-group')]
+      .find((row) => row.dataset.objectId === 'actor' && row.dataset.part === 'arm');
+    armPartRow?.querySelector('.row-hit')?.click();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const partSync = {
+      selectedPart: editor.measure().selectedPart?.part || null,
+      dropdown: document.getElementById('timeline-part')?.value || '',
+    };
+    document.querySelector('.object[data-id="actor"] .row-hit')?.click();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     const readState = () => ({
       timeline: editor.timelineState(),
       pose: editor.measure().objects.find((object) => object.id === 'actor').displayMatrix,
@@ -207,6 +334,7 @@ try {
 
     return {
       labels,
+      partSync,
       openedPlaying,
       idle: { clipId: idle.timeline.clipId, previewState: idle.timeline.previewState, time: idle.timeline.time, pose: idle.pose },
       walk: { clipId: walk.timeline.clipId, previewState: walk.timeline.previewState, time: walk.timeline.time, pose: walk.pose },
@@ -234,6 +362,8 @@ try {
   assert(timeline.labels.includes('idle') && timeline.labels.includes('walk') && timeline.labels.includes('jump'),
     `demo state buttons ${timeline.labels.join(',')}`);
   assert(timeline.openedPlaying === true, 'opening Timeline starts the preview playback');
+  assert(timeline.partSync.selectedPart === 'arm' && timeline.partSync.dropdown === 'arm',
+    `vector part selection syncs the Timeline Part selector (${JSON.stringify(timeline.partSync)})`);
   assert(timeline.idle.previewState === 'idle' && timeline.idle.clipId === 'idle',
     `demo idle state preview ${JSON.stringify(timeline.idle)}`);
   assert(timeline.walk.previewState === 'walk' && timeline.walk.clipId === 'walk',
@@ -545,7 +675,7 @@ try {
     && JSON.stringify(playTimeline.transition.poses[1]) !== JSON.stringify(playTimeline.transition.poses[2]),
   `paused Play transition interpolates and completes (${JSON.stringify(playTimeline.transition)})`);
 
-  browserReport = { orbit, selection: playSelection, keyframeOverlay: { arm: armOverlay, scale: scaleOverlay }, orbitNav: { before: orbitBefore, after: orbitAfter }, playNav: { before: playNavBefore, after: playOrbitAfter }, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined }, jump: { ...timeline.jump, pose: undefined } }, playTimeline, play };
+  browserReport = { orbit, vectorTree, vectorSelection: { bodySelection, picked, collapsed, cleared }, selection: playSelection, keyframeOverlay: { arm: armOverlay, scale: scaleOverlay }, orbitNav: { before: orbitBefore, after: orbitAfter }, playNav: { before: playNavBefore, after: playOrbitAfter }, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined }, jump: { ...timeline.jump, pose: undefined } }, playTimeline, play };
   if (errors.length) failures.push(...errors.map((error) => `page error: ${error}`));
 } finally {
   await browser.close();

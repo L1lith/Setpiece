@@ -277,6 +277,39 @@
   .object.child .row-hit { padding-left: 0; }
   .object.child .swatch { width: 6px; height: 6px; }
   .object.group .kind { color: #7d8798; }
+  .object.group .kind { color: #7d8798; }
+  /* Vector assets are automatic outliner groups whose nested rows mirror the
+     SVG part tree. They have their own classes so document groups and vector
+     part groups never share selection/list semantics. */
+  .object.vector-group { background: #17191d; border: 1px solid #24272d; }
+  .object.vector-group:hover { background: #1d2025; }
+  .object.vector-group[aria-current="true"] { background: #222b3d; border-color: #35415a; }
+  .object.vector-group .row-hit { flex: 1 1 auto; padding-left: 2px; padding-right: 3px; font-weight: 600; }
+  .object.vector-group .row-spacer { flex: 1 1 auto; }
+  .object.vector-group.collapsed .disclosure svg { transform: rotate(-90deg); }
+  .object.vector-part-group {
+    background: #14161a;
+    border: 1px solid #202329;
+    border-radius: 4px;
+    color: var(--muted);
+  }
+  .object.vector-part-group:hover { background: #191c21; }
+  .object.vector-part-group[aria-current="true"] { background: #20283a; border-color: #34415a; color: #fff; }
+  .object.vector-part-group .row-hit { flex: 0 1 auto; padding-left: 0; padding-right: 2px; font-weight: 500; }
+  .object.vector-part-group .row-spacer { flex: 1 1 auto; cursor: pointer; }
+  .object.vector-part-group .row-count { color: var(--faint); flex: 0 0 auto; cursor: pointer; }
+  .object.vector-part-group.collapsed .disclosure svg { transform: rotate(-90deg); }
+  .object.vector-part-group .disclosure { margin-right: 0; }
+  .object.vector-part { color: var(--muted); font-size: 12px; }
+  .object.vector-part:hover { background: #191c21; }
+  .object.vector-part[aria-current="true"] { background: var(--accent-soft); color: #fff; }
+  .object.vector-part .row-hit { padding-left: 0; padding-right: 3px; }
+  .object.vector-part .swatch { width: 5px; height: 5px; background: #596173; }
+  .object.vector-part[aria-current="true"] .swatch { background: #7ea6ff; }
+  .object.vector-part-group .swatch { width: 6px; height: 6px; background: #596173; }
+  .object.vector-part-group[aria-current="true"] .swatch { background: #7ea6ff; }
+  .object.vector-part .kind { color: #697180; font-size: 9px; }
+  .object.vector-part[aria-current="true"] .kind { color: #9db4e6; }
 
   .group-children {
     display: grid;
