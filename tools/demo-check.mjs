@@ -1019,6 +1019,120 @@ try {
   });
   assert(!rotationUndone, 'undo removes the added part rotation track');
 
+  // Orbiting the pointer around the part pivot three times must keep
+  // accumulating instead of flipping at the top, and keyframe recording stores
+  // three complete rotations (~1080 degrees) at the playhead.
+  const circlePivot = await page.evaluate(async () => {
+    const editor = window.__scene3d;
+    editor.pauseTimelinePreview();
+    editor.setTimelineClip('jump');
+    editor.setTimelineTime(0.3);
+    editor.previewAnimation('jump', 0.3);
+    editor.selectPart('actor', 'arm');
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const bounds = editor.partBounds('actor', 'arm');
+    const measured = editor.measure();
+    const canvas = document.getElementById('view');
+    const rect = canvas.getBoundingClientRect();
+    const region = measured.region;
+    return {
+      x: rect.left + (region.x + bounds.centerScreen[0]) * rect.width / canvas.width,
+      y: rect.top + (region.y + bounds.centerScreen[1]) * rect.height / canvas.height,
+    };
+  });
+  const circleRadius = 38;
+  await page.mouse.move(circlePivot.x + circleRadius, circlePivot.y);
+  await page.keyboard.press('r');
+  await new Promise((resolve) => setTimeout(resolve, 55));
+  const circleSteps = 16;
+  const circleLoops = 3;
+  for (let index = 1; index <= circleSteps * circleLoops; index++) {
+    const angle = (index / circleSteps) * Math.PI * 2;
+    await page.mouse.move(
+      circlePivot.x + circleRadius * Math.cos(angle),
+      circlePivot.y + circleRadius * Math.sin(angle),
+    );
+  }
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const circleHud = await page.evaluate(() => document.getElementById('modal-hud').textContent);
+  await page.keyboard.press('Enter');
+  await new Promise((resolve) => setTimeout(resolve, 260));
+  const circleKey = await page.evaluate(() => {
+    const editor = window.__scene3d;
+    const clip = editor.animations().find((entry) => entry.id === 'jump');
+    const rotation = clip.tracks.find((entry) => entry.part === 'arm' && entry.property === 'rotation');
+    const position = clip.tracks.find((entry) => entry.part === 'arm' && entry.property === 'position');
+    return {
+      rotation: rotation?.keys.find((entry) => Math.abs(entry.time - 0.3) < 0.02)?.value || null,
+      position: position?.keys.find((entry) => Math.abs(entry.time - 0.3) < 0.02)?.value || null,
+      selection: editor.timelineState().selection,
+    };
+  });
+  assert(/Key · arm · Rotate/.test(circleHud)
+    && /-?1080°/.test(circleHud)
+    && circleKey.rotation && Math.abs(circleKey.rotation[2] - 1080) < 2
+    && circleKey.position && Math.abs(circleKey.position[0] + 4) < 0.05
+    && Math.abs(circleKey.position[1] + 18) < 0.05
+    && circleKey.selection?.part === 'arm' && circleKey.selection.property === 'rotation',
+  `three pointer orbits record three complete rotations (${JSON.stringify({ circleHud, circleKey })})`);
+  await page.screenshot({ path: join(OUT, 'rotation-three-turns.png'), timeout: 20_000 });
+  await page.evaluate(() => window.__scene3d.undo());
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  const circleUndone = await page.evaluate(() => {
+    const clip = window.__scene3d.animations().find((entry) => entry.id === 'jump');
+    return clip.tracks.some((entry) => entry.part === 'arm' && entry.property === 'rotation');
+  });
+  assert(!circleUndone, 'undo removes the multi-turn part rotation key');
+
+  // The same unwrapped orbit works for a whole-object Z rotation keyframe.
+  const objectPivot = await page.evaluate(async () => {
+    const editor = window.__scene3d;
+    editor.pauseTimelinePreview();
+    editor.setTimelineClip('jump');
+    editor.setTimelineTime(0.3);
+    editor.previewAnimation('jump', 0.3);
+    editor.select('actor');
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const measured = editor.measure();
+    const actor = measured.objects.find((object) => object.id === 'actor');
+    const matrix = actor.displayMatrix;
+    const projected = editor.project(matrix[12], matrix[13], matrix[14]);
+    const canvas = document.getElementById('view');
+    const rect = canvas.getBoundingClientRect();
+    const region = measured.region;
+    return {
+      x: rect.left + (region.x + projected[0]) * rect.width / canvas.width,
+      y: rect.top + (region.y + projected[1]) * rect.height / canvas.height,
+    };
+  });
+  await page.mouse.move(objectPivot.x + circleRadius, objectPivot.y);
+  await page.keyboard.press('r');
+  await new Promise((resolve) => setTimeout(resolve, 55));
+  await page.keyboard.press('z');
+  await new Promise((resolve) => setTimeout(resolve, 35));
+  for (let index = 1; index <= circleSteps * 2; index++) {
+    const angle = (index / circleSteps) * Math.PI * 2;
+    await page.mouse.move(
+      objectPivot.x + circleRadius * Math.cos(angle),
+      objectPivot.y + circleRadius * Math.sin(angle),
+    );
+  }
+  await new Promise((resolve) => setTimeout(resolve, 110));
+  const objectCircleHud = await page.evaluate(() => document.getElementById('modal-hud').textContent);
+  await page.keyboard.press('Enter');
+  await new Promise((resolve) => setTimeout(resolve, 240));
+  const objectCircleKey = await page.evaluate(() => {
+    const clip = window.__scene3d.animations().find((entry) => entry.id === 'jump');
+    const rotation = clip.tracks.find((entry) => entry.target === 'actor'
+      && !entry.part && entry.property === 'rotation');
+    return rotation?.keys.find((entry) => Math.abs(entry.time - 0.3) < 0.02)?.value || null;
+  });
+  assert(/Key · Rotate Z/.test(objectCircleHud) && /-?720°/.test(objectCircleHud)
+    && objectCircleKey && Math.abs(Math.abs(objectCircleKey[2]) - 720) < 2,
+  `object Z orbit records two complete turns (${JSON.stringify({ objectCircleHud, objectCircleKey })})`);
+  await page.evaluate(() => window.__scene3d.undo());
+  await new Promise((resolve) => setTimeout(resolve, 160));
+
   const playPage = await browser.newPage();
   await playPage.setViewport({ width: 1280, height: 800 });
   playPage.on('pageerror', (error) => errors.push(String(error?.stack || error)));
@@ -1461,7 +1575,7 @@ try {
     && Array.isArray(editAfter.transforms.rect3),
   `Edit-tool part drag keeps full resolution via retained layers (${JSON.stringify({ editStart, editDuring, editAfter })})`);
 
-  browserReport = { orbit, vectorTree, vectorSelection: { bodySelection, picked, viewportAdded, viewportMulti, collapsed, cleared }, partEditing: { treeEditMode, modalHud, movedPart, undonePart, rotatedPart, scaledPart, inspectorEdit }, multiPart: { multiTree, distCentres, multiUndo, alignAfter, anchorAfter, packed, multiHud, moveState, rotAfter }, selection: playSelection, keyframeOverlay: { arm: armOverlay, scale: scaleOverlay }, timelinePartEdit: { partKeyHud, partKeyResult, partKeyUndo, pivotBefore, pivotAfter, pivotShift, savedRotationPivot, rotationUndone }, orbitNav: { before: orbitBefore, after: orbitAfter }, playNav: { before: playNavBefore, after: playOrbitAfter }, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined }, jump: { ...timeline.jump, pose: undefined } }, closedPreview, playTimeline, autoPreview, planQuality, editPlanQuality: { editStart, editDuring, editAfter }, play };
+  browserReport = { orbit, vectorTree, vectorSelection: { bodySelection, picked, viewportAdded, viewportMulti, collapsed, cleared }, partEditing: { treeEditMode, modalHud, movedPart, undonePart, rotatedPart, scaledPart, inspectorEdit }, multiPart: { multiTree, distCentres, multiUndo, alignAfter, anchorAfter, packed, multiHud, moveState, rotAfter }, selection: playSelection, keyframeOverlay: { arm: armOverlay, scale: scaleOverlay }, timelinePartEdit: { partKeyHud, partKeyResult, partKeyUndo, pivotBefore, pivotAfter, pivotShift, savedRotationPivot, rotationUndone, circleHud, circleKey, circleUndone, objectCircleHud, objectCircleKey }, orbitNav: { before: orbitBefore, after: orbitAfter }, playNav: { before: playNavBefore, after: playOrbitAfter }, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined }, jump: { ...timeline.jump, pose: undefined } }, closedPreview, playTimeline, autoPreview, planQuality, editPlanQuality: { editStart, editDuring, editAfter }, play };
   if (errors.length) failures.push(...errors.map((error) => `page error: ${error}`));
 } finally {
   await browser.close();

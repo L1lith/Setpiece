@@ -99,6 +99,30 @@ const blendedPivot = blendSamples(pivotSample, sampleClip({
 assert(JSON.stringify(blendedPivot.parts.get('actor|arm').pivot) === JSON.stringify([10, 5, 0]),
   'blendSamples preserves the part pivot');
 
+// Unwrapped rotation keys preserve complete turns: 0 -> 1080 over one second
+// samples 270/810 degrees and partMatrix keeps rotating the same direction
+// instead of wrapping at +/-180.
+const turnsClip = {
+  id: 'turns', duration: 1, loop: true,
+  tracks: [{
+    target: 'actor', part: 'arm', property: 'rotation', pivot: [31.5, 25.25],
+    keys: [
+      { time: 0, value: [0, 0, 0], easing: 'linear' },
+      { time: 1, value: [0, 0, 1080], easing: 'linear' },
+    ],
+  }],
+};
+const quarter = sampleClip(turnsClip, 0.25).parts.get('actor|arm');
+const threeQuarter = sampleClip(turnsClip, 0.75).parts.get('actor|arm');
+assert(near(quarter.rotation[2], 270) && near(threeQuarter.rotation[2], 810),
+  `multi-turn rotation samples stay unwrapped (${quarter.rotation[2]}, ${threeQuarter.rotation[2]})`);
+const quarterMatrix = partMatrix(quarter);
+const pivotQuarter = M4.transformPoint(quarterMatrix, 31.5, 25.25, 0);
+const armQuarter = M4.transformPoint(quarterMatrix, 34.5, 25.25, 0);
+assert(near(pivotQuarter[0], 31.5) && near(pivotQuarter[1], 25.25)
+  && near(armQuarter[0], 31.5) && near(armQuarter[1], 22.25),
+  `partMatrix rotates continuously around the pivot at 270 degrees (${JSON.stringify(armQuarter)})`);
+
 // Padding for a pure rotation around the part's own centre stays within the
 // existing viewBox; an origin rotation would demand ~18 units on the left.
 const turnDoc = parseSvg('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40"><g id="arm"><rect x="30" y="10" width="8" height="8" fill="#ff9f43"/></g></svg>');

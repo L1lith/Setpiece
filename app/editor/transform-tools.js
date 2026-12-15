@@ -137,8 +137,11 @@ export function modalTransform({
   }
   if (modal.action === 'rotate') {
     const axis = modal.axis ? axisVector(modal.axis) : cameraBasis(camera).forward;
-    let angle = -dx * 0.5;
-    if (snapping) angle = snapToStep(angle, SNAP_STEP.rotate);
+    // Tracked rotation accumulates pointer orbits around the pivot (unwrapped
+    // across +/-180 and across complete turns); fall back to the legacy linear
+    // drag only when no tracked angle exists.
+    let angle = Number.isFinite(modal.rotationAngle) ? modal.rotationAngle : -dx * 0.5;
+    if (snapping && !Number.isFinite(modal.rotationAngle)) angle = snapToStep(angle, SNAP_STEP.rotate);
     const groupTransform = M4.multiply(
       M4.multiply(
         M4.translate(modal.pivot[0], modal.pivot[1], modal.pivot[2]),
