@@ -184,6 +184,8 @@ export function captureHistorySnapshot(state, includeView = false) {
     cameraInSelection: state.cameraInSelection,
     selected: state.selected ? { ...state.selected } : null,
     selectedIds: [...state.selectedIds],
+    selectedPart: state.selectedPart ? { ...state.selectedPart } : null,
+    selectedParts: (state.selectedParts || []).map((entry) => ({ ...entry })),
     objectSeq: state.objectSeq,
     groupSeq: state.groupSeq,
     sceneRadius: state.sceneRadius,

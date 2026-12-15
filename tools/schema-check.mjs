@@ -90,7 +90,11 @@ const withSections = createSceneDocument({
     id: 'clip1',
     name: 'Idle',
     duration: 1,
-    tracks: [{ target: 'actor1', property: 'opacity', keys: [{ time: 0, value: 1 }, { time: 1, value: 0.5 }] }],
+    tracks: [
+      { target: 'actor1', property: 'opacity', keys: [{ time: 0, value: 1 }, { time: 1, value: 0.5 }] },
+      { target: 'actor1', part: 'arm', property: 'rotation', pivot: [12.5, 7],
+        keys: [{ time: 0, value: [0, 0, 45] }] },
+    ],
   }],
   stateMachines: [{
     id: 'sm1',
@@ -109,6 +113,8 @@ assert(reloaded.materials[0].tileSize === 50, 'material round trip');
 assert(reloaded.play.playerObjectId === 'actor1', 'player id round trip');
 assert(JSON.stringify(reloaded.objects[0].partTransforms?.arm) === JSON.stringify([0.966, -0.259, 0.259, 0.966, -2, 5]),
   'part transforms survive scene migration');
+assert(JSON.stringify(reloaded.animations[0].tracks[1].pivot) === JSON.stringify([12.5, 7]),
+  'part track pivot survives scene serialization');
 assert(reloaded.stateMachines[0].defaultBlend === 0.25, 'state machine default blend round trip');
 assert(reloaded.stateMachines[0].transitions[0].blend === 0.25,
   'transition without an explicit blend inherits the machine default');

@@ -127,10 +127,90 @@ export function verifyLocals(scene) {
 }
 
 /**
- * Device-space bounds of a part's subtree under the current matrices.
- * Used by tooling to report what a part occupies; not needed by the renderer.
+ * Local bounds including the visible stroke reach. A scaled part transform
+ * scales its stroke as well (stroke outlines are expanded in local space and
+ * then transformed), so geometry-only bounds clipped the thick outer stroke
+ * once a part was expanded several times: the DeepSand logo shackle at 10x has
+ * a 57-unit stroke extending 28.5 units beyond its path bounds while the
+ * default safety margin was 6. Miter joins can reach strokeWidth/2 * miterLimit.
  */
-export function partBounds(scene, key) {
+export function visualNodeBounds(node) {
+  const base = node?.bounds;
+  if (!Array.isArray(base)) return null;
+  const style = node.style;
+  if (node.kind !== 'shape' || !style) return base;
+  const stroked = style.strokePaint && style.strokePaint.type !== 'none' && style.strokeWidth > 0;
+  if (!stroked) return base;
+  const join = style['stroke-linejoin'] || 'miter';
+  const limit = Math.max(1, Math.min(4, Number(style['stroke-miterlimit']) || 4));
+  const pad = (Number(style.strokeWidth) / 2) * (join === 'miter' ? limit : 1);
+  return [base[0] - pad, base[1] - pad, base[2] + pad, base[3] + pad];
+}
+
+const partPivotCache = new WeakMap();
+
+/**
+ * Pivot for a part's animation rotation/scale, in that part's parent (delta)
+ * coordinate space. Geometry in that space is the part subtree transformed by
+ * the part node's own local matrix; its bounding centre is the point a rotation
+ * or scale must preserve so a part turns in place instead of orbiting the
+ * document origin. Cached per scene tree: node locals never change after build.
+ */
+export function partRestPivot(scene, key) {
+  if (!scene || !key) return null;
+  let cache = partPivotCache.get(scene);
+  if (!cache) {
+    cache = new Map();
+    partPivotCache.set(scene, cache);
+  }
+  if (cache.has(key)) return cache.get(key);
+  let found = null;
+  const find = (node, parentKey) => {
+    if (!isElement(node) || found) return;
+    const nodeKey = partKey(node);
+    if (nodeKey && nodeKey !== parentKey && nodeKey === key) {
+      found = node;
+      return;
+    }
+    for (const child of node.children || []) find(child, nodeKey || parentKey);
+  };
+  for (const child of scene.children || []) find(child, null);
+  if (!found) {
+    cache.set(key, null);
+    return null;
+  }
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  const visit = (node, matrix) => {
+    if (!isElement(node)) return;
+    const bounds = visualNodeBounds(node);
+    if (bounds) {
+      const [x0, y0, x1, y1] = bounds;
+      for (const [x, y] of [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]) {
+        const [px, py] = M.apply(matrix, x, y);
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+      }
+    }
+    for (const child of node.children || []) visit(child, M.multiply(matrix, child.local || M.identity()));
+  };
+  visit(found, found.local || M.identity());
+  const pivot = Number.isFinite(minX) ? [(minX + maxX) / 2, (minY + maxY) / 2] : null;
+  cache.set(key, pivot);
+  return pivot;
+}
+
+/**
+ * Device-space bounds of a part's subtree under the current matrices.
+ * Used by tooling to report what a part occupies and by editor overlays /
+ * alignment. `visual` expands each shape by its stroke reach, matching what
+ * the renderer paints.
+ */
+export function partBounds(scene, key, { visual = false } = {}) {
   let found = null;
   const find = (node) => {
     if (!isElement(node) || found) return;
@@ -141,8 +221,9 @@ export function partBounds(scene, key) {
   if (!found) return null;
   let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
   const visit = (node) => {
-    if (node.bounds) {
-      const [x0, y0, x1, y1] = node.bounds;
+    const bounds = visual ? visualNodeBounds(node) : node.bounds;
+    if (bounds) {
+      const [x0, y0, x1, y1] = bounds;
       for (const [x, y] of [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]) {
         const [dx, dy] = M.apply(node.matrix, x, y);
         if (dx < minX) minX = dx;
