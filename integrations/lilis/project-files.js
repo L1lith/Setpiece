@@ -10,6 +10,7 @@ export const LILIS_ENGINE_VERSION = '1.1.6';
 
 export const SETPIECE_VENDOR_FILES = [
   'engine/src/animation.js',
+  'engine/src/animation-bounds.js',
   'engine/src/camera.js',
   'engine/src/collision.js',
   'engine/src/colors.js',

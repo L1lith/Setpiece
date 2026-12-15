@@ -9,6 +9,11 @@
 import { parseSvg, buildScene } from '../../engine/src/document.js';
 import { userSpaceOf, artworkPlacement } from '../../engine/src/camera.js';
 import { renderFrame } from '../../engine/src/frame.js';
+import {
+  normalizePadding,
+  paddingPixels,
+  contentPaddingForAnimations,
+} from '../../engine/src/animation-bounds.js';
 import { MAX_SOURCE_PIXELS, MAX_SOURCE_SIDE } from '../../engine/src/resolution.js';
 import { createImageDecoder } from '../../app/svg-images.js';
 import { migrateSceneDocument } from '../../engine/src/scene-schema.js';
@@ -193,12 +198,19 @@ export function createSetpiecePlugin(entities, options = {}) {
         MAX_SOURCE_SIDE / longest,
       );
       const decodeImage = await createImageDecoder(doc, { baseUrl: url });
+      const padding = normalizePadding(contentPaddingForAnimations({
+        doc,
+        decodeImage,
+        objectId: id,
+        animations: scene.animations || [],
+      }));
+      const px = paddingPixels(doc, padding);
       const flat = buildScene(doc, {
-        viewMatrix: [scale, 0, 0, scale, 0, 0],
+        viewMatrix: [scale, 0, 0, scale, px.left * scale, px.top * scale],
         decodeImage,
       });
-      const texWidth = Math.max(1, Math.round(doc.width * scale));
-      const texHeight = Math.max(1, Math.round(doc.height * scale));
+      const texWidth = Math.max(1, Math.round(((Number(doc.width) || 1) + px.left + px.right) * scale));
+      const texHeight = Math.max(1, Math.round(((Number(doc.height) || 1) + px.top + px.bottom) * scale));
       const resource = await backend.prepareSvg({ flat, texWidth, texHeight, width: uw, height: uh });
       records.set(id, {
         object,
@@ -207,6 +219,7 @@ export function createSetpiecePlugin(entities, options = {}) {
         width: uw,
         height: uh,
         placement: artworkPlacement({ viewBox: [0, 0, uw, uh] }),
+        padding,
         flat,
         texWidth,
         texHeight,
@@ -349,9 +362,17 @@ export function createSetpiecePlugin(entities, options = {}) {
         };
       } else {
         if (parts) updatePartTexture(record, objectId, parts);
+        const padding = normalizePadding(record.padding);
         const model = M4.multiply(
           M4.multiply(matrix, record.placement),
-          M4.scale(record.width, record.height, 1),
+          M4.multiply(
+            M4.translate(-padding.left, -padding.top, 0),
+            M4.scale(
+              record.width + padding.left + padding.right,
+              record.height + padding.top + padding.bottom,
+              1,
+            ),
+          ),
         );
         draw = {
           objectId,

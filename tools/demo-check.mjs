@@ -263,6 +263,65 @@ try {
   `adjustable transition controls ${JSON.stringify(timeline.controls)}`);
   await page.screenshot({ path: join(OUT, 'timeline.png'), timeout: 20_000 });
 
+  // Selecting an arm keyframe draws a box around the arm part and its motion
+  // trajectory; selecting the object scale track uses a corner trajectory.
+  const armKeyPoint = await page.evaluate(async () => {
+    const editor = window.__scene3d;
+    const jumpButton = [...document.querySelectorAll('#timeline-state-switch .timeline-state-btn')]
+      .find((entry) => entry.textContent === 'jump');
+    jumpButton?.click();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const layout = editor.timelineGraphLayout();
+    const canvas = document.getElementById('timeline-canvas');
+    const rect = canvas.getBoundingClientRect();
+    const row = layout.rows[1];
+    const point = row.keys.find((entry) => Math.abs(entry.time - 0.3) < 0.02 && entry.channel === 1)
+      || row.keys.find((entry) => Math.abs(entry.time - 0.3) < 0.02);
+    return { x: rect.left + point.x, y: rect.top + point.y };
+  });
+  await page.mouse.click(armKeyPoint.x, armKeyPoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  const armOverlay = await page.evaluate(() => {
+    const measured = window.__scene3d.measure();
+    const timeline = window.__scene3d.timelineState();
+    return {
+      selection: timeline.selection,
+      overlay: measured.keyframeOverlay,
+      actorPadding: measured.objects.find((object) => object.id === 'actor').animationPadding,
+    };
+  });
+  await page.screenshot({ path: join(OUT, 'timeline-keyframe.png'), timeout: 20_000 });
+  assert(armOverlay.selection?.part === 'arm' && armOverlay.selection.property === 'position'
+    && Math.abs(armOverlay.selection.time - 0.3) < 0.02,
+  `arm keyframe selected (${JSON.stringify(armOverlay.selection)})`);
+  assert(armOverlay.overlay?.part === 'arm' && armOverlay.overlay.property === 'position'
+    && armOverlay.overlay.boxSize[0] < 45 && armOverlay.overlay.boxSize[1] < 95
+    && armOverlay.overlay.trajectory?.length > 20 && armOverlay.overlay.trajectory.points.length > 8,
+  `arm keyframe part box and trajectory (${JSON.stringify(armOverlay.overlay)})`);
+  assert(armOverlay.actorPadding.top > 1 && armOverlay.actorPadding.right > 1,
+    `actor texture padding covers animated parts (${JSON.stringify(armOverlay.actorPadding)})`);
+
+  const scaleKeyPoint = await page.evaluate(() => {
+    const editor = window.__scene3d;
+    const layout = editor.timelineGraphLayout();
+    const canvas = document.getElementById('timeline-canvas');
+    const rect = canvas.getBoundingClientRect();
+    const row = layout.rows[0];
+    const point = row.keys.find((entry) => Math.abs(entry.time - 0.3) < 0.02 && entry.channel === 1)
+      || row.keys.find((entry) => Math.abs(entry.time - 0.3) < 0.02);
+    return { x: rect.left + point.x, y: rect.top + point.y };
+  });
+  await page.mouse.click(scaleKeyPoint.x, scaleKeyPoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  const scaleOverlay = await page.evaluate(() => {
+    const measured = window.__scene3d.measure();
+    return { selection: window.__scene3d.timelineState().selection, overlay: measured.keyframeOverlay };
+  });
+  assert(scaleOverlay.selection?.part === null && scaleOverlay.overlay?.property === 'scale'
+    && scaleOverlay.overlay.trajectory?.reference === 'corner'
+    && scaleOverlay.overlay.trajectory.length > 4,
+  `scale keyframe uses whole-object box and corner trajectory (${JSON.stringify(scaleOverlay)})`);
+
   const playPage = await browser.newPage();
   await playPage.setViewport({ width: 1280, height: 800 });
   playPage.on('pageerror', (error) => errors.push(String(error?.stack || error)));
@@ -486,7 +545,7 @@ try {
     && JSON.stringify(playTimeline.transition.poses[1]) !== JSON.stringify(playTimeline.transition.poses[2]),
   `paused Play transition interpolates and completes (${JSON.stringify(playTimeline.transition)})`);
 
-  browserReport = { orbit, selection: playSelection, orbitNav: { before: orbitBefore, after: orbitAfter }, playNav: { before: playNavBefore, after: playOrbitAfter }, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined }, jump: { ...timeline.jump, pose: undefined } }, playTimeline, play };
+  browserReport = { orbit, selection: playSelection, keyframeOverlay: { arm: armOverlay, scale: scaleOverlay }, orbitNav: { before: orbitBefore, after: orbitAfter }, playNav: { before: playNavBefore, after: playOrbitAfter }, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined }, jump: { ...timeline.jump, pose: undefined } }, playTimeline, play };
   if (errors.length) failures.push(...errors.map((error) => `page error: ${error}`));
 } finally {
   await browser.close();

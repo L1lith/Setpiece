@@ -130,7 +130,8 @@ import {
 } from './editor/project-bridge.js';
 import { emptyGraphDoc } from './editor/graph-bridge.js';
 import { createPlayController } from './editor/play-controller.js';
-import { collectParts } from '../engine/src/parts.js';
+import { collectParts, partKey } from '../engine/src/parts.js';
+import * as M2 from '../engine/src/matrix.js';
 import {
   sampleClip,
   sampleTrack,
@@ -141,6 +142,11 @@ import {
   objectVisible as animationVisible,
 } from '../engine/src/animation.js';
 import { buildBoxMesh } from '../engine/src/material.js';
+import {
+  ZERO_PADDING as ZERO_ANIMATION_PADDING,
+  normalizePadding as normalizeAnimationPadding,
+  contentPaddingForAnimations,
+} from '../engine/src/animation-bounds.js';
 import { renderMaterialMesh } from '../engine/src/raster/material.js';
 import { muxWebM } from '../engine/src/webm.js';
 import { createGame } from '../runtime/game.js';
@@ -401,6 +407,7 @@ state.timelineStateName = null;
 state.timelineDrag = null;
 state.timelinePreviewPlaying = false;
 state.timelineTransition = null;
+state.keyframeOverlayDebug = null;
 state.exportOverride = null;
 
 // History snapshots store logical state; object records keep their parsed
@@ -598,6 +605,49 @@ function objectRenderOpacity(object) {
   return clamp(Number(object.opacity ?? 1), 0, 1);
 }
 
+const animationPaddingCache = new Map();
+
+/**
+ * Extra user-space margin needed by retained SVG textures and CPU blit rects so
+ * animated parts that swing outside the viewBox are never clipped. Cached by a
+ * signature of the object's part tracks; the cache invalidates when keys change.
+ */
+function animationPaddingFor(object) {
+  if (!object || object.kind !== 'svg' || !object.doc) return ZERO_ANIMATION_PADDING;
+  const tracks = [];
+  for (const clip of state.animations || []) {
+    for (const track of clip.tracks || []) {
+      if (track.target !== object.id || !track.part) continue;
+      tracks.push([clip.id, track.part, track.property, track.keys]);
+    }
+  }
+  if (!tracks.length) {
+    animationPaddingCache.delete(object.id);
+    return ZERO_ANIMATION_PADDING;
+  }
+  const signature = JSON.stringify([
+    object.doc.width,
+    object.doc.height,
+    object.doc.viewBox,
+    tracks,
+  ]);
+  const cached = animationPaddingCache.get(object.id);
+  if (cached && cached.signature === signature) return cached.padding;
+  let padding = ZERO_ANIMATION_PADDING;
+  try {
+    padding = normalizeAnimationPadding(contentPaddingForAnimations({
+      doc: object.doc,
+      decodeImage: object.imageDecoder || null,
+      objectId: object.id,
+      animations: state.animations || [],
+    }));
+  } catch {
+    padding = ZERO_ANIMATION_PADDING;
+  }
+  animationPaddingCache.set(object.id, { signature, padding });
+  return padding;
+}
+
 // Part transforms and animated opacity need the CPU compositor's per-entry
 // render. The retained backends bake a document once, so a state-machine clip
 // or timeline preview selects the legacy path for that frame.
@@ -610,10 +660,12 @@ function displayNeedsCpuAnimation() {
   return false;
 }
 
-function objectDisplayMatrix(object, camera = null) {
+function objectDisplayMatrix(object, camera = null, baseOverride = null) {
   // Play overrides the authored matrix with the interpolated simulation pose;
   // a timeline scrub preview does the same without mutating the document.
-  const baseMatrix = exportOverrideEntry(object)?.matrix
+  // Overlay visualisations pass a sampled pose as baseOverride.
+  const baseMatrix = baseOverride
+    || exportOverrideEntry(object)?.matrix
     || previewEntry(object)?.matrix
     || playbackMatrix(object)
     || object.matrix;
@@ -3203,6 +3255,7 @@ function clearTimelinePreview() {
   pauseTimelinePreview();
   state.animationPreview = null;
   state.timelineDrag = null;
+  state.keyframeOverlayDebug = null;
   scheduleTimelineGraph();
   requestRender(1);
 }
@@ -4189,7 +4242,8 @@ async function prepareGL2Scene({ request = true } = {}) {
   state.glPreparePromise = (async () => {
     for (const object of state.objects) {
       try {
-        await state.sceneGL2.prepareObject(object, style);
+        object.animationPadding = animationPaddingFor(object);
+        await state.sceneGL2.prepareObject(object, style, { padding: object.animationPadding });
       } catch (error) {
         state.glReason = String(error?.message || error);
       }
@@ -8342,6 +8396,9 @@ function sceneEntriesForCamera(camera) {
   return state.objects
     .filter(objectVisible)
     .flatMap((object) => {
+      if (object.kind === 'svg' && object.doc) {
+        object.animationPadding = animationPaddingFor(object);
+      }
       const mapMaterial = materialForObject(object);
       if (object.kind === 'voxel' && object.voxel) {
         const base = objectDisplayMatrix(object, camera);
@@ -8525,13 +8582,27 @@ function planeRayT(plane, origin, direction) {
  * Equal depths keep the order supplied by sceneEntriesForCamera, which is the
  * document/painter order for coplanar shapes.
  */
-function projectedObjectRect(object, camera, width, height) {
-  const bounds = objectWorldBounds(object);
+function projectedObjectRect(object, camera, width, height, padding = null) {
+  const pad = normalizeAnimationPadding(padding);
+  let worldPoints;
+  if (object.kind === 'svg' && object.doc
+    && (pad.left || pad.top || pad.right || pad.bottom)) {
+    const root = objectRoot(object, camera);
+    const [uw, uh] = object.size || [100, 100];
+    worldPoints = [
+      [-pad.left, -pad.top],
+      [uw + pad.right, -pad.top],
+      [uw + pad.right, uh + pad.bottom],
+      [-pad.left, uh + pad.bottom],
+    ].map(([x, y]) => M4.transformPoint(root, x, y));
+  } else {
+    worldPoints = boundsCorners(objectWorldBounds(object));
+  }
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
-  for (const point of boundsCorners(bounds)) {
+  for (const point of worldPoints) {
     const v = M4.transform(camera.view, point[0], point[1], point[2]);
     if (camera.nearClip !== false && v[2] <= camera.near) continue;
     const projected = camera.projectView(v[0], v[1], v[2]);
@@ -8556,7 +8627,7 @@ function rectsOverlap(a, b) {
 
 
 function entryCropRect(entry, camera, width, height) {
-  const bounds = projectedObjectRect(entry.object, camera, width, height);
+  const bounds = projectedObjectRect(entry.object, camera, width, height, entry.object.animationPadding);
   if (!bounds) return null;
   const margin = 4;
   const x = Math.max(0, Math.floor(bounds.minX) - margin);
@@ -8595,7 +8666,7 @@ function compositeProblemRects(images, width, height, camera) {
   const objectRects = new Map();
   for (const image of images) {
     if (!objectRects.has(image.object.id)) {
-      objectRects.set(image.object.id, projectedObjectRect(image.object, camera, width, height));
+      objectRects.set(image.object.id, projectedObjectRect(image.object, camera, width, height, image.object.animationPadding));
     }
   }
   const rects = new Map();
@@ -9546,6 +9617,7 @@ function paint() {
   if (!playing) drawCollisionOverlays(camera, region);
   if (state.view.mode === 'orbit') drawCameraObject(camera, region);
   drawSelection(camera, region);
+  drawKeyframeOverlay(camera, region);
   drawAxisOriginMarker();
   drawAxisConstraint(camera, region);
   if (state.view.mode === 'camera') ctx2d.restore();
@@ -11316,6 +11388,371 @@ function drawCameraObject(camera, region) {
   ctx2d.stroke();
   ctx2d.fillStyle = active ? '#5b8cff' : 'rgba(201,168,91,0.85)';
   ctx2d.fillRect(a[0] - 3, a[1] - 3, 6, 6);
+}
+
+
+// --- keyframe part highlight and motion trajectory --------------------------
+//
+// Selecting a keyframe in the Timeline box-highlights the part it drives (not
+// just the whole object) and draws the path that part's reference point traces
+// across the clip. Position tracks trace the shape centre; rotation and scale
+// trace the farthest bounds corner so the rotation arc / scale expansion is
+// visible even when the pivot itself does not translate.
+
+function placeMatrices2x3(places) {
+  const out = {};
+  for (const [part, matrix] of Object.entries(places || {})) {
+    if (!matrix) continue;
+    out[part] = [matrix[0], matrix[1], matrix[4], matrix[5], matrix[12], matrix[13]];
+  }
+  return out;
+}
+
+function isRenderTreeNode(node) {
+  return Boolean(node && (node.kind === 'group' || node.kind === 'shape'
+    || node.kind === 'image' || node.kind === 'text'));
+}
+
+/**
+ * User-space bounds of a named part under the supplied 4x4 part places.
+ * Reads node.local so the live render tree is never mutated by overlay code.
+ */
+function partUserBoundsAt(object, targetPart, places) {
+  const scene = object?.scene || object?.renderScene;
+  if (!scene || !targetPart) return null;
+  const deltas = placeMatrices2x3(places);
+  let found = false;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  const walk = (node, parentMatrix, parentKey, inside) => {
+    if (!isRenderTreeNode(node)) return;
+    const key = partKey(node);
+    const delta = key && key !== parentKey ? deltas[key] : null;
+    const local = node.local || M2.identity();
+    const matrix = delta
+      ? M2.multiply(M2.multiply(parentMatrix, delta), local)
+      : M2.multiply(parentMatrix, local);
+    let insideNow = inside;
+    if (!found && key && key !== parentKey && key === targetPart) {
+      found = true;
+      insideNow = true;
+    }
+    if (insideNow && Array.isArray(node.bounds)) {
+      const [x0, y0, x1, y1] = node.bounds;
+      for (const [x, y] of [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]) {
+        const [px, py] = M2.apply(matrix, x, y);
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+      }
+    }
+    for (const child of node.children || []) {
+      walk(child, matrix, key || parentKey, insideNow);
+    }
+  };
+  const root = scene.rootMatrix || scene.matrix || M2.identity();
+  for (const child of scene.children || []) walk(child, root, null, false);
+  return found && Number.isFinite(minX) ? [minX, minY, maxX, maxY] : null;
+}
+
+function keyframeReferencePoint(bounds, property) {
+  const [x0, y0, x1, y1] = bounds;
+  if (property === 'rotation' || property === 'scale') {
+    const corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    let best = corners[0];
+    let bestDistance = -1;
+    for (const corner of corners) {
+      const distance = Math.hypot(corner[0], corner[1]);
+      if (distance > bestDistance) {
+        bestDistance = distance;
+        best = corner;
+      }
+    }
+    return best;
+  }
+  return [(x0 + x1) / 2, (y0 + y1) / 2];
+}
+
+function sampleKeyframeTarget(object, camera, clip, time, part, property) {
+  const sample = sampleClip(clip, time);
+  const pose = applyObjectTracks(object.matrix, sample.objects.get(object.id) || null);
+  const places = objectPartPlaces(sample, object.id);
+  let bounds;
+  if (part) bounds = partUserBoundsAt(object, part, places);
+  else {
+    const [uw, uh] = object.size || [100, 100];
+    bounds = [0, 0, uw, uh];
+  }
+  if (!bounds) return null;
+  const reference = keyframeReferencePoint(bounds, property);
+  const root = M4.multiply(objectDisplayMatrix(object, camera, pose), artworkPlacement(object.doc));
+  const projected = projectWorld([reference[0], reference[1], 0], root, camera);
+  return {
+    bounds,
+    root,
+    reference,
+    projected,
+  };
+}
+
+function toScreenSafe(projected, region, camera) {
+  if (!projected) return null;
+  const screen = toScreen(projected, region, camera);
+  return Number.isFinite(screen[0]) && Number.isFinite(screen[1]) ? screen : null;
+}
+
+function quadScreenPoints(root, bounds, camera, region) {
+  const [x0, y0, x1, y1] = bounds;
+  const corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+  const points = [];
+  for (const [x, y] of corners) {
+    const projected = projectWorld([x, y, 0], root, camera);
+    const screen = toScreenSafe(projected, region, camera);
+    if (!screen) return null;
+    points.push(screen);
+  }
+  return points;
+}
+
+function drawDiamondPath(x, y, radius) {
+  ctx2d.beginPath();
+  ctx2d.moveTo(x, y - radius);
+  ctx2d.lineTo(x + radius, y);
+  ctx2d.lineTo(x, y + radius);
+  ctx2d.lineTo(x - radius, y);
+  ctx2d.closePath();
+}
+
+function drawKeyframeOverlay(camera, region) {
+  state.keyframeOverlayDebug = null;
+  if (state.workbenchPanel !== 'timeline') return;
+  if (state.playback?.active && !state.playback.paused) return;
+  const selection = selectedTimelineKey();
+  if (!selection) return;
+  const object = state.objects.find((candidate) => candidate.id === selection.track.target);
+  if (!object || !objectVisible(object)) return;
+  const { clip, track, key } = selection;
+  const part = track.part || null;
+  const property = track.property || 'position';
+  const canUseDocument = Boolean(object.doc) && (object.kind === 'svg' || object.kind === 'shape' || object.kind === 'raster');
+
+  const currentEntry = displayAnimationEntry(object);
+  const currentPose = currentEntry?.matrix || object.matrix;
+  const currentPlaces = objectPartPlacesFor(object);
+  let currentBounds;
+  if (canUseDocument) {
+    if (part) currentBounds = partUserBoundsAt(object, part, currentPlaces);
+    else {
+      const [uw, uh] = object.size || [100, 100];
+      currentBounds = [0, 0, uw, uh];
+    }
+  }
+  if (!currentBounds && !canUseDocument) {
+    // Non-SVG objects keep a box around their whole object bounds even when the
+    // part-targeted overlay cannot be projected on the artwork plane.
+    const corners = objectCorners(object, camera)
+      .map((point) => projectWorld(point, M4.identity(), camera))
+      .filter(Boolean)
+      .map((point) => toScreen(point, region, camera));
+    if (corners.length >= 3) {
+      ctx2d.strokeStyle = '#ffd166';
+      ctx2d.lineWidth = 1.5;
+      ctx2d.beginPath();
+      ctx2d.moveTo(corners[0][0], corners[0][1]);
+      for (let index = 1; index < corners.length; index++) ctx2d.lineTo(corners[index][0], corners[index][1]);
+      ctx2d.closePath();
+      ctx2d.stroke();
+      state.keyframeOverlayDebug = {
+        target: track.target,
+        part: null,
+        property,
+        time: state.timelineTime,
+        keyTime: key.time,
+        box: corners.map(([x, y]) => [Math.round(x), Math.round(y)]),
+        trajectory: null,
+      };
+    }
+    return;
+  }
+  if (!currentBounds) return;
+
+  const currentRoot = M4.multiply(objectDisplayMatrix(object, camera, currentPose), artworkPlacement(object.doc));
+  const box = quadScreenPoints(currentRoot, currentBounds, camera, region);
+  if (!box) return;
+
+  const duration = Math.max(0.05, Number(clip.duration) || 1);
+  const referenceNow = keyframeReferencePoint(currentBounds, property);
+  const currentPoint = toScreenSafe(
+    projectWorld([referenceNow[0], referenceNow[1], 0], currentRoot, camera),
+    region,
+    camera,
+  );
+
+  // Trajectory samples across the selected clip plus exact key times.
+  let trajectory = null;
+  if (property !== 'opacity' && property !== 'visible') {
+    const times = new Set();
+    const steps = 48;
+    for (let index = 0; index <= steps; index++) {
+      times.add(Math.min(duration, (duration * index) / steps));
+    }
+    for (const entry of track.keys || []) {
+      times.add(Math.max(0, Math.min(duration, Number(entry.time) || 0)));
+    }
+    const ordered = [...times].sort((a, b) => a - b);
+    const rawPoints = ordered.map((time) => {
+      const sampled = sampleKeyframeTarget(object, camera, clip, Math.min(time, duration - 1e-6), part, property);
+      return {
+        time,
+        screen: sampled ? toScreenSafe(sampled.projected, region, camera) : null,
+      };
+    });
+    const screenPoints = rawPoints.map((entry) => entry.screen);
+    let pathLength = 0;
+    for (let index = 1; index < screenPoints.length; index++) {
+      const a = screenPoints[index - 1];
+      const b = screenPoints[index];
+      if (a && b) pathLength += Math.hypot(b[0] - a[0], b[1] - a[1]);
+    }
+    if (pathLength >= 2) {
+      // Soft glow underlay, then the crisp path.
+      ctx2d.save();
+      ctx2d.lineJoin = 'round';
+      ctx2d.lineCap = 'round';
+      for (const [width, color] of [
+        [7, 'rgba(255,209,102,0.14)'],
+        [4.4, 'rgba(10,12,16,0.6)'],
+        [1.8, '#ffd166'],
+      ]) {
+        ctx2d.lineWidth = width;
+        ctx2d.strokeStyle = color;
+        ctx2d.beginPath();
+        let drawing = false;
+        for (const point of screenPoints) {
+          if (!point) { drawing = false; continue; }
+          if (!drawing) { ctx2d.moveTo(point[0], point[1]); drawing = true; }
+          else ctx2d.lineTo(point[0], point[1]);
+        }
+        ctx2d.stroke();
+      }
+      // Direction arrow at roughly 58% of the path.
+      let travelled = 0;
+      const targetLength = pathLength * 0.58;
+      for (let index = 1; index < screenPoints.length; index++) {
+        const a = screenPoints[index - 1];
+        const b = screenPoints[index];
+        if (!a || !b) continue;
+        const dx = b[0] - a[0];
+        const dy = b[1] - a[1];
+        const length = Math.hypot(dx, dy);
+        if (length < 1e-3) continue;
+        if (travelled + length >= targetLength) {
+          const t = (targetLength - travelled) / length;
+          const ax = a[0] + dx * t;
+          const ay = a[1] + dy * t;
+          const ux = dx / length;
+          const uy = dy / length;
+          const size = 5.2;
+          ctx2d.fillStyle = 'rgba(255,209,102,0.95)';
+          ctx2d.beginPath();
+          ctx2d.moveTo(ax + ux * size, ay + uy * size);
+          ctx2d.lineTo(ax - ux * size * 0.55 - uy * size * 0.6, ay - uy * size * 0.55 + ux * size * 0.6);
+          ctx2d.lineTo(ax - ux * size * 0.55 + uy * size * 0.6, ay - uy * size * 0.55 - ux * size * 0.6);
+          ctx2d.closePath();
+          ctx2d.fill();
+          break;
+        }
+        travelled += length;
+      }
+      // Keyframe markers on the path.
+      for (const entry of track.keys || []) {
+        const sampled = sampleKeyframeTarget(object, camera, clip, Math.min(duration - 1e-6, Number(entry.time) || 0), part, property);
+        const point = sampled ? toScreenSafe(sampled.projected, region, camera) : null;
+        if (!point) continue;
+        const selectedKey = Math.abs(entry.time - key.time) < 1e-4;
+        drawDiamondPath(point[0], point[1], selectedKey ? 4.4 : 3.1);
+        ctx2d.fillStyle = selectedKey ? '#ffffff' : 'rgba(255,209,102,0.95)';
+        ctx2d.fill();
+        ctx2d.lineWidth = selectedKey ? 1.5 : 1;
+        ctx2d.strokeStyle = selectedKey ? '#ffd166' : '#111317';
+        ctx2d.stroke();
+      }
+      ctx2d.restore();
+      trajectory = {
+        points: screenPoints.filter(Boolean).map(([x, y]) => [Math.round(x * 10) / 10, Math.round(y * 10) / 10]),
+        length: Math.round(pathLength * 10) / 10,
+        reference: property === 'rotation' || property === 'scale' ? 'corner' : 'center',
+        keyTime: key.time,
+      };
+    }
+  }
+
+  // Current part box and playhead marker.
+  ctx2d.save();
+  ctx2d.beginPath();
+  ctx2d.moveTo(box[0][0], box[0][1]);
+  for (let index = 1; index < box.length; index++) ctx2d.lineTo(box[index][0], box[index][1]);
+  ctx2d.closePath();
+  ctx2d.fillStyle = 'rgba(255,209,102,0.09)';
+  ctx2d.fill();
+  ctx2d.strokeStyle = 'rgba(10,12,16,0.65)';
+  ctx2d.lineWidth = 3.2;
+  ctx2d.stroke();
+  ctx2d.strokeStyle = '#ffd166';
+  ctx2d.lineWidth = 1.7;
+  ctx2d.stroke();
+  // Corner ticks echo the object selection handles in amber.
+  ctx2d.fillStyle = '#ffd166';
+  ctx2d.strokeStyle = 'rgba(10,12,16,0.75)';
+  ctx2d.lineWidth = 1;
+  for (const [x, y] of box) {
+    ctx2d.fillRect(x - 2.4, y - 2.4, 4.8, 4.8);
+    ctx2d.strokeRect(x - 2.4, y - 2.4, 4.8, 4.8);
+  }
+  if (currentPoint) {
+    ctx2d.beginPath();
+    ctx2d.arc(currentPoint[0], currentPoint[1], 4.2, 0, Math.PI * 2);
+    ctx2d.fillStyle = '#ffffff';
+    ctx2d.fill();
+    ctx2d.lineWidth = 2;
+    ctx2d.strokeStyle = '#ffd166';
+    ctx2d.stroke();
+  }
+  // Compact part label, kept inside the viewport.
+  const label = `${part || object.name || object.id} · ${property}`;
+  ctx2d.font = '600 10px ui-sans-serif, system-ui, sans-serif';
+  const textWidth = ctx2d.measureText(label).width;
+  const boxMinX = Math.min(...box.map((point) => point[0]));
+  const boxMinY = Math.min(...box.map((point) => point[1]));
+  let labelX = boxMinX;
+  let labelY = boxMinY - 19;
+  if (labelY < region.y + 2) labelY = boxMinY + 4;
+  if (labelX + textWidth + 10 > region.x + region.w) labelX = region.x + region.w - textWidth - 10;
+  if (labelX < region.x + 2) labelX = region.x + 2;
+  ctx2d.fillStyle = 'rgba(15,17,21,0.86)';
+  ctx2d.fillRect(labelX, labelY, textWidth + 10, 15);
+  ctx2d.fillStyle = '#ffd166';
+  ctx2d.textBaseline = 'middle';
+  ctx2d.fillText(label, labelX + 5, labelY + 8);
+  ctx2d.restore();
+
+  state.keyframeOverlayDebug = {
+    target: track.target,
+    part,
+    property,
+    time: state.timelineTime,
+    keyTime: key.time,
+    box: box.map(([x, y]) => [Math.round(x), Math.round(y)]),
+    boxSize: [
+      Math.round(Math.max(...box.map((p) => p[0])) - boxMinX),
+      Math.round(Math.max(...box.map((p) => p[1])) - boxMinY),
+    ],
+    current: currentPoint ? [Math.round(currentPoint[0]), Math.round(currentPoint[1])] : null,
+    trajectory,
+  };
 }
 
 function drawSelection(camera, region) {
@@ -14993,6 +15430,7 @@ window.__scene3d = {
       alignAsGroup: state.alignAsGroup,
       alignPreserveGroups: state.alignPreserveGroups,
       pickDebug: state.lastPick || [],
+      keyframeOverlay: state.keyframeOverlayDebug || null,
       selected: state.selected,
       selectedIds: [...state.selectedIds],
       graphTargetId: state.graphTargetId,
@@ -15002,6 +15440,7 @@ window.__scene3d = {
         name: object.name,
         kind: object.kind || null,
         planeFill: object.planeFill || null,
+        animationPadding: animationPaddingFor(object),
         extrusion: object.kind === 'extrusion' ? {
           depth: object.depth,
           contours: object.extrusionContours?.length || 0,
