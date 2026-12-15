@@ -155,6 +155,12 @@ try {
   `vector part rows mirror nested SVG groups (${JSON.stringify(vectorTree.rows)})`);
 
   const clickPartRow = async (part, selector = '.row-hit') => {
+    await page.evaluate(({ partName }) => {
+      const row = [...document.querySelectorAll('.vector-part, .vector-part-group')]
+        .find((entry) => entry.dataset.objectId === 'actor' && entry.dataset.part === partName);
+      row?.scrollIntoView({ block: 'center' });
+    }, { partName: part });
+    await new Promise((resolve) => setTimeout(resolve, 120));
     const pt = await page.evaluate(({ partName, childSelector }) => {
       const row = [...document.querySelectorAll('.vector-part, .vector-part-group')]
         .find((entry) => entry.dataset.objectId === 'actor' && entry.dataset.part === partName);
@@ -205,13 +211,29 @@ try {
     await new Promise((resolve) => setTimeout(resolve, 180));
     return page.evaluate(() => window.__scene3d.measure().selectedPart?.part || null);
   };
+  // Non-edit mouse modes select the overall object; the Edit pencil tool
+  // enables viewport part picking.
+  const selectModePick = await pickPartAt(31.5, 25);
+  const afterSelectModePick = await page.evaluate(() => {
+    const measured = window.__scene3d.measure();
+    return { mode: measured.mouseMode, selected: measured.selected, part: measured.selectedPart };
+  });
+  assert(selectModePick === null && afterSelectModePick.selected?.id === 'actor'
+    && afterSelectModePick.part === null && afterSelectModePick.mode === 'select',
+  `Select mode picks the whole vector object (${JSON.stringify(afterSelectModePick)})`);
+  const editButton = await page.evaluate(() => {
+    const rect = document.querySelector('[data-mouse-mode="edit"]').getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  });
+  await page.mouse.click(editButton.x, editButton.y);
+  await new Promise((resolve) => setTimeout(resolve, 100));
   const picked = {
     head: await pickPartAt(20, 11),
     arm: await pickPartAt(31.5, 25),
     body: await pickPartAt(20, 27),
   };
   assert(picked.head === 'head' && picked.arm === 'arm' && picked.body === 'body',
-    `viewport click picks the individual vector part (${JSON.stringify(picked)})`);
+    `Edit tool click picks the individual vector part (${JSON.stringify(picked)})`);
 
   const collapsed = await page.evaluate(async () => {
     const legs = [...document.querySelectorAll('.vector-part-group')]
@@ -240,6 +262,150 @@ try {
   });
   assert(cleared.selectedPart === null && cleared.pipCurrent === 'true' && cleared.bodyCurrent === 'false',
     `object group row restores whole-object selection (${JSON.stringify(cleared)})`);
+
+  // Part transforms: tree selection edits parts in any mouse mode, G/R/S and
+  // inspector fields affect only the selected part, and undo restores it.
+  const selectButton = await page.evaluate(() => {
+    const rect = document.querySelector('[data-mouse-mode="select"]').getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  });
+  await page.mouse.click(selectButton.x, selectButton.y);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  await clickPartRow('arm');
+  const treeEditMode = await page.evaluate(() => ({
+    mode: window.__scene3d.measure().mouseMode,
+    part: window.__scene3d.measure().selectedPart,
+  }));
+  const armPoint = await page.evaluate(() => {
+    const editor = window.__scene3d;
+    const bounds = editor.partBounds('actor', 'arm');
+    const canvas = document.getElementById('view');
+    const rect = canvas.getBoundingClientRect();
+    const region = editor.measure().region;
+    return {
+      x: rect.left + (region.x + bounds.centerScreen[0]) * rect.width / canvas.width,
+      y: rect.top + (region.y + bounds.centerScreen[1]) * rect.height / canvas.height,
+    };
+  });
+  await page.mouse.move(armPoint.x, armPoint.y);
+  await page.keyboard.press('g');
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  await page.mouse.move(armPoint.x + 44, armPoint.y - 18, { steps: 4 });
+  await new Promise((resolve) => setTimeout(resolve, 160));
+  const modalHud = await page.evaluate(() => document.getElementById('modal-hud').textContent);
+  await page.keyboard.press('Enter');
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  const movedPart = await page.evaluate(() => {
+    const editor = window.__scene3d;
+    const actor = editor.measure().objects.find((object) => object.id === 'actor');
+    const bounds = editor.partBounds('actor', 'arm');
+    return { transforms: actor.partTransforms || {}, center: bounds.center, selectedPart: editor.measure().selectedPart };
+  });
+  assert(treeEditMode.mode === 'select' && treeEditMode.part?.part === 'arm',
+    `tree part selection works in Select mode (${JSON.stringify(treeEditMode)})`);
+  assert(/arm · Move/.test(modalHud) && movedPart.transforms.arm
+    && Object.keys(movedPart.transforms).length === 1
+    && Math.abs(movedPart.transforms.arm[4]) > 5 && Math.abs(movedPart.transforms.arm[5]) > 2
+    && movedPart.center[0] > 39,
+  `G moves only the selected arm part (${JSON.stringify({ modalHud, movedPart })})`);
+  await page.keyboard.down('Control');
+  await page.keyboard.press('z');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  const undonePart = await page.evaluate(() => {
+    const actor = window.__scene3d.measure().objects.find((object) => object.id === 'actor');
+    return actor.partTransforms || {};
+  });
+  assert(Object.keys(undonePart).length === 0, `undo restores part transform (${JSON.stringify(undonePart)})`);
+
+  // Rotate the head with R, then scale the body with S in Edit mode.
+  await clickPartRow('head');
+  const headPoint = await page.evaluate(() => {
+    const editor = window.__scene3d;
+    const bounds = editor.partBounds('actor', 'head');
+    const canvas = document.getElementById('view');
+    const rect = canvas.getBoundingClientRect();
+    const region = editor.measure().region;
+    return {
+      x: rect.left + (region.x + bounds.centerScreen[0]) * rect.width / canvas.width,
+      y: rect.top + (region.y + bounds.centerScreen[1]) * rect.height / canvas.height,
+    };
+  });
+  await page.mouse.move(headPoint.x, headPoint.y);
+  await page.keyboard.press('r');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await page.mouse.move(headPoint.x + 30, headPoint.y, { steps: 3 });
+  await new Promise((resolve) => setTimeout(resolve, 140));
+  await page.keyboard.press('Enter');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const rotatedPart = await page.evaluate(() => (
+    window.__scene3d.measure().objects.find((object) => object.id === 'actor').partTransforms || {}
+  ));
+  assert(rotatedPart.head && Object.keys(rotatedPart.head).length === 6
+    && Math.abs(rotatedPart.head[1]) > 0.05 && Object.keys(rotatedPart).length === 1,
+  `R rotates only the selected head part (${JSON.stringify(rotatedPart)})`);
+
+  await clickPartRow('body');
+  const bodyPoint = await page.evaluate(() => {
+    const editor = window.__scene3d;
+    const bounds = editor.partBounds('actor', 'body');
+    const canvas = document.getElementById('view');
+    const rect = canvas.getBoundingClientRect();
+    const region = editor.measure().region;
+    return {
+      x: rect.left + (region.x + bounds.centerScreen[0]) * rect.width / canvas.width,
+      y: rect.top + (region.y + bounds.centerScreen[1]) * rect.height / canvas.height,
+    };
+  });
+  await page.mouse.move(bodyPoint.x, bodyPoint.y);
+  await page.keyboard.press('s');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await page.mouse.move(bodyPoint.x + 32, bodyPoint.y, { steps: 3 });
+  await new Promise((resolve) => setTimeout(resolve, 140));
+  await page.keyboard.press('Enter');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const scaledPart = await page.evaluate(() => (
+    window.__scene3d.measure().objects.find((object) => object.id === 'actor').partTransforms || {}
+  ));
+  assert(scaledPart.body && Math.abs(scaledPart.body[0] - 1) > 0.05
+    && Math.abs(scaledPart.body[3] - 1) > 0.05
+    && Math.abs(scaledPart.head[0] - rotatedPart.head[0]) < 1e-6,
+  `S scales only the selected body part (${JSON.stringify(scaledPart)})`);
+
+  // Inspector fields address the selected part's transform, not the object's.
+  const inspectorEdit = await page.evaluate(async () => {
+    const input = document.getElementById('pos-x');
+    const before = window.__scene3d.measure().objects.find((object) => object.id === 'actor').partTransforms;
+    input.value = '6';
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const after = window.__scene3d.measure().objects.find((object) => object.id === 'actor').partTransforms;
+    return { before, after };
+  });
+  assert(Math.abs(inspectorEdit.after.body[4] - 6) < 0.05
+    && Math.abs(inspectorEdit.after.body[5] - inspectorEdit.before.body[5]) < 0.1
+    && Math.abs(inspectorEdit.after.head[0] - rotatedPart.head[0]) < 1e-6,
+  `inspector edits only the selected part (${JSON.stringify(inspectorEdit)})`);
+  await page.evaluate(() => window.__scene3d.undo());
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  // Unwind the body scale and head rotation entries so later checks start from
+  // an untransformed character.
+  await page.evaluate(() => window.__scene3d.undo());
+  await new Promise((resolve) => setTimeout(resolve, 160));
+  await page.evaluate(() => window.__scene3d.undo());
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  const resetTransforms = await page.evaluate(() => (
+    window.__scene3d.measure().objects.find((object) => object.id === 'actor').partTransforms || {}
+  ));
+  assert(Object.keys(resetTransforms).length === 0,
+    `part undo chain returns to the rest pose (${JSON.stringify(resetTransforms)})`);
+
+  // Restore whole-object selection and Select mode before the orbit tests.
+  await page.mouse.click(selectButton.x, selectButton.y);
+  await page.evaluate(async () => {
+    document.querySelector('.object[data-id="actor"] .row-hit')?.click();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
 
   const orbitBefore = await page.evaluate(() => {
     const measured = window.__scene3d.measure();
@@ -451,6 +617,66 @@ try {
     && scaleOverlay.overlay.trajectory?.reference === 'corner'
     && scaleOverlay.overlay.trajectory.length > 4,
   `scale keyframe uses whole-object box and corner trajectory (${JSON.stringify(scaleOverlay)})`);
+
+  // With Timeline preview paused, G on the selected arm writes part keyframes
+  // (not authored partTransforms) and undo restores the original key.
+  const armTarget = await page.evaluate(async () => {
+    const editor = window.__scene3d;
+    editor.pauseTimelinePreview();
+    editor.setTimelineClip('jump');
+    editor.setTimelineTime(0.3);
+    const row = [...document.querySelectorAll('.vector-part')]
+      .find((entry) => entry.dataset.objectId === 'actor' && entry.dataset.part === 'arm');
+    row.scrollIntoView({ block: 'center' });
+    row.querySelector('.row-hit').click();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const bounds = editor.partBounds('actor', 'arm');
+    const canvas = document.getElementById('view');
+    const rect = canvas.getBoundingClientRect();
+    const region = editor.measure().region;
+    return {
+      x: rect.left + (region.x + bounds.centerScreen[0]) * rect.width / canvas.width,
+      y: rect.top + (region.y + bounds.centerScreen[1]) * rect.height / canvas.height,
+    };
+  });
+  await page.mouse.move(armTarget.x, armTarget.y);
+  await page.keyboard.press('g');
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  await page.mouse.move(armTarget.x + 28, armTarget.y - 12, { steps: 4 });
+  await new Promise((resolve) => setTimeout(resolve, 160));
+  const partKeyHud = await page.evaluate(() => document.getElementById('modal-hud').textContent);
+  await page.keyboard.press('Enter');
+  await new Promise((resolve) => setTimeout(resolve, 260));
+  const partKeyResult = await page.evaluate(() => {
+    const editor = window.__scene3d;
+    const actor = editor.measure().objects.find((object) => object.id === 'actor');
+    const clip = editor.animations().find((entry) => entry.id === 'jump');
+    const track = clip.tracks.find((entry) => entry.part === 'arm' && entry.property === 'position');
+    const key = track?.keys.find((entry) => Math.abs(entry.time - 0.3) < 0.02);
+    return {
+      transforms: actor.partTransforms || {},
+      key: key?.value || null,
+      selection: editor.timelineState().selection,
+    };
+  });
+  assert(/Key · arm · Move/.test(partKeyHud)
+    && Object.keys(partKeyResult.transforms).length === 0
+    && !partKeyResult.transforms?.arm
+    && partKeyResult.key && (Math.abs(partKeyResult.key[0] - (-4)) > 1 || Math.abs(partKeyResult.key[1] - (-18)) > 1)
+    && partKeyResult.selection?.part === 'arm' && partKeyResult.selection.property === 'position',
+  `Timeline part G writes a part keyframe (${JSON.stringify({ partKeyHud, partKeyResult })})`);
+  await page.keyboard.down('Control');
+  await page.keyboard.press('z');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 240));
+  const partKeyUndo = await page.evaluate(() => {
+    const clip = window.__scene3d.animations().find((entry) => entry.id === 'jump');
+    const track = clip.tracks.find((entry) => entry.part === 'arm' && entry.property === 'position');
+    const key = track?.keys.find((entry) => Math.abs(entry.time - 0.3) < 0.02);
+    return key?.value || null;
+  });
+  assert(partKeyUndo && Math.abs(partKeyUndo[0] + 4) < 0.05 && Math.abs(partKeyUndo[1] + 18) < 0.05,
+    `undo restores the timeline part key (${JSON.stringify(partKeyUndo)})`);
 
   const playPage = await browser.newPage();
   await playPage.setViewport({ width: 1280, height: 800 });
@@ -675,7 +901,7 @@ try {
     && JSON.stringify(playTimeline.transition.poses[1]) !== JSON.stringify(playTimeline.transition.poses[2]),
   `paused Play transition interpolates and completes (${JSON.stringify(playTimeline.transition)})`);
 
-  browserReport = { orbit, vectorTree, vectorSelection: { bodySelection, picked, collapsed, cleared }, selection: playSelection, keyframeOverlay: { arm: armOverlay, scale: scaleOverlay }, orbitNav: { before: orbitBefore, after: orbitAfter }, playNav: { before: playNavBefore, after: playOrbitAfter }, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined }, jump: { ...timeline.jump, pose: undefined } }, playTimeline, play };
+  browserReport = { orbit, vectorTree, vectorSelection: { bodySelection, picked, collapsed, cleared }, partEditing: { treeEditMode, modalHud, movedPart, undonePart, rotatedPart, scaledPart, inspectorEdit }, selection: playSelection, keyframeOverlay: { arm: armOverlay, scale: scaleOverlay }, timelinePartEdit: { partKeyHud, partKeyResult, partKeyUndo }, orbitNav: { before: orbitBefore, after: orbitAfter }, playNav: { before: playNavBefore, after: playOrbitAfter }, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined }, jump: { ...timeline.jump, pose: undefined } }, playTimeline, play };
   if (errors.length) failures.push(...errors.map((error) => `page error: ${error}`));
 } finally {
   await browser.close();

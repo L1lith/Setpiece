@@ -71,8 +71,11 @@ const liveObject = {
   faces: {},
   asset: { id: 'asset1' },
 };
+liveObject.partTransforms = { arm: [1, 0, 0, 1, 6, -2] };
 const serialized = objectToDocument(liveObject);
 assert(serialized.asset === 'asset1', 'asset id should serialize');
+assert(JSON.stringify(serialized.partTransforms?.arm) === JSON.stringify([1, 0, 0, 1, 6, -2]),
+  'part transforms serialize with the object');
 for (const key of ['doc', 'scene', 'renderScene', 'texture', 'baked', 'faces']) {
   assert(!(key in serialized), `derived field ${key} leaked into scene.json`);
 }
@@ -80,7 +83,7 @@ for (const key of ['doc', 'scene', 'renderScene', 'texture', 'baked', 'faces']) 
 // Round trip: createSceneDocument -> migrateSceneDocument keeps authored data.
 const withSections = createSceneDocument({
   name: 'Sections',
-  objects: migrated.objects,
+  objects: [{ ...migrated.objects[0], partTransforms: { arm: [0.966, -0.259, 0.259, 0.966, -2, 5] } }],
   colliders: [{ id: 'ground', shape: 'box', position: [0, -1, 0], size: [200, 2, 200] }],
   triggers: [{ id: 'door', shape: 'box', actions: [{ type: 'emit', event: 'door' }] }],
   animations: [{
@@ -104,6 +107,8 @@ const reloaded = migrateSceneDocument(JSON.parse(JSON.stringify(withSections)));
 assert(reloaded.colliders[0].id === 'ground', 'collider round trip');
 assert(reloaded.materials[0].tileSize === 50, 'material round trip');
 assert(reloaded.play.playerObjectId === 'actor1', 'player id round trip');
+assert(JSON.stringify(reloaded.objects[0].partTransforms?.arm) === JSON.stringify([0.966, -0.259, 0.259, 0.966, -2, 5]),
+  'part transforms survive scene migration');
 assert(reloaded.stateMachines[0].defaultBlend === 0.25, 'state machine default blend round trip');
 assert(reloaded.stateMachines[0].transitions[0].blend === 0.25,
   'transition without an explicit blend inherits the machine default');

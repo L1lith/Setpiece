@@ -174,6 +174,9 @@ export function captureHistorySnapshot(state, includeView = false) {
     objects: state.objects.map((object) => ({
       ...object,
       matrix: object.matrix.slice(),
+      partTransforms: object.partTransforms
+        ? JSON.parse(JSON.stringify(object.partTransforms))
+        : undefined,
       faceCamera: { ...(object.faceCamera || { x: false, y: false, z: false, mode: 'active' }) },
     })),
     camera: cloneCameraState(state),
@@ -213,6 +216,11 @@ export function historySnapshotKey(snapshot) {
         object.materialId || '', object.level || '',
         object.kind === 'voxel' && object.voxel
           ? [object.voxel.dimensions, object.voxel.palette.length, object.voxel.cells.length]
+          : null,
+        object.partTransforms
+          ? Object.entries(object.partTransforms)
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([key, matrix]) => [key, matrix.map(clean)])
           : null];
     }),
     groups: (snapshot.groups || []).map((group) => [

@@ -400,9 +400,10 @@ export function createWebGL2Backend(canvas, options = {}) {
     return true;
   }
 
-  function prepareSvg({ flat, texWidth, texHeight, width, height }) {
+  function prepareSvg({ flat, texWidth, texHeight, width, height, transforms = null }) {
     const started = performance.now();
     const result = renderFrame(flat, {
+      transforms: transforms || undefined,
       width: texWidth,
       height: texHeight,
       background: null,

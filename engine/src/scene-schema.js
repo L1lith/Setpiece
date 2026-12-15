@@ -237,6 +237,16 @@ function normalizeObject(entry) {
   // Authored extras that belong to the object rather than a section: material
   // binding, level membership, and the material graph (kept for compatibility
   // with the existing editor node graph).
+  if (entry.partTransforms && typeof entry.partTransforms === 'object'
+    && !Array.isArray(entry.partTransforms)) {
+    const transforms = {};
+    for (const [key, matrix] of Object.entries(entry.partTransforms)) {
+      if (!key || !Array.isArray(matrix) || matrix.length < 6) continue;
+      const values = matrix.slice(0, 6).map((value) => finiteNumber(value, NaN));
+      if (values.every((value) => Number.isFinite(value))) transforms[key] = values;
+    }
+    if (Object.keys(transforms).length) out.partTransforms = transforms;
+  }
   if (typeof entry.materialId === 'string' && entry.materialId) out.materialId = entry.materialId;
   if (typeof entry.level === 'string' && entry.level) out.level = entry.level;
   if (entry.material && typeof entry.material === 'object') out.material = clone(entry.material);
@@ -629,6 +639,16 @@ export function objectToDocument(object) {
     if (object.voxel) entry.voxel = clone(object.voxel);
     if (Array.isArray(object.size)) entry.size = object.size.slice(0, 3);
     if (object.voxelAsset) entry.asset = object.voxelAsset;
+  }
+  if (object.partTransforms && typeof object.partTransforms === 'object'
+    && !Array.isArray(object.partTransforms)) {
+    const transforms = {};
+    for (const [key, matrix] of Object.entries(object.partTransforms)) {
+      if (!key || !Array.isArray(matrix) || matrix.length < 6) continue;
+      const values = matrix.slice(0, 6).map((value) => Number(value));
+      if (values.every((value) => Number.isFinite(value))) transforms[key] = values;
+    }
+    if (Object.keys(transforms).length) entry.partTransforms = transforms;
   }
   if (object.materialId) entry.materialId = object.materialId;
   if (object.level) entry.level = object.level;

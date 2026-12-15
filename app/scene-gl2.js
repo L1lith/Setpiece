@@ -22,6 +22,7 @@ import { voxelMesh } from '../engine/src/voxel.js';
 import {
   ZERO_PADDING,
   normalizePadding,
+  normalizePartTransforms,
   samePadding,
   paddingPixels,
 } from '../engine/src/animation-bounds.js';
@@ -286,9 +287,11 @@ export function createSceneGL2Renderer(canvas) {
         decodeImage,
       });
       const commands = compileScene(flat).commands;
+      const authored = normalizePartTransforms(object.partTransforms);
       const resource = await backend.prepareSvg({
         flat,
         commands,
+        transforms: Object.keys(authored).length ? authored : undefined,
         texWidth,
         texHeight,
         width,

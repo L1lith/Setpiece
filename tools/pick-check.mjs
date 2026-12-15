@@ -934,7 +934,7 @@ async function main() {
         mode: window.__scene3d.measure().mouseMode,
       };
     });
-    check('mouse mode strip has a normal mouse and placeholders', layout.count >= 4,
+    check('mouse mode strip has Select, Edit, Extrude and placeholders', layout.count >= 5,
       JSON.stringify(layout));
     check('mouse mode icons share one size and left edge',
       new Set(layout.sizes.map((size) => size.join('x'))).size === 1
@@ -947,12 +947,15 @@ async function main() {
     check('normal mouse is the initial mode',
       layout.pressed[0] === 'true' && layout.pressed.slice(1).every((value) => value === 'false')
       && layout.mode === 'select', JSON.stringify(layout));
-    check('the second mouse mode is Extrude', layout.titles[1] === 'Extrude',
+    check('the second mouse mode is Edit and the third is Extrude',
+      layout.titles[1] === 'Edit' && layout.titles[2] === 'Extrude',
       JSON.stringify(layout.titles));
-    check('the Extrude icon is centered in its 16 px viewBox',
+    check('the Edit and Extrude icons are centered in their 16 px viewBox',
       Math.abs(layout.iconCenters[1][0] - 8) <= 0.1
-      && Math.abs(layout.iconCenters[1][1] - 8) <= 0.1,
-      JSON.stringify(layout.iconCenters[1]));
+      && Math.abs(layout.iconCenters[1][1] - 8) <= 0.1
+      && Math.abs(layout.iconCenters[2][0] - 8) <= 0.1
+      && Math.abs(layout.iconCenters[2][1] - 8) <= 0.1,
+      JSON.stringify(layout.iconCenters));
     await page.click('[data-mouse-mode="extrude"]');
     const selected = await page.evaluate(() => ({
       mode: window.__scene3d.measure().mouseMode,
@@ -960,7 +963,7 @@ async function main() {
         .map((button) => button.getAttribute('aria-pressed')),
     }));
     check('the Extrude mode can be selected without changing normal behavior',
-      selected.mode === 'extrude' && selected.pressed[1] === 'true',
+      selected.mode === 'extrude' && selected.pressed[2] === 'true',
       JSON.stringify(selected));
     await page.screenshot({ path: join(OUT, 'mouse-modes-extrude.png'), timeout: stepMs });
     const transition = await page.evaluate(async () => {
@@ -975,8 +978,8 @@ async function main() {
       return { before, middle, after };
     });
     check('mouse-mode highlight glides between icons',
-      Math.abs(transition.before - 38) < 0.6
-      && transition.middle > 0.5 && transition.middle < 37.5
+      Math.abs(transition.before - 76) < 0.6
+      && transition.middle > 0.5 && transition.middle < 75.5
       && Math.abs(transition.after) < 0.6,
       JSON.stringify(transition));
     await page.screenshot({ path: join(OUT, 'mouse-modes.png'), timeout: stepMs });

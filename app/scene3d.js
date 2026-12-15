@@ -145,7 +145,10 @@ import { buildBoxMesh } from '../engine/src/material.js';
 import {
   ZERO_PADDING as ZERO_ANIMATION_PADDING,
   normalizePadding as normalizeAnimationPadding,
+  normalizePartTransforms,
+  combinePartPlaces4x4,
   contentPaddingForAnimations,
+  matrixTo2x3 as matrixTo2x3Part,
 } from '../engine/src/animation-bounds.js';
 import { renderMaterialMesh } from '../engine/src/raster/material.js';
 import { muxWebM } from '../engine/src/webm.js';
@@ -439,6 +442,9 @@ function restoreHistorySnapshot(snapshot) {
   state.objects = snapshot.objects.map((object) => ({
     ...object,
     matrix: object.matrix.slice(),
+    partTransforms: object.partTransforms
+      ? JSON.parse(JSON.stringify(object.partTransforms))
+      : undefined,
     faceCamera: { ...(object.faceCamera || { x: false, y: false, z: false, mode: 'active' }) },
   }));
   state.camera = cloneCameraStateFrom(snapshot.camera);
@@ -598,9 +604,34 @@ function displayAnimationEntry(object) {
   return null;
 }
 
+function authoredPartDeltas(object) {
+  return normalizePartTransforms(object?.partTransforms);
+}
+
+function setAuthoredPartMatrix(object, partKey, matrix) {
+  if (!object || !partKey) return;
+  const identity = !matrix || (
+    Math.abs(matrix[0] - 1) < 1e-7 && Math.abs(matrix[1]) < 1e-7
+    && Math.abs(matrix[2]) < 1e-7 && Math.abs(matrix[3] - 1) < 1e-7
+    && Math.abs(matrix[4]) < 1e-7 && Math.abs(matrix[5]) < 1e-7
+  );
+  if (identity) {
+    if (object.partTransforms) {
+      delete object.partTransforms[partKey];
+      if (!Object.keys(object.partTransforms).length) object.partTransforms = undefined;
+    }
+    return;
+  }
+  if (!object.partTransforms) object.partTransforms = {};
+  object.partTransforms[partKey] = matrix.slice(0, 6).map(Number);
+}
+
 function objectPartPlacesFor(object) {
   const entry = displayAnimationEntry(object);
-  return entry?.parts || entry?.animation?.parts || null;
+  const animated = entry?.parts || entry?.animation?.parts || null;
+  const authored = authoredPartDeltas(object);
+  if (!Object.keys(authored).length) return animated;
+  return combinePartPlaces4x4(authored, animated);
 }
 
 function objectRenderOpacity(object) {
@@ -625,7 +656,9 @@ function animationPaddingFor(object) {
       tracks.push([clip.id, track.part, track.property, track.keys]);
     }
   }
-  if (!tracks.length) {
+  const authored = authoredPartDeltas(object);
+  const hasAuthored = Object.keys(authored).length > 0;
+  if (!tracks.length && !hasAuthored) {
     animationPaddingCache.delete(object.id);
     return ZERO_ANIMATION_PADDING;
   }
@@ -634,6 +667,7 @@ function animationPaddingFor(object) {
     object.doc.height,
     object.doc.viewBox,
     tracks,
+    hasAuthored ? authored : null,
   ]);
   const cached = animationPaddingCache.get(object.id);
   if (cached && cached.signature === signature) return cached.padding;
@@ -644,6 +678,7 @@ function animationPaddingFor(object) {
       decodeImage: object.imageDecoder || null,
       objectId: object.id,
       animations: state.animations || [],
+      partTransforms: object.partTransforms || null,
     }));
   } catch {
     padding = ZERO_ANIMATION_PADDING;
@@ -662,6 +697,11 @@ function displayNeedsCpuAnimation() {
     if (entry.animation) return true;
   }
   return false;
+}
+
+function sceneNeedsRetainedPartTransforms() {
+  return state.objects.some((object) => object.partTransforms
+    && Object.keys(object.partTransforms).length > 0);
 }
 
 function objectDisplayMatrix(object, camera = null, baseOverride = null) {
@@ -1469,6 +1509,9 @@ function copySelectionToClipboard() {
     .map((object) => ({
       ...object,
       matrix: object.matrix.slice(),
+      partTransforms: object.partTransforms
+        ? JSON.parse(JSON.stringify(object.partTransforms))
+        : undefined,
       faceCamera: { ...(object.faceCamera || {}) },
     }));
   return objectClipboard.length;
@@ -1486,6 +1529,9 @@ function pasteClipboardObjects() {
       id: `object${++state.objectSeq}`,
       name: uniqueName(source.name || 'object'),
       matrix: M4.multiply(M4.translate(step, -step, 0), source.matrix),
+      partTransforms: source.partTransforms
+        ? JSON.parse(JSON.stringify(source.partTransforms))
+        : undefined,
       faceCamera: { ...(source.faceCamera || {}) },
       // A copy joins the same group, at the end of it.
       order: nextOrder(source.groupId || null),
@@ -1502,6 +1548,7 @@ function pasteClipboardObjects() {
   });
   state.selectedIds = pastedIds;
   state.selected = pastedIds[pastedIds.length - 1] || null;
+  state.selectedPart = null;
   updateObjectList();
   updateInspector();
   requestRender(1);
@@ -6544,6 +6591,7 @@ function setMouseMode(mode) {
     : 'select';
   state.mouseMode = next;
   canvas.classList.toggle('extrude-mode', next === 'extrude');
+  canvas.classList.toggle('edit-mode', next === 'edit');
   for (const button of mouseModeButtons) {
     button.setAttribute('aria-pressed', String(button.dataset.mouseMode === next));
   }
@@ -8089,8 +8137,15 @@ function updateInspector() {
   const preview = object ? previewEntry(object) : null;
   const matrix = object ? (preview?.matrix || object.matrix) : state.camera.matrix;
   const parts = decompose(matrix);
-  state.syncingInspector = true;
   const selectedPart = object ? selectedPartKey(object) : null;
+  if (object && selectedPart) {
+    const authored = authoredPartDeltas(object)[selectedPart] || M2.identity();
+    const partTrs = decomposePartAffine(authored);
+    parts.position = partTrs.position;
+    parts.rotation = partTrs.rotation;
+    parts.scale = partTrs.scale;
+  }
+  state.syncingInspector = true;
   selName.textContent = object
     ? (selectedPart ? `${object.name} · ${vectorPartLabel(object, selectedPart)}` : object.name)
     : 'Camera';
@@ -8137,9 +8192,11 @@ function updateInspector() {
   document.getElementById('delete-target').disabled = !object;
   document.getElementById('frame-camera-row').hidden = !camera;
   selectionHint.textContent = object
-    ? (timelineEditingActive() && preview
-      ? `Key ${state.timelineTime.toFixed(2)}s · G move · R rotate · S scale`
-      : 'G move · R rotate · S scale · X/Y/Z axis')
+    ? (selectedPart
+      ? `${vectorPartLabel(object, selectedPart)} · G move · R rotate · S scale · X/Y/Z axis`
+      : (timelineEditingActive() && preview
+        ? `Key ${state.timelineTime.toFixed(2)}s · G move · R rotate · S scale`
+        : 'G move · R rotate · S scale · X/Y/Z axis'))
     : 'Numpad 0 to view · G/R move and turn';
   state.syncingInspector = false;
   updateMaterialProperties(object);
@@ -8154,6 +8211,30 @@ function applyInspector() {
   const position = posInputs.map((input) => Number(input.value) || 0);
   const rotation = rotInputs.map((input) => Number(input.value) || 0);
   if (object) {
+    const selectedPart = selectedPartKey(object);
+    if (selectedPart) {
+      const authored = authoredPartDeltas(object)[selectedPart] || M2.identity();
+      const current = decomposePartAffine(authored);
+      const scale = scaleInputs.map((input) => Math.max(0.001, Math.abs(Number(input.value) || 0)));
+      const nextPriority = Math.trunc(Number(priorityInput.value) || 0);
+      if (closeNumbers(position, current.position)
+        && closeNumbers(rotation, current.rotation)
+        && closeNumbers(scale, current.scale)
+        && nextPriority === (object.renderPriority || 0)) return;
+      const historyBefore = captureHistorySnapshot();
+      const nextDelta = M2.multiply(
+        M2.multiply(M2.translate(position[0], position[1]), M2.rotate(rotation[2])),
+        M2.scale(Math.max(0.001, scale[0]), Math.max(0.001, scale[1])),
+      );
+      setAuthoredPartMatrix(object, selectedPart, nextDelta);
+      object.renderPriority = nextPriority;
+      syncToolbar();
+      updateObjectList();
+      updateInspector();
+      pushHistory(historyBefore);
+      requestRender(1);
+      return;
+    }
     const preview = previewEntry(object);
     const keyEditing = Boolean(timelineEditingActive() && preview);
     const current = decompose(keyEditing ? preview.matrix : object.matrix);
@@ -8558,8 +8639,13 @@ document.getElementById('reset-target').addEventListener('click', () => {
   const historyBefore = captureHistorySnapshot();
   const object = selectedObject();
   if (object) {
-    const { position } = decompose(object.matrix);
-    object.matrix = M4.translate(position[0], position[1], position[2]);
+    const partKey = selectedPartKey(object);
+    if (partKey) {
+      setAuthoredPartMatrix(object, partKey, null);
+    } else {
+      const { position } = decompose(object.matrix);
+      object.matrix = M4.translate(position[0], position[1], position[2]);
+    }
   } else if (cameraSelected()) {
     const { position } = decompose(state.camera.matrix);
     state.camera.matrix = M4.translate(position[0], position[1], position[2]);
@@ -9322,8 +9408,11 @@ function renderLegacy(quality) {
     const materialKey = meshMaterialCacheable
       ? `|meshmat:${entry.material.preset || entry.material.kind || ''}|${entry.material.tileSize}|${entry.material.rotation}|${entry.material.colorA}|${entry.material.colorB}|${entry.material.accent}`
       : '';
+    const authoredKey = entry.object.partTransforms && Object.keys(entry.object.partTransforms).length
+      ? JSON.stringify(entry.object.partTransforms)
+      : '';
     const cacheKey = cacheable
-      ? `${state.renderMode}|${width}x${height}|${lensKey}|${camera.view.join(',')}|${entry.object.matrix.join(',')}|${entry.root.join(',')}|${entry.side || ''}|${entry.object.sideColorMode || 'exact'}|${entry.object.sideSolidColor || ''}|${entry.object.materialSideVersion || 0}${materialKey}`
+      ? `${state.renderMode}|${width}x${height}|${lensKey}|${camera.view.join(',')}|${entry.object.matrix.join(',')}|${entry.root.join(',')}|${entry.side || ''}|${entry.object.sideColorMode || 'exact'}|${entry.object.sideSolidColor || ''}|${entry.object.materialSideVersion || 0}|parts:${authoredKey}${materialKey}`
       : '';
     const cacheStore = cacheable
       ? (entry.object.renderCacheMap || (entry.object.renderCacheMap = new Map()))
@@ -9616,6 +9705,10 @@ function renderWebGPU(quality) {
     state.gpuReason = 'animation';
     return false;
   }
+  if (sceneNeedsRetainedPartTransforms()) {
+    state.gpuReason = 'part-transform';
+    return false;
+  }
   // The GPU pass always renders at the overlay canvas' resolution. `quality`
   // is a CPU-preview control; lowering it here would draw into a smaller
   // viewport without scaling the result up.
@@ -9729,6 +9822,12 @@ function renderWebGL2Retained(quality) {
     root: entry.root,
     priority: entry.priority,
     side: entry.side,
+    // Retained picking rebuilds the same objects as the render pass; carry the
+    // voxel/material/mesh markers so the picker uses the real mesh paths
+    // instead of looking for a baked SVG resource that voxels never have.
+    voxelMesh: entry.voxelMesh,
+    meshMaterial: entry.meshMaterial,
+    material: entry.material,
     // Extrude-mode targeting reads the per-quad records; a retained frame has
     // no per-object CPU raster, so the side band is found from its geometry.
     sideFaces: entry.sideFaces,
@@ -9777,7 +9876,8 @@ function adaptWebGPUScene() {
   // A WebGPU-only browser (the SwiftShader Vulkan harness path) has no WebGL2
   // to move to; leave the per-asset/CPU fallback in charge there.
   if (!hasWebGL2()) return false;
-  if (!unsupportedSceneObjects(state.objects, state.renderMode)) return false;
+  if (!unsupportedSceneObjects(state.objects, state.renderMode)
+    && !sceneNeedsRetainedPartTransforms()) return false;
   if (unsupportedSceneObjectsGL2(state.objects, state.renderMode)) return false;
   state.gpuReason = 'scene-requires-webgl2';
   applyRendererEffective('webgl2');
@@ -11786,7 +11886,7 @@ function keyframeReferencePoint(bounds, property) {
 function sampleKeyframeTarget(object, camera, clip, time, part, property) {
   const sample = sampleClip(clip, time);
   const pose = applyObjectTracks(object.matrix, sample.objects.get(object.id) || null);
-  const places = objectPartPlaces(sample, object.id);
+  const places = combinePartPlaces4x4(authoredPartDeltas(object), objectPartPlaces(sample, object.id));
   let bounds;
   if (part) bounds = partUserBoundsAt(object, part, places);
   else {
@@ -12543,9 +12643,7 @@ function vectorPartAtScreenPoint(object, camera, renderX, renderY) {
   const unproject = planeUnprojector(camera, root);
   const point = unproject ? unproject(renderX, renderY) : null;
   if (!point) return null;
-  const entry = displayAnimationEntry(object);
-  const places = entry?.parts || entry?.animation?.parts || null;
-  return vectorPartAtUserPoint(object, point[0], point[1], places);
+  return vectorPartAtUserPoint(object, point[0], point[1], objectPartPlacesFor(object));
 }
 
 function selectPickedObject(objectId, { additive = false, camera = null, renderX = null, renderY = null } = {}) {
@@ -12553,7 +12651,11 @@ function selectPickedObject(objectId, { additive = false, camera = null, renderX
     if (!additive) clearSelection();
     return;
   }
-  if (!additive && camera && Number.isFinite(renderX) && Number.isFinite(renderY)) {
+  // Part-level viewport picking lives in the Edit mouse tool. Other mouse
+  // modes always select the overall object; outliner part rows still select
+  // and edit individual parts in any mode.
+  if (!additive && state.mouseMode === 'edit'
+    && camera && Number.isFinite(renderX) && Number.isFinite(renderY)) {
     const object = state.objects.find((entry) => entry.id === objectId);
     if (object && object.kind === 'svg') {
       const part = vectorPartAtScreenPoint(object, camera, renderX, renderY);
@@ -12701,6 +12803,240 @@ async function pickAt(event) {
 
 // --- modal transforms ------------------------------------------------------
 
+
+function partTransformContext(object, targetPart, deltas2x3) {
+  const scene = object?.scene || object?.renderScene;
+  if (!scene || !targetPart) return null;
+  const deltas = deltas2x3 || {};
+  let result = null;
+  const collectBounds = (node, nodeMatrix, parentKey) => {
+    let bounds = null;
+    const visit = (current, matrix, keyOfParent) => {
+      if (!isRenderTreeNode(current)) return;
+      if (Array.isArray(current.bounds)) {
+        const [x0, y0, x1, y1] = current.bounds;
+        for (const [x, y] of [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]) {
+          const [px, py] = M2.apply(matrix, x, y);
+          if (!bounds) bounds = [px, py, px, py];
+          else {
+            if (px < bounds[0]) bounds[0] = px;
+            if (py < bounds[1]) bounds[1] = py;
+            if (px > bounds[2]) bounds[2] = px;
+            if (py > bounds[3]) bounds[3] = py;
+          }
+        }
+      }
+      for (const child of current.children || []) {
+        const childKey = partKey(child);
+        const keyed = Boolean(childKey && childKey !== keyOfParent);
+        const delta = keyed ? deltas[childKey] || null : null;
+        const local = child.local || M2.identity();
+        const childMatrix = delta
+          ? M2.multiply(M2.multiply(matrix, delta), local)
+          : M2.multiply(matrix, local);
+        visit(child, childMatrix, childKey || keyOfParent);
+      }
+    };
+    // current matrix already contains current.local.
+    if (Array.isArray(node.bounds)) {
+      const [x0, y0, x1, y1] = node.bounds;
+      for (const [x, y] of [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]) {
+        const [px, py] = M2.apply(nodeMatrix, x, y);
+        if (!bounds) bounds = [px, py, px, py];
+        else {
+          if (px < bounds[0]) bounds[0] = px;
+          if (py < bounds[1]) bounds[1] = py;
+          if (px > bounds[2]) bounds[2] = px;
+          if (py > bounds[3]) bounds[3] = py;
+        }
+      }
+    }
+    for (const child of node.children || []) {
+      const childKey = partKey(child);
+      const keyed = Boolean(childKey && childKey !== parentKey);
+      const delta = keyed ? deltas[childKey] || null : null;
+      const local = child.local || M2.identity();
+      const childMatrix = delta
+        ? M2.multiply(M2.multiply(nodeMatrix, delta), local)
+        : M2.multiply(nodeMatrix, local);
+      visit(child, childMatrix, childKey || parentKey);
+    }
+    return bounds;
+  };
+  const walk = (node, parentMatrix, parentKey) => {
+    if (result || !isRenderTreeNode(node)) return;
+    const key = partKey(node);
+    const keyed = Boolean(key && key !== parentKey);
+    const delta = keyed ? deltas[key] || null : null;
+    const local = node.local || M2.identity();
+    const matrix = delta
+      ? M2.multiply(M2.multiply(parentMatrix, delta), local)
+      : M2.multiply(parentMatrix, local);
+    if (keyed && key === targetPart) {
+      const effectiveDelta = delta || M2.identity();
+      result = {
+        parentMatrix: parentMatrix.slice(),
+        local: local.slice(),
+        delta: effectiveDelta.slice(),
+        matrix: matrix.slice(),
+        bounds: collectBounds(node, matrix, key),
+      };
+      return;
+    }
+    for (const child of node.children || []) walk(child, matrix, key || parentKey);
+  };
+  const root = scene.rootMatrix || scene.matrix || M2.identity();
+  for (const child of scene.children || []) walk(child, root, null);
+  return result;
+}
+
+function decomposePartAffine(matrix) {
+  const [a, b, c, d, e, f] = matrix || [1, 0, 0, 1, 0, 0];
+  const sx = Math.hypot(a, b) || 1;
+  const det = a * d - b * c;
+  const sy = det / sx || Math.hypot(c, d) || 1;
+  const angle = (Math.atan2(b, a) * 180) / Math.PI;
+  return {
+    position: [e, f, 0],
+    rotation: [0, 0, angle],
+    scale: [sx, sy, 1],
+  };
+}
+
+function pointerToObjectUser(object, camera, clientX, clientY) {
+  if (!object || !camera || !state.last || !state.lastRegion) return null;
+  const rect = canvas.getBoundingClientRect();
+  const scale = canvasCssScale();
+  const cssX = (clientX - rect.left) * scale.x;
+  const cssY = (clientY - rect.top) * scale.y;
+  const region = state.lastRegion;
+  const renderX = ((cssX - region.x) * state.last.width) / region.w;
+  const renderY = ((cssY - region.y) * state.last.height) / region.h;
+  const root = objectRoot(object, camera);
+  const unproject = planeUnprojector(camera, root);
+  const point = unproject ? unproject(renderX, renderY) : null;
+  return point ? [point[0], point[1]] : null;
+}
+
+function partUserTransformForModal(modal, { dx, dy, snapping, event }) {
+  const [cx, cy] = modal.pivotUser;
+  if (modal.action === 'grab') {
+    const object = state.objects.find((entry) => entry.id === modal.partTarget.objectId);
+    const current = pointerToObjectUser(object, state.lastCamera, event.clientX, event.clientY);
+    if (!current) return null;
+    let du = current[0] - modal.startUser[0];
+    let dv = current[1] - modal.startUser[1];
+    if (snapping) {
+      du = snapToStep(du, SNAP_STEP.grab);
+      dv = snapToStep(dv, SNAP_STEP.grab);
+    }
+    if (modal.axis === 'x') dv = 0;
+    else if (modal.axis === 'y') du = 0;
+    else if (modal.axis === 'z') { du = 0; dv = 0; }
+    return M2.translate(du, dv);
+  }
+  if (modal.action === 'rotate') {
+    if (modal.axis === 'x' || modal.axis === 'y') return M2.identity();
+    let angle = -dx * 0.5;
+    if (snapping) angle = snapToStep(angle, SNAP_STEP.rotate);
+    return M2.rotate(angle, cx, cy);
+  }
+  if (modal.action === 'scale') {
+    let factor = Math.max(0.02, 1 + (dx - dy) * 0.007);
+    if (snapping) factor = Math.max(SNAP_STEP.scale, snapToStep(factor, SNAP_STEP.scale));
+    let sx = factor;
+    let sy = factor;
+    if (modal.axis === 'x') sy = 1;
+    else if (modal.axis === 'y') sx = 1;
+    else if (modal.axis === 'z') { sx = 1; sy = 1; }
+    return M2.multiply(
+      M2.multiply(M2.translate(cx, cy), M2.scale(sx, sy)),
+      M2.translate(-cx, -cy),
+    );
+  }
+  return null;
+}
+
+function beginPartModal(action, object, partKey, keyMode) {
+  const camera = state.lastCamera;
+  if (!camera) return false;
+  const entry = keyMode ? ensureTimelinePreviewEntry(object) : null;
+  const authored = authoredPartDeltas(object);
+  const authoredTarget = authored[partKey] ? authored[partKey].slice() : M2.identity();
+  const combined = objectPartPlacesFor(object) || {};
+  const deltas = placeMatrices2x3(combined);
+  const context = partTransformContext(object, partKey, keyMode ? deltas : authored);
+  if (!context?.bounds) return false;
+  const startDisplay = keyMode ? (context.delta ? context.delta.slice() : M2.identity()) : authoredTarget;
+  const startAnim = keyMode && entry?.parts?.[partKey]
+    ? matrixTo2x3Part(entry.parts[partKey])
+    : (keyMode ? M2.identity() : null);
+  const displayEntry = displayAnimationEntry(object);
+  const pose = (keyMode ? entry?.matrix : displayEntry?.matrix) || object.matrix;
+  const root = M4.multiply(objectDisplayMatrix(object, camera, pose), artworkPlacement(object.doc));
+  const [x0, y0, x1, y1] = context.bounds;
+  const pivotUser = [(x0 + x1) / 2, (y0 + y1) / 2];
+  const pivotWorld = M4.transformPoint(root, pivotUser[0], pivotUser[1], 0);
+  const startUser = pointerToObjectUser(object, camera, state.pointer.x, state.pointer.y) || pivotUser;
+  state.modal = {
+    action,
+    axis: null,
+    kind: 'part',
+    keyMode,
+    objectIds: [object.id],
+    partTarget: { objectId: object.id, part: partKey },
+    startMatrices: { [object.id]: pose.slice() },
+    startMatrix: pose.slice(),
+    startFov: state.camera.fov,
+    startPointer: { x: state.pointer.x, y: state.pointer.y },
+    pivot: pivotWorld,
+    pivotUser,
+    startUser,
+    parentMatrix: context.parentMatrix.slice(),
+    startPartDelta: authoredTarget,
+    startAuthoredDelta: authoredTarget,
+    startDisplayDelta: startDisplay,
+    startAnimDelta: startAnim,
+    previewEntry: entry,
+    lastAnimDelta: null,
+    hadAuthored: Boolean(object.partTransforms?.[partKey]),
+    historyBefore: captureHistorySnapshot(),
+  };
+  canvas.classList.add('modal');
+  updateModalHud();
+  return true;
+}
+
+function applyPartModalKeyframes(modal) {
+  const object = state.objects.find((entry) => entry.id === modal.partTarget.objectId);
+  const clip = selectedTimelineClip();
+  if (!object || !clip) return false;
+  const entry = modal.previewEntry || displayAnimationEntry(object);
+  let finalDelta = modal.lastAnimDelta;
+  if (!finalDelta && entry?.parts?.[modal.partTarget.part]) {
+    finalDelta = matrixTo2x3Part(entry.parts[modal.partTarget.part]);
+  }
+  if (!finalDelta) return false;
+  const start = modal.startAnimDelta || M2.identity();
+  if (Math.hypot(finalDelta[0] - start[0], finalDelta[1] - start[1],
+    finalDelta[2] - start[2], finalDelta[3] - start[3],
+    finalDelta[4] - start[4], finalDelta[5] - start[5]) < 1e-7) return false;
+  const endTrs = decomposePartAffine(finalDelta);
+  const startTrs = decomposePartAffine(start);
+  const differs = (a, b, tolerance) => a.some((value, index) => Math.abs(value - b[index]) > tolerance);
+  const part = modal.partTarget.part;
+  if (differs(endTrs.position, startTrs.position, 1e-5)) {
+    setTimelineKeyValue(clip, object.id, part, 'position', state.timelineTime, endTrs.position, 'linear');
+  }
+  if (Math.abs(endTrs.rotation[2] - startTrs.rotation[2]) > 1e-4) {
+    setTimelineKeyValue(clip, object.id, part, 'rotation', state.timelineTime, endTrs.rotation, 'linear');
+  }
+  if (differs(endTrs.scale, startTrs.scale, 1e-4)) {
+    setTimelineKeyValue(clip, object.id, part, 'scale', state.timelineTime, endTrs.scale, 'linear');
+  }
+  return true;
+}
+
 function startModal(action) {
   cancelViewSnap();
   const cameraMode = cameraSelected();
@@ -12708,6 +13044,13 @@ function startModal(action) {
   const object = cameraMode ? null : selectedObject();
   if (!objects.length && !cameraMode) return;
   const keyMode = !cameraMode && timelineEditingActive() && objects.length > 0;
+  if (!cameraMode && object && objects.length === 1) {
+    const partKey = selectedPartKey(object);
+    if (partKey) {
+      beginPartModal(action, object, partKey, keyMode);
+      return;
+    }
+  }
   const startMatrices = {};
   for (const entry of objects) {
     let pose = entry.matrix;
@@ -12748,6 +13091,35 @@ function updateModal(event) {
   const dy = (event.clientY - modal.startPointer.y) * cssScale.y;
   const snapping = Boolean(event.ctrlKey || event.metaKey);
   modal.snapping = snapping;
+  if (modal.kind === 'part') {
+    const object = state.objects.find((entry) => entry.id === modal.partTarget.objectId);
+    if (!object) return;
+    const userTransform = partUserTransformForModal(modal, { dx, dy, snapping, event });
+    if (!userTransform) return;
+    const parentInverse = M2.invert(modal.parentMatrix) || M2.identity();
+    const applyUser = (start) => M2.multiply(
+      parentInverse,
+      M2.multiply(userTransform, M2.multiply(modal.parentMatrix, start)),
+    );
+    if (modal.keyMode) {
+      const newDisplay = applyUser(modal.startDisplayDelta);
+      const authoredInverse = M2.invert(modal.startAuthoredDelta) || M2.identity();
+      const animated = M2.multiply(newDisplay, authoredInverse);
+      modal.lastAnimDelta = animated;
+      const entry = modal.previewEntry || ensureTimelinePreviewEntry(object);
+      if (entry) {
+        entry.parts = entry.parts || {};
+        entry.parts[modal.partTarget.part] = M4.lift(animated);
+        entry.animated = true;
+      }
+    } else {
+      setAuthoredPartMatrix(object, modal.partTarget.part, applyUser(modal.startPartDelta));
+    }
+    updateInspector();
+    updateModalHud();
+    requestRender(0.35);
+    return;
+  }
   const result = modalTransform({
     modal,
     dx,
@@ -12779,6 +13151,40 @@ function updateModal(event) {
 function confirmModal() {
   if (!state.modal) return;
   const modal = state.modal;
+  if (modal.kind === 'part' && modal.partTarget) {
+    const property = modal.action === 'grab'
+      ? 'position'
+      : (modal.action === 'rotate' ? 'rotation' : 'scale');
+    if (modal.keyMode) {
+      const changed = applyPartModalKeyframes(modal);
+      state.modal = null;
+      canvas.classList.remove('modal');
+      updateModalHud();
+      if (changed) {
+        state.timelineKey = {
+          target: modal.partTarget.objectId,
+          part: modal.partTarget.part,
+          property,
+          time: state.timelineTime,
+        };
+        pushHistory(modal.historyBefore);
+      }
+      syncTimelineUI();
+      applyTimelinePreview();
+      updateObjectList();
+      updateInspector();
+      requestRender(1);
+      return;
+    }
+    state.modal = null;
+    canvas.classList.remove('modal');
+    updateModalHud();
+    pushHistory(modal.historyBefore);
+    updateObjectList();
+    updateInspector();
+    requestRender(1);
+    return;
+  }
   if (modal.keyMode) {
     const changed = applyModalKeyframes(modal);
     state.modal = null;
@@ -12813,6 +13219,27 @@ function confirmModal() {
 
 function cancelModal() {
   if (!state.modal) return;
+  if (state.modal.kind === 'part' && state.modal.partTarget) {
+    const modal = state.modal;
+    if (!modal.keyMode) {
+      const object = state.objects.find((entry) => entry.id === modal.partTarget.objectId);
+      if (object) {
+        setAuthoredPartMatrix(
+          object,
+          modal.partTarget.part,
+          modal.hadAuthored ? modal.startPartDelta : null,
+        );
+      }
+    }
+    state.modal = null;
+    canvas.classList.remove('modal');
+    updateModalHud();
+    if (modal.keyMode) applyTimelinePreview();
+    updateObjectList();
+    updateInspector();
+    requestRender(1);
+    return;
+  }
   if (state.modal.keyMode) {
     state.modal = null;
     canvas.classList.remove('modal');
@@ -12848,7 +13275,13 @@ function updateModalHud() {
   modalHud.hidden = false;
   modalHud.innerHTML = '';
   const text = document.createElement('span');
-  text.textContent = `${state.modal.keyMode ? 'Key · ' : ''}${labels[state.modal.action] || ''}`;
+  const partObject = state.modal.partTarget
+    ? state.objects.find((entry) => entry.id === state.modal.partTarget.objectId)
+    : null;
+  const partPrefix = partObject
+    ? `${vectorPartLabel(partObject, state.modal.partTarget.part)} · `
+    : '';
+  text.textContent = `${state.modal.keyMode ? 'Key · ' : ''}${partPrefix}${labels[state.modal.action] || ''}`;
   modalHud.appendChild(text);
   if (axis) {
     const axisSpan = document.createElement('span');
@@ -13648,6 +14081,8 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
     baked: false,
     texture: null,
   };
+  const partTransforms = normalizePartTransforms(entry.partTransforms);
+  if (Object.keys(partTransforms).length) base.partTransforms = partTransforms;
   if (entry.material) base.graph = entry.material;
   if (entry.materialId) base.materialId = entry.materialId;
   if (entry.level) base.level = entry.level;
@@ -15544,6 +15979,40 @@ window.__scene3d = {
       tag: part.tag || null,
     }));
   },
+  partBounds(objectId, partKey = null) {
+    const object = state.objects.find((entry) => entry.id === objectId);
+    if (!object) return null;
+    const key = partKey || selectedPartKey(object);
+    if (!key) return null;
+    const bounds = partUserBoundsAt(object, key, objectPartPlacesFor(object));
+    if (!bounds) return null;
+    const entry = displayAnimationEntry(object);
+    const pose = entry?.matrix || object.matrix;
+    const camera = state.lastCamera;
+    const root = M4.multiply(objectDisplayMatrix(object, camera, pose), artworkPlacement(object.doc));
+    const cornersUser = [[bounds[0], bounds[1]], [bounds[2], bounds[1]], [bounds[2], bounds[3]], [bounds[0], bounds[3]]];
+    const world = cornersUser.map(([x, y]) => M4.transformPoint(root, x, y, 0));
+    const screen = camera && state.lastRegion
+      ? world.map((point) => {
+        const projected = projectWorld(point, M4.identity(), camera);
+        return projected ? toScreen(projected, state.lastRegion, camera) : null;
+      })
+      : null;
+    const cx = (bounds[0] + bounds[2]) / 2;
+    const cy = (bounds[1] + bounds[3]) / 2;
+    const centerWorld = M4.transformPoint(root, cx, cy, 0);
+    const projectedCenter = camera ? projectWorld(centerWorld, M4.identity(), camera) : null;
+    return {
+      user: bounds.slice(),
+      center: [cx, cy],
+      world,
+      centerWorld,
+      screen,
+      centerScreen: projectedCenter && state.lastRegion
+        ? toScreen(projectedCenter, state.lastRegion, camera)
+        : null,
+    };
+  },
   fitCameraToSelection({ aim = false, distance = null, margin = null } = {}) {
     return fitCameraToSelection({ aim, distance, margin });
   },
@@ -15899,6 +16368,7 @@ window.__scene3d = {
         kind: object.kind || null,
         planeFill: object.planeFill || null,
         animationPadding: animationPaddingFor(object),
+        partTransforms: object.partTransforms ? JSON.parse(JSON.stringify(object.partTransforms)) : {}, 
         extrusion: object.kind === 'extrusion' ? {
           depth: object.depth,
           contours: object.extrusionContours?.length || 0,
