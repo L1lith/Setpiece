@@ -18,7 +18,15 @@ import {
 } from '../../engine/src/animation-bounds.js';
 import { MAX_SOURCE_PIXELS, MAX_SOURCE_SIDE } from '../../engine/src/resolution.js';
 import { createImageDecoder } from '../../app/svg-images.js';
-import { migrateSceneDocument } from '../../engine/src/scene-schema.js';
+import { migrateSceneDocument, normalizeOptionalSections, defaultWorldSection } from '../../engine/src/scene-schema.js';
+import {
+  createEnvironment,
+  createEnvironmentFromRgba,
+  isRadianceHdr,
+  parseRadianceHdr,
+  environmentIrradianceSH,
+} from '../../engine/src/hdr.js';
+import { prepareLighting } from '../../engine/src/lighting.js';
 import { buildBoxMesh } from '../../engine/src/material.js';
 import { voxelMesh } from '../../engine/src/voxel.js';
 import {
@@ -91,9 +99,38 @@ async function loadScene(scene, sceneUrl) {
   return migrateSceneDocument(await response.json());
 }
 
+async function loadWorldEnvironment(world, manifest, sceneUrl) {
+  const hdri = world?.hdri;
+  if (!world?.lighting?.enabled || !hdri?.asset || hdri.lighting === false) return null;
+  const meta = manifest?.[hdri.asset];
+  if (!meta?.src) return null;
+  const url = new URL(meta.src, sceneUrl || document.baseURI).href;
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`HDRI ${meta.src} failed: HTTP ${response.status}`);
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (isRadianceHdr(bytes)) {
+    const parsed = parseRadianceHdr(bytes);
+    return createEnvironment({ ...parsed, name: meta.name || meta.src });
+  }
+  const bitmap = await createImageBitmap(new Blob([bytes], { type: meta.type || 'image/png' }));
+  const width = Math.max(2, Math.min(2048, bitmap.width || 2));
+  const height = Math.max(1, Math.round(width * (bitmap.height || 1) / Math.max(1, bitmap.width || 1)));
+  const snapshot = document.createElement('canvas');
+  snapshot.width = width;
+  snapshot.height = height;
+  const context = snapshot.getContext('2d');
+  context.drawImage(bitmap, 0, 0, width, height);
+  bitmap.close?.();
+  const pixels = context.getImageData(0, 0, width, height);
+  return createEnvironmentFromRgba(width, height, pixels.data, meta.name || meta.src);
+}
+
 export function createSetpiecePlugin(entities, options = {}) {
   let gameCore = null;
   let scene = null;
+  let world = defaultWorldSection();
+  let worldEnvironment = null;
+  let worldEnvSH = null;
   let sceneUrl = options.sceneUrl ? new URL(options.sceneUrl, document.baseURI).href : null;
   let backend = null;
   let canvas = options.canvas || null;
@@ -258,6 +295,14 @@ export function createSetpiecePlugin(entities, options = {}) {
     gameCore = core;
     scene = await loadScene(options.scene, sceneUrl);
     if (!sceneUrl && options.sceneUrl) sceneUrl = new URL(options.sceneUrl, document.baseURI).href;
+    world = normalizeOptionalSections(scene).world || defaultWorldSection();
+    worldEnvironment = await loadWorldEnvironment(world, scene.assets, sceneUrl).catch((error) => {
+      stats.errors.push(`world HDRI: ${error.message || error}`);
+      return null;
+    });
+    worldEnvSH = worldEnvironment && world?.hdri?.lighting !== false
+      ? environmentIrradianceSH(worldEnvironment, world?.hdri?.rotation || 0)
+      : null;
     for (const material of scene.materials || []) materials.set(material.id, material);
     const canvasElement = ensureCanvas();
     backend = createWebGL2Backend(canvasElement, {
@@ -445,6 +490,13 @@ export function createSetpiecePlugin(entities, options = {}) {
       orthoHeight: Number(spec.orthoHeight) || 360,
     };
     const objects = buildDrawList(camera);
+    const inverseView = M4.invert(view);
+    const cameraPos = inverseView
+      ? [inverseView[12], inverseView[13], inverseView[14]]
+      : [0, 0, 0];
+    const lighting = world?.lighting?.enabled
+      ? prepareLighting(world, worldEnvironment, { envSH: worldEnvSH })
+      : null;
     const result = backend.render({
       objects,
       view,
@@ -452,6 +504,8 @@ export function createSetpiecePlugin(entities, options = {}) {
       width: canvas.width,
       height: canvas.height,
       flipY: true,
+      lighting,
+      cameraPos,
     });
     stats.draws = result.drawCalls;
     stats.frameMs = result.frameMs;
@@ -508,6 +562,11 @@ export function createSetpiecePlugin(entities, options = {}) {
         draws: stats.draws,
         frameMs: stats.frameMs,
         lastRender: stats.lastRender,
+        world: {
+          lightingActive: Boolean(world?.lighting?.enabled),
+          hdriLoaded: Boolean(worldEnvironment),
+          lights: world?.lighting?.lights?.length || 0,
+        },
         errors: stats.errors.slice(),
       };
     },

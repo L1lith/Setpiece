@@ -8,6 +8,62 @@
 
 import { renderFrame } from '../engine/src/frame.js';
 import { materialColors } from '../engine/src/material.js';
+import {
+  LIGHTING_FUNCTIONS_GLSL,
+  LIGHTING_UNIFORMS_GLSL,
+  lightingUniforms,
+} from '../engine/src/lighting.js';
+
+const LIT_VERTEX_SOURCE = `#version 300 es
+  layout(location = 0) in vec2 a_position;
+  layout(location = 1) in vec2 a_uv;
+  uniform mat4 u_view;
+  uniform mat4 u_model;
+  uniform vec2 u_viewport;
+  uniform float u_focal;
+  uniform float u_ortho_scale;
+  uniform int u_ortho;
+  uniform float u_near;
+  uniform float u_far;
+  uniform int u_flip_y;
+  uniform vec3 u_camera_pos;
+  uniform float u_roughness;
+  uniform float u_metallic;
+  out vec2 v_uv;
+  out vec3 v_light;
+  ${LIGHTING_UNIFORMS_GLSL}
+  ${LIGHTING_FUNCTIONS_GLSL}
+  void main() {
+    vec4 world = u_model * vec4(a_position, 0.0, 1.0);
+    vec4 view = u_view * world;
+    if (view.z < u_near) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      return;
+    }
+    float depth;
+    if (u_ortho == 1) {
+      depth = (view.z - u_near) / max(u_far - u_near, 1e-6) * 2.0 - 1.0;
+    } else {
+      depth = ((u_far + u_near) - (2.0 * u_far * u_near) / max(view.z, 1e-6))
+        / max(u_far - u_near, 1e-6);
+    }
+    if (u_ortho == 1) {
+      gl_Position = vec4(
+        view.x * 2.0 * u_ortho_scale / u_viewport.x,
+        view.y * 2.0 * u_ortho_scale / u_viewport.y,
+        depth, 1.0);
+    } else {
+      gl_Position = vec4(
+        view.x * 2.0 * u_focal / u_viewport.x,
+        view.y * 2.0 * u_focal / u_viewport.y,
+        depth * view.z,
+        view.z);
+    }
+    vec3 worldNormal = normalize(mat3(u_model) * vec3(0.0, 0.0, 1.0));
+    vec3 viewDir = normalize(u_camera_pos - world.xyz);
+    v_light = lightingFactor(world.xyz, worldNormal, viewDir, u_roughness, u_metallic);
+    v_uv = vec2(a_uv.x, u_flip_y == 1 ? 1.0 - a_uv.y : a_uv.y);
+  }`;
 
 const VERTEX_SOURCE = `#version 300 es
   layout(location = 0) in vec2 a_position;
@@ -29,9 +85,6 @@ const VERTEX_SOURCE = `#version 300 es
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       return;
     }
-    // Depth must be affine in 1/view.z for the rasterizer's screen-space
-    // interpolation: linear-in-z looked correct on small cubes but inverted
-    // the 20-unit floor slab's top and bottom faces at grazing angles.
     float depth;
     if (u_ortho == 1) {
       depth = (view.z - u_near) / max(u_far - u_near, 1e-6) * 2.0 - 1.0;
@@ -45,9 +98,6 @@ const VERTEX_SOURCE = `#version 300 es
         view.y * 2.0 * u_ortho_scale / u_viewport.y,
         depth, 1.0);
     } else {
-      // Keep the perspective divide in w so WebGL interpolates UVs
-      // projectively. Dividing here and setting w=1 made varyings affine per
-      // triangle, which bent straight texture lines at oblique angles.
       gl_Position = vec4(
         view.x * 2.0 * u_focal / u_viewport.x,
         view.y * 2.0 * u_focal / u_viewport.y,
@@ -66,6 +116,24 @@ const FRAGMENT_SOURCE = `#version 300 es
   void main() {
     vec4 color = texture(u_texture, v_uv);
     outColor = vec4(color.rgb, color.a * u_opacity);
+  }`;
+
+const FRAGMENT_LIT_SOURCE = `#version 300 es
+  precision highp float;
+  uniform sampler2D u_texture;
+  uniform float u_opacity;
+  uniform vec3 u_emission;
+  in vec2 v_uv;
+  in vec3 v_light;
+  out vec4 outColor;
+  vec3 outputEncode(vec3 c) {
+    return sqrt(clamp(c, 0.0, 1.0));
+  }
+  void main() {
+    vec4 color = texture(u_texture, v_uv);
+    vec3 base = color.rgb * color.rgb;
+    vec3 emission = u_emission * u_emission;
+    outColor = vec4(outputEncode(base * v_light + emission), color.a * u_opacity);
   }`;
 
 // Extrusion side walls are one mesh per object: two triangles per contour edge,
@@ -144,11 +212,108 @@ const MESH_VERTEX_SOURCE = `#version 300 es
                    p.x * u_rot_sin + p.y * u_rot_cos) / max(u_tile_size, 1e-4);
   }`;
 
+const MESH_LIT_VERTEX_SOURCE = `#version 300 es
+  layout(location = 0) in vec3 a_position;
+  layout(location = 1) in vec3 a_normal;
+  layout(location = 2) in vec2 a_uv;
+  layout(location = 3) in vec4 a_color;
+  uniform mat4 u_view;
+  uniform mat4 u_model;
+  uniform vec2 u_viewport;
+  uniform float u_focal;
+  uniform float u_ortho_scale;
+  uniform int u_ortho;
+  uniform float u_near;
+  uniform float u_far;
+  uniform float u_tile_size;
+  uniform float u_rot_cos;
+  uniform float u_rot_sin;
+  uniform vec3 u_camera_pos;
+  uniform float u_roughness;
+  uniform float u_metallic;
+  out vec3 v_world;
+  out vec3 v_normal;
+  out vec2 v_uv;
+  out vec2 v_matuv;
+  out vec4 v_color;
+  out vec3 v_light;
+  ${LIGHTING_UNIFORMS_GLSL}
+  ${LIGHTING_FUNCTIONS_GLSL}
+
+  void main() {
+    vec4 world = u_model * vec4(a_position, 1.0);
+    vec4 view = u_view * world;
+    if (view.z < u_near) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      return;
+    }
+    float depth;
+    if (u_ortho == 1) {
+      depth = (view.z - u_near) / max(u_far - u_near, 1e-6) * 2.0 - 1.0;
+    } else {
+      depth = ((u_far + u_near) - (2.0 * u_far * u_near) / max(view.z, 1e-6))
+        / max(u_far - u_near, 1e-6);
+    }
+    if (u_ortho == 1) {
+      gl_Position = vec4(
+        view.x * 2.0 * u_ortho_scale / u_viewport.x,
+        view.y * 2.0 * u_ortho_scale / u_viewport.y,
+        depth, 1.0);
+    } else {
+      gl_Position = vec4(
+        view.x * 2.0 * u_focal / u_viewport.x,
+        view.y * 2.0 * u_focal / u_viewport.y,
+        depth * view.z,
+        view.z);
+    }
+    v_world = world.xyz;
+    v_normal = mat3(u_model) * a_normal;
+    v_uv = a_uv;
+    v_color = a_color;
+    vec3 worldNormal = normalize(mat3(u_model) * a_normal);
+    vec3 viewDir = normalize(u_camera_pos - world.xyz);
+    v_light = lightingFactor(world.xyz, worldNormal, viewDir, u_roughness, u_metallic);
+    vec3 an = abs(mat3(u_model) * a_normal);
+    vec2 p;
+    if (an.y >= an.x && an.y >= an.z) p = vec2(world.x, world.z);
+    else if (an.z >= an.x) p = vec2(world.x, world.y);
+    else p = vec2(world.z, world.y);
+    v_matuv = vec2(p.x * u_rot_cos - p.y * u_rot_sin,
+                   p.x * u_rot_sin + p.y * u_rot_cos) / max(u_tile_size, 1e-4);
+  }`;
+
 // The material formula mirrors engine/src/material.js exactly. World position
 // and normal are the inputs, so an object's scale changes how many tiles fit
 // across it without changing the tile size on the surface.
-function meshFragmentSource(mode) {
-  const common = `#version 300 es
+function meshFragmentSource(mode, lit = false) {
+  const common = lit
+    ? `#version 300 es
+  precision highp float;
+  uniform float u_opacity;
+  uniform float u_tile_size;
+  uniform float u_rot_cos;
+  uniform float u_rot_sin;
+  uniform vec3 u_color_a;
+  uniform vec3 u_color_b;
+  uniform vec3 u_color_accent;
+  uniform vec3 u_emission;
+  in vec3 v_world;
+  in vec3 v_normal;
+  in vec2 v_uv;
+  in vec2 v_matuv;
+  in vec4 v_color;
+  in vec3 v_light;
+  out vec4 outColor;
+  vec3 outputEncode(vec3 c) {
+    return sqrt(clamp(c, 0.0, 1.0));
+  }
+  vec4 finishMeshColor(vec3 baseSrgb, float alpha) {
+    vec3 base = baseSrgb * baseSrgb;
+    vec3 emission = u_emission * u_emission;
+    return vec4(outputEncode(base * v_light + emission), alpha);
+  }
+`
+    : `#version 300 es
   precision highp float;
   uniform float u_opacity;
   uniform float u_tile_size;
@@ -163,18 +328,21 @@ function meshFragmentSource(mode) {
   in vec2 v_matuv;
   in vec4 v_color;
   out vec4 outColor;
+  vec4 finishMeshColor(vec3 baseSrgb, float alpha) {
+    return vec4(baseSrgb, alpha);
+  }
 `;
   if (mode === 'color') {
     return `${common}
   void main() {
-    outColor = vec4(v_color.rgb, v_color.a * u_opacity);
+    outColor = finishMeshColor(v_color.rgb, v_color.a * u_opacity);
   }`;
   }
   if (mode === 'checker') {
     return `${common}
   void main() {
     float parity = mod(floor(v_matuv.x) + floor(v_matuv.y), 2.0);
-    outColor = vec4(parity < 0.5 ? u_color_a : u_color_b, u_opacity);
+    outColor = finishMeshColor(parity < 0.5 ? u_color_a : u_color_b, u_opacity);
   }`;
   }
   if (mode === 'grid') {
@@ -185,7 +353,7 @@ function meshFragmentSource(mode) {
     float fu = fract(v_matuv.x);
     float fv = fract(v_matuv.y);
     if (fu < 0.055 || fv < 0.055) cell = u_color_accent;
-    outColor = vec4(cell, u_opacity);
+    outColor = finishMeshColor(cell, u_opacity);
   }`;
   }
   return `${common}
@@ -214,7 +382,7 @@ function meshFragmentSource(mode) {
     vec3 colour = patternAt(projectionUV(v_world, vec3(1.0, 0.0, 0.0))) * weight.x / total
       + patternAt(projectionUV(v_world, vec3(0.0, 1.0, 0.0))) * weight.y / total
       + patternAt(projectionUV(v_world, vec3(0.0, 0.0, 1.0))) * weight.z / total;
-    outColor = vec4(colour, u_opacity);
+    outColor = finishMeshColor(colour, u_opacity);
   }`;
 }
 
@@ -270,15 +438,50 @@ export function createWebGL2Backend(canvas, options = {}) {
       materialAccent: gl.getUniformLocation(program, 'u_color_accent'),
       rotCos: gl.getUniformLocation(program, 'u_rot_cos'),
       rotSin: gl.getUniformLocation(program, 'u_rot_sin'),
+      lightingEnabled: gl.getUniformLocation(program, 'u_lighting_enabled'),
+      exposure: gl.getUniformLocation(program, 'u_exposure'),
+      envEnabled: gl.getUniformLocation(program, 'u_env_enabled'),
+      ambient: gl.getUniformLocation(program, 'u_ambient'),
+      envSH: gl.getUniformLocation(program, 'u_env_sh[0]'),
+      lightCount: gl.getUniformLocation(program, 'u_light_count'),
+      lightPos: gl.getUniformLocation(program, 'u_light_pos[0]'),
+      lightDir: gl.getUniformLocation(program, 'u_light_dir[0]'),
+      lightColor: gl.getUniformLocation(program, 'u_light_color[0]'),
+      lightParams: gl.getUniformLocation(program, 'u_light_params[0]'),
+      cameraPos: gl.getUniformLocation(program, 'u_camera_pos'),
+      roughness: gl.getUniformLocation(program, 'u_roughness'),
+      metallic: gl.getUniformLocation(program, 'u_metallic'),
+      emission: gl.getUniformLocation(program, 'u_emission'),
     };
   }
 
   const program = linkProgram(VERTEX_SOURCE, FRAGMENT_SOURCE);
   const uniforms = programUniforms(program);
+  gl.useProgram(program);
+  gl.uniform1i(uniforms.texture, 0);
   const meshPrograms = {};
   for (const mode of ['color', 'checker', 'grid', 'triplanar']) {
-    const meshProgram = linkProgram(MESH_VERTEX_SOURCE, meshFragmentSource(mode));
+    const meshProgram = linkProgram(MESH_VERTEX_SOURCE, meshFragmentSource(mode, false));
     meshPrograms[mode] = { program: meshProgram, uniforms: programUniforms(meshProgram) };
+  }
+  // Lit programs are compiled only when lighting is first enabled. Editor,
+  // unlit Rendered mode and the runtime therefore pay neither shader compile
+  // time nor GPU-process memory for lighting they are not using (important on
+  // software GL where project-check's many sequential pages accumulate).
+  let litProgram = null;
+  let litUniforms = null;
+  const meshLitPrograms = {};
+  function ensureLightingPrograms() {
+    if (litProgram) return;
+    litProgram = linkProgram(LIT_VERTEX_SOURCE, FRAGMENT_LIT_SOURCE);
+    litUniforms = programUniforms(litProgram);
+    gl.useProgram(litProgram);
+    gl.uniform1i(litUniforms.texture, 0);
+    for (const mode of ['color', 'checker', 'grid', 'triplanar']) {
+      const meshLitProgram = linkProgram(MESH_LIT_VERTEX_SOURCE, meshFragmentSource(mode, true));
+      meshLitPrograms[mode] = { program: meshLitProgram, uniforms: programUniforms(meshLitProgram) };
+    }
+    gl.useProgram(program);
   }
 
   const quad = gl.createBuffer();
@@ -475,7 +678,7 @@ export function createWebGL2Backend(canvas, options = {}) {
     return null;
   }
 
-  function render({ objects, view, camera, width, height, viewport = null, flipY = false, clearColor = null }) {
+  function render({ objects, view, camera, width, height, viewport = null, flipY = false, clearColor = null, lighting = null, cameraPos = null }) {
     const started = performance.now();
     if (Array.isArray(clearColor) && clearColor.length >= 4) {
       gl.clearColor(Number(clearColor[0]) || 0, Number(clearColor[1]) || 0, Number(clearColor[2]) || 0, Number(clearColor[3]) || 0);
@@ -491,14 +694,20 @@ export function createWebGL2Backend(canvas, options = {}) {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     const focal = width / (2 * Math.tan((camera.fov * Math.PI) / 360));
     const orthoScale = height / Math.max(camera.orthoHeight, 1e-6);
+    const preparedLighting = lightingUniforms(lighting);
+    const useLit = preparedLighting.enabled === 1;
+    if (useLit) ensureLightingPrograms();
+    const resolvedCameraPos = cameraPos || camera.position || [0, 0, 0];
     let activeKind = null;
     function useKind(kind) {
-      if (activeKind === kind) return;
-      activeKind = kind;
+      const key = `${useLit ? 'lit:' : ''}${kind}`;
+      if (activeKind === key) return;
+      activeKind = key;
       const isMesh = kind.startsWith('mesh-');
-      const meshEntry = isMesh ? meshPrograms[kind.slice(5)] : null;
-      const target = isMesh ? meshEntry.program : program;
-      const targetUniforms = isMesh ? meshEntry.uniforms : uniforms;
+      const meshTable = useLit ? meshLitPrograms : meshPrograms;
+      const meshEntry = isMesh ? meshTable[kind.slice(5)] : null;
+      const target = isMesh ? meshEntry.program : (useLit ? litProgram : program);
+      const targetUniforms = isMesh ? meshEntry.uniforms : (useLit ? litUniforms : uniforms);
       gl.useProgram(target);
       gl.uniformMatrix4fv(targetUniforms.view, false, new Float32Array(view));
       gl.uniform2f(targetUniforms.viewport, width, height);
@@ -508,6 +717,22 @@ export function createWebGL2Backend(canvas, options = {}) {
       gl.uniform1f(targetUniforms.near, 0.05);
       gl.uniform1f(targetUniforms.far, 100000);
       if (!isMesh) gl.uniform1i(targetUniforms.flipY, flipY ? 1 : 0);
+      if (targetUniforms.lightingEnabled != null) {
+        gl.uniform1i(targetUniforms.lightingEnabled, preparedLighting.enabled);
+        gl.uniform1i(targetUniforms.envEnabled, preparedLighting.envEnabled);
+        gl.uniform1f(targetUniforms.exposure, preparedLighting.exposure);
+        gl.uniform3fv(targetUniforms.ambient, preparedLighting.ambient);
+        gl.uniform3fv(targetUniforms.envSH, preparedLighting.env);
+        gl.uniform1i(targetUniforms.lightCount, preparedLighting.lightCount);
+        gl.uniform3fv(targetUniforms.lightPos, preparedLighting.pos);
+        gl.uniform3fv(targetUniforms.lightDir, preparedLighting.dir);
+        gl.uniform3fv(targetUniforms.lightColor, preparedLighting.color);
+        gl.uniform4fv(targetUniforms.lightParams, preparedLighting.params);
+        gl.uniform3fv(targetUniforms.cameraPos, resolvedCameraPos);
+      }
+      if (targetUniforms.roughness != null) gl.uniform1f(targetUniforms.roughness, 0.55);
+      if (targetUniforms.metallic != null) gl.uniform1f(targetUniforms.metallic, 0);
+      if (targetUniforms.emission != null) gl.uniform3fv(targetUniforms.emission, [0, 0, 0]);
       if (isMesh) {
         // Depth-test the band without writing blending state: the walls are
         // opaque samples and the near wall must win regardless of contour
@@ -535,7 +760,7 @@ export function createWebGL2Backend(canvas, options = {}) {
             : (object.material.preset === 'triplanar' ? 'triplanar' : 'checker'))
           : 'color';
         useKind(`mesh-${preset}`);
-        const meshUniforms = meshPrograms[preset].uniforms;
+        const meshUniforms = (useLit ? meshLitPrograms : meshPrograms)[preset].uniforms;
         // Each band is depth-sorted against itself only. `renderPriority` is
         // the whole-object compositor override, so a farther object with a
         // higher priority must still paint over a nearer one; letting the depth
@@ -551,6 +776,9 @@ export function createWebGL2Backend(canvas, options = {}) {
         else gl.enable(gl.BLEND);
         gl.uniformMatrix4fv(meshUniforms.model, false, new Float32Array(object.model));
         gl.uniform1f(meshUniforms.opacity, object.opacity);
+        if (meshUniforms.roughness != null) gl.uniform1f(meshUniforms.roughness, object.lighting?.roughness ?? 0.55);
+        if (meshUniforms.metallic != null) gl.uniform1f(meshUniforms.metallic, object.lighting?.metallic ?? 0);
+        if (meshUniforms.emission != null) gl.uniform3fv(meshUniforms.emission, object.lighting?.emission || [0, 0, 0]);
         if (object.material) {
           const colours = materialColors(object.material);
           const angle = (Number(object.material.rotation) || 0) * Math.PI / 180;
@@ -564,10 +792,14 @@ export function createWebGL2Backend(canvas, options = {}) {
         gl.drawArrays(gl.TRIANGLES, 0, object.mesh.vertexCount);
       } else {
         useKind('textured');
+        const quadUniforms = useLit ? litUniforms : uniforms;
         gl.enable(gl.BLEND);
         gl.bindVertexArray(vao);
-        gl.uniformMatrix4fv(uniforms.model, false, new Float32Array(object.model));
-        gl.uniform1f(uniforms.opacity, object.opacity);
+        gl.uniformMatrix4fv(quadUniforms.model, false, new Float32Array(object.model));
+        gl.uniform1f(quadUniforms.opacity, object.opacity);
+        if (quadUniforms.roughness != null) gl.uniform1f(quadUniforms.roughness, object.lighting?.roughness ?? 0.55);
+        if (quadUniforms.metallic != null) gl.uniform1f(quadUniforms.metallic, object.lighting?.metallic ?? 0);
+        if (quadUniforms.emission != null) gl.uniform3fv(quadUniforms.emission, object.lighting?.emission || [0, 0, 0]);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, object.resource.texture);
         gl.drawArrays(gl.TRIANGLES, 0, 6);

@@ -1,10 +1,14 @@
+// Starter material graphs. Only generalized primitives and editable composite
+// wrappers appear here; the task-shaped water pieces live in composites.js as
+// ordinary subgraphs rather than hidden primitive node types.
+
+const num = (value) => ({ type: 'number', value });
+const color = (value) => ({ type: 'color', value });
+const text = (value) => ({ type: 'text', value });
+const choice = (value, options) => ({ type: 'choice', value, options });
+
 const node = (id, kind, label, x, y, controls = {}, extra = {}) => ({
-  id,
-  kind,
-  label,
-  position: { x, y },
-  controls,
-  ...extra,
+  id, kind, label, position: { x, y }, controls, ...extra,
 });
 
 const output = (x = 820, y = 90) => node('output', 'output', 'Material output', x, y);
@@ -15,22 +19,31 @@ const uv = (x = 20, y = 50) => node('uv', 'uv', 'Texture coordinates', x, y, {},
 
 const time = (x = 20, y = 180) => node('time', 'time', 'Time', x, y);
 
+const value = (id, label, x, y, initial) => node(id, 'value', label, x, y, {
+  value: num(initial),
+});
+
+const property = (id, label, x, y, initial, name = label) => node(id, 'property', label, x, y, {
+  name: text(name),
+  value: num(initial),
+});
+
 const math = (id, label, x, y, operation, b = 0) => node(id, 'math', label, x, y, {
-  op: { type: 'choice', value: operation, options: ['add', 'multiply', 'subtract', 'min', 'max'] },
-  a: { type: 'number', value: 0 },
-  b: { type: 'number', value: b },
+  op: choice(operation, [
+    'add', 'subtract', 'multiply', 'divide', 'min', 'max', 'pow', 'mod',
+    'sin', 'cos', 'abs', 'sqrt', 'floor', 'fract', 'clamp',
+  ]),
+  a: num(0),
+  b: num(b),
 });
 
 const connection = (source, sourceOutput, target, targetInput) => ({
-  source,
-  sourceOutput,
-  target,
-  targetInput,
+  source, sourceOutput, target, targetInput,
 });
 
 function waterPrimitiveGraph() {
   return {
-    version: 1,
+    version: 2,
     touched: true,
     nodes: [
       uv(20, 40),
@@ -46,75 +59,50 @@ function waterPrimitiveGraph() {
         modes: { input: 'components', output: 'vector' },
       }),
       node('foamEdge', 'voronoiEdges', 'Foam edges', 1140, 20, {
-        scale: { type: 'number', value: 8 },
-        warp: { type: 'number', value: 0.5 },
-        phase: { type: 'number', value: 0 },
-        speed: { type: 'number', value: 0.25 },
-        driftX: { type: 'number', value: 0.006 },
-        driftY: { type: 'number', value: 0.003 },
+        scale: num(8),
+        warp: num(0.5),
+        phase: num(0),
+        speed: num(0.25),
+        driftX: num(0.006),
+        driftY: num(0.003),
       }),
       node('veinEdge', 'voronoiEdges', 'Dark veins', 1140, 200, {
-        scale: { type: 'number', value: 4 },
+        scale: num(4),
       }),
       node('waterColor', 'color', 'Water color', 1140, 340, {
-        color: { type: 'color', value: '#0093ff' },
+        color: color('#0093ff'),
       }),
       node('foamColor', 'color', 'Light foam', 1140, 500, {
-        color: { type: 'color', value: '#ffffff' },
+        color: color('#ffffff'),
       }),
       node('darkColor', 'color', 'Dark foam', 1140, 660, {
-        color: { type: 'color', value: '#00368c' },
+        color: color('#00368c'),
       }),
       node('mix1', 'mixColor', 'Water + dark veins', 1420, 200, {
-        factor: { type: 'number', value: 0.5 },
+        factor: num(0.5),
       }),
       node('mix2', 'mixColor', 'Foam on top', 1420, 500, {
-        factor: { type: 'number', value: 0.5 },
+        factor: num(0.5),
       }),
       output(1700, 350),
-      node('foamSpeed', 'property', 'Foam speed', 1140, 1400, {
-        name: { type: 'text', value: 'Foam speed' },
-        value: { type: 'number', value: 1 },
+      property('foamSpeed', 'Foam speed', 1140, 1400, 1),
+      property('waveHeight', 'Wave height', 1140, 1260, 20),
+      property('foamResolution', 'Foam resolution', 1140, 1120, 256),
+      property('waveSpeed', 'Wave speed', 860, 960, 0.18),
+      property('foamScale', 'Foam scale', 1140, 980, 12),
+      property('waveScale', 'Wave scale', 860, 820, 3.0),
+      property('opacity', 'Water opacity', 1700, 620, 0.6),
+      // Task-shaped wave motion is now an editable composite built from
+      // general scalar/vector math primitives.
+      node('wave', 'composite', 'Surface Wave', 860, 600, {}, {
+        compositeId: 'surface-wave',
       }),
-      node('waveHeight', 'property', 'Wave height', 1140, 1260, {
-        name: { type: 'text', value: 'Wave height' },
-        value: { type: 'number', value: 20 },
-      }),
-      node('foamResolution', 'property', 'Foam resolution', 1140, 1120, {
-        name: { type: 'text', value: 'Foam resolution' },
-        value: { type: 'number', value: 256 },
-      }),
-      node('waveSpeed', 'property', 'Wave speed', 860, 960, {
-        name: { type: 'text', value: 'Wave speed' },
-        value: { type: 'number', value: 0.18 },
-      }),
-      node('foamScale', 'property', 'Foam scale', 1140, 980, {
-        name: { type: 'text', value: 'Foam scale' },
-        value: { type: 'number', value: 12 },
-      }),
-      node('waveScale', 'property', 'Wave scale', 860, 820, {
-        name: { type: 'text', value: 'Wave scale' },
-        value: { type: 'number', value: 3.0 },
-      }),
-      node('opacity', 'property', 'Water opacity', 1700, 620, {
-        name: { type: 'text', value: 'Water opacity' },
-        value: { type: 'number', value: 0.6 },
-      }),
-      node('wave', 'wave', 'Surface waves', 860, 600, {
-        scale: { type: 'number', value: 3.0 },
-        speed: { type: 'number', value: 0.18 },
-        amplitude: { type: 'number', value: 0.3 },
-      }),
-      node('alphaBoost', 'math', 'Opacity boost', 1140, 760, {
-        op: { type: 'choice', value: 'multiply', options: ['add', 'multiply', 'subtract', 'min', 'max'] },
-        b: { type: 'number', value: 2 },
-      }),
-      node('alphaFoam', 'math', 'Foam opacity', 1420, 900, {
-        op: { type: 'choice', value: 'multiply', options: ['add', 'multiply', 'subtract', 'min', 'max'] },
-      }),
-      node('alphaMask', 'math', 'Foam alpha', 1420, 780, {
-        op: { type: 'choice', value: 'max', options: ['add', 'multiply', 'subtract', 'min', 'max'] },
-      }),
+      // Wave height is authored in scene units (100-unit primitive = 1.0), so
+      // scale it into the composite's normalized amplitude.
+      math('waveHeightScale', 'Wave height / 100', 1140, 1320, 'multiply', 0.003),
+      math('alphaBoost', 'Opacity boost', 1140, 760, 'multiply', 2),
+      math('alphaFoam', 'Foam opacity', 1420, 900, 'multiply'),
+      math('alphaMask', 'Foam alpha', 1420, 780, 'max'),
     ],
     connections: [
       connection('uv', 'vector', 'split', 'vector'),
@@ -133,6 +121,8 @@ function waterPrimitiveGraph() {
       connection('combine', 'vector', 'wave', 'vector'),
       connection('waveScale', 'value', 'wave', 'scale'),
       connection('waveSpeed', 'value', 'wave', 'speed'),
+      connection('waveHeight', 'value', 'waveHeightScale', 'a'),
+      connection('waveHeightScale', 'value', 'wave', 'amplitude'),
       connection('foamScale', 'value', 'foamEdge', 'scale'),
       connection('foamScale', 'value', 'veinEdge', 'scale'),
       connection('combine', 'vector', 'veinEdge', 'uv'),
@@ -149,17 +139,16 @@ function waterPrimitiveGraph() {
       connection('opacity', 'value', 'alphaMask', 'a'),
       connection('alphaFoam', 'value', 'alphaMask', 'b'),
       connection('alphaMask', 'value', 'output', 'alpha'),
-      connection('wave', 'value', 'output', 'height'),
+      connection('wave', 'offset', 'output', 'offset'),
     ],
   };
 }
-
 
 export const GRAPH_TEMPLATES = [
   {
     id: 'cartoon-water',
     name: 'Cartoon Water Simulator',
-    description: 'Flowing Voronoi water with white foam borders and dark veins.',
+    description: 'Flowing Voronoi water with white foam borders, dark veins and an editable Surface Wave composite for displacement.',
     graph: waterPrimitiveGraph(),
   },
   {
@@ -167,16 +156,13 @@ export const GRAPH_TEMPLATES = [
     name: 'Toon Gradient',
     description: 'Banded gradient driven by texture coordinates.',
     graph: {
-      version: 1,
+      version: 2,
       touched: true,
       nodes: [
         uv(20, 70),
-        node('gradient', 'gradient', 'Linear gradient', 250, 50, {
-          angle: { type: 'number', value: 25 },
-        }),
+        node('gradient', 'gradient', 'Linear gradient', 250, 50, { angle: num(25) }),
         node('ramp', 'ramp', 'Color ramp', 480, 50, {
-          dark: { type: 'color', value: '#071b4f' },
-          light: { type: 'color', value: '#6fe7ff' },
+          dark: color('#071b4f'), light: color('#6fe7ff'),
         }),
         output(760, 80),
       ],
@@ -192,18 +178,13 @@ export const GRAPH_TEMPLATES = [
     name: 'Procedural Cloud Field',
     description: 'Layered Perlin vector noise converted to a soft cloud palette.',
     graph: {
-      version: 1,
+      version: 2,
       touched: true,
       nodes: [
         uv(20, 50),
         node('noise', 'noise', 'Perlin noise', 250, 30, {
-          scale: { type: 'number', value: 4 },
-          detail: { type: 'number', value: 5 },
-          dimensions: { type: 'number', value: 2 },
-        }, {
-          dimensions: 2,
-          modes: { input: 'vector', output: 'vector' },
-        }),
+          scale: num(4), detail: num(5), dimensions: num(2),
+        }, { dimensions: 2, modes: { input: 'vector', output: 'vector' } }),
         node('color', 'vectorColor', 'Vector to color', 520, 50, {}, {
           modes: { input: 'vector' },
         }),
@@ -219,18 +200,15 @@ export const GRAPH_TEMPLATES = [
   {
     id: 'checker-foam',
     name: 'Checker Foam',
-    description: 'Hard-edged checker pattern pushed through a water-foam ramp.',
+    description: 'Hard-edged checker pattern pushed through a foam palette.',
     graph: {
-      version: 1,
+      version: 2,
       touched: true,
       nodes: [
         uv(20, 50),
-        node('checker', 'checker', 'Checker', 250, 50, {
-          scale: { type: 'number', value: 10 },
-        }),
+        node('checker', 'checker', 'Checker', 250, 50, { scale: num(10) }),
         node('ramp', 'ramp', 'Color ramp', 480, 50, {
-          dark: { type: 'color', value: '#00368c' },
-          light: { type: 'color', value: '#d8fbff' },
+          dark: color('#00368c'), light: color('#d8fbff'),
         }),
         output(760, 80),
       ],
@@ -244,31 +222,49 @@ export const GRAPH_TEMPLATES = [
   {
     id: 'lava-flow',
     name: 'Lava Flow',
-    description: 'Animated contour bands with a hot-to-dark palette.',
+    description: 'Animated contour bands with a hot-to-dark palette and emissive glow.',
     graph: {
-      version: 1,
+      version: 2,
       touched: true,
       nodes: [
         uv(20, 50),
         time(210, 170),
         node('noise', 'noise', 'Perlin noise', 390, 30, {
-          scale: { type: 'number', value: 5 },
-          detail: { type: 'number', value: 4 },
-          dimensions: { type: 'number', value: 2 },
-        }, {
-          dimensions: 2,
-          modes: { input: 'vector', output: 'components' },
-        }),
+          scale: num(5), detail: num(4), dimensions: num(2),
+        }, { dimensions: 2, modes: { input: 'vector', output: 'components' } }),
         node('ramp', 'ramp', 'Color ramp', 620, 40, {
-          dark: { type: 'color', value: '#2a0704' },
-          light: { type: 'color', value: '#ff8a1f' },
+          dark: color('#2a0704'), light: color('#ff8a1f'),
         }),
-        output(860, 70),
+        output(900, 100),
       ],
       connections: [
         connection('uv', 'vector', 'noise', 'vector'),
         connection('noise', 'x', 'ramp', 'value'),
         connection('ramp', 'color', 'output', 'color'),
+        connection('ramp', 'color', 'output', 'emission'),
+      ],
+    },
+  },
+  {
+    id: 'env-glow',
+    name: 'Environment Glow',
+    description: 'Samples the world HDRI through an Environment node and turns it into an emissive surface.',
+    graph: {
+      version: 2,
+      touched: true,
+      nodes: [
+        node('normal', 'normal', 'Surface normal', 20, 80),
+        node('env', 'environment', 'Environment (HDRI)', 250, 60),
+        node('brightness', 'brightness', 'Emission gain', 480, 180, {
+          amount: num(2), contrast: num(1),
+        }),
+        output(780, 110),
+      ],
+      connections: [
+        connection('normal', 'vector', 'env', 'direction'),
+        connection('env', 'irradiance', 'brightness', 'color'),
+        connection('brightness', 'color', 'output', 'color'),
+        connection('brightness', 'color', 'output', 'emission'),
       ],
     },
   },
