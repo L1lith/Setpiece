@@ -668,7 +668,7 @@ function hydratePartTrackPivots() {
   }
 }
 
-function setAuthoredPartMatrix(object, partKey, matrix) {
+function setAuthoredPartMatrix(object, partKey, matrix, { refreshPivots = true } = {}) {
   if (!object || !partKey) return;
   const identity = !matrix || (
     Math.abs(matrix[0] - 1) < 1e-7 && Math.abs(matrix[1]) < 1e-7
@@ -680,12 +680,12 @@ function setAuthoredPartMatrix(object, partKey, matrix) {
       delete object.partTransforms[partKey];
       if (!Object.keys(object.partTransforms).length) object.partTransforms = undefined;
     }
-    refreshObjectPartTrackPivots(object);
+    if (refreshPivots) refreshObjectPartTrackPivots(object);
     return;
   }
   if (!object.partTransforms) object.partTransforms = {};
   object.partTransforms[partKey] = matrix.slice(0, 6).map(Number);
-  refreshObjectPartTrackPivots(object);
+  if (refreshPivots) refreshObjectPartTrackPivots(object);
 }
 
 function objectPartPlacesFor(object) {
@@ -3595,20 +3595,28 @@ function clearTimelinePreview() {
   requestRender(1);
 }
 
-// A single-clip scene, or a state machine with exactly one state, has a natural
-// default pose: start looping it in the scene view as soon as the document is
-// available, even when the Timeline panel has never been opened.
+// Every authored animation has a natural default pose (a state machine's
+// default state, or the first clip targeting an object): start looping it in
+// the scene view as soon as the document is available, even when the Timeline
+// panel has never been opened, so external preview is not a special case.
 function autoStartDefaultAnimationPreview() {
   if (state.playback?.active || state.animationPreview || state.timelinePreviewPlaying) return false;
   if (state.workbenchPanel === 'timeline') return false;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('play') === '1' || params.get('autoplay') === '1') return false;
+  } catch {}
   if (!(state.animations || []).length) return false;
   let clip = null;
   let stateName = null;
   let objectId = null;
+  // Any state machine has a natural resting preview: its default state. This
+  // matches what opening the Timeline panel starts, so animation outside the
+  // panel is not a special single-clip/single-state case.
   for (const machine of state.stateMachines || []) {
     const states = machine.states || [];
-    if (states.length !== 1) continue;
-    const mapping = states[0];
+    if (!states.length) continue;
+    const mapping = states.find((entry) => entry.name === machine.defaultState) || states[0];
     const candidate = state.animations.find((entry) => entry.id === mapping.clip);
     if (!candidate) continue;
     const object = state.objects.find((entry) => entry.id === machine.objectId);
@@ -3618,9 +3626,11 @@ function autoStartDefaultAnimationPreview() {
     objectId = object.id;
     break;
   }
-  if (!clip && state.animations.length === 1) {
-    clip = state.animations[0];
-    const target = (clip.tracks || []).find((track) => track.target)?.target || null;
+  if (!clip) {
+    clip = state.animations.find((candidate) => (candidate.tracks || [])
+      .some((track) => track.target && state.objects.some((entry) => entry.id === track.target)))
+      || state.animations[0];
+    const target = (clip?.tracks || []).find((track) => track.target)?.target || null;
     objectId = target && state.objects.some((entry) => entry.id === target) ? target : null;
   }
   if (!clip) return false;
@@ -9215,7 +9225,16 @@ function sceneEntriesForCamera(camera) {
     .filter(objectVisible)
     .flatMap((object) => {
       if (object.kind === 'svg' && object.doc) {
-        object.animationPadding = animationPaddingFor(object);
+        // The retained part-layer plan draws each part quad directly and never
+        // reads animationPadding; recomputing animated padding on every static
+        // Edit drag would be a pane-dependent cost (key frame mode does not
+        // touch authored partTransforms). Keep the last padding until the modal
+        // ends, when the next render refreshes it for CPU fallback/export.
+        const planCoversModal = state.modal?.kind === 'part'
+          && state.rendererEffective === 'webgl2'
+          && object.partPlanActive
+          && object.animationPadding;
+        if (!planCoversModal) object.animationPadding = animationPaddingFor(object);
       }
       const mapMaterial = materialForObject(object);
       if (object.kind === 'voxel' && object.voxel) {
@@ -10230,9 +10249,16 @@ function renderWebGL2Retained(quality) {
         .filter((target) => target.objectId === entry.object.id)
         .map((target) => target.part)
       : [];
-    const hasParts = Boolean(displayParts && Object.keys(displayParts).length) || modalParts.length > 0;
+    // Include the currently selected parts so selecting a part in the Edit tool
+    // pre-warms the same full-resolution layer plan that the coming R/G/S modal
+    // will use; otherwise the first rotation frame would bake it as a hitch.
+    const selectedParts = partSelectionEntries()
+      .filter((entryPart) => entryPart.objectId === entry.object.id)
+      .map((entryPart) => entryPart.part);
+    const extraParts = [...new Set([...modalParts, ...selectedParts])];
+    const hasParts = Boolean(displayParts && Object.keys(displayParts).length) || extraParts.length > 0;
     const planInfo = entry.object.kind === 'svg' && hasParts
-      ? objectPartPlanInfo(entry.object, displayParts, modalParts)
+      ? objectPartPlanInfo(entry.object, displayParts, extraParts)
       : null;
     return {
       ...entry,
@@ -13643,6 +13669,7 @@ function beginPartModal(action, primaryObject, primaryPartKey, keyMode) {
   };
   canvas.classList.add('modal');
   updateModalHud();
+  requestRender(1);
   return true;
 }
 
@@ -13724,6 +13751,10 @@ function applyPartModalKeyframes(modal) {
 
 function startModal(action) {
   cancelViewSnap();
+  // Freeze preview playback for the duration of a transform whether or not the
+  // Timeline panel is open: a moving playhead would change keyframe time during
+  // a drag and made the Edit tool behave differently outside the panel.
+  if (state.timelinePreviewPlaying) pauseTimelinePreview();
   const cameraMode = cameraSelected();
   const objects = cameraMode ? [] : selectedObjects();
   const object = cameraMode ? null : selectedObject();
@@ -13908,7 +13939,9 @@ function updateModal(event) {
           entry.animated = true;
         }
       } else {
-        setAuthoredPartMatrix(target.object, target.part, applyUser(target.startPartDelta));
+        setAuthoredPartMatrix(target.object, target.part, applyUser(target.startPartDelta), {
+          refreshPivots: false,
+        });
       }
     }
     updateInspector();
@@ -13972,9 +14005,17 @@ function confirmModal() {
       requestRender(1);
       return;
     }
+    const targets = modal.partTargets || [{
+      objectId: modal.partTarget.objectId,
+      part: modal.partTarget.part,
+      object: state.objects.find((entry) => entry.id === modal.partTarget.objectId),
+    }];
     state.modal = null;
     canvas.classList.remove('modal');
     updateModalHud();
+    for (const target of targets) {
+      if (target.object) refreshObjectPartTrackPivots(target.object);
+    }
     pushHistory(modal.historyBefore);
     updateObjectList();
     updateInspector();

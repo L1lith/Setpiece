@@ -102,6 +102,26 @@ try {
     { timeout: 30_000 },
   );
   await new Promise((resolve) => setTimeout(resolve, 1800));
+  // A multi-state scene plays its default state by default, exactly like it
+  // does after opening and closing the animation pane. Freeze it afterwards for
+  // deterministic part-edit assertions below.
+  const initialAutoPreview = await page.evaluate(() => {
+    const editor = window.__scene3d;
+    const timeline = editor.timelineState();
+    const result = {
+      playing: timeline.playing,
+      preview: Boolean(timeline.preview),
+      previewState: timeline.previewState,
+      clipId: timeline.clipId,
+      time: timeline.time,
+    };
+    editor.clearAnimationPreview();
+    return result;
+  });
+  assert(initialAutoPreview.playing && initialAutoPreview.preview
+    && initialAutoPreview.previewState === 'idle' && initialAutoPreview.clipId === 'idle'
+    && initialAutoPreview.time > 0,
+  `multi-state demo auto-plays its default state before Timeline is opened (${JSON.stringify(initialAutoPreview)})`);
   const orbit = await page.evaluate(() => {
     const editor = window.__scene3d;
     const measured = editor.measure();
@@ -1517,6 +1537,7 @@ try {
     editor.home();
     editor.setRendererMode('webgl2');
     await new Promise((resolve) => setTimeout(resolve, 380));
+    const baseline = editor.measure();
     editor.selectPart(logo.id, 'rect3');
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     const bounds = editor.partBounds(logo.id, 'rect3');
@@ -1528,6 +1549,8 @@ try {
       logoId: logo.id,
       x: rect.left + (region.x + bounds.centerScreen[0]) * rect.width / canvas.width,
       y: rect.top + (region.y + bounds.centerScreen[1]) * rect.height / canvas.height,
+      baselinePlans: baseline.renderer.gl?.partPlans || 0,
+      baselineBakes: baseline.renderer.gl?.partPlanBakes || 0,
       partPlans: measured.renderer.gl?.partPlans || 0,
       partPlanBakes: measured.renderer.gl?.partPlanBakes || 0,
       partUpdates: measured.renderer.gl?.partUpdates || 0,
@@ -1565,8 +1588,12 @@ try {
     };
   }, editStart.logoId);
   assert(/rect3 · Move/.test(editDuring.hud) && editDuring.retained
-    && editDuring.partPlans > editStart.partPlans
-    && editDuring.partPlanBakes - editStart.partPlanBakes >= 3
+    // Selecting the part in Edit mode pre-warms the plan before R/G/S starts,
+    // so the drag itself performs zero bakes and matches the animation pane.
+    && editStart.partPlans > editStart.baselinePlans
+    && editStart.partPlanBakes - editStart.baselineBakes >= 3
+    && editDuring.partPlans === editStart.partPlans
+    && editDuring.partPlanBakes === editStart.partPlanBakes
     && editDuring.partPlanBucket >= 384
     && editDuring.partUpdates === editStart.partUpdates
     && editAfter.retained && editAfter.partUpdates === editStart.partUpdates
@@ -1574,8 +1601,51 @@ try {
     && editAfter.partPlanBakes === editDuring.partPlanBakes
     && Array.isArray(editAfter.transforms.rect3),
   `Edit-tool part drag keeps full resolution via retained layers (${JSON.stringify({ editStart, editDuring, editAfter })})`);
+  // A rotation in the same Edit-tool context must reuse the pre-warmed plan
+  // exactly like a rotation in the animation pane (no first-move bake hitch).
+  const rotatePivot = await page.evaluate((id) => {
+    const editor = window.__scene3d;
+    const bounds = editor.partBounds(id, 'rect3');
+    const measured = editor.measure();
+    const canvas = document.getElementById('view');
+    const rect = canvas.getBoundingClientRect();
+    const region = measured.region;
+    return {
+      x: rect.left + (region.x + bounds.centerScreen[0]) * rect.width / canvas.width,
+      y: rect.top + (region.y + bounds.centerScreen[1]) * rect.height / canvas.height,
+    };
+  }, editStart.logoId);
+  const rotateRadius = 38;
+  await page.mouse.move(rotatePivot.x + rotateRadius, rotatePivot.y);
+  await page.keyboard.press('r');
+  await new Promise((resolve) => setTimeout(resolve, 45));
+  for (let index = 1; index <= 16; index++) {
+    const angle = (index / 16) * Math.PI * 2;
+    await page.mouse.move(
+      rotatePivot.x + rotateRadius * Math.cos(angle),
+      rotatePivot.y + rotateRadius * Math.sin(angle),
+    );
+  }
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const editRotate = await page.evaluate(() => {
+    const measured = window.__scene3d.measure();
+    return {
+      hud: document.getElementById('modal-hud').textContent,
+      retained: measured.render?.retained === true,
+      partPlans: measured.renderer.gl?.partPlans || 0,
+      partPlanBakes: measured.renderer.gl?.partPlanBakes || 0,
+      partUpdates: measured.renderer.gl?.partUpdates || 0,
+    };
+  });
+  await page.keyboard.press('Escape');
+  await new Promise((resolve) => setTimeout(resolve, 140));
+  assert(/rect3 · Rotate/.test(editRotate.hud) && editRotate.retained
+    && editRotate.partPlans === editAfter.partPlans
+    && editRotate.partPlanBakes === editAfter.partPlanBakes
+    && editRotate.partUpdates === editAfter.partUpdates,
+  `Edit-tool rotation reuses the pre-warmed plan with zero bakes (${JSON.stringify({ editAfter, editRotate })})`);
 
-  browserReport = { orbit, vectorTree, vectorSelection: { bodySelection, picked, viewportAdded, viewportMulti, collapsed, cleared }, partEditing: { treeEditMode, modalHud, movedPart, undonePart, rotatedPart, scaledPart, inspectorEdit }, multiPart: { multiTree, distCentres, multiUndo, alignAfter, anchorAfter, packed, multiHud, moveState, rotAfter }, selection: playSelection, keyframeOverlay: { arm: armOverlay, scale: scaleOverlay }, timelinePartEdit: { partKeyHud, partKeyResult, partKeyUndo, pivotBefore, pivotAfter, pivotShift, savedRotationPivot, rotationUndone, circleHud, circleKey, circleUndone, objectCircleHud, objectCircleKey }, orbitNav: { before: orbitBefore, after: orbitAfter }, playNav: { before: playNavBefore, after: playOrbitAfter }, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined }, jump: { ...timeline.jump, pose: undefined } }, closedPreview, playTimeline, autoPreview, planQuality, editPlanQuality: { editStart, editDuring, editAfter }, play };
+  browserReport = { orbit, initialAutoPreview, vectorTree, vectorSelection: { bodySelection, picked, viewportAdded, viewportMulti, collapsed, cleared }, partEditing: { treeEditMode, modalHud, movedPart, undonePart, rotatedPart, scaledPart, inspectorEdit }, multiPart: { multiTree, distCentres, multiUndo, alignAfter, anchorAfter, packed, multiHud, moveState, rotAfter }, selection: playSelection, keyframeOverlay: { arm: armOverlay, scale: scaleOverlay }, timelinePartEdit: { partKeyHud, partKeyResult, partKeyUndo, pivotBefore, pivotAfter, pivotShift, savedRotationPivot, rotationUndone, circleHud, circleKey, circleUndone, objectCircleHud, objectCircleKey }, orbitNav: { before: orbitBefore, after: orbitAfter }, playNav: { before: playNavBefore, after: playOrbitAfter }, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined }, jump: { ...timeline.jump, pose: undefined } }, closedPreview, playTimeline, autoPreview, planQuality, editPlanQuality: { editStart, editDuring, editAfter, editRotate }, play };
   if (errors.length) failures.push(...errors.map((error) => `page error: ${error}`));
 } finally {
   await browser.close();

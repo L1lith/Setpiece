@@ -723,6 +723,7 @@ export function createSceneGL2Renderer(canvas) {
   function buildObjects(entries, style, context = {}) {
     const objects = [];
     for (const entry of entries) {
+      if (entry.object.kind === 'svg') entry.object.partPlanActive = false;
       const reason = unsupportedReason(entry.object, style);
       if (reason) return { ok: false, reason };
       const hasParts = Boolean(entry.displayParts && Object.keys(entry.displayParts).length);
@@ -732,6 +733,7 @@ export function createSceneGL2Renderer(canvas) {
         const prepared = resources.get(entry.object.id);
         if (prepared && (entry.displayParts !== undefined || entry.partPlanKeys)) {
           activePlan = ensurePartPlan(entry, prepared, context.camera, context.width, context.height);
+          entry.object.partPlanActive = Boolean(activePlan?.items?.length);
         }
         // Pick entries omit displayParts; only render entries may update or
         // restore the animated texture. Otherwise clicking an animated object
