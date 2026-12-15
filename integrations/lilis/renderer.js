@@ -20,10 +20,8 @@ import { MAX_SOURCE_PIXELS, MAX_SOURCE_SIDE } from '../../engine/src/resolution.
 import { createImageDecoder } from '../../app/svg-images.js';
 import { migrateSceneDocument, normalizeOptionalSections, defaultWorldSection } from '../../engine/src/scene-schema.js';
 import {
-  createEnvironment,
   createEnvironmentFromRgba,
-  isRadianceHdr,
-  parseRadianceHdr,
+  decodeHdrEnvironment,
   environmentIrradianceSH,
 } from '../../engine/src/hdr.js';
 import { prepareLighting } from '../../engine/src/lighting.js';
@@ -108,10 +106,8 @@ async function loadWorldEnvironment(world, manifest, sceneUrl) {
   const response = await fetch(url);
   if (!response.ok) throw new Error(`HDRI ${meta.src} failed: HTTP ${response.status}`);
   const bytes = new Uint8Array(await response.arrayBuffer());
-  if (isRadianceHdr(bytes)) {
-    const parsed = parseRadianceHdr(bytes);
-    return createEnvironment({ ...parsed, name: meta.name || meta.src });
-  }
+  const hdr = await decodeHdrEnvironment(bytes, { name: meta.name || meta.src });
+  if (hdr) return hdr.env;
   const bitmap = await createImageBitmap(new Blob([bytes], { type: meta.type || 'image/png' }));
   const width = Math.max(2, Math.min(2048, bitmap.width || 2));
   const height = Math.max(1, Math.round(width * (bitmap.height || 1) / Math.max(1, bitmap.width || 1)));

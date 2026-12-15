@@ -43,7 +43,7 @@ engine/src/            shared core, plain ESM, zero dependencies
   resolution.js        DPR, raster and texture pixel budgets for view/export
   project.js           object -> screen: chord refinement, near clip, lines
   frame.js             browser-safe per-frame loop (parts -> compile -> raster)
-  hdr.js               Radiance HDR decode, equirect sampling, SH irradiance, sky raster
+  hdr.js               Radiance HDR + OpenEXR decode, equirect sampling, SH, sky raster
   lighting.js          shared lighting oracle + GLSL; lights, HDRI SH, emitters
   pick.js              screen -> part picking and projected selection bounds
   compile.js           render tree -> flat display list
@@ -2235,6 +2235,27 @@ Each of these was a real bug. Do not reintroduce them.
      (56 files) builds and runs with the new modules. Runtime/Lili do not draw
      the HDRI background and still fall back to unlit when lighting is off.
 
+186. **HDRI supports OpenEXR and separates lighting intensity from background
+     opacity.** The World HDRI section accepts scanline `.exr` (uncompressed,
+     RLE, ZIPS, ZIP via browser/Node `DecompressionStream`), Radiance `.hdr`
+     and equirectangular bitmaps; EXR decoding handles HALF/FLOAT/UINT RGB or Y
+     channels and downsamples to the 2048x1024 environment budget. Unsupported
+     tiled/deep/multipart/PIZ/PXR24/B44/DWA files throw a specific message
+     rather than decoding garbage. `world.hdri.lightingIntensity` and
+     `world.hdri.backgroundOpacity` are independent fractions (UI shows
+     percentages, both allow >100%); the legacy `world.hdri.intensity` aliases
+     lighting intensity and old documents migrate to it. Background opacity
+     0% hides the sky entirely (0 px difference from the normal viewport
+     gradient in Rendered), 50% blends over the gradient (mean delta 83.53,
+     exactly half of the full 166.99 sky delta), and 200% brightens the cached
+     sky (patch luma 170.54 -> 203.75). Lighting intensity 0% -> 100% changes
+     157,465 artwork pixels while changing 0 background pixels; hidden sky
+     still lights 157,465 artwork pixels with 0 background difference. EXR
+     uploaded through the real World file input decoded at 64x32 and changed
+     98.92 % of the Rendered background patch. Shared `decodeHdrEnvironment`
+     feeds editor, runtime and Lili; RLE/ZIPS/ZIP/NONE EXR fixtures round-trip
+     with max sample error < 3e-8. `world-check` now records 131 assertions.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
@@ -3081,10 +3102,16 @@ the scene document (`world` in `scene.json`, normalized by
 `engine/src/scene-schema.js`):
 
 - **HDRI Environment**: an equirectangular `.hdr` (Radiance RGBE, flat or
-  scanline RLE) or ordinary equirectangular PNG/JPEG/WebP image, stored as a
-  normal project asset (`world.hdri.asset`). Controls: asset Clear, Intensity,
-  Rotation in degrees, Show HDRI background in Rendered, and HDRI lights the
-  scene automatically. The environment is kept only as derived data
+  scanline RLE), `.exr` (OpenEXR scanline uncompressed/RLE/ZIPS/ZIP), or
+  ordinary equirectangular PNG/JPEG/WebP image, stored as a normal project
+  asset (`world.hdri.asset`). Controls: asset Clear, **Lighting intensity %**,
+  **Background opacity %**, Rotation in degrees, Show HDRI background in
+  Rendered, and HDRI lights the scene automatically. Lighting intensity and
+  background opacity are independent: both default to 100%, accept values
+  above 100%, and background opacity 0% hides the sky entirely while the HDRI
+  still lights the world. Sub-100% background opacity blends the sky over the
+  normal viewport gradient; above 100% brightens the cached sky before
+  tonemapping. The environment is kept only as derived data
   (`worldEnvironment`, SH caches, background canvas); the document stores the
   asset reference and the authored controls. `hdri.lighting` switches only the
   automatic image-based lighting; material-graph **Environment (HDRI)** nodes
@@ -3102,10 +3129,18 @@ the scene document (`world` in `scene.json`, normalized by
 
 ### HDRI sky
 
-`engine/src/hdr.js` decodes Radiance RGBE into linear float RGB and exposes
-equirectangular bilinear sampling, 9-coefficient real spherical harmonics
-(raw radiance and Lambert-convolved irradiance) and an ACES-tonemapped sRGB sky
-raster. The editor requests a 1024x512 canvas once per asset/rotation/intensity/
+`engine/src/hdr.js` decodes Radiance RGBE and common scanline OpenEXR files
+into linear float RGB, and exposes equirectangular bilinear sampling,
+9-coefficient real spherical harmonics (raw radiance and Lambert-convolved
+irradiance) and an ACES-tonemapped sRGB sky raster. OpenEXR decoding is
+browser-safe (zlib through standard `DecompressionStream('deflate')`),
+supports NONE/RLE/ZIPS/ZIP scanline blocks, HALF/FLOAT/UINT channels, RGB or Y,
+dataWindow offsets and line ordering, and downsamples to the same 2048x1024
+environment budget as bitmap HDRI. Tiled, deep, multipart, PIZ, PXR24, B44 and
+DWA EXRs are rejected with a readable message; a RLE block that some writers
+predict/reorder is detected by a plausibility check. `decodeHdrEnvironment`
+handles both `.hdr` and `.exr`; the editor, runtime and Lili renderer use it
+before the LDR bitmap fallback. The editor requests a 1024x512 canvas once per asset/rotation/intensity/
 exposure and caches it in `state.worldCaches`; `drawHdriBackground` draws that
 cached panorama with two tiled `drawImage` calls, so camera orbit only transforms
 a cached bitmap. **The editor backdrop stays the neutral workspace gradient.** In
@@ -3651,8 +3686,11 @@ interpretable.
   % > 48 and alpha error. Current worst: donut SSIM 0.9971, MAE 0.0834, and all
   error is edge coverage. GPU bake time is reported beside CPU time.
 
-- World/graph checks: `node tools/world-check.mjs` (105 assertions) pins HDR
-  flat/RLE parsing, SH normalisation, world schema defaults/round-trip,
+- World/graph checks: `node tools/world-check.mjs` (131 assertions) pins HDR
+  flat/RLE parsing, OpenEXR NONE/RLE/ZIPS/ZIP decoding and PIZ rejection, SH
+  normalisation, world schema defaults/round-trip, separate HDRI lighting
+  intensity/background opacity (0% hidden sky still lighting, 50% blend, 200%
+  brightness, percent UI fields), EXR upload through the World panel,
   generalized Material output/offset, Surface Wave composite expansion,
   Environment-node HDRI sampling, directional/point/spot/HDRI/emitter shading,
   Editor-vs-Rendered HDRI visibility (0 px in Editor, 98.9 % background in
@@ -4280,7 +4318,9 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
     drawing is a cached equirectangular crop/panned bitmap rather than a
     per-pixel lens-correct skybox, so extreme pitch and fisheye views are
     approximate. All lit math uses gamma-2 approximation for software-GPU
-    speed; unlit rendering remains exact.
+    speed; unlit rendering remains exact. ENV `.exr` support is scanline
+    NONE/RLE/ZIPS/ZIP only (no tiled, deep, multipart, PIZ, PXR24, B44 or DWA
+    codecs), and ZIP decoding depends on standard `DecompressionStream`.
 26. Retained WebGL2 supports plain SVG/raster/plane/cube faces, voxel meshes,
     procedurally mapped cubes and extrusion bands under lighting. Objects with
     material graphs (materialScene/materialRaster/materialFlatScene, displaced

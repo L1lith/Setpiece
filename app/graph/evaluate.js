@@ -224,13 +224,13 @@ function evaluateNode(graph, node, x, y, ctx, cache, stack, bindings, namespace,
       }
       const rotation = finite(ctx.world?.hdri?.rotation, 0);
       if (outputKey === 'irradiance') {
-        const strength = Math.max(0, finite(ctx.world?.hdri?.intensity, 1));
+        const strength = Math.max(0, finite(ctx.world?.hdri?.lightingIntensity ?? ctx.world?.hdri?.intensity, 1));
         const sh = ctx.envSH || environmentIrradianceSH(env, rotation);
         const irradiance = evaluateIrradianceSH(sh, direction).map((channel) => channel * strength);
         result = linearRgbToHex(irradiance);
       } else {
         const radiance = sampleEnvironment(env, direction, rotation);
-        const intensity = Math.max(0, finite(ctx.world?.hdri?.intensity, 1));
+        const intensity = Math.max(0, finite(ctx.world?.hdri?.lightingIntensity ?? ctx.world?.hdri?.intensity, 1));
         result = linearRgbToHex(radiance.map((channel) => channel * intensity));
       }
       break;

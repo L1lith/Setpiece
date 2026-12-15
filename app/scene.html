@@ -1047,6 +1047,9 @@
     text-transform: uppercase;
   }
   .world-popover .world-sep { height: 1px; background: var(--line); margin: 9px 0; }
+  .world-popover .world-percent { display: flex; align-items: center; gap: 4px; }
+  .world-popover .world-percent input { text-align: right; }
+  .world-popover .world-percent b { color: var(--faint); font-size: 10px; font-weight: 500; }
   .world-popover label.world-row {
     display: grid;
     grid-template-columns: 1fr 98px;
@@ -2156,12 +2159,13 @@
       <div class="world-head"><span>World</span><span class="world-note">HDRI shows in Rendered</span></div>
       <div class="world-section-title">HDRI Environment</div>
       <div class="world-file-row">
-        <input type="file" id="world-hdri-file" accept=".hdr,.pic,.png,.jpg,.jpeg,.webp,image/*">
+        <input type="file" id="world-hdri-file" accept=".hdr,.exr,.pic,.png,.jpg,.jpeg,.webp,image/*">
         <button type="button" class="world-btn" id="world-hdri-clear" title="Remove the HDRI">Clear</button>
       </div>
       <div class="world-hdri-meta" id="world-hdri-meta">No HDRI loaded</div>
       <div id="world-hdri-fields">
-        <label class="world-row"><span>Intensity</span><input id="world-hdri-intensity" type="number" min="0" step="0.1" value="1"></label>
+        <label class="world-row" title="Scales the HDRI's contribution when it lights the scene; independent of how bright the background sky is drawn."><span>Lighting intensity</span><span class="world-percent"><input id="world-hdri-lighting-intensity" type="number" min="0" step="10" value="100"><b>%</b></span></label>
+        <label class="world-row" title="Opacity of the HDRI background in Rendered mode. 0% hides the sky while keeping its lighting; above 100% brightens the sky."><span>Background opacity</span><span class="world-percent"><input id="world-hdri-background-opacity" type="number" min="0" step="10" value="100"><b>%</b></span></label>
         <label class="world-row"><span>Rotation</span><input id="world-hdri-rotation" type="number" step="5" value="0" title="Rotate the HDRI around the world Y axis in degrees"></label>
         <label class="world-check" title="The HDRI sky is only drawn in Rendered mode; Editor keeps the source view."><input id="world-hdri-background" type="checkbox" checked> Show HDRI background in Rendered</label>
         <label class="world-check" title="Automatic image-based diffuse lighting from the HDRI when Lighting is on."><input id="world-hdri-lighting" type="checkbox" checked> HDRI lights the scene automatically</label>

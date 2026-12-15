@@ -17,10 +17,8 @@ import * as M4 from '../engine/src/mat4.js';
 import { migrateSceneDocument } from '../engine/src/scene-schema.js';
 import { createWebGL2Backend } from './backend-webgl2.js';
 import {
-  createEnvironment,
   createEnvironmentFromRgba,
-  isRadianceHdr,
-  parseRadianceHdr,
+  decodeHdrEnvironment,
   environmentIrradianceSH,
 } from '../engine/src/hdr.js';
 import { defaultWorldSection, normalizeOptionalSections } from '../engine/src/scene-schema.js';
@@ -60,10 +58,8 @@ async function readWorldEnvironment(worldSection, manifest, baseUrl) {
   const meta = manifest?.[hdri.asset];
   if (!meta?.src) throw new Error(`missing HDRI asset ${hdri.asset}`);
   const asset = await readAsset(meta, baseUrl);
-  if (isRadianceHdr(asset.bytes)) {
-    const parsed = parseRadianceHdr(asset.bytes);
-    return createEnvironment({ ...parsed, name: meta.name || meta.src });
-  }
+  const hdr = await decodeHdrEnvironment(asset.bytes, { name: meta.name || meta.src });
+  if (hdr) return hdr.env;
   const bitmap = await createImageBitmap(new Blob([asset.bytes], { type: meta.type || asset.type || 'image/png' }));
   const width = Math.max(2, Math.min(2048, bitmap.width || 2));
   const height = Math.max(1, Math.round(width * (bitmap.height || 1) / Math.max(1, bitmap.width || 1)));
