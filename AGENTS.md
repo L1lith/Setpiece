@@ -2072,6 +2072,73 @@ Each of these was a real bug. Do not reintroduce them.
      rect2 drops retained draws 3 -> 2 and adds one plan, scene JSON stores the
      maps, and hiding `layer1` dims every child row then restores draws 3.
 
+178. **Image and animation exports are GPU-accelerated through the retained
+     WebGL2 path, yield to the browser, and fall back to the exact CPU
+     compositor only when needed.** Animated export previously called
+     `renderExportCanvas` (CPU AET path rasterisation) synchronously for every
+     frame on the main thread; 300 frames of 1720x1960 artwork blocked the
+     browser for minutes. `createGpuExportSession` now creates a detached
+     WebGL2 canvas (`preserveDrawingBuffer: true`) with a fresh
+     `createSceneGL2Renderer` configured with an export `bakeTarget` and
+     `EXPORT_PART_BUCKETS`; `scene-gl2` parameterises its former 1024 px
+     constants and honors `clearColor` per render. The session bakes each
+     object's texture once at the largest projected object extent * 1.1
+     (at least 1024 px, capped by MAX_SOURCE_SIDE), yields between object
+     preparations, then each frame runs `sceneEntriesForCamera` +
+     `retainedRenderEntries(..., { partAdaptive: false, includeSelection: false,
+     includeModal: false })` and draws retained quads/meshes. White/black/
+     transparent backgrounds use the WebGL clear colour (the canvas itself is
+     encoded or passed to VideoFrame); Viewport gradient composites the GPU
+     frame onto the cached 2D gradient canvas. Scenes with baked
+     clip/mask/filter documents (`object.baked`), unsupported scene objects
+     (cubes without material, Rendered-style material graphs, water top
+     meshes), fisheye lenses, or overlapping non-parallel planes fall back to
+     `renderExportCanvas`; a failure during encoding restarts the whole
+     animated export on CPU so output is never partial. Still export takes the
+     same session (and encodes the blob before disposing the context, because
+     losing the context clears the WebGL drawing buffer). `exportAnimatedScene`
+     awaits `yieldToMain` (requestAnimationFrame with a 20 ms timeout so
+     background tabs cannot stall) after each frame, calls `onProgress` for
+     `preparing` / `rendering i / N` / `packaging`, and uses fflate's
+     asynchronous worker-backed zip with `zipSync` fallback. Results report
+     `acceleration` and `timings.prepare`. Measurements on this SwiftShader
+     host: 30 frames at 1720x1960 (1 s, MP4) went from 2.47 s wall / 1654 ms
+     maximum main-thread gap / 854 ms texture preparation to 1.49 s wall /
+     318 ms max gap / 221 ms preparation after projected-size baking and rAF
+     yields; the full 10 s 300-frame 1720x1960 30 fps MP4 export finished in
+     12.28 s wall with `acceleration: "webgl2"`, 270 ms preparation and a
+     368 ms maximum gap while timers kept firing during rendering. `video-check`
+     pins `acceleration: "webgl2"` for the still and animated PNG-sequence
+     exports, still-vs-frame-0 MAE 0.0172, and Play export MAE 0.769 (1.1 %
+     over 48) against the CPU editor Play frame. The CPU fallback remains the
+     oracle for unsupported scenes; there is no WebAssembly build.
+179. **MP4 H.264 export and the default-on aspect ratio lock.** `engine/src/mp4.js`
+     is a dependency-free ISO BMFF muxer: `ftyp` (isom/iso2/avc1/mp41), one
+     `mdat` containing length-prefixed AVC samples in presentation order, and a
+     `moov` with `mvhd`, `tkhd`, `mdhd` (90000 Hz), `hdlr`, `vmhd`, `dinf`,
+     `stsd` (`avc1` + `avcC` from the first WebCodecs output callback's second
+     `metadata.decoderConfig.description`), `stts`, `stss` (key chunks),
+     `stsc`, `stsz` and `stco` pointing at the mdat payload offset. MP4 codec
+     selection tries H.264 level 5.1/4.2 profiles
+     (`avc1.640033`, `avc1.4d4033`, `avc1.42003e`, ...) via
+     `VideoEncoder.isConfigSupported` with `avc: { format: 'avc' }`; export
+     throws the documented external-encoder hint when unavailable, reports
+     `codec` and `mime: "video/mp4"`, and gives transparent background a white
+     fallback (H.264 has no alpha). `tools/video-encode.mjs` recognizes `.mp4`
+     outputs and emits `libx264`/`yuv420p`/`+faststart` while preserving the
+     existing WebM VP9 command. `tools/video-check.mjs` exports a 128x72 3 s
+     10 fps MP4, verifies ftyp/moov/mdat, `format/mime/fileName/codec`, loads
+     it in a `<video>` element (128x72, duration 3 s), seeks to 1.5 s and
+     draws 5235 lit pixels, and checks the external MP4 command uses libx264.
+     The export dialog's Size row has a chain-link button
+     (`#export-aspect-lock`, 24x24, accent pressed state) immediately right of
+     height, `aria-pressed="true"` and locked by default. `exportAspectRatio`
+     resets with source/default sizes; editing width or height updates the
+     partner rounded from that ratio and clamps both to 1..8192, unlocking
+     leaves the partner untouched, and re-locking captures the current pair.
+     `video-check` drives the real fields and lock through `input`/click events
+     and asserts the default/on/off/relock transitions.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
@@ -2865,12 +2932,18 @@ back from the viewport.
 - **Size:** arbitrary width and height, each 1–8192 px. Changing source resets
   the fields to a lossless default: orbit uses the viewport backing-store size;
   camera uses the camera resolution multiplied by the capped device pixel ratio.
-  Both remain editable.
-- **Format:** PNG (lossless), JPEG (compressed), WebP (compressed). JPEG and
-  WebP show a 1–100 quality slider; PNG hides it.
+  Both remain editable. A chain-link toggle sits immediately right of the two
+  fields and is locked (pressed) by default: editing width updates height from
+  the locked ratio (and vice versa), clamped to 1–8192; unlocking stops the
+  link, and re-locking adopts the current pair's ratio.
+- **Format:** PNG (lossless), JPEG (compressed), WebP (compressed), animated
+  PNG sequence (ZIP), WebM (WebCodecs VP9/VP8) and MP4 (WebCodecs H.264).
+  JPEG and WebP show a 1–100 quality slider; static PNG hides it. Choosing an
+  animated format reveals Motion (Play simulation or a clip), Range seconds
+  and FPS.
 - **Background:** Transparent, Viewport gradient, White or Black. PNG and WebP
-  preserve alpha. JPEG has no alpha, so Transparent becomes White and the
-  option is disabled.
+  preserve alpha. JPEG and MP4 have no alpha, so Transparent becomes White and
+  the option is disabled.
 - **Output:** one download named `<scene-name>-<source>-<width>x<height>.<ext>`; the scene name is sanitized for the filesystem. Bundle export uses `<scene-name>.setpiece.zip`.
 
 The export path builds a fresh camera for the output dimensions and allocates a
@@ -2880,10 +2953,29 @@ grid, axes, page outlines, camera icon, selection boxes, transform constraints,
 the axis gizmo and the export dialog itself. Orbit export is therefore a clean
 render from the current orbit camera, not a screenshot of the editor.
 
+For a scene the retained WebGL2 renderer can represent (no baked
+clip/mask/filter documents, no fisheye, no intersecting non-parallel planes, no
+Rendered-style material graph), export creates a detached WebGL2 canvas at the
+requested output size, bakes each object/part layer once at its projected
+export pixel budget (largest projected object * 1.1, at least 1024 px, part
+layer buckets through 4096/8192), and draws retained quads/meshes per frame;
+still and animated exports take the same accelerated path. Backgrounds
+white/black/transparent use the WebGL clear colour, Viewport gradient composites
+the GPU frame over the cached gradient canvas. Unsupported scenes fall back to
+the exact CPU `renderExportCanvas` compositor (whole-export fallback if GPU
+setup fails; a mid-export GPU failure restarts the encoding on CPU). The result
+reports `acceleration: 'webgl2' | 'cpu'` and `timings.prepare`; the export
+dialog shows `Preparing / Rendering i / N / Packaging` progress and export
+yields to animation frames between frames so the browser stays responsive.
+PNG sequence packaging uses fflate's asynchronous streaming zip (fallback
+`zipSync`). There is no WebAssembly blob in the renderer; acceleration is the
+retained WebGL2 texture/quad path plus the browser's WebCodecs encoder.
+
 The same path is exposed as `window.__scene3d.exportImage({ source, width,
-height, format, background, quality })`, returning the encoded data URL and
-byte size. `tools/shot.mjs` drives it with `--export-open`, `--export-source`,
-`--export-size`, `--export-format`, `--export-quality`,
+height, format, background, quality, motion, rangeStart, rangeEnd, fps, input,
+onProgress })`, returning the encoded data URL and byte size (plus `blob` on
+the internal result). `tools/shot.mjs` drives it with `--export-open`,
+`--export-source`, `--export-size`, `--export-format`, `--export-quality`,
 `--export-background` and `--export-file`.
 
 ## Render priority
@@ -3647,8 +3739,9 @@ version that exercises the real contract; polish belongs to Milestone B.
 - Timeline-driven offline render at fixed dt, camera, resolution/DPR and seed; reuse the
   existing export compositor and omit editor overlays.
 - Primary output: PNG sequence zipped with the vendored `fflate`. Video file through
-  WebCodecs when available (`VideoEncoder`), otherwise documented external encode in
-  `tools/`. Range, FPS and size live in the existing export dialog.
+  WebCodecs when available (`VideoEncoder`: WebM VP9/VP8 and MP4 H.264), otherwise
+  documented external encode in `tools/` (`libvpx-vp9` for `.webm`, `libx264` for
+  `.mp4`). Range, FPS and size live in the existing export dialog.
 - Exit: a 3–5 s character-animation clip exports as a PNG zip and (where supported) video,
   with frames matching the viewport/Play frame at the same time.
 

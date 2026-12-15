@@ -3,9 +3,10 @@
 //
 // The browser drives the real export path: a 3 s clip exports as a PNG
 // sequence ZIP, a Play simulation export matches the editor Play frame at the
-// same simulated time, and WebCodecs WebM is produced (or the external
-// ffmpeg path is verified) when the platform supports it. The dialog controls
-// are exercised directly and an external-encode tool smoke test unpacks the ZIP.
+// same simulated time, and WebCodecs WebM and H.264 MP4 are produced (or the
+// external ffmpeg path is verified) when the platform supports it. The dialog
+// controls (including the default-on aspect ratio lock) are exercised
+// directly and an external-encode tool smoke test unpacks the ZIP.
 
 import puppeteer from 'puppeteer';
 import { execFileSync } from 'node:child_process';
@@ -290,6 +291,8 @@ try {
   const stillDiff = compareImages(stillImage, firstFrame);
   assert(stillDiff.mae < 0.2, `clip frame 0 matches still export (MAE ${stillDiff.mae.toFixed(3)})`);
   assert(midFrame.data.some((value, index) => index % 4 === 3 && value > 0), 'middle frame has pixels');
+  assert(clipExport.acceleration === 'webgl2' && still.acceleration === 'webgl2',
+    `animated and still exports use the retained WebGL2 path (${clipExport.acceleration}/${still.acceleration})`);
 
   // Determinism: the same export reproduces byte-identical frames.
   const clipAgain = await page.evaluate(async () => {
@@ -435,6 +438,7 @@ try {
       bytes: bytes.length,
       frames: encoded.frames,
       wallMs: encoded.wallMs,
+      acceleration: encoded.acceleration,
       metadata,
     };
   } else {
@@ -452,6 +456,131 @@ try {
     assert(external.threw && /tools\/video-encode\.mjs/.test(external.message),
       `unsupported WebM points to external encoder (${external.message})`);
     webm = { supported: false, message: external.message };
+  }
+
+  // --- WebCodecs MP4 (H.264) ------------------------------------------------
+  const mp4Support = await page.evaluate(() => window.__scene3d.videoSupport('mp4'));
+  let mp4 = null;
+  if (mp4Support) {
+    const encoded = await page.evaluate(async () => {
+      const editor = window.__scene3d;
+      const started = performance.now();
+      const result = await editor.exportImage({
+        format: 'mp4',
+        source: 'camera',
+        style: 'editor',
+        width: 128,
+        height: 72,
+        background: 'black',
+        motion: 'clip:clipA',
+        rangeStart: 0,
+        rangeEnd: 3,
+        fps: 10,
+      });
+      return { ...result, wallMs: performance.now() - started };
+    });
+    const bytes = decodeDataUrl(encoded.dataUrl);
+    writeFileSync(join(OUT, 'clip.mp4'), bytes);
+    const buffer = Buffer.from(bytes);
+    assert(bytes.length > 1000, `MP4 has bytes (${bytes.length})`);
+    assert(buffer.subarray(4, 8).toString('ascii') === 'ftyp', 'MP4 starts with an ftyp box');
+    assert(buffer.indexOf(Buffer.from('moov')) > 0 && buffer.indexOf(Buffer.from('mdat')) > 0,
+      'MP4 contains moov and mdat boxes');
+    assert(encoded.format === 'mp4' && encoded.mime === 'video/mp4'
+      && /\.mp4$/.test(encoded.fileName || '') && /avc1/i.test(encoded.codec || ''),
+    `MP4 result metadata ${JSON.stringify({ format: encoded.format, mime: encoded.mime, codec: encoded.codec, fileName: encoded.fileName })}`);
+    const metadata = await page.evaluate(async (base64) => {
+      const binary = atob(base64);
+      const buffer = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) buffer[i] = binary.charCodeAt(i);
+      const blob = new Blob([buffer], { type: 'video/mp4' });
+      const url = URL.createObjectURL(blob);
+      const video = document.createElement('video');
+      video.muted = true;
+      video.src = url;
+      try {
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('metadata timeout')), 5000);
+          video.addEventListener('loadedmetadata', () => { clearTimeout(timer); resolve(); }, { once: true });
+          video.addEventListener('error', () => { clearTimeout(timer); reject(new Error('video decode error')); }, { once: true });
+        });
+        return {
+          width: video.videoWidth,
+          height: video.videoHeight,
+          duration: Number.isFinite(video.duration) ? video.duration : null,
+        };
+      } catch (error) {
+        return { error: error.message };
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }, encoded.dataUrl.split(',')[1]);
+    assert(metadata.width === 128 && metadata.height === 72,
+      `MP4 decodes as 128x72 (${JSON.stringify(metadata)})`);
+    assert(metadata.duration == null || (metadata.duration > 2.5 && metadata.duration < 3.5),
+      `MP4 duration ~3 s (${metadata.duration})`);
+    const decodedFrame = await page.evaluate(async (base64) => {
+      const binary = atob(base64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const url = URL.createObjectURL(new Blob([bytes], { type: 'video/mp4' }));
+      const video = document.createElement('video');
+      video.muted = true;
+      video.preload = 'auto';
+      video.src = url;
+      try {
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('metadata timeout')), 5000);
+          video.addEventListener('loadedmetadata', () => { clearTimeout(timer); resolve(); }, { once: true });
+          video.addEventListener('error', () => { clearTimeout(timer); reject(new Error(video.error?.message || 'video decode error')); }, { once: true });
+        });
+        video.currentTime = 1.5;
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('seek timeout')), 5000);
+          video.addEventListener('seeked', () => { clearTimeout(timer); resolve(); }, { once: true });
+        });
+        const canvas = document.createElement('canvas');
+        canvas.width = 128;
+        canvas.height = 72;
+        const context = canvas.getContext('2d');
+        context.drawImage(video, 0, 0, 128, 72);
+        const data = context.getImageData(0, 0, 128, 72).data;
+        let lit = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          if (data[i] + data[i + 1] + data[i + 2] > 20) lit += 1;
+        }
+        return { lit, ready: video.readyState };
+      } catch (error) {
+        return { error: error.message };
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }, encoded.dataUrl.split(',')[1]);
+    assert(decodedFrame.lit > 1000, `MP4 decodes a visible frame (${JSON.stringify(decodedFrame)})`);
+    mp4 = {
+      codec: encoded.codec,
+      bytes: bytes.length,
+      frames: encoded.frames,
+      wallMs: encoded.wallMs,
+      acceleration: encoded.acceleration,
+      metadata,
+      decodedLit: decodedFrame.lit,
+    };
+  } else {
+    const external = await page.evaluate(async () => {
+      try {
+        await window.__scene3d.exportImage({
+          format: 'mp4', source: 'camera', style: 'editor', width: 128, height: 72,
+          motion: 'clip:clipA', rangeStart: 0, rangeEnd: 1, fps: 10,
+        });
+        return { threw: false, message: '' };
+      } catch (error) {
+        return { threw: true, message: String(error.message || error) };
+      }
+    });
+    assert(external.threw && /tools\/video-encode\.mjs/.test(external.message),
+      `unsupported MP4 points to external encoder (${external.message})`);
+    mp4 = { supported: false, message: external.message };
   }
 
   // --- exporter dialog controls --------------------------------------------
@@ -473,6 +602,26 @@ try {
     const end = document.getElementById('export-range-end');
     end.value = '2.5';
     end.dispatchEvent(new Event('input', { bubbles: true }));
+    const width = document.getElementById('export-width');
+    const height = document.getElementById('export-height');
+    const lock = document.getElementById('export-aspect-lock');
+    const formatOptions = [...document.getElementById('export-format').options].map((option) => option.value);
+    const initial = { width: Number(width.value), height: Number(height.value), pressed: lock.getAttribute('aria-pressed') };
+    const lockRect = lock.getBoundingClientRect();
+    const heightRect = height.getBoundingClientRect();
+    width.value = '640';
+    width.dispatchEvent(new Event('input', { bubbles: true }));
+    const lockedEdit = { width: Number(width.value), height: Number(height.value) };
+    lock.click();
+    const unlockedPressed = lock.getAttribute('aria-pressed');
+    height.value = '180';
+    height.dispatchEvent(new Event('input', { bubbles: true }));
+    const unlockedEdit = { width: Number(width.value), height: Number(height.value) };
+    lock.click();
+    const relockedPressed = lock.getAttribute('aria-pressed');
+    width.value = '800';
+    width.dispatchEvent(new Event('input', { bubbles: true }));
+    const relockedEdit = { width: Number(width.value), height: Number(height.value) };
     await new Promise((resolve) => requestAnimationFrame(resolve));
     return {
       motionRow: !document.getElementById('export-motion-row').hidden,
@@ -480,12 +629,36 @@ try {
       fpsRow: !document.getElementById('export-fps-row').hidden,
       qualityHidden: document.getElementById('export-quality-row').hidden,
       options,
+      formatOptions,
       motionValue: motion.value,
       defaultEnd: end.value,
       meta: document.getElementById('export-meta').textContent,
+      aspect: {
+        initial,
+        lockedEdit,
+        unlockedPressed,
+        unlockedEdit,
+        relockedPressed,
+        relockedEdit,
+        rightOfHeight: lockRect.left >= heightRect.right - 1,
+      },
     };
   });
   assert(dialog.motionRow && dialog.rangeRow && dialog.fpsRow, 'animated format shows motion/range/FPS rows');
+  assert(dialog.formatOptions.includes('mp4') && dialog.formatOptions.includes('webm'),
+    `export format list includes MP4 (${dialog.formatOptions.join(',')})`);
+  const aspect = dialog.aspect;
+  assert(aspect.initial.pressed === 'true' && aspect.rightOfHeight,
+    `aspect lock defaults on and sits right of the size fields (${JSON.stringify(aspect)})`);
+  assert(aspect.lockedEdit.width === 640
+    && Math.abs(aspect.lockedEdit.height - Math.round(640 * aspect.initial.height / aspect.initial.width)) <= 1,
+  `editing width updates height while locked (${JSON.stringify(aspect.lockedEdit)})`);
+  assert(aspect.unlockedPressed === 'false'
+    && aspect.unlockedEdit.width === 640 && aspect.unlockedEdit.height === 180,
+  `unlocking leaves the other dimension untouched (${JSON.stringify(aspect)})`);
+  assert(aspect.relockedPressed === 'true'
+    && Math.abs(aspect.relockedEdit.height - Math.round(800 * 180 / 640)) <= 1,
+  `re-locking follows the edited pair (${JSON.stringify(aspect)})`);
   assert(dialog.qualityHidden, 'animated format hides the still quality control');
   assert(dialog.options.includes('play') && dialog.options.includes('clip:clipA'),
     `motion options ${dialog.options.join(',')}`);
@@ -509,6 +682,17 @@ try {
     assert(/ffmpeg/.test(encodeJson.reason) && Array.isArray(encodeJson.command),
       'external encoder documents ffmpeg command when unavailable');
   }
+  const encodeMp4Run = execFileSync(process.execPath, [
+    join(root, 'tools', 'video-encode.mjs'),
+    join(OUT, 'clip.zip'),
+    join(OUT, 'external.mp4'),
+    '--fps=10',
+  ], { cwd: root, encoding: 'utf8' });
+  const encodeMp4Json = JSON.parse(encodeMp4Run.slice(encodeMp4Run.indexOf('{')));
+  assert(encodeMp4Json.frames === 30
+    && (encodeMp4Json.ok || (Array.isArray(encodeMp4Json.command)
+      && encodeMp4Json.command.join(' ').includes('libx264'))),
+  `external MP4 encoder uses H.264 (${JSON.stringify(encodeMp4Json)})`);
 
   report = {
     clip: {
@@ -525,7 +709,10 @@ try {
       over48: Number((playDiff.over48 * 100).toFixed(2)),
     },
     webm,
+    mp4,
+    acceleration: { clip: clipExport.acceleration, still: still.acceleration },
     external: encodeJson,
+    externalMp4: encodeMp4Json,
     dialog,
   };
   if (errors.length) failures.push(...errors.map((error) => `page error: ${error}`));

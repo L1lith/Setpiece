@@ -401,6 +401,10 @@ try {
           source.dispatchEvent(new Event('change', { bubbles: true }));
         }
         if (spec.size) {
+          // An explicit harness size is an exact pair; unlock the default
+          // aspect-ratio link so dispatching the fields cannot rewrite it.
+          const aspectLock = document.getElementById('export-aspect-lock');
+          if (aspectLock?.getAttribute('aria-pressed') === 'true') aspectLock.click();
           width.value = String(spec.size[0]);
           height.value = String(spec.size[1]);
           width.dispatchEvent(new Event('input', { bubbles: true }));
