@@ -10260,6 +10260,14 @@ function renderWebGL2Retained(quality) {
     const planInfo = entry.object.kind === 'svg' && hasParts
       ? objectPartPlanInfo(entry.object, displayParts, extraParts)
       : null;
+    if (planInfo && state.modal?.kind === 'part' && state.modal.planBudgetsByObject) {
+      const locked = state.modal.planBudgetsByObject[entry.object.id];
+      if (locked) {
+        for (const key of planInfo.keys) {
+          planInfo.budgets[key] = Math.max(1, Number(locked[key]) || 1);
+        }
+      }
+    }
     return {
       ...entry,
       displayOpacity: objectRenderOpacity(entry.object),
@@ -13638,6 +13646,20 @@ function beginPartModal(action, primaryObject, primaryPartKey, keyMode) {
   }
   const startUser = pointerToObjectUser(primary.object, camera, state.pointer.x, state.pointer.y)
     || primary.pivotUser;
+  // Freeze the retained layer scale budgets for the duration of a static part
+  // modal. Scaling up live would otherwise cross quantize steps and re-bake the
+  // whole plan mid-drag; like animation key mode, the drag updates only quad
+  // models and the final larger-scale plan is baked once on confirm.
+  const planBudgetsByObject = {};
+  if (!keyMode) {
+    for (const target of targets) {
+      const object = target.object || state.objects.find((entry) => entry.id === target.objectId);
+      if (!object || planBudgetsByObject[object.id]) continue;
+      const parts = targets.filter((entry) => entry.objectId === object.id).map((entry) => entry.part);
+      const info = objectPartPlanInfo(object, objectPartPlacesFor(object), parts);
+      planBudgetsByObject[object.id] = { ...info.budgets };
+    }
+  }
   state.modal = {
     action,
     axis: null,
@@ -13653,6 +13675,7 @@ function beginPartModal(action, primaryObject, primaryPartKey, keyMode) {
     pivot: pivotWorld,
     pivotUser: primary.pivotUser.slice(),
     startUser,
+    planBudgetsByObject,
     rotationRaw: 0,
     rotationAngle: 0,
     rotationLastRender: null,

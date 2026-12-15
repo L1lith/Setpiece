@@ -1644,8 +1644,48 @@ try {
     && editRotate.partPlanBakes === editAfter.partPlanBakes
     && editRotate.partUpdates === editAfter.partUpdates,
   `Edit-tool rotation reuses the pre-warmed plan with zero bakes (${JSON.stringify({ editAfter, editRotate })})`);
+  // Scaling up must also stay on the pre-warmed budget during the drag; the
+  // larger budget is baked once after confirm instead of every quantize step.
+  await page.mouse.move(rotatePivot.x + rotateRadius, rotatePivot.y);
+  await page.keyboard.press('s');
+  await new Promise((resolve) => setTimeout(resolve, 45));
+  await page.mouse.move(rotatePivot.x + rotateRadius + 80, rotatePivot.y - 20, { steps: 6 });
+  await new Promise((resolve) => setTimeout(resolve, 140));
+  const editScale = await page.evaluate(() => {
+    const measured = window.__scene3d.measure();
+    return {
+      hud: document.getElementById('modal-hud').textContent,
+      retained: measured.render?.retained === true,
+      partPlans: measured.renderer.gl?.partPlans || 0,
+      partPlanBakes: measured.renderer.gl?.partPlanBakes || 0,
+      partUpdates: measured.renderer.gl?.partUpdates || 0,
+    };
+  });
+  await page.keyboard.press('Enter');
+  await new Promise((resolve) => setTimeout(resolve, 260));
+  const editScaleAfter = await page.evaluate((id) => {
+    const measured = window.__scene3d.measure();
+    const object = measured.objects.find((entry) => entry.id === id);
+    const matrix = object?.partTransforms?.rect3 || null;
+    return {
+      retained: measured.render?.retained === true,
+      partPlans: measured.renderer.gl?.partPlans || 0,
+      partPlanBakes: measured.renderer.gl?.partPlanBakes || 0,
+      partUpdates: measured.renderer.gl?.partUpdates || 0,
+      scale: matrix ? Math.max(Math.hypot(matrix[0], matrix[1]), Math.hypot(matrix[2], matrix[3])) : 0,
+    };
+  }, editStart.logoId);
+  assert(/rect3 · Scale/.test(editScale.hud) && editScale.retained
+    && editScale.partPlans === editRotate.partPlans
+    && editScale.partPlanBakes === editRotate.partPlanBakes
+    && editScale.partUpdates === editRotate.partUpdates
+    && editScaleAfter.retained && editScaleAfter.partUpdates === 0
+    && editScaleAfter.partPlans > editScale.partPlans
+    && editScaleAfter.partPlanBakes > editScale.partPlanBakes
+    && editScaleAfter.scale > 1.5,
+  `Edit-tool scale locks its plan budget during the drag and re-bakes once on confirm (${JSON.stringify({ editRotate, editScale, editScaleAfter })})`);
 
-  browserReport = { orbit, initialAutoPreview, vectorTree, vectorSelection: { bodySelection, picked, viewportAdded, viewportMulti, collapsed, cleared }, partEditing: { treeEditMode, modalHud, movedPart, undonePart, rotatedPart, scaledPart, inspectorEdit }, multiPart: { multiTree, distCentres, multiUndo, alignAfter, anchorAfter, packed, multiHud, moveState, rotAfter }, selection: playSelection, keyframeOverlay: { arm: armOverlay, scale: scaleOverlay }, timelinePartEdit: { partKeyHud, partKeyResult, partKeyUndo, pivotBefore, pivotAfter, pivotShift, savedRotationPivot, rotationUndone, circleHud, circleKey, circleUndone, objectCircleHud, objectCircleKey }, orbitNav: { before: orbitBefore, after: orbitAfter }, playNav: { before: playNavBefore, after: playOrbitAfter }, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined }, jump: { ...timeline.jump, pose: undefined } }, closedPreview, playTimeline, autoPreview, planQuality, editPlanQuality: { editStart, editDuring, editAfter, editRotate }, play };
+  browserReport = { orbit, initialAutoPreview, vectorTree, vectorSelection: { bodySelection, picked, viewportAdded, viewportMulti, collapsed, cleared }, partEditing: { treeEditMode, modalHud, movedPart, undonePart, rotatedPart, scaledPart, inspectorEdit }, multiPart: { multiTree, distCentres, multiUndo, alignAfter, anchorAfter, packed, multiHud, moveState, rotAfter }, selection: playSelection, keyframeOverlay: { arm: armOverlay, scale: scaleOverlay }, timelinePartEdit: { partKeyHud, partKeyResult, partKeyUndo, pivotBefore, pivotAfter, pivotShift, savedRotationPivot, rotationUndone, circleHud, circleKey, circleUndone, objectCircleHud, objectCircleKey }, orbitNav: { before: orbitBefore, after: orbitAfter }, playNav: { before: playNavBefore, after: playOrbitAfter }, timeline: { ...timeline, idle: { ...timeline.idle, pose: undefined }, walk: { ...timeline.walk, pose: undefined }, jump: { ...timeline.jump, pose: undefined } }, closedPreview, playTimeline, autoPreview, planQuality, editPlanQuality: { editStart, editDuring, editAfter, editRotate, editScale, editScaleAfter }, play };
   if (errors.length) failures.push(...errors.map((error) => `page error: ${error}`));
 } finally {
   await browser.close();

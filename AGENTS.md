@@ -1991,6 +1991,27 @@ Each of these was a real bug. Do not reintroduce them.
      `autoStartDefaultAnimationPreview` skips `?play=1`/`?autoplay=1` so game
      playback startup is unchanged.
 
+175. **A static Edit-tool scale keeps the pre-warmed plan budget for the whole
+     drag and re-bakes only after confirm.** Live authored scale crossed
+     `PART_SCALE_BUDGET_STEPS` (1 -> 1.25 -> 1.5 -> ...), so every threshold
+     invalidated the plan key and re-baked all layer textures mid-drag, making
+     part scaling outside the Timeline laggy while animation key mode (whose
+     plan uses the clip's maximum scale key and commits only on confirm) stayed
+     smooth. `beginPartModal` now snapshots `planBudgetsByObject` from
+     `objectPartPlanInfo` before a static modal, and
+     `renderWebGL2Retained` overrides the live plan budgets with that locked
+     map while the modal is active. Translation, rotation and scale drags
+     therefore only update quad models with zero plan rebuilds; when the modal
+     ends, the next render recomputes the final authored budget and bakes the
+     larger-scale plan once at full resolution (scale preview during the drag
+     uses the plan resolution captured at modal start, matching the animation
+     confirm behaviour). `demo-check` pre-warms the logo plan at bucket 640,
+     drags rotation with zero extra plans/bakes, then drags a 1.7x scale:
+     `partPlans`/`partPlanBakes`/`partUpdates` stay unchanged during the drag,
+     and after Enter exactly one new plan is baked for the final scale. A
+     continuous DPR-1 software Edit-tool scale measures 60 FPS with 1 plan / 3
+     bakes before and during the drag.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
