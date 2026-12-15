@@ -242,6 +242,13 @@ export function createSceneGL2Renderer(canvas) {
   let prepareCount = 0;
   let partUpdates = 0;
   let partUpdateMs = 0;
+  // Live part edits re-rasterise the SVG through the CPU reference. A complex
+  // artwork at 1024 px took ~130-240 ms per pointer move (~4 FPS on the logo),
+  // so an active part drag starts at a bounded preview bucket and adapts to a
+  // ~7 ms CPU budget; releasing the drag renders the projected full bucket.
+  const PART_BUCKETS = [64, 80, 96, 128, 160, 192, 256, 320, 384, 512, 640, 768, 1024];
+  const PART_PREVIEW_START = 128;
+  const PART_PREVIEW_BUDGET_MS = 5.5;
 
   function supportsObjects(objects, style = 'editor') {
     const reason = unsupportedSceneObjectsGL2(objects, style);
@@ -462,8 +469,11 @@ export function createSceneGL2Renderer(canvas) {
       prepared.partSignature = null;
       prepared.renderScale = null;
     }
+    const adaptive = Boolean(entry.partPreview || entry.partAdaptive);
+    const needsUpgrade = !adaptive && prepared.previewBucket != null;
     const signature = JSON.stringify(transforms);
-    if (prepared.partSignature === signature) return true;
+    if (prepared.partSignature === signature && !needsUpgrade) return true;
+    if (needsUpgrade) prepared.previewBucket = null;
     const projected = projectedObjectExtent(entry, camera, width, height);
     // 1:1 with projected backing pixels is already bilinear-sharp; 1.25x
     // pushed Pip from 256 to 320/384 buckets at DPR 2 and doubled the CPU
@@ -473,8 +483,13 @@ export function createSceneGL2Renderer(canvas) {
       : 192;
     // Snap the dynamic render resolution to stable buckets so a slowly zooming
     // camera does not rebuild the scene tree every frame.
-    const buckets = [64, 80, 96, 128, 160, 192, 256, 320, 384, 512, 640, 768, 1024];
-    const bucket = buckets.find((size) => size >= targetMax) || BAKE_TARGET;
+    const buckets = PART_BUCKETS;
+    const targetBucket = buckets.find((size) => size >= targetMax) || BAKE_TARGET;
+    let bucket = targetBucket;
+    if (adaptive && targetBucket > PART_PREVIEW_START) {
+      const preview = prepared.previewBucket || Math.min(targetBucket, PART_PREVIEW_START);
+      bucket = Math.min(targetBucket, preview);
+    }
     const doc = prepared.doc;
     const longest = Math.max(doc.width || 1, doc.height || 1);
     const scale = clamp(bucket / longest, 1e-3, 64);
@@ -513,8 +528,19 @@ export function createSceneGL2Renderer(canvas) {
     prepared.texWidth = texWidth;
     prepared.texHeight = texHeight;
     prepared.partSignature = signature;
+    const elapsed = performance.now() - started;
     partUpdates += 1;
-    partUpdateMs += performance.now() - started;
+    partUpdateMs += elapsed;
+    if (adaptive) {
+      const index = buckets.indexOf(bucket);
+      let next = bucket;
+      if (elapsed > PART_PREVIEW_BUDGET_MS && index > 0) next = buckets[index - 1];
+      else if (elapsed < PART_PREVIEW_BUDGET_MS * 0.5
+        && bucket < targetBucket && index < buckets.length - 1) next = buckets[index + 1];
+      prepared.previewBucket = Math.min(targetBucket, next);
+    } else {
+      prepared.previewBucket = null;
+    }
     return true;
   }
 

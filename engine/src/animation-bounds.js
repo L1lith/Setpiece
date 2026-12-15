@@ -17,6 +17,11 @@ import * as M4 from './mat4.js';
 
 export const ZERO_PADDING = Object.freeze({ left: 0, top: 0, right: 0, bottom: 0 });
 
+// Reused user-space tree for padding bounds; applyPartTransforms always resets
+// matrices from each node's local transform, so sharing it is safe and avoids
+// rebuilding the scene on every part-drag pointer move.
+const paddingSceneCache = new WeakMap();
+
 export function normalizePadding(padding) {
   if (!padding || typeof padding !== 'object') return ZERO_PADDING;
   const read = (value) => (Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0);
@@ -133,15 +138,18 @@ export function contentPaddingForAnimations({
   }
   if (!relevantTracks.length && !Object.keys(authored).length) return ZERO_PADDING;
 
-  let scene;
-  try {
-    scene = buildScene(doc, {
-      viewMatrix: [1, 0, 0, 1, 0, 0],
-      space: 'user',
-      decodeImage: decodeImage || (() => null),
-    });
-  } catch {
-    return ZERO_PADDING;
+  let scene = paddingSceneCache.get(doc);
+  if (!scene) {
+    try {
+      scene = buildScene(doc, {
+        viewMatrix: [1, 0, 0, 1, 0, 0],
+        space: 'user',
+        decodeImage: decodeImage || (() => null),
+      });
+      paddingSceneCache.set(doc, scene);
+    } catch {
+      return ZERO_PADDING;
+    }
   }
 
   let minX = 0;

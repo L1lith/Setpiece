@@ -10,6 +10,17 @@ rasterizer: `src/ProGPU.Backend/Shaders/PathRasterizer.wgsl` (analytic winding +
 supersampled coverage) with `PathRecord`/`Segment` storage buffers and an atlas
 sampled by integer offset. Everything above that is ours.
 
+## Performance goal
+
+The target is **60+ FPS at all times**: idle, orbiting, camera drags, timeline
+playback, state-machine Play and part editing. The only accepted exceptions are
+one-time load/bake frames, explicit full-resolution exports, the single
+full-quality re-bake after finishing a part drag or animation, and the
+deterministic software (SwiftShader) CI fallback, which is not product
+performance. When an interaction cannot hold the budget, adapt internal work
+(render resolution, texture bucket, tessellation) rather than allowing the UI
+to drop to single-digit frame rates, and record the measurement here.
+
 ## Layout
 
 ```
@@ -1771,6 +1782,31 @@ Each of these was a real bug. Do not reintroduce them.
      covers Select-vs-Edit picking, tree editing in Select mode, move/rotate/
      scale isolation, undo, inspector edit and Timeline part keyframe editing;
      `schema-check` covers partTransforms persistence.
+
+
+164. **Part editing stays interactive by adapting the CPU re-raster bucket, not
+     by dropping frames.** Every pointer move during a part transform changes
+     the authored part matrix, which invalidates the retained SVG texture.
+     Re-rasterising the whole DeepSand logo through the CPU reference at its
+     projected 1024 px bucket measured 241 ms per update (4 FPS at DPR 2,
+     reported by the operator as 0-5 FPS with the pencil tool). `scene-gl2`
+     now receives `partPreview` / `partAdaptive` flags from the render entries
+     and chooses a part texture bucket from `PART_BUCKETS` starting at 128 px
+     during an active part drag or animation preview, measuring each update:
+     above `PART_PREVIEW_BUDGET_MS` (5.5 ms) it drops one bucket, below half
+     the budget it raises one toward the projected target, and when the drag or
+     animation ends the next render forces the full projected bucket even when
+     the transform signature is unchanged (`previewBucket` reset triggers the
+     upgrade). Camera drags are untouched: the retained scene still draws the
+     existing full-resolution textures at DPR 2. `animation-bounds.js` also
+     reuses one user-space scene per document for padding bounds, because
+     `applyPartTransforms` always recomputes matrices from locals. Measured in
+     the editor at DPR 2: Pip drag update 14 ms -> 3.7 ms, DeepSand logo drag
+     update 241 ms -> 3.7 ms; in the software WebGL host the logo drag rose
+     from 4 to 22 FPS, with the remaining frame time being the SwiftShader
+     floor/canvas fill (the hardware target is 60+). The full-quality texture
+     is restored on release/confirm, so resting and exported artwork keep the
+     original resolution.
 
 ## Retained textured-plane runtime
 

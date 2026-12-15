@@ -9796,10 +9796,15 @@ function renderWebGL2Retained(quality) {
   // Both keep the retained WebGL2 path active, which is what lets Play and
   // camera drags hold 60 FPS at DPR 2 instead of falling back to the full-view
   // CPU compositor.
+  const partAdaptive = Boolean(state.modal?.kind === 'part'
+    || state.animationPreview
+    || (state.playback?.active && !state.playback.paused));
   const renderEntries = sorted.map((entry) => ({
     ...entry,
     displayOpacity: objectRenderOpacity(entry.object),
     displayParts: objectPartPlacesFor(entry.object),
+    partPreview: state.modal?.kind === 'part',
+    partAdaptive,
   }));
   const result = state.sceneGL2.render({
     entries: renderEntries,
