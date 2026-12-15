@@ -1705,6 +1705,38 @@ Each of these was a real bug. Do not reintroduce them.
      key and asserts the corner trajectory mode; `anim-check` verifies the
      padding calculation. The overlay also works on the CPU compositor.
 
+
+162. **Vector assets are automatic outliner groups whose rows are their nested
+     SVG parts.** An SVG object with keyed parts (`collectParts`, derived from
+     the user-space tree and cached per scene) renders as a dark group-like
+     object row (`vector-group`) with a disclosure chevron; its children mirror
+     the `parentKey` hierarchy (hero: `legs` group containing `leg-left` and
+     `leg-right`, then `body`, `arm`, `head`, with 14 px indentation per level).
+     Nested part groups (`vector-part-group`) have their own collapse animation,
+     descendant count and disclosure; leaf parts (`vector-part`) show their SVG
+     tag or `PART`. Part rows use their own classes, so existing document-group
+     selectors (`.object.group`) and document `groups` are never confused with
+     the derived vector tree, and nothing extra serializes to `scene.json`.
+     Collapse state is an editor Set reset on scene load/new project.
+     Selecting a part is a sub-selection: `selected`/`selectedIds` stay on the
+     owning object so Timeline, Play and inspector keep working, while
+     `state.selectedPart = { objectId, part }` drives the UI. The blue selection
+     outline boxes only the part's transformed bounds (via `partUserBoundsAt`),
+     the owning object row stops being highlighted, the part row is current,
+     the inspector reads `Pip · arm` / `PART`, and one undo/selection change or
+     camera/group/range selection clears the part. Viewport clicks perform a
+     read-only tree hit test over flattened shape polygons with the element's
+     fill rule and the current preview/Play part deltas, choosing the latest
+     painted keyed part containing the point and falling back to the whole
+     object on transparent/unkeyed areas. Timeline Part syncs both ways:
+     selecting a part row sets the Part dropdown, changing the dropdown or
+     selecting a part key/track highlights that part row, and Add key records a
+     part track. APIs: `selectPart(objectId, partKey)`, `clearPartSelection()`,
+     `vectorParts(objectId)`, `measure().selectedPart`. `demo-check` asserts the
+     derived keys/depths, part-row selection, viewport head/arm/body picking,
+     nested group collapse/expand, object-row reset, and arm -> Timeline Part
+     sync.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
