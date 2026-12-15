@@ -1913,7 +1913,12 @@ Each of these was a real bug. Do not reintroduce them.
      plan build, +3 layer bakes at bucket 640, retained rendering, and 0
      `partUpdates` during and after the drag; the screenshot shows crisp
      artwork during the modal drag. A logo with a pre-existing plan reuses it
-     (no extra bake), so editing an animated object is also instant.
+     (no extra bake), so editing an animated object is also instant. A
+     continuous Edit-tool drag of the logo at DPR 1 on the software SwiftShader
+     host measures 60 FPS, 0 `partUpdates`, and a stable 512/640 px plan bucket
+     (the old adaptive preview dropped to 128 px and blurred the artwork); DPR 2
+     on software stays limited by the full-screen fill, while hardware targets
+     60+ FPS.
 
 ## Retained textured-plane runtime
 
