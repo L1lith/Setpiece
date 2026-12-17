@@ -7,6 +7,7 @@
 import * as M4 from '../../engine/src/mat4.js';
 import {
   defaultCameraDocument,
+  normalizeCameraRecord,
   defaultPlaySection,
   defaultVoxelSection,
   defaultWorldSection,
@@ -14,6 +15,12 @@ import {
 
 export function createEditorState({ initialProjectMode = () => 'folder', cameraMatrix = null } = {}) {
   const matrix = cameraMatrix || defaultCameraDocument().matrix;
+  const initialCamera = normalizeCameraRecord({
+    id: 'camera',
+    name: 'Camera',
+    ...defaultCameraDocument(),
+    matrix: matrix.slice(),
+  }, 0);
   const state = {
     objects: [],
     groups: [],
@@ -65,16 +72,21 @@ export function createEditorState({ initialProjectMode = () => 'folder', cameraM
     materialGraphActive: false,
     graphTargetId: null,
     graphLoading: false,
-    camera: {
-      matrix: matrix.slice(),
-      fov: 48,
-      warp: 0.5,
-      lens: 'perspective',
-      resolution: [1280, 960],
-      orthoHeight: 360,
-      cropAspect: true,
-      aimFit: false,
-    },
+    // state.camera is an alias/reference to the selected (and active) record in
+    // state.cameras. Every existing camera-inspector and viewport path mutates
+    // state.camera directly, so the record stays the single source of truth.
+    cameras: [initialCamera],
+    camera: initialCamera,
+    activeCameraId: initialCamera.id,
+    cameraSeq: 1,
+    cameraAnimations: [],
+    cameraClipId: null,
+    cameraAnimTime: 0,
+    cameraAnimationPlaying: false,
+    cameraAnimationPreviewActive: false,
+    cameraAnimationPreview: null,
+    cameraAnimationRaf: 0,
+    cameraAnimationLast: 0,
     view: {
       mode: 'orbit',
       target: [0, 0, 0],
@@ -194,6 +206,10 @@ export function captureHistorySnapshot(state, includeView = false) {
       faceCamera: { ...(object.faceCamera || { x: false, y: false, z: false, mode: 'active' }) },
     })),
     camera: cloneCameraState(state),
+    cameras: (state.cameras?.length ? state.cameras : [state.camera]).map(cloneCameraStateFrom),
+    activeCameraId: state.activeCameraId || state.camera?.id || 'camera',
+    cameraSeq: state.cameraSeq || state.cameras?.length || 1,
+    cameraAnimations: cloneSection(state.cameraAnimations || []),
     groups: state.groups.map((group) => ({ ...group })),
     cameraInSelection: state.cameraInSelection,
     selected: state.selected ? { ...state.selected } : null,
@@ -260,6 +276,20 @@ export function historySnapshotKey(snapshot) {
       resolution: snapshot.camera.resolution,
       orthoHeight: snapshot.camera.orthoHeight,
     },
+    cameras: (snapshot.cameras || [snapshot.camera]).map((camera) => ({
+      id: camera.id || 'camera',
+      name: camera.name || 'Camera',
+      matrix: camera.matrix.map(clean),
+      fov: camera.fov,
+      warp: camera.warp,
+      lens: camera.lens,
+      resolution: camera.resolution,
+      orthoHeight: camera.orthoHeight,
+      cropAspect: camera.cropAspect !== false,
+      aimFit: camera.aimFit === true,
+    })),
+    activeCameraId: snapshot.activeCameraId || snapshot.camera?.id || 'camera',
+    cameraAnimations: snapshot.cameraAnimations || [],
     materials: snapshot.materials || [],
     colliders: snapshot.colliders || [],
     triggers: snapshot.triggers || [],

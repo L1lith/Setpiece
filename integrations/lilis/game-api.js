@@ -133,6 +133,23 @@ export function createSetpieceGameApi(options = {}) {
         emit('spawn', { action, triggerId: event?.triggerId || null });
         continue;
       }
+      if (action.type === 'setCamera') {
+        const cameraId = String(action.cameraId || action.id || '');
+        renderer?.setCamera?.(cameraId);
+        emit('camera', { cameraId, triggerId: event?.triggerId || null });
+        continue;
+      }
+      if (action.type === 'playCameraAnimation') {
+        const clipId = String(action.animationId || action.clipId || action.id || '');
+        renderer?.playCameraAnimation?.(clipId, { loop: action.loop, speed: action.speed });
+        emit('cameraAnimation', { clipId, triggerId: event?.triggerId || null });
+        continue;
+      }
+      if (action.type === 'stopCameraAnimation') {
+        renderer?.stopCameraAnimation?.();
+        emit('cameraAnimationStop', { triggerId: event?.triggerId || null });
+        continue;
+      }
       if (action.type === 'emit') {
         const name = String(action.event || 'trigger');
         emit('trigger-event', {
@@ -270,6 +287,24 @@ export function createSetpieceGameApi(options = {}) {
     animationState(objectId) {
       return renderer?.animationState?.(objectId) || null;
     },
+    setCamera(cameraId) {
+      return renderer?.setCamera?.(cameraId) === true;
+    },
+    playCameraAnimation(clipId, options = {}) {
+      return renderer?.playCameraAnimation?.(clipId, options) === true;
+    },
+    stopCameraAnimation() {
+      return renderer?.stopCameraAnimation?.() === true;
+    },
+    cameraState() {
+      return renderer?.cameraState?.() || null;
+    },
+    cameras() {
+      return renderer?.cameras?.() || [];
+    },
+    cameraAnimations() {
+      return renderer?.cameraAnimations?.() || [];
+    },
     setMaterialOverride(objectId, material) {
       renderer?.setMaterialOverride?.(objectId, material);
     },
@@ -284,6 +319,7 @@ export function createSetpieceGameApi(options = {}) {
       const actor = playerEntity();
       return {
         level: activeLevel,
+        camera: renderer?.cameraState?.() || null,
         player: actor ? {
           id: actor.id,
           position: entityPosition(actor),

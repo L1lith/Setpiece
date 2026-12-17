@@ -36,6 +36,7 @@ import {
   objectVisible,
 } from '../../engine/src/animation.js';
 import { createStateMachine } from '../../engine/src/state-machine.js';
+import { sampleCameraAnimation, cameraAnimationDuration } from '../../engine/src/camera-animation.js';
 import { createWebGL2Backend } from '../../runtime/backend-webgl2.js';
 import * as M4 from '../../engine/src/mat4.js';
 import * as M2 from '../../engine/src/matrix.js';
@@ -128,6 +129,10 @@ export function createSetpiecePlugin(entities, options = {}) {
   let worldEnvironment = null;
   let worldEnvSH = null;
   let sceneUrl = options.sceneUrl ? new URL(options.sceneUrl, document.baseURI).href : null;
+  let cameraRecords = new Map();
+  let cameraClips = new Map();
+  let activeCameraId = 'camera';
+  let cameraAnimation = null;
   let backend = null;
   let canvas = options.canvas || null;
   let ownsCanvas = false;
@@ -152,7 +157,8 @@ export function createSetpiecePlugin(entities, options = {}) {
       canvas.style.width = `${options.displayWidth || '100%'}`;
       canvas.style.height = `${options.displayHeight || '100%'}`;
     }
-    const resolution = scene?.camera?.resolution || [1280, 720];
+    const activeCamera = cameraRecords.get(activeCameraId) || scene?.camera || {};
+    const resolution = activeCamera.resolution || [1280, 720];
     const defaultWidth = ownsCanvas ? resolution[0] : (canvas.width || resolution[0]);
     const defaultHeight = ownsCanvas ? resolution[1] : (canvas.height || resolution[1]);
     canvas.width = Math.max(1, Math.round(options.width || defaultWidth));
@@ -291,7 +297,17 @@ export function createSetpiecePlugin(entities, options = {}) {
     gameCore = core;
     scene = await loadScene(options.scene, sceneUrl);
     if (!sceneUrl && options.sceneUrl) sceneUrl = new URL(options.sceneUrl, document.baseURI).href;
-    world = normalizeOptionalSections(scene).world || defaultWorldSection();
+    const sections = normalizeOptionalSections(scene);
+    world = sections.world || defaultWorldSection();
+    const cameraList = Array.isArray(scene.cameras) && scene.cameras.length
+      ? scene.cameras
+      : [{ id: 'camera', name: 'Camera', ...(scene.camera || {}) }];
+    cameraRecords = new Map(cameraList.map((camera) => [camera.id, camera]));
+    activeCameraId = cameraRecords.has(scene.activeCameraId)
+      ? scene.activeCameraId
+      : ([...cameraRecords.keys()][0] || 'camera');
+    cameraClips = new Map((sections.cameraAnimations || []).map((clip) => [clip.id, clip]));
+    cameraAnimation = null;
     worldEnvironment = await loadWorldEnvironment(world, scene.assets, sceneUrl).catch((error) => {
       stats.errors.push(`world HDRI: ${error.message || error}`);
       return null;
@@ -322,6 +338,22 @@ export function createSetpiecePlugin(entities, options = {}) {
     if (!mounted) return;
     const dt = Math.max(0, Math.min(0.1, Number(timing?.delta) / 1000 || 0));
     if (dt <= 0) return;
+    if (cameraAnimation?.playing) {
+      const clip = cameraClips.get(cameraAnimation.clipId);
+      if (clip) {
+        const duration = cameraAnimationDuration(clip);
+        cameraAnimation.time += dt * cameraAnimation.speed;
+        if (cameraAnimation.time >= duration) {
+          if (cameraAnimation.loop) {
+            cameraAnimation.time %= duration;
+          } else {
+            cameraAnimation.time = duration;
+            cameraAnimation.playing = false;
+            gameCore?.events?.emit?.('setpiece-cameraAnimationEnd', { clipId: cameraAnimation.clipId });
+          }
+        }
+      }
+    }
     for (const [objectId, machine] of machines) {
       const entity = findEntity(objectId);
       if (!entity) continue;
@@ -469,9 +501,29 @@ export function createSetpiecePlugin(entities, options = {}) {
     return list;
   };
 
+  const currentCamera = () => {
+    const base = cameraRecords.get(activeCameraId) || scene?.camera || {};
+    if (!cameraAnimation) return { spec: base, animation: null };
+    const clip = cameraClips.get(cameraAnimation.clipId);
+    if (!clip) return { spec: base, animation: null };
+    const effectiveClip = cameraAnimation.loop ? clip : { ...clip, loop: false };
+    const sampled = sampleCameraAnimation(effectiveClip, base, cameraAnimation.time);
+    return {
+      spec: sampled.camera,
+      animation: {
+        clipId: clip.id,
+        time: sampled.time,
+        playing: cameraAnimation.playing,
+        loop: cameraAnimation.loop,
+        speed: cameraAnimation.speed,
+        finished: sampled.finished,
+      },
+    };
+  };
+
   const render = () => {
     if (!mounted || !ready || !backend) return null;
-    const spec = scene.camera || {};
+    const { spec } = currentCamera();
     const view = M4.invert(Array.isArray(spec.matrix) && spec.matrix.length === 16
       ? spec.matrix
       : M4.identity());
@@ -537,6 +589,60 @@ export function createSetpiecePlugin(entities, options = {}) {
       const machine = machines.get(objectId);
       return machine ? machine.snapshot() : null;
     },
+    cameras() {
+      return [...cameraRecords.values()].map((camera) => ({
+        id: camera.id,
+        name: camera.name || camera.id,
+        active: camera.id === activeCameraId,
+      }));
+    },
+    cameraAnimations() {
+      return [...cameraClips.values()].map((clip) => ({
+        id: clip.id,
+        name: clip.name || clip.id,
+        cameraId: clip.cameraId || null,
+        duration: cameraAnimationDuration(clip),
+        loop: clip.loop !== false,
+      }));
+    },
+    setCamera(cameraId) {
+      if (!cameraRecords.has(cameraId)) return false;
+      activeCameraId = cameraId;
+      cameraAnimation = null;
+      return true;
+    },
+    playCameraAnimation(clipId, opts = {}) {
+      const clip = cameraClips.get(clipId);
+      if (!clip) return false;
+      if (opts.cameraId && cameraRecords.has(opts.cameraId)) activeCameraId = opts.cameraId;
+      else if (clip.cameraId && cameraRecords.has(clip.cameraId)) activeCameraId = clip.cameraId;
+      const speed = Number(opts.speed);
+      cameraAnimation = {
+        clipId,
+        time: 0,
+        playing: true,
+        speed: Number.isFinite(speed) && Math.abs(speed) > 1e-6 ? speed : 1,
+        loop: opts.loop == null ? clip.loop !== false : Boolean(opts.loop),
+      };
+      return true;
+    },
+    stopCameraAnimation() {
+      if (!cameraAnimation) return false;
+      cameraAnimation = null;
+      return true;
+    },
+    cameraState() {
+      const { spec, animation } = currentCamera();
+      return {
+        cameraId: activeCameraId,
+        animation,
+        camera: {
+          ...spec,
+          matrix: Array.isArray(spec.matrix) ? spec.matrix.slice() : spec.matrix,
+          resolution: Array.isArray(spec.resolution) ? spec.resolution.slice() : spec.resolution,
+        },
+      };
+    },
     setMaterialOverride(objectId, material) {
       if (material == null) materialOverrides.delete(objectId);
       else materialOverrides.set(objectId, { ...FALLBACK_MATERIAL, ...material });
@@ -562,6 +668,11 @@ export function createSetpiecePlugin(entities, options = {}) {
           lightingActive: Boolean(world?.lighting?.enabled),
           hdriLoaded: Boolean(worldEnvironment),
           lights: world?.lighting?.lights?.length || 0,
+        },
+        camera: {
+          activeCameraId,
+          cameras: cameraRecords.size,
+          animation: cameraAnimation ? { ...cameraAnimation } : null,
         },
         errors: stats.errors.slice(),
       };

@@ -988,6 +988,14 @@
     background: #202b40;
     color: #e3ecff;
   }
+  .camera-anim-inline { display: flex; align-items: center; gap: 4px; min-width: 0; }
+  .camera-anim-inline select { flex: 1 1 auto; min-width: 0; }
+  .camera-anim-inline input[type="number"] { width: 70px; }
+  .camera-anim-inline input[type="range"] { width: 0; flex: 1 1 auto; min-width: 0; accent-color: var(--accent); }
+  .camera-anim-inline output { color: var(--muted); font-size: 10px; min-width: 42px; text-align: right; font-variant-numeric: tabular-nums; }
+  .camera-anim-check { display: inline-flex; align-items: center; gap: 3px; color: var(--muted); font-size: 10px; white-space: nowrap; }
+  .camera-anim-check input { accent-color: var(--accent); margin: 0; }
+  .object.camera.active-camera .swatch { box-shadow: 0 0 0 2px var(--accent); }
   .camera-fit-title {
     margin: 10px 0 4px;
     color: var(--faint);
@@ -1892,6 +1900,7 @@
     <span>Scene</span>
     <span class="scene-head-actions">
       <span id="object-count"></span>
+      <button id="add-camera" class="mini" type="button" title="Add a scene camera">+ Camera</button>
       <button id="group-selected" class="mini" type="button" title="Group selected objects (Ctrl/Cmd+G)">Group</button>
       <button id="ungroup-selected" class="mini" type="button" title="Ungroup selected objects (Ctrl/Cmd+Shift+G)">Ungroup</button>
     </span>
@@ -2356,6 +2365,37 @@
         <button id="fit-aim-toggle" class="fit-toggle" type="button" aria-pressed="false" title="Aim the camera at the selection before fitting">Aim</button>
       </div>
       <p class="hint" id="fit-hint"></p>
+    </div>
+    <div id="camera-animation-controls" hidden>
+      <div class="camera-fit-title">Camera animation</div>
+      <div class="field-row camera-fit-row">
+        <span>Clip</span>
+        <span class="camera-anim-inline">
+          <select id="camera-clip-select" title="Camera animation clip"></select>
+          <button id="camera-clip-new" class="mini" type="button" title="Create a camera animation clip">New</button>
+          <button id="camera-clip-delete" class="mini" type="button" title="Delete this camera animation clip">×</button>
+        </span>
+      </div>
+      <div class="field-row camera-fit-row">
+        <span>Duration</span>
+        <span class="camera-anim-inline">
+          <input id="camera-clip-duration" type="number" min="0.05" step="0.1" value="1" title="Clip duration in seconds">
+          <label class="camera-anim-check" title="Loop the clip during preview and playback"><input id="camera-clip-loop" type="checkbox" checked> Loop</label>
+        </span>
+      </div>
+      <div class="field-row camera-fit-row">
+        <span>Time</span>
+        <span class="camera-anim-inline">
+          <input id="camera-clip-scrub" type="range" min="0" max="1" step="0.01" value="0" title="Scrub camera animation time">
+          <output id="camera-clip-time">0.00 s</output>
+        </span>
+      </div>
+      <div class="actions fit-actions">
+        <button id="camera-key-capture" type="button" title="Store the authored camera's current pose and lens at this time">Capture key</button>
+        <button id="camera-clip-play" type="button" aria-pressed="false" title="Preview playback">Play</button>
+        <button id="camera-clip-stop" type="button" title="Return to the authored camera">Stop</button>
+      </div>
+      <p class="hint" id="camera-clip-hint"></p>
     </div>
     <p class="hint" id="selection-hint"></p>
     </div></div>

@@ -65,6 +65,9 @@ import {
   SCENE_VERSION,
   cameraToDocument,
   cameraFromDocument,
+  cameraRecordToDocument,
+  normalizeCameraRecord,
+  defaultCameraRecord,
   faceCameraFromDocument,
   objectToDocument,
   normalizeOptionalSections,
@@ -159,6 +162,10 @@ import { renderMaterialMesh } from '../engine/src/raster/material.js';
 import { muxWebM } from '../engine/src/webm.js';
 import { muxMp4 } from '../engine/src/mp4.js';
 import { createGame } from '../runtime/game.js';
+import {
+  sampleCameraAnimation,
+  cameraAnimationDuration,
+} from '../engine/src/camera-animation.js';
 import { voxelFromImageData, voxelMesh, voxelRaycast, volumeSize } from '../engine/src/voxel.js';
 import {
   decodeHdrEnvironment,
@@ -317,6 +324,19 @@ const worldEmitterStrength = document.getElementById('world-emitter-strength');
 const worldLightsEl = document.getElementById('world-lights');
 const worldLightKind = document.getElementById('world-light-kind');
 const worldLightAdd = document.getElementById('world-light-add');
+const addCameraButton = document.getElementById('add-camera');
+const cameraAnimationControls = document.getElementById('camera-animation-controls');
+const cameraClipSelect = document.getElementById('camera-clip-select');
+const cameraClipNew = document.getElementById('camera-clip-new');
+const cameraClipDelete = document.getElementById('camera-clip-delete');
+const cameraClipDuration = document.getElementById('camera-clip-duration');
+const cameraClipLoop = document.getElementById('camera-clip-loop');
+const cameraClipScrub = document.getElementById('camera-clip-scrub');
+const cameraClipTime = document.getElementById('camera-clip-time');
+const cameraKeyCapture = document.getElementById('camera-key-capture');
+const cameraClipPlay = document.getElementById('camera-clip-play');
+const cameraClipStop = document.getElementById('camera-clip-stop');
+const cameraClipHint = document.getElementById('camera-clip-hint');
 
 const priorityRow = document.getElementById('priority-row');
 const priorityInput = document.getElementById('render-priority');
@@ -1153,7 +1173,24 @@ function restoreHistorySnapshot(snapshot) {
       : undefined,
     faceCamera: { ...(object.faceCamera || { x: false, y: false, z: false, mode: 'active' }) },
   }));
-  state.camera = cloneCameraStateFrom(snapshot.camera);
+  const snapshotCameras = Array.isArray(snapshot.cameras) && snapshot.cameras.length
+    ? snapshot.cameras
+    : [snapshot.camera];
+  state.cameras = snapshotCameras.map((camera, index) => cloneCameraStateFrom(
+    normalizeCameraRecord(camera, index),
+  ));
+  state.cameraSeq = snapshot.cameraSeq || state.cameras.length;
+  state.activeCameraId = state.cameras.some((camera) => camera.id === snapshot.activeCameraId)
+    ? snapshot.activeCameraId
+    : state.cameras[0].id;
+  state.camera = state.cameras.find((camera) => camera.id === state.activeCameraId) || state.cameras[0];
+  if (snapshot.cameraAnimations) {
+    state.cameraAnimations = JSON.parse(JSON.stringify(snapshot.cameraAnimations));
+  }
+  state.cameraClipId = state.cameraAnimations?.[0]?.id || null;
+  state.cameraAnimTime = 0;
+  stopCameraAnimationPlayback();
+  clearCameraAnimationPreview();
   state.groups = (snapshot.groups || []).map((group) => ({ ...group }));
   if (snapshot.materials) state.materials = JSON.parse(JSON.stringify(snapshot.materials));
   if (snapshot.colliders) state.colliders = JSON.parse(JSON.stringify(snapshot.colliders));
@@ -1180,7 +1217,7 @@ function restoreHistorySnapshot(snapshot) {
     .filter((id) => state.objects.some((object) => object.id === id));
   state.selectedIds = selectedIds;
   if (selected?.kind === 'camera') {
-    state.selected = { kind: 'camera' };
+    state.selected = { kind: 'camera', id: selected.id || state.activeCameraId };
   } else if (selected && selected.kind === 'object' && selectedIds.includes(selected.id)) {
     state.selected = { ...selected };
   } else if (selectedIds.length) {
@@ -1786,6 +1823,59 @@ function visibleObjects() {
 
 const cameraSelected = () => state.selected && state.selected.kind === 'camera';
 
+function cameraRecords() {
+  if (!Array.isArray(state.cameras) || !state.cameras.length) {
+    const fallback = state.camera || defaultCameraRecord();
+    state.cameras = [fallback];
+  }
+  if (state.camera && !state.cameras.includes(state.camera)) {
+    const slot = state.cameras.findIndex((camera) => camera.id === state.camera.id);
+    if (slot >= 0) state.cameras[slot] = state.camera;
+    else if (!state.cameras.some((camera) => camera.id === state.activeCameraId)) {
+      state.cameras.push(state.camera);
+    }
+  }
+  if (!state.cameras.some((camera) => camera.id === state.activeCameraId)) {
+    state.activeCameraId = state.cameras[0].id || 'camera';
+  }
+  return state.cameras;
+}
+
+function cameraRecordById(id) {
+  if (!id) return null;
+  return cameraRecords().find((camera) => camera.id === id) || null;
+}
+
+function activeCameraRecord() {
+  const records = cameraRecords();
+  return records.find((camera) => camera.id === state.activeCameraId) || records[0] || state.camera;
+}
+
+function activateCameraRecord(id, { select = false } = {}) {
+  const record = cameraRecordById(id) || activeCameraRecord();
+  if (!record) return null;
+  state.activeCameraId = record.id || 'camera';
+  state.camera = record;
+  if (select) {
+    state.selected = { kind: 'camera', id: state.activeCameraId };
+    state.selectionAnchor = { kind: 'camera', id: state.activeCameraId };
+    state.cameraInSelection = true;
+  }
+  return record;
+}
+
+function nextCameraId() {
+  const used = new Set(cameraRecords().map((camera) => camera.id));
+  let index = Math.max(1, Number(state.cameraSeq) || cameraRecords().length || 1);
+  let id = `camera${index + 1}`;
+  while (used.has(id)) {
+    index += 1;
+    id = `camera${index + 1}`;
+  }
+  state.cameraSeq = index + 1;
+  return id;
+}
+
 // Alignment and distribution operate on scene items, not only on artwork.
 // The camera is one more world-space object with a position; treating it as a
 // zero-size box at its eye lets "align centres" and "distribute" include it
@@ -1809,7 +1899,7 @@ function primarySelectionEntry() {
     return parts.find((entry) => entry.objectId === primary?.objectId
       && entry.part === primary?.part) || parts[parts.length - 1];
   }
-  if (cameraSelected()) return { kind: 'camera', id: 'camera' };
+  if (cameraSelected()) return { kind: 'camera', id: state.activeCameraId || 'camera' };
   const object = selectedObject();
   return object ? { kind: 'object', id: object.id, object } : null;
 }
@@ -1822,7 +1912,7 @@ function selectionEntries() {
     id: object.id,
     object,
   }));
-  if (state.cameraInSelection || cameraSelected()) entries.push({ kind: 'camera', id: 'camera' });
+  if (state.cameraInSelection || cameraSelected()) entries.push({ kind: 'camera', id: state.activeCameraId || 'camera' });
   return entries;
 }
 
@@ -1851,7 +1941,7 @@ function partAlignmentBounds(object, part) {
 function entryWorldBounds(entry) {
   if (entry.kind === 'part') return partAlignmentBounds(entry.object, entry.part);
   if (entry.kind !== 'camera') return objectWorldBounds(entry.object);
-  const position = positionOf(state.camera.matrix);
+  const position = positionOf((cameraRecordById(entry.id) || state.camera).matrix);
   return {
     min: position,
     max: position,
@@ -1914,7 +2004,9 @@ function translateEntryAxis(entry, axis, amount) {
   delta[AXIS_INDEX[axis]] = amount;
   const translation = M4.translate(delta[0], delta[1], delta[2]);
   if (entry.kind === 'camera') {
-    state.camera.matrix = M4.multiply(translation, state.camera.matrix);
+    const camera = cameraRecordById(entry.id) || state.camera;
+    camera.matrix = M4.multiply(translation, camera.matrix);
+    if (camera === state.camera) state.camera = camera;
   } else {
     entry.object.matrix = M4.multiply(translation, entry.object.matrix);
   }
@@ -1929,7 +2021,7 @@ function alignmentUnits() {
   if (!state.alignPreserveGroups || entries.some((entry) => entry.kind === 'part')) {
     return entries.map((entry) => ({
       kind: entry.kind,
-      id: entry.kind === 'camera' ? 'camera' : entry.id,
+      id: entry.kind === 'camera' ? (entry.id || state.activeCameraId || 'camera') : entry.id,
       entries: [entry],
     }));
   }
@@ -1937,7 +2029,7 @@ function alignmentUnits() {
   const byGroup = new Map();
   for (const entry of entries) {
     if (entry.kind === 'camera') {
-      units.push({ kind: 'camera', id: 'camera', entries: [entry] });
+      units.push({ kind: 'camera', id: entry.id || state.activeCameraId || 'camera', entries: [entry] });
       continue;
     }
     // Nested groups move as one top-level block in preserve mode; all of the
@@ -7603,6 +7695,7 @@ function setActiveFov(value) {
   const numeric = Number(value);
   const next = clamp(Number.isFinite(numeric) ? numeric : 42, FOV_MIN, FOV_MAX);
   if (lensTargetIsCamera()) {
+    clearCameraAnimationPreview();
     state.camera.fov = next;
     markProjectDirty();
   } else {
@@ -7616,6 +7709,7 @@ function setActiveFov(value) {
 function setActiveWarp(value) {
   const next = clamp(Number(value), 0, 1);
   if (lensTargetIsCamera()) {
+    clearCameraAnimationPreview();
     state.camera.warp = next;
     markProjectDirty();
   } else {
@@ -7674,8 +7768,23 @@ function buildOrbitCamera(width, height) {
   return camera;
 }
 
-function buildCameraObjectCamera(width, height) {
-  const spec = state.camera;
+function playbackCameraSpec() {
+  const playback = state.playback?.active ? state.playback : null;
+  if (!playback?.renderState) return null;
+  const renderState = playback.renderState;
+  const differs = Boolean(renderState.cameraId && renderState.cameraId !== state.activeCameraId);
+  if (renderState.cameraAnimation || differs) return renderState.camera;
+  return null;
+}
+
+function viewportCameraSpec() {
+  return playbackCameraSpec()
+    || (state.cameraAnimationPreviewActive ? state.cameraAnimationPreview : null)
+    || state.camera;
+}
+
+function buildCameraObjectCamera(width, height, specOverride = null) {
+  const spec = specOverride || state.camera;
   const view = M4.invert(spec.matrix);
   const scale = spec.lens === 'orthographic'
     ? height / Math.max(spec.orthoHeight, 1e-6)
@@ -7952,6 +8061,365 @@ function pinnedCameraCards() {
   return [...inspectorStack.querySelectorAll('.inspector.pinned[data-subject-kind="camera"]')];
 }
 
+// --- camera records and camera animation authoring --------------------------
+
+function findCameraAnimationClip(id) {
+  if (!id) return null;
+  return (state.cameraAnimations || []).find((clip) => clip.id === id) || null;
+}
+
+function selectedCameraAnimationClip() {
+  return findCameraAnimationClip(state.cameraClipId)
+    || (state.cameraAnimations || []).find((clip) => clip.cameraId === state.camera?.id)
+    || (state.cameraAnimations || [])[0]
+    || null;
+}
+
+function nextCameraAnimationId() {
+  const used = new Set((state.cameraAnimations || []).map((clip) => clip.id));
+  let index = (state.cameraAnimations || []).length + 1;
+  while (used.has(`cameraAnimation${index}`)) index += 1;
+  return `cameraAnimation${index}`;
+}
+
+function normalizeCameraAnimationClipState(clip) {
+  const normalized = normalizeOptionalSections({
+    cameras: cameraRecords(),
+    activeCameraId: state.activeCameraId,
+    cameraAnimations: [clip],
+  }).cameraAnimations[0];
+  return normalized || clip;
+}
+
+function cameraAnimationClipCamera(clip) {
+  return cameraRecordById(clip?.cameraId) || activeCameraRecord() || state.camera;
+}
+
+function ensureCameraAnimationTrack(clip, property) {
+  let track = (clip.tracks || []).find((entry) => entry.property === property);
+  if (!track) {
+    track = { property, keys: [] };
+    clip.tracks = [...(clip.tracks || []), track];
+  }
+  return track;
+}
+
+function setCameraAnimationKeyValue(clip, property, time, value, easing = null) {
+  if (!clip) return null;
+  const normalized = property === 'position' || property === 'rotation' || property === 'target'
+    ? [0, 1, 2].map((index) => Number(value?.[index]) || 0)
+    : (Number.isFinite(Number(value)) ? Number(value) : 0);
+  const track = ensureCameraAnimationTrack(clip, property);
+  const at = Math.max(0, Number(time) || 0);
+  let key = track.keys.find((entry) => Math.abs(entry.time - at) < 1e-5);
+  if (key) {
+    key.value = Array.isArray(normalized) ? normalized.slice() : normalized;
+    if (easing) key.easing = easing;
+  } else {
+    key = {
+      time: at,
+      value: Array.isArray(normalized) ? normalized.slice() : normalized,
+      easing: easing || 'linear',
+    };
+    track.keys.push(key);
+  }
+  track.keys.sort((a, b) => a.time - b.time);
+  return key;
+}
+
+function captureCameraAnimationPose(clip, time = state.cameraAnimTime, camera = null) {
+  if (!clip) return null;
+  const source = camera || cameraRecordById(clip.cameraId) || state.camera;
+  if (!source) return null;
+  const pose = M4.decompose(source.matrix);
+  setCameraAnimationKeyValue(clip, 'position', time, pose.position);
+  setCameraAnimationKeyValue(clip, 'rotation', time, pose.rotation);
+  setCameraAnimationKeyValue(clip, 'fov', time, Number(source.fov) || 48);
+  setCameraAnimationKeyValue(clip, 'warp', time, source.warp == null ? 0.5 : Number(source.warp));
+  setCameraAnimationKeyValue(clip, 'orthoHeight', time, Number(source.orthoHeight) || 360);
+  return clip;
+}
+
+function createCameraAnimationRecord({
+  name = null,
+  cameraId = state.activeCameraId || state.camera?.id || 'camera',
+  duration = 1,
+  loop = true,
+  capturePose = true,
+} = {}) {
+  const clip = normalizeCameraAnimationClipState({
+    id: nextCameraAnimationId(),
+    name: name || `Camera Clip ${(state.cameraAnimations || []).length + 1}`,
+    cameraId,
+    duration: Math.max(0.05, Number(duration) || 1),
+    loop: loop !== false,
+    tracks: [],
+  });
+  if (capturePose) captureCameraAnimationPose(clip, 0, cameraRecordById(cameraId) || state.camera);
+  return clip;
+}
+
+function cameraAnimationStateSnapshot() {
+  const clip = selectedCameraAnimationClip();
+  const preview = state.cameraAnimationPreview;
+  return {
+    clip: clip ? JSON.parse(JSON.stringify(clip)) : null,
+    clipId: clip?.id || null,
+    time: state.cameraAnimTime,
+    playing: Boolean(state.cameraAnimationPlaying),
+    previewActive: Boolean(state.cameraAnimationPreviewActive),
+    camera: preview ? {
+      matrix: preview.matrix.slice(),
+      lens: preview.lens,
+      fov: preview.fov,
+      warp: preview.warp,
+      resolution: [...preview.resolution],
+      orthoHeight: preview.orthoHeight,
+    } : null,
+  };
+}
+
+function syncCameraAnimationTimeUI() {
+  if (!cameraAnimationControls) return;
+  const clip = selectedCameraAnimationClip();
+  if (cameraClipScrub) {
+    const duration = clip ? cameraAnimationDuration(clip) : 1;
+    cameraClipScrub.max = String(duration);
+    cameraClipScrub.disabled = !clip;
+    cameraClipScrub.value = String(Math.max(0, Math.min(duration, Number(state.cameraAnimTime) || 0)));
+  }
+  if (cameraClipTime) {
+    cameraClipTime.textContent = `${Math.max(0, Number(state.cameraAnimTime) || 0).toFixed(2)} s`;
+  }
+  if (cameraClipPlay) {
+    cameraClipPlay.disabled = !clip;
+    cameraClipPlay.textContent = state.cameraAnimationPlaying ? 'Pause' : 'Play';
+    cameraClipPlay.setAttribute('aria-pressed', String(Boolean(state.cameraAnimationPlaying)));
+  }
+  if (cameraClipStop) {
+    cameraClipStop.disabled = !clip || (!state.cameraAnimationPreviewActive && !state.cameraAnimationPlaying);
+  }
+}
+
+function syncCameraAnimationUI() {
+  if (!cameraAnimationControls) return;
+  const isCamera = Boolean(cameraSelected());
+  cameraAnimationControls.hidden = !isCamera;
+  if (!isCamera) return;
+  const clips = state.cameraAnimations || [];
+  const clip = selectedCameraAnimationClip();
+  if (clip && state.cameraClipId !== clip.id) state.cameraClipId = clip.id;
+  if (cameraClipSelect) {
+    cameraClipSelect.replaceChildren();
+    if (!clips.length) {
+      const option = document.createElement('option');
+      option.value = '';
+      option.textContent = 'No clips';
+      cameraClipSelect.appendChild(option);
+    } else {
+      for (const entry of clips) {
+        const option = document.createElement('option');
+        option.value = entry.id;
+        const owner = cameraRecordById(entry.cameraId);
+        option.textContent = owner ? `${entry.name || entry.id} · ${owner.name || owner.id}` : (entry.name || entry.id);
+        cameraClipSelect.appendChild(option);
+      }
+    }
+    cameraClipSelect.disabled = !clips.length;
+    cameraClipSelect.value = clip?.id || '';
+  }
+  if (cameraClipDelete) cameraClipDelete.disabled = !clip;
+  if (cameraClipDuration) {
+    cameraClipDuration.disabled = !clip;
+    cameraClipDuration.value = String(clip ? cameraAnimationDuration(clip) : 1);
+  }
+  if (cameraClipLoop) {
+    cameraClipLoop.disabled = !clip;
+    cameraClipLoop.checked = clip ? clip.loop !== false : true;
+  }
+  if (cameraKeyCapture) cameraKeyCapture.disabled = !clip;
+  if (cameraClipHint) {
+    if (!clip) {
+      cameraClipHint.textContent = 'Create a clip to key this camera';
+    } else {
+      const keyCount = (clip.tracks || []).reduce((sum, track) => sum + (track.keys?.length || 0), 0);
+      const owner = cameraRecordById(clip.cameraId);
+      cameraClipHint.textContent = `${keyCount} key${keyCount === 1 ? '' : 's'} · ${owner?.name || clip.cameraId}`;
+    }
+  }
+  syncCameraAnimationTimeUI();
+}
+
+function updateCameraAnimationPreview({ request = true } = {}) {
+  const clip = selectedCameraAnimationClip();
+  if (!clip || !state.cameraAnimationPreviewActive) {
+    state.cameraAnimationPreview = null;
+  } else {
+    const sample = sampleCameraAnimation(clip, cameraAnimationClipCamera(clip), state.cameraAnimTime);
+    state.cameraAnimationPreview = sample.camera;
+  }
+  syncCameraAnimationTimeUI();
+  if (request) requestRender(1);
+}
+
+function clearCameraAnimationPreview({ request = false } = {}) {
+  if (!state) return;
+  const had = Boolean(state.cameraAnimationPreviewActive || state.cameraAnimationPreview);
+  state.cameraAnimationPreviewActive = false;
+  state.cameraAnimationPreview = null;
+  if (had) syncCameraAnimationTimeUI();
+  if (request && had) requestRender(1);
+}
+
+function stopCameraAnimationPlayback({ request = false } = {}) {
+  state.cameraAnimationPlaying = false;
+  if (state.cameraAnimationRaf) cancelAnimationFrame(state.cameraAnimationRaf);
+  state.cameraAnimationRaf = 0;
+  if (request) {
+    updateCameraAnimationPreview({ request: true });
+    syncCameraAnimationUI();
+  }
+}
+
+function cameraAnimationFrame(now) {
+  state.cameraAnimationRaf = 0;
+  if (!state.cameraAnimationPlaying) return;
+  if (state.playback?.active && !state.playback.paused) return;
+  const last = state.cameraAnimationLast || now;
+  state.cameraAnimationLast = now;
+  const dt = Math.min(0.1, Math.max(0, (now - last) / 1000));
+  advanceCameraAnimationPreview(dt);
+  if (state.cameraAnimationPlaying) state.cameraAnimationRaf = requestAnimationFrame(cameraAnimationFrame);
+}
+
+function setCameraAnimationPlaying(playing) {
+  const clip = selectedCameraAnimationClip();
+  if (playing && !clip) return false;
+  if (playing) {
+    if (state.playback?.active && !state.playback.paused) playController.pause();
+    if (state.view.mode !== 'camera') setViewMode('camera');
+    state.cameraAnimationPlaying = true;
+    state.cameraAnimationPreviewActive = true;
+    state.cameraAnimationLast = performance.now();
+    if (!state.cameraAnimationRaf) state.cameraAnimationRaf = requestAnimationFrame(cameraAnimationFrame);
+    updateCameraAnimationPreview({ request: true });
+    syncCameraAnimationTimeUI();
+  } else {
+    stopCameraAnimationPlayback({ request: true });
+  }
+  return state.cameraAnimationPlaying;
+}
+
+function advanceCameraAnimationPreview(dt = 0) {
+  const clip = selectedCameraAnimationClip();
+  if (!clip) return null;
+  const duration = cameraAnimationDuration(clip);
+  const loop = clip.loop !== false;
+  let next = (Number(state.cameraAnimTime) || 0) + Math.max(0, Number(dt) || 0);
+  if (next >= duration) {
+    if (loop) {
+      next = next % duration;
+    } else {
+      next = duration;
+      state.cameraAnimationPlaying = false;
+      if (state.cameraAnimationRaf) cancelAnimationFrame(state.cameraAnimationRaf);
+      state.cameraAnimationRaf = 0;
+    }
+  }
+  state.cameraAnimTime = Math.max(0, Math.min(duration, next));
+  state.cameraAnimationPreviewActive = true;
+  if (state.view.mode !== 'camera') setViewMode('camera');
+  updateCameraAnimationPreview({ request: true });
+  syncCameraAnimationTimeUI();
+  return cameraAnimationStateSnapshot();
+}
+
+function setCameraAnimationTime(time, { preview = true, request = true } = {}) {
+  const clip = selectedCameraAnimationClip();
+  if (!clip) return null;
+  const duration = cameraAnimationDuration(clip);
+  state.cameraAnimTime = Math.max(0, Math.min(duration, Number(time) || 0));
+  state.cameraAnimationPreviewActive = Boolean(preview);
+  if (preview && state.view.mode !== 'camera') setViewMode('camera');
+  updateCameraAnimationPreview({ request });
+  syncCameraAnimationTimeUI();
+  return cameraAnimationStateSnapshot();
+}
+
+function addCameraRecord({ name = null, camera = null, activate = true } = {}) {
+  const records = cameraRecords();
+  const id = nextCameraId();
+  const source = camera ? normalizeCameraRecord(camera, records.length) : activeCameraRecord();
+  const record = normalizeCameraRecord({
+    ...source,
+    id,
+    name: name || `Camera ${records.length + 1}`,
+    matrix: source?.matrix ? source.matrix.slice() : defaultCameraRecord().matrix,
+    resolution: source?.resolution ? source.resolution.slice() : [1280, 960],
+  }, records.length);
+  record.id = id;
+  records.push(record);
+  if (activate) activateCameraRecord(record.id, { select: true });
+  return record;
+}
+
+function removeCameraRecord(id) {
+  const records = cameraRecords();
+  if (records.length <= 1) return false;
+  const index = records.findIndex((camera) => camera.id === id);
+  if (index < 0) return false;
+  const removed = records[index];
+  records.splice(index, 1);
+  const fallback = records[Math.min(index, records.length - 1)] || records[0];
+  for (const clip of state.cameraAnimations || []) {
+    if (clip.cameraId === id) clip.cameraId = fallback.id;
+  }
+  if (state.cameraClipId && !findCameraAnimationClip(state.cameraClipId)) {
+    state.cameraClipId = state.cameraAnimations?.[0]?.id || null;
+  }
+  if (state.camera === removed) state.camera = null;
+  if (!records.some((camera) => camera.id === state.activeCameraId)) {
+    state.activeCameraId = fallback.id;
+    state.camera = fallback;
+  } else if (!state.camera) {
+    state.camera = records.find((camera) => camera.id === state.activeCameraId) || fallback;
+  }
+  if (cameraSelected()) {
+    activateCameraRecord(state.activeCameraId, { select: true });
+  }
+  state.cameraAnimTime = 0;
+  clearCameraAnimationPreview();
+  syncCameraAnimationUI();
+  return true;
+}
+
+function renameCameraRecord(id, name) {
+  const record = cameraRecordById(id);
+  const next = String(name || '').trim();
+  if (!record || !next) return null;
+  record.name = next;
+  if (record === state.camera) state.camera = record;
+  return record;
+}
+
+function updateCameraRecord(id, patch = {}) {
+  const record = cameraRecordById(id);
+  if (!record) return null;
+  if (typeof patch.name === 'string' && patch.name.trim()) record.name = patch.name.trim();
+  if (Array.isArray(patch.matrix) && patch.matrix.length === 16) record.matrix = patch.matrix.map(Number);
+  if (['perspective', 'orthographic', 'fisheye'].includes(patch.lens)) record.lens = patch.lens;
+  if (patch.fov != null && Number.isFinite(Number(patch.fov))) record.fov = Number(patch.fov);
+  if (patch.warp != null && Number.isFinite(Number(patch.warp))) record.warp = Math.max(0, Math.min(1, Number(patch.warp)));
+  if (patch.orthoHeight != null && Number.isFinite(Number(patch.orthoHeight))) record.orthoHeight = Number(patch.orthoHeight);
+  if (Array.isArray(patch.resolution) && patch.resolution.length >= 2) {
+    record.resolution = patch.resolution.slice(0, 2).map((value) => Math.max(16, Math.round(Number(value) || 16)));
+  }
+  if (patch.cropAspect != null) record.cropAspect = patch.cropAspect !== false;
+  if (patch.aimFit != null) record.aimFit = patch.aimFit === true;
+  if (record === state.camera) state.camera = record;
+  return record;
+}
+
 function updateFitPanel(card, active) {
   const panel = active ? cameraFitControls : card.querySelector('[data-pinned-panel="fit"]');
   if (!panel) return;
@@ -8011,6 +8479,7 @@ function applyPinnedCameraInputs(card) {
   const fov = lens === 'fisheye'
     ? 60
     : clamp(Number(value('fov')?.value) || state.camera.fov, FOV_MIN, FOV_MAX);
+  clearCameraAnimationPreview();
   const historyBefore = captureHistorySnapshot();
   state.camera.matrix = composeMatrix(position, rotation, [1, 1, 1]);
   state.camera.lens = lens;
@@ -8281,16 +8750,27 @@ function selectObject(id, { additive = false } = {}) {
   requestRender(1);
 }
 
-function selectCamera({ additive = false } = {}) {
+function selectCamera({ additive = false, id = null } = {}) {
   clearSelectedParts();
+  const camera = cameraRecordById(id)
+    || (id ? null : activeCameraRecord());
+  if (!camera) return;
+  const activeChanged = camera.id !== state.activeCameraId || state.camera !== camera;
+  const historyBefore = activeChanged ? captureHistorySnapshot() : null;
+  activateCameraRecord(camera.id);
   selectCameraInState(state, {
     additive,
     pinned: Boolean(pinnedCardFor({ kind: 'camera' })),
+    id: camera.id,
   });
   updateObjectList();
   updateInspector();
   syncTimelineForSelection();
   requestRender(1);
+  if (historyBefore) {
+    pushHistory(historyBefore);
+    markProjectDirty();
+  }
 }
 
 function clearSelection() {
@@ -8465,7 +8945,7 @@ function clearDragState() {
 
 function listEntryKey(entry) {
   if (!entry) return '';
-  if (entry.kind === 'camera') return 'camera';
+  if (entry.kind === 'camera') return `camera:${entry.id || state.activeCameraId || 'camera'}`;
   if (entry.kind === 'group') return `group:${entry.groupId}`;
   return `object:${entry.id}`;
 }
@@ -8489,13 +8969,18 @@ function finishListSelection(entries, primary) {
   const ids = entries.flatMap(listEntryIds);
   state.selectedIds = [...new Set(ids)];
   state.cameraInSelection = entries.some((entry) => entry.kind === 'camera');
+  const cameraEntry = primary?.kind === 'camera'
+    ? primary
+    : entries.find((entry) => entry.kind === 'camera');
+  if (cameraEntry?.id) activateCameraRecord(cameraEntry.id);
   state.inspectorDismissed = primary?.kind === 'camera'
     ? Boolean(pinnedCardFor({ kind: 'camera' }))
     : primary?.kind === 'object'
       ? Boolean(pinnedCardFor({ kind: 'object', id: primary.id }))
       : false;
   if (primary?.kind === 'camera') {
-    state.selected = { kind: 'camera' };
+    state.selected = { kind: 'camera', id: state.activeCameraId || primary.id || 'camera' };
+    state.selectionAnchor = { kind: 'camera', id: state.selected.id };
   } else if (primary?.kind === 'group') {
     const groupIds = listEntryIds(primary);
     const lastGroupId = groupIds[groupIds.length - 1]
@@ -8522,7 +9007,9 @@ function toggleListEntry(entry) {
         state.selected = last ? { kind: 'object', id: last } : null;
       }
     } else {
-      state.selected = { kind: 'camera' };
+      if (entry.id) activateCameraRecord(entry.id);
+      state.selected = { kind: 'camera', id: state.activeCameraId || entry.id || 'camera' };
+      state.selectionAnchor = { kind: 'camera', id: state.selected.id };
     }
     updateObjectList();
     updateInspector();
@@ -9026,33 +9513,51 @@ function updateObjectList() {
   ensureNodeOrders();
   objectsEl.innerHTML = '';
   dropIndicatorEl = null;
-  objectCount.textContent = `${state.objects.length + 1} ${state.objects.length + 1 === 1 ? 'item' : 'items'}`;
+  const cameras = cameraRecords();
+  const totalItems = state.objects.length + cameras.length;
+  objectCount.textContent = `${totalItems} ${totalItems === 1 ? 'item' : 'items'}`;
   const listRows = [];
 
-  const cameraRow = document.createElement('div');
-  cameraRow.className = 'object camera';
-  cameraRow.dataset.id = 'camera';
-  cameraRow.setAttribute('aria-current', String(state.cameraInSelection || cameraSelected()));
-  cameraRow.classList.toggle('primary', cameraSelected());
-  const cameraSpacer = document.createElement('span');
-  cameraSpacer.className = 'eye-spacer';
-  const cameraHit = document.createElement('button');
-  cameraHit.type = 'button';
-  cameraHit.className = 'row-hit';
-  cameraHit.title = 'Shift/Ctrl-click to keep the current object selection';
-  const cameraSwatch = document.createElement('span');
-  cameraSwatch.className = 'swatch';
-  const cameraName = document.createElement('span');
-  cameraName.className = 'key';
-  cameraName.textContent = 'Camera';
-  const cameraKind = document.createElement('span');
-  cameraKind.className = 'kind';
-  cameraKind.textContent = 'CAM';
-  cameraHit.append(cameraSwatch, cameraName, cameraKind);
-  cameraHit.addEventListener('click', (event) => selectListEntry({ kind: 'camera' }, event));
-  cameraRow.append(cameraSpacer, cameraHit);
-  objectsEl.appendChild(cameraRow);
-  listRows.push({ kind: 'camera' });
+  for (const camera of cameras) {
+    const active = camera.id === state.activeCameraId;
+    const primary = cameraSelected() && (state.selected?.id || state.activeCameraId) === camera.id;
+    const cameraRow = document.createElement('div');
+    cameraRow.className = 'object camera';
+    cameraRow.classList.toggle('active-camera', active);
+    cameraRow.dataset.id = camera.id || 'camera';
+    cameraRow.setAttribute('aria-current', String(primary || (state.cameraInSelection && active)));
+    cameraRow.classList.toggle('primary', primary);
+    const cameraSpacer = document.createElement('span');
+    cameraSpacer.className = 'eye-spacer';
+    const cameraHit = document.createElement('button');
+    cameraHit.type = 'button';
+    cameraHit.className = 'row-hit';
+    cameraHit.title = active
+      ? 'Active scene camera · Shift/Ctrl-click to keep the current object selection'
+      : 'Click to edit and make active · Shift/Ctrl-click to keep the current object selection';
+    const cameraSwatch = document.createElement('span');
+    cameraSwatch.className = 'swatch';
+    const cameraName = document.createElement('span');
+    cameraName.className = 'key';
+    cameraName.textContent = camera.name || 'Camera';
+    const cameraKind = document.createElement('span');
+    cameraKind.className = 'kind';
+    cameraKind.textContent = active ? 'ACTIVE' : 'CAM';
+    cameraHit.append(cameraSwatch, cameraName, cameraKind);
+    cameraHit.addEventListener('click', (event) => {
+      const activeChanged = camera.id !== state.activeCameraId || state.camera !== camera;
+      const historyBefore = activeChanged ? captureHistorySnapshot() : null;
+      activateCameraRecord(camera.id);
+      selectListEntry({ kind: 'camera', id: camera.id }, event);
+      if (historyBefore) {
+        pushHistory(historyBefore);
+        markProjectDirty();
+      }
+    });
+    cameraRow.append(cameraSpacer, cameraHit);
+    objectsEl.appendChild(cameraRow);
+    listRows.push({ kind: 'camera', id: camera.id });
+  }
 
   const appendVectorPartRow = (node, object, depth, container, partVisibility = authoredPartVisibility(object)) => {
     const hasChildren = node.children.length > 0;
@@ -9507,7 +10012,7 @@ function updateInspector() {
   state.syncingInspector = true;
   selName.textContent = object
     ? (selectedPart ? `${object.name} · ${vectorPartLabel(object, selectedPart)}` : object.name)
-    : 'Camera';
+    : (state.camera?.name || 'Camera');
   const partCount = partSelectionEntries().length;
   selKind.textContent = object
     ? (selectedPart ? (partCount > 1 ? `${partCount} PARTS` : 'PART') : (object.kindLabel || 'SVG'))
@@ -9560,7 +10065,10 @@ function updateInspector() {
     cameraLensSelect.value = state.camera.lens;
   }
   syncLensControls();
-  document.getElementById('delete-target').disabled = !object;
+  const canDeleteCamera = Boolean(camera && cameraRecords().length > 1);
+  document.getElementById('delete-target').disabled = !object && !canDeleteCamera;
+  if (cameraAnimationControls) cameraAnimationControls.hidden = !camera;
+  syncCameraAnimationUI();
   document.getElementById('frame-camera-row').hidden = !camera;
   selectionHint.textContent = object
     ? (selectedPart
@@ -9675,6 +10183,7 @@ function applyInspector() {
     object.matrix = composeMatrix(position, rotation, scale);
     object.renderPriority = Math.trunc(Number(priorityInput.value) || 0);
   } else if (camera) {
+    clearCameraAnimationPreview();
     state.camera.matrix = composeMatrix(position, rotation, [1, 1, 1]);
     state.camera.fov = clamp(Number(fovInput.value) || state.camera.fov, FOV_MIN, FOV_MAX);
     state.camera.resolution = [
@@ -10031,6 +10540,7 @@ lensWarp.addEventListener('input', () => {
 lensWarp.addEventListener('change', () => requestRender(1));
 
 cameraWarpRange.addEventListener('input', () => {
+  clearCameraAnimationPreview();
   state.camera.warp = clamp(Number(cameraWarpRange.value) / 100, 0, 1);
   cameraWarpOutput.textContent = `${Math.round(state.camera.warp * 100)}%`;
   markProjectDirty();
@@ -10040,6 +10550,7 @@ cameraWarpRange.addEventListener('input', () => {
 cameraWarpRange.addEventListener('change', () => requestRender(1));
 
 cameraFovRange.addEventListener('input', () => {
+  clearCameraAnimationPreview();
   const next = Number(cameraFovRange.value);
   state.camera.fov = clamp(next, FOV_MIN, FOV_MAX);
   fovInput.value = String(Math.round(state.camera.fov));
@@ -10070,7 +10581,19 @@ document.getElementById('reset-target').addEventListener('click', () => {
 });
 
 document.getElementById('delete-target').addEventListener('click', () => {
-  if (selectedObject()) deleteSelectedObject();
+  if (selectedObject()) {
+    deleteSelectedObject();
+    return;
+  }
+  if (cameraSelected() && cameraRecords().length > 1) {
+    const historyBefore = captureHistorySnapshot();
+    removeCameraRecord(state.activeCameraId);
+    updateObjectList();
+    updateInspector();
+    pushHistory(historyBefore);
+    markProjectDirty();
+    requestRender(1);
+  }
 });
 document.getElementById('frame-camera').addEventListener('click', frameCamera);
 
@@ -10606,7 +11129,7 @@ function frameContext(quality) {
   const width = Math.max(1, Math.round(region.w * quality));
   const height = Math.max(1, Math.round(region.h * quality));
   const camera = state.view.mode === 'camera'
-    ? buildCameraObjectCamera(width, height)
+    ? buildCameraObjectCamera(width, height, viewportCameraSpec())
     : buildOrbitCamera(width, height);
   return { region, width, height, camera };
 }
@@ -15280,6 +15803,7 @@ function startModal(action) {
   // a drag and made the Edit tool behave differently outside the panel.
   if (state.timelinePreviewPlaying) pauseTimelinePreview();
   const cameraMode = cameraSelected();
+  if (cameraMode) clearCameraAnimationPreview();
   const objects = cameraMode ? [] : selectedObjects();
   const object = cameraMode ? null : selectedObject();
   if (!objects.length && !cameraMode) return;
@@ -16425,7 +16949,9 @@ async function serializeSceneDocument({ allAssets = false } = {}) {
     name: state.sceneName,
     assets: manifest,
     groups: state.groups.map((group) => ({ ...group })),
-    camera: cameraToDocument(state.camera),
+    camera: cameraToDocument(activeCameraRecord()),
+    cameras: cameraRecords().map(cameraRecordToDocument),
+    activeCameraId: state.activeCameraId || activeCameraRecord().id || 'camera',
     objects: state.objects.map(objectToDocument),
     editor: {
       view: { ...state.view, target: [...state.view.target] },
@@ -16759,6 +17285,11 @@ async function applySceneDocument(input, sources = {}) {
   state.voxel = sections.voxel;
   state.play = sections.play;
   state.world = sections.world;
+  state.cameraAnimations = sections.cameraAnimations || [];
+  state.cameraClipId = state.cameraAnimations[0]?.id || null;
+  state.cameraAnimTime = 0;
+  stopCameraAnimationPlayback();
+  clearCameraAnimationPreview();
   state.worldHdriAssets = new Map();
   if (loadedHdri) state.worldHdriAssets.set(loadedHdri.asset.id, loadedHdri);
   resolveSelectedHdri();
@@ -16804,7 +17335,15 @@ async function applySceneDocument(input, sources = {}) {
   state.timelineStateName = null;
   state.animationClipId = null;
   state.timelineTime = 0;
-  state.camera = cameraFromDocument(doc.camera);
+  const sourceCameras = Array.isArray(doc.cameras) && doc.cameras.length
+    ? doc.cameras
+    : [{ id: 'camera', name: 'Camera', ...cameraFromDocument(doc.camera) }];
+  state.cameras = sourceCameras.map((camera, index) => normalizeCameraRecord(camera, index));
+  state.cameraSeq = state.cameras.reduce((max, camera) => Math.max(max, sequenceFromId(camera.id) || 0), state.cameras.length);
+  state.activeCameraId = state.cameras.some((camera) => camera.id === doc.activeCameraId)
+    ? doc.activeCameraId
+    : state.cameras[0].id;
+  state.camera = state.cameras.find((camera) => camera.id === state.activeCameraId) || state.cameras[0];
   const editor = doc.editor || {};
   if (editor.grid) {
     state.gridFloor = editor.grid.floor ?? state.gridFloor;
@@ -16860,14 +17399,7 @@ async function loadSceneFromUrl(url, { assetBase = null } = {}) {
 // --- project commands -------------------------------------------------------
 
 function defaultCameraState() {
-  return {
-    matrix: M4.invert(M4.lookAt([-205.1, 125.8, -460.9], [0, 0, 0], [0, 1, 0])),
-    fov: 48,
-    warp: 0.5,
-    lens: 'perspective',
-    resolution: [1280, 960],
-    orthoHeight: 360,
-  };
+  return defaultCameraRecord();
 }
 
 function defaultViewState() {
@@ -17217,7 +17749,15 @@ function newProject() {
   state.editRevision = 0;
   state.autosavePending = false;
   forgetProject().catch((error) => console.warn('could not clear the last project', error));
-  state.camera = defaultCameraState();
+  state.cameras = [normalizeCameraRecord({ ...defaultCameraState(), id: 'camera', name: 'Camera' }, 0)];
+  state.camera = state.cameras[0];
+  state.activeCameraId = state.camera.id;
+  state.cameraSeq = 1;
+  state.cameraAnimations = [];
+  state.cameraClipId = null;
+  state.cameraAnimTime = 0;
+  stopCameraAnimationPlayback();
+  clearCameraAnimationPreview();
   state.view = defaultViewState();
   state.sceneRadius = 120;
   state.world = defaultWorldSection();
@@ -17425,6 +17965,7 @@ function setCameraInteracting(active) {
 }
 
 function refreshCameraAfterDrag() {
+  clearCameraAnimationPreview();
   if (cameraSelected()) updateInspector();
   else for (const card of pinnedCameraCards()) syncPinnedCameraCard(card);
   markProjectDirty();
@@ -17953,6 +18494,7 @@ function setLens(type) {
   const fov = LENS_FOV[type] || 42;
   const targetCamera = lensTargetIsCamera();
   if (targetCamera) {
+    clearCameraAnimationPreview();
     state.camera.lens = type;
     state.camera.fov = fov;
     if (state.camera.warp == null) state.camera.warp = 0.5;
@@ -18252,6 +18794,31 @@ window.__scene3d = {
     playController.getSession()?.game.triggerAnimation(objectId, name);
     return playController.stateInfo();
   },
+  playSetCamera(id) {
+    const game = state.playback?.game;
+    if (!game) return false;
+    const ok = game.setCamera(String(id || ''));
+    if (ok) playController.advance(0);
+    return ok;
+  },
+  startPlayCameraAnimation(id, options = {}) {
+    const game = state.playback?.game;
+    if (!game) return false;
+    const ok = game.playCameraAnimation(String(id || ''), options);
+    if (ok) playController.advance(0);
+    return ok;
+  },
+  stopPlayCameraAnimation() {
+    const game = state.playback?.game;
+    if (!game) return false;
+    const ok = game.stopCameraAnimation();
+    if (ok) playController.advance(0);
+    return ok;
+  },
+  playCameraState() {
+    const game = state.playback?.game;
+    return game ? game.cameraState() : null;
+  },
   setMapMaterial(objectId, spec = {}) {
     const object = state.objects.find((entry) => entry.id === objectId);
     if (!object) return null;
@@ -18517,8 +19084,185 @@ window.__scene3d = {
     return state.graphEditor;
   },
   select(id, additive = false) {
-    if (id === 'camera') selectCamera({ additive: Boolean(additive) });
-    else selectObject(id, { additive: Boolean(additive) });
+    if (id === 'camera' || cameraRecordById(id)) {
+      selectCamera({ additive: Boolean(additive), id });
+    } else {
+      selectObject(id, { additive: Boolean(additive) });
+    }
+  },
+  cameras() {
+    return {
+      activeCameraId: state.activeCameraId || state.camera.id || 'camera',
+      cameras: cameraRecords().map((camera) => ({
+        ...camera,
+        matrix: camera.matrix.slice(),
+        resolution: [...camera.resolution],
+        active: camera.id === state.activeCameraId,
+      })),
+    };
+  },
+  addCamera(options = {}) {
+    const historyBefore = captureHistorySnapshot();
+    const record = addCameraRecord({ ...options, activate: true });
+    updateObjectList();
+    updateInspector();
+    pushHistory(historyBefore);
+    markProjectDirty();
+    requestRender(1);
+    return { ...record, matrix: record.matrix.slice(), resolution: [...record.resolution] };
+  },
+  removeCamera(id) {
+    const target = id || state.activeCameraId;
+    const historyBefore = captureHistorySnapshot();
+    if (!removeCameraRecord(target)) return false;
+    updateObjectList();
+    updateInspector();
+    pushHistory(historyBefore);
+    markProjectDirty();
+    requestRender(1);
+    return true;
+  },
+  setActiveCamera(id) {
+    if (!cameraRecordById(id)) return false;
+    selectCamera({ id });
+    return true;
+  },
+  renameCamera(id, name) {
+    const historyBefore = captureHistorySnapshot();
+    const record = renameCameraRecord(id, name);
+    if (!record) return null;
+    updateObjectList();
+    updateInspector();
+    pushHistory(historyBefore);
+    markProjectDirty();
+    return record.name;
+  },
+  updateCamera(id, patch = {}) {
+    const historyBefore = captureHistorySnapshot();
+    const record = updateCameraRecord(id, patch);
+    if (!record) return null;
+    updateObjectList();
+    updateInspector();
+    syncToolbar();
+    pushHistory(historyBefore);
+    markProjectDirty();
+    requestRender(1);
+    return { ...record, matrix: record.matrix.slice(), resolution: [...record.resolution] };
+  },
+  cameraAnimations() {
+    return (state.cameraAnimations || []).map((clip) => JSON.parse(JSON.stringify(clip)));
+  },
+  createCameraAnimation(options = {}) {
+    const historyBefore = captureHistorySnapshot();
+    const clip = createCameraAnimationRecord(options);
+    const index = state.cameraAnimations.findIndex((entry) => entry.id === clip.id);
+    if (index >= 0) state.cameraAnimations[index] = clip;
+    else state.cameraAnimations.push(clip);
+    state.cameraClipId = clip.id;
+    state.cameraAnimTime = 0;
+    clearCameraAnimationPreview();
+    pushHistory(historyBefore);
+    updateInspector();
+    markProjectDirty();
+    requestRender(1);
+    return JSON.parse(JSON.stringify(clip));
+  },
+  deleteCameraAnimation(id) {
+    const targetId = id || state.cameraClipId;
+    const index = (state.cameraAnimations || []).findIndex((clip) => clip.id === targetId);
+    if (index < 0) return false;
+    const historyBefore = captureHistorySnapshot();
+    stopCameraAnimationPlayback();
+    state.cameraAnimations.splice(index, 1);
+    if (state.cameraClipId === targetId) {
+      state.cameraClipId = state.cameraAnimations[Math.min(index, state.cameraAnimations.length - 1)]?.id || null;
+    }
+    state.cameraAnimTime = 0;
+    clearCameraAnimationPreview();
+    pushHistory(historyBefore);
+    updateInspector();
+    markProjectDirty();
+    requestRender(1);
+    return true;
+  },
+  saveCameraAnimation(clip) {
+    if (!clip || typeof clip !== 'object' || !clip.id) return null;
+    const historyBefore = captureHistorySnapshot();
+    const next = normalizeCameraAnimationClipState(JSON.parse(JSON.stringify(clip)));
+    const index = state.cameraAnimations.findIndex((entry) => entry.id === next.id);
+    if (index >= 0) state.cameraAnimations[index] = next;
+    else state.cameraAnimations.push(next);
+    state.cameraClipId = next.id;
+    if (state.cameraAnimationPreviewActive) updateCameraAnimationPreview({ request: true });
+    pushHistory(historyBefore);
+    updateInspector();
+    markProjectDirty();
+    requestRender(1);
+    return JSON.parse(JSON.stringify(next));
+  },
+  captureCameraKey(options = {}) {
+    const clip = findCameraAnimationClip(options.clipId) || selectedCameraAnimationClip();
+    if (!clip) return null;
+    const historyBefore = captureHistorySnapshot();
+    const time = options.time == null ? state.cameraAnimTime : Number(options.time) || 0;
+    captureCameraAnimationPose(clip, time, options.cameraId ? cameraRecordById(options.cameraId) : state.camera);
+    if (state.cameraAnimationPreviewActive) updateCameraAnimationPreview({ request: true });
+    pushHistory(historyBefore);
+    syncCameraAnimationUI();
+    markProjectDirty();
+    requestRender(1);
+    return JSON.parse(JSON.stringify(clip));
+  },
+  setCameraAnimationKey(options = {}) {
+    const clip = findCameraAnimationClip(options.clipId) || selectedCameraAnimationClip();
+    if (!clip || !options.property) return null;
+    const historyBefore = captureHistorySnapshot();
+    setCameraAnimationKeyValue(
+      clip,
+      options.property,
+      options.time == null ? state.cameraAnimTime : Number(options.time) || 0,
+      options.value,
+      options.easing || null,
+    );
+    if (state.cameraAnimationPreviewActive) updateCameraAnimationPreview({ request: true });
+    pushHistory(historyBefore);
+    syncCameraAnimationUI();
+    markProjectDirty();
+    requestRender(1);
+    return JSON.parse(JSON.stringify(clip));
+  },
+  cameraAnimationState() {
+    return cameraAnimationStateSnapshot();
+  },
+  setCameraAnimationTime(time, options = {}) {
+    return setCameraAnimationTime(time, options);
+  },
+  playCameraAnimation(id = null) {
+    if (id && findCameraAnimationClip(id)) {
+      state.cameraClipId = id;
+      const clip = findCameraAnimationClip(id);
+      if (clip?.cameraId && cameraRecordById(clip.cameraId)) activateCameraRecord(clip.cameraId);
+      state.cameraAnimTime = 0;
+      clearCameraAnimationPreview();
+    }
+    setCameraAnimationPlaying(true);
+    return cameraAnimationStateSnapshot();
+  },
+  pauseCameraAnimation() {
+    setCameraAnimationPlaying(false);
+    return cameraAnimationStateSnapshot();
+  },
+  stopCameraAnimation() {
+    stopCameraAnimationPlayback();
+    state.cameraAnimationPreviewActive = false;
+    state.cameraAnimationPreview = null;
+    state.cameraAnimTime = 0;
+    syncCameraAnimationUI();
+    requestRender(1);
+    return cameraAnimationStateSnapshot();
+  },
+  advanceCameraAnimation(dt) {
+    return advanceCameraAnimationPreview(dt);
   },
   selectPart(objectId, partKey, additive = false) {
     return selectVectorPart(objectId, partKey, { additive: Boolean(additive) });
@@ -18899,6 +19643,9 @@ window.__scene3d = {
           level: info.level,
           player: info.player,
           entities: info.entities,
+          cameraId: info.cameraId || null,
+          cameraAnimation: info.cameraAnimation || null,
+          camera: info.camera || null,
         };
       })(),
       pickThroughTransparent: state.pickThroughTransparent,
@@ -19029,6 +19776,8 @@ window.__scene3d = {
         texture: object.texture ? [object.texture.width, object.texture.height] : null,
       })),
       camera: {
+        id: state.camera.id || state.activeCameraId || 'camera',
+        name: state.camera.name || 'Camera',
         matrix: state.camera.matrix,
         transform: decompose(state.camera.matrix),
         fov: state.camera.fov,
@@ -19039,6 +19788,19 @@ window.__scene3d = {
         cropAspect: state.camera.cropAspect !== false,
         aimFit: state.camera.aimFit === true,
       },
+      cameras: {
+        activeCameraId: state.activeCameraId || state.camera.id || 'camera',
+        list: cameraRecords().map((camera) => ({
+          id: camera.id,
+          name: camera.name || camera.id,
+          active: camera.id === state.activeCameraId,
+          matrix: camera.matrix.slice(),
+          fov: camera.fov,
+          lens: camera.lens,
+          resolution: [...camera.resolution],
+        })),
+      },
+      cameraAnimation: cameraAnimationStateSnapshot(),
       cameraFitInfo: state.cameraFitInfo,
       renderCount: state.renderCount || 0,
       continuousRender: state.continuousRender,
@@ -19169,6 +19931,102 @@ renderModeGroup.addEventListener('click', (event) => {
   if (button) setRenderMode(button.dataset.render);
 });
 fitKeepButton.addEventListener('click', () => fitCameraToSelection({ aim: state.camera.aimFit === true }));
+addCameraButton?.addEventListener('click', () => {
+  const historyBefore = captureHistorySnapshot();
+  addCameraRecord({ activate: true });
+  updateObjectList();
+  updateInspector();
+  pushHistory(historyBefore);
+  markProjectDirty();
+  requestRender(1);
+});
+cameraClipSelect?.addEventListener('change', () => {
+  const id = cameraClipSelect.value || null;
+  state.cameraClipId = id;
+  const clip = findCameraAnimationClip(id);
+  stopCameraAnimationPlayback();
+  state.cameraAnimationPreviewActive = false;
+  state.cameraAnimationPreview = null;
+  state.cameraAnimTime = 0;
+  if (clip?.cameraId && cameraRecordById(clip.cameraId)) activateCameraRecord(clip.cameraId);
+  updateObjectList();
+  updateInspector();
+  requestRender(1);
+});
+cameraClipNew?.addEventListener('click', () => {
+  const historyBefore = captureHistorySnapshot();
+  const clip = createCameraAnimationRecord({ capturePose: true });
+  state.cameraAnimations.push(clip);
+  state.cameraClipId = clip.id;
+  state.cameraAnimTime = 0;
+  stopCameraAnimationPlayback();
+  clearCameraAnimationPreview();
+  pushHistory(historyBefore);
+  updateInspector();
+  markProjectDirty();
+  requestRender(1);
+});
+cameraClipDelete?.addEventListener('click', () => {
+  const clip = selectedCameraAnimationClip();
+  if (!clip) return;
+  const historyBefore = captureHistorySnapshot();
+  stopCameraAnimationPlayback();
+  state.cameraAnimations = state.cameraAnimations.filter((entry) => entry.id !== clip.id);
+  state.cameraClipId = state.cameraAnimations[0]?.id || null;
+  state.cameraAnimTime = 0;
+  clearCameraAnimationPreview();
+  pushHistory(historyBefore);
+  updateInspector();
+  markProjectDirty();
+  requestRender(1);
+});
+cameraClipDuration?.addEventListener('change', () => {
+  const clip = selectedCameraAnimationClip();
+  if (!clip) return;
+  const next = Math.max(0.05, Number(cameraClipDuration.value) || 1);
+  const historyBefore = captureHistorySnapshot();
+  clip.duration = next;
+  state.cameraAnimTime = Math.min(state.cameraAnimTime, next);
+  if (state.cameraAnimationPreviewActive) updateCameraAnimationPreview({ request: true });
+  pushHistory(historyBefore);
+  syncCameraAnimationUI();
+  markProjectDirty();
+  requestRender(1);
+});
+cameraClipLoop?.addEventListener('change', () => {
+  const clip = selectedCameraAnimationClip();
+  if (!clip) return;
+  const historyBefore = captureHistorySnapshot();
+  clip.loop = cameraClipLoop.checked;
+  pushHistory(historyBefore);
+  markProjectDirty();
+});
+cameraClipScrub?.addEventListener('input', () => {
+  if (state.cameraAnimationPlaying) stopCameraAnimationPlayback();
+  setCameraAnimationTime(Number(cameraClipScrub.value) || 0, { preview: true });
+});
+cameraKeyCapture?.addEventListener('click', () => {
+  const clip = selectedCameraAnimationClip();
+  if (!clip) return;
+  const historyBefore = captureHistorySnapshot();
+  captureCameraAnimationPose(clip, state.cameraAnimTime, state.camera);
+  if (state.cameraAnimationPreviewActive) updateCameraAnimationPreview({ request: true });
+  pushHistory(historyBefore);
+  syncCameraAnimationUI();
+  markProjectDirty();
+  requestRender(1);
+});
+cameraClipPlay?.addEventListener('click', () => {
+  if (state.timelinePreviewPlaying) pauseTimelinePreview();
+  setCameraAnimationPlaying(!state.cameraAnimationPlaying);
+});
+cameraClipStop?.addEventListener('click', () => {
+  stopCameraAnimationPlayback();
+  clearCameraAnimationPreview({ request: true });
+  state.cameraAnimTime = 0;
+  syncCameraAnimationUI();
+  requestRender(1);
+});
 fitCropToggle?.addEventListener('click', () => {
   state.camera.cropAspect = state.camera.cropAspect === false;
   syncCameraFitToggles();

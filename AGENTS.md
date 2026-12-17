@@ -40,6 +40,7 @@ engine/src/            shared core, plain ESM, zero dependencies
   parts.js             addressable parts: local transforms, deltas, verify
   mat4.js              4x4 matrices, column-major, view space +Z forward
   camera.js            ortho / perspective / fisheye as project + ray pairs
+  camera-animation.js  pure camera clip sampler (pose/look-at/lens tracks)
   resolution.js        DPR, raster and texture pixel budgets for view/export
   project.js           object -> screen: chord refinement, near clip, lines
   frame.js             browser-safe per-frame loop (parts -> compile -> raster)
@@ -148,6 +149,7 @@ node tools/parts.mjs corpus/user/X.svg --verify
 node tools/parts.mjs corpus/user/X.svg --check <part> --at 10,-5 --rotate 20
 node tools/3d.mjs --self-test                  # 3D invariants (see below)
 node tools/camera-check.mjs                    # bounded FOV/fit/alignment assertion suite
+node tools/camera-animation-check.mjs           # multi-camera, camera clips, Play/Lili parity
 node tools/clip-check.mjs                      # crossing planes must flip per pixel
 node tools/pick-check.mjs                      # rendered-pixel picking, groups, scene names
 node tools/extrude-check.mjs                   # vector/face extrusion, history, project round-trip
@@ -2256,6 +2258,40 @@ Each of these was a real bug. Do not reintroduce them.
      feeds editor, runtime and Lili; RLE/ZIPS/ZIP/NONE EXR fixtures round-trip
      with max sample error < 3e-8. `world-check` now records 131 assertions.
 
+187. **Scene cameras are records and `scene.camera` is the active mirror.**
+     `scene.cameras` (id, name, camera fields) + `activeCameraId` is the
+     authored source; migration turns the old singular camera into a `camera`
+     record and `scene.camera` is normalized from the active record for legacy
+     readers. `state.camera` is an alias to the selected record in
+     `state.cameras`, so existing FOV/fit/modal code cannot drift. The editor
+     lists every camera with an active badge, Add camera activates a clone,
+     selecting activates and records undo, and Delete refuses the last camera
+     and reassigns bound clips. Play, exports and the Lili renderer resolve the
+     active camera from the records; preview/Play overrides are non-destructive
+     copies. Camera records and active id round-trip through scene.json, folder
+     projects, bundles and undo; removing a camera was fixed to stop
+     `cameraRecords()` from re-adding the removed `state.camera` reference.
+188. **Camera animations are deterministic clip data sampled by one pure
+     evaluator in editor preview, Play, export and Lili.** `cameraAnimations`
+     clips bind to a camera id with duration/loop and keyed position, rotation,
+     target (look-at override), fov, warp and orthoHeight tracks over the
+     existing easing model. `engine/src/camera-animation.js` samples without
+     mutating the base record; loop wraps, one-shot clamps and reports finished.
+     Editor preview scrubs/plays through a non-destructive camera override and
+     exits preview on authored camera edits; Capture key writes all five
+     channels at the playhead. `runtime/game.js` advances animations on the
+     fixed clock inside fixed steps, renderState interpolates the camera, and
+     trigger actions + the public game API add `setCamera`,
+     `playCameraAnimation` and `stopCameraAnimation`. Editor Play renders
+     through the runtime camera only when the active camera differs or a clip
+     is active, so camera navigation during unclipped Play still works;
+     authored cameras are never mutated and Stop restores the saved view.
+     `camera-animation-check` covers 70 assertions, including runtime trigger
+     ordering, one-shot hold, deterministic Play snapshots, and Lili renderer
+     camera switching/playback; pixel diffs: camera switch 115,935 px (17.62 %),
+     animation mid 70,498 px (10.71 %), animation end 104,114 px (15.82 %),
+     Play camera switch 114,482 px (17.40 %).
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
@@ -3037,6 +3073,112 @@ Objects with any AABB corner behind the near plane, or requiring more than the
 not the viewport, and records one undo step. `window.__scene3d.fitCameraToSelection({
 aim, distance, margin })` exposes the same operation.
 
+## Multiple cameras and camera animation
+
+The scene document (v2) stores cameras as records in `cameras`, with
+`activeCameraId` naming the active camera. Each record carries
+`id`, `name`, `matrix`, `lens`, `fov`, `warp`, `resolution`, `orthoHeight`,
+`cropAspect` and `aimFit`. The legacy top-level `camera` field remains a
+normalized mirror of the active record, so older tools and v1/v2 documents keep
+working; migration upgrades a singular camera into `cameras: [{ id: 'camera',
+name: 'Camera', ...camera }]`. Duplicate ids are disambiguated during
+normalization and an invalid `activeCameraId` falls back to the first camera.
+`activeCameraFromDocument(doc)` returns the active record for runtime readers.
+
+Editor behaviour:
+
+- The scene list renders one `CAM` row per camera with a gold swatch; the active
+  camera shows `ACTIVE` and a ring on its swatch. Clicking a row edits and
+  activates that camera (and records one undo entry when the active id
+  changes). `+ Camera` in the scene header appends a camera cloned from the
+  active one (`camera2`, `Camera 2`, ...), activates it and records undo.
+- The camera inspector shows the selected camera's name; Delete removes a
+  camera only while more than one exists, reassigns any camera clips bound to
+  it, and undoes as one step. Camera alignment/distribution and exports use the
+  active record; `state.camera` is an alias/reference to the selected camera
+  record so all existing FOV/fit/modal paths mutate the same data.
+- API: `cameras()`, `addCamera()`, `removeCamera(id)`, `setActiveCamera(id)`,
+  `renameCamera(id, name)`, `updateCamera(id, patch)`; `select('camera')` and
+  `select(cameraId)` select/activate a camera. `measure().cameras` reports the
+  active id and cloned records.
+
+### Camera animation clips
+
+`cameraAnimations` is an optional scene section of versioned clips:
+
+```json
+{
+  "id": "cameraAnimation1",
+  "name": "Dolly",
+  "cameraId": "camera2",
+  "duration": 2,
+  "loop": false,
+  "tracks": [
+    { "property": "position", "keys": [{ "time": 0, "value": [220, 120, -260], "easing": "linear" }] },
+    { "property": "target", "keys": [{ "time": 0, "value": [0, 20, 0] }] },
+    { "property": "fov", "keys": [{ "time": 0, "value": 38 }, { "time": 2, "value": 56 }] }
+  ]
+}
+```
+
+Supported properties: `position` (world eye), `rotation` (Euler degrees),
+`target` (world look-at point; when keyed it overrides rotation so flythroughs
+and orbits can track a subject without solving Euler angles), `fov`, `warp`
+and `orthoHeight`. Keys reuse the same easing values as object clips
+(`linear`, `step`, `easeIn`, `easeOut`, `easeInOut`). `cameraAnimation.js`
+exports `sampleCameraAnimation(clip, baseCamera, time)` which returns a new
+camera record and never mutates the authored one; loop clips wrap, one-shot
+clips clamp and report `finished`.
+
+Editor authoring lives in the camera inspector's **Camera animation** block:
+Clip select (New/Delete), Duration, Loop, Time scrubber, Capture key, Play and
+Stop. Capture key writes position, rotation, fov, warp and orthoHeight at the
+current playhead from the authored camera pose. Scrubbing or Play switches to
+Camera view and previews through `state.cameraAnimationPreview`, a
+non-destructive override used only while previewing; moving/rotating the
+camera, editing lens fields or capturing a pose exits preview so the authored
+camera edits normally. Preview playback has a deterministic
+`advanceCameraAnimation(dt)` API and stops cleanly at the end of one-shot clips.
+API: `createCameraAnimation`, `deleteCameraAnimation`, `saveCameraAnimation`,
+`captureCameraKey`, `setCameraAnimationKey`, `setCameraAnimationTime`,
+`playCameraAnimation`, `pauseCameraAnimation`, `stopCameraAnimation`,
+`advanceCameraAnimation`, `cameraAnimationState`, `cameraAnimations()`.
+
+### Runtime, Play and Lili playback
+
+- `runtime/game.js` resolves the active camera from `scene.cameras` and
+  advances a camera animation on the fixed simulation clock (render
+  interpolation included). Trigger actions add `setCamera`,
+  `playCameraAnimation` (optional `loop`, `speed`) and
+  `stopCameraAnimation`; one-shot clips hold their final pose until stopped or
+  another camera is selected. Public game API methods `setCamera`,
+  `playCameraAnimation`, `stopCameraAnimation`, `cameraState`, `cameras`,
+  `cameraAnimations` route to the same renderer methods.
+- Editor Play renders through the runtime active/animated camera when it
+  differs from the authored active camera or a camera animation is active, and
+  otherwise keeps using the authored `state.camera` so camera navigation
+  during Play still works. Authored camera records are never mutated; Stop
+  restores the saved view and leaves `scene.json` untouched. APIs:
+  `playSetCamera`, `startPlayCameraAnimation`, `stopPlayCameraAnimation`,
+  `playCameraState`.
+- `integrations/lilis/renderer.js` owns the same camera map, active camera and
+  clip playback: `setCamera`, `playCameraAnimation`, `stopCameraAnimation`,
+  `cameraState`, `cameras`, `cameraAnimations`; `game-api.js` maps trigger
+  actions onto them. `engine/src/camera-animation.js` is in the exported vendor
+  file list. Camera animation clips and camera records survive project bundles,
+  snapshots and scene reload.
+- Rendering parity in `camera-animation-check`: switching active cameras
+  changed 115,935 px (17.62 %) of the viewport; mid-animation frame changed
+  70,498 px (10.71 %) from the start and 104,114 px (15.82 %) to the end;
+  Play camera switching changed 114,482 px (17.40 %). Two editor Play runs of
+  the same camera animation matched bit-for-bit.
+
+Not yet implemented: the gameplay follow-camera foundation (look-ahead, lag,
+dead zone, camera zones/volumes with blended transitions, occlusion avoidance,
+camera shakes, camera-relative movement) and automatic cross-fades between
+camera clips. Those build on this multi-camera + clip contract.
+
+
 ## Image export
 
 The toolbar **Export** button opens a modal image exporter. It renders the
@@ -3671,6 +3813,17 @@ interpretable.
   project dirty while selecting an object does not. A raster fixture in
   `corpus/probe/` proves original image bytes survive the round-trip.
 
+- Camera/multi-camera checks: `node tools/camera-animation-check.mjs` (70
+  assertions) pins schema camera migration/active mirror, camera animation
+  normalization and sampling, runtime trigger actions (`setCamera`,
+  `playCameraAnimation`, `stopCameraAnimation`), public game API routing, the
+  editor camera list (+ Add camera, active badge, rename, delete/undo),
+  scene.json round-trip, camera animation authoring/preview/Capture key,
+  non-destructive preview, deterministic one-shot playback, Play camera
+  switching and animation with authored data untouched, Stop restoration, and
+  the Lili renderer plugin camera contract. Screenshots and report go to
+  `out/camera-animation-check/`.
+
 - Resolution checks: `node tools/resolution-check.mjs` runs a DPR-2 scene,
   verifies the backing canvas and auto material texture size, exports above the
   viewport size, re-bakes a clip probe at the projected export size, checks the
@@ -4051,6 +4204,70 @@ version that exercises the real contract; polish belongs to Milestone B.
 - Exit: a pixel railing imports as a voxel prop that renders, picks and collides; automatic
   side colours are acceptable. Paint/carve tools are Milestone B.
 
+**A9. Shared input layer with Lux-Pad.**
+- Add a deterministic input adapter shared by editor Play, the runtime and the Lili
+  renderer: keyboard + [Lux-Pad](https://github.com/L1lith/Lux-Pad) (0.2.x)
+  gamepad state sampled once per animation frame into a plain action snapshot
+  (`moveX`, `moveZ`, `jump`, `interact`, `confirm`, `cancel`, `menu`, …) with
+  frame-latched edge flags (`jumpPressed`, `interactPressed`, …). The pure
+  simulation (`runtime/game.js`) only receives that snapshot and never touches
+  `navigator` or `Gamepad` objects.
+- Keep `engine/` and `runtime/` zero-dependency: Lux-Pad lives behind an
+  injected input provider in `app/` and `integrations/lilis/` (or a vendored ESM
+  bundle with MIT + SDL_GameControllerDB zlib notices). Prefer `lux-pad/core`
+  or `lux-pad/custom` in shipped projects; the full 2,300-row SDL database is
+  optional in an editor controller panel.
+- Action layer: default action→canonical mappings, active-device switching,
+  gamepad hotplug, haptics for impacts/action commands, and a controller setup
+  panel using `createRemapSession`/`runRemapWizard`/`createProfileStore`.
+  Profiles are user game settings (localStorage keyed by controller
+  fingerprint), never scene project data. Full action rebinding (gamepad +
+  keyboard, conflicts, contexts) sits above Lux-Pad's canonical hardware remap.
+- Tests inject fake `navigator`/gamepad snapshots (`createLuxPad({ navigator,
+  now, requestAnimationFrame })`) and assert identical fixed-step results in
+  editor Play and the Lili export; a real controller is not required in CI.
+- Exit: keyboard and gamepad drive the same actions; a recorded input sequence
+  produces identical snapshots in Play and Lili; remap profiles persist and
+  apply live; no per-frame input polling inside the simulation.
+
+**A10. Multiple cameras, camera animation, and gameplay camera foundation.**
+- **Multiple cameras:** `scene.cameras` is an authored array of camera records
+  (`id`, `name`, `matrix`, `lens`, `fov`, `warp`, `resolution`, `orthoHeight`,
+  `cropAspect`, `aimFit`) plus `activeCameraId`. `scene.camera` remains a
+  normalized mirror of the active camera for v1/v2 readers and old checks.
+  Editor: camera rows in the scene list, Add camera, select activates, rename,
+  delete (never below one), active marker, undo/redo; API
+  `cameras()/addCamera()/removeCamera()/setActiveCamera()/renameCamera()/updateCamera()`.
+  Runtime, Play, exports and the Lili renderer resolve the active camera record
+  rather than assuming one global camera.
+- **Camera animations:** dedicated `cameraAnimations` section (versioned,
+  normalized) with clips bound to a camera id: `duration`, `loop`, and
+  keyframe tracks for `position` (world eye), `rotation` (Euler degrees),
+  optional `target` (look-at point, overrides rotation), `fov`, `warp` and
+  `orthoHeight`, reusing the existing easing/sample model. A shared pure
+  evaluator (`engine/src/camera-animation.js`) samples a clip against a base
+  camera without mutating authored data. Editor: camera inspector animation
+  block (clip select, New/Delete, duration/loop, Capture key, Scan/scrub,
+  Play/Pause, time readout) previews through a non-destructive camera override;
+  camera editing exits preview so keys can be captured from the real camera.
+- **Runtime/Play/Lili playback:** deterministic camera animation state advances
+  on the fixed simulation clock; trigger actions add `setCamera`,
+  `playCameraAnimation` and `stopCameraAnimation`; one-shot clips hold their
+  last pose when finished until stopped or changed. Editor Play renders
+  through the runtime active/animated camera without mutating authored camera
+  records; Stop restores the authored view exactly. Exports use the active
+  camera or the sampled clip pose. The Lili renderer plugin and game API expose
+  the same camera actions.
+- **Gameplay camera foundation (next camera step):** follow camera with
+  look-ahead/lag/dead zone, camera zones/volumes and blended transitions,
+  camera-relative character movement, occlusion/collision avoidance, and
+  triggerable camera shakes/cutscene playback. This phase establishes the
+  multi-camera + clip contracts those build on.
+- Exit: two cameras switch in editor Play and the exported Lili project with
+  identical camera matrices; a keyed camera flythrough scrubs and plays back
+  deterministically; authored camera data is untouched by Play; scene
+  save/load and undo restore cameras and clips.
+
 **Milestone A exit criterion (the acceptance test):** from a clean project, author a small
 level with box/plane geometry and a seamless map material; place a rigged Inkscape character
 with idle/walk/jump clips and a minimal state machine; give it gravity, floor/box collision,
@@ -4169,6 +4386,7 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
 - **A8 in the slice, B4 after:** the minimal voxel import proves the data model without the
   UI-heavy paint/carve workspace. B4 is isolated enough to run as a parallel track once
   A1/A3 land, if two work streams exist.
+- **A9/A10 alongside A2/A3:** gamepad/remapping and cameras are interaction foundations; the gameplay follow-camera and camera-relative movement build on the multi-camera and camera-animation contracts before authoring many levels.
 - **Not now:** general mesh modelling/sculpting, a full UV unwrap/atlas editor (use xatlas
   only if importing external meshes), a general-purpose physics engine, WebGPU parity for
   new features (WebGL2 is the game-runtime target), and audio before B7.
@@ -4338,6 +4556,17 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
     viewport exports are the only places the sky is drawn. Environment lighting
     on WebGPU falls back to lit WebGL2 in the editor rather than running lit
     WGSL shaders.
+
+
+29. Camera foundation limits: multiple cameras and keyframed camera clips are
+    implemented, but there is no gameplay follow camera yet (look-ahead, lag,
+    dead zone, camera zones/volumes with blended transitions, occlusion
+    avoidance, camera shake, camera-relative character movement), and there is
+    no automatic cross-fade between camera clips. Camera clips animate a clip's
+    bound camera on the fixed clock; moving a camera through the editor still
+    uses the existing modal transform tools. The Lili renderer resolves the
+    active camera and clips but, like the retained runtime, only implements
+    perspective/orthographic projection; fisheye remains an editor/export path.
 
 ## Conventions
 
