@@ -855,12 +855,12 @@ try {
   assert(renderedOpen.overlayDebug?.renderMode === 'rendered'
     && renderedOpen.overlayDebug.grid === false
     && renderedOpen.overlayDebug.axes === false
-    && renderedOpen.overlayDebug.axisGizmo === false
+    && renderedOpen.overlayDebug.axisGizmo === true
     && renderedOpen.overlayDebug.pageOutlines === false
     && renderedOpen.overlayDebug.selectionOutlines === false
     && renderedOpen.overlayDebug.cameraObjects === false
     && renderedOpen.overlayDebug.collisionOverlays === false,
-    `Rendered mode hides grid, axes, gizmo and outline shapes (${JSON.stringify(renderedOpen.overlayDebug)})`);
+    `Rendered mode hides grid, scene axes and outline shapes while keeping the navigation gizmo (${JSON.stringify(renderedOpen.overlayDebug)})`);
   assert(renderedOpen.overlayDebug?.animationPaths === true
     && (renderedPath?.trajectory?.points?.length || 0) > 8
     && renderedPath?.nodes?.filter((node) => node.selected).length === 1,

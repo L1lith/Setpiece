@@ -441,6 +441,7 @@ const exportQuality = document.getElementById('export-quality');
 const exportQualityOutput = document.getElementById('export-quality-output');
 const exportMotionRow = document.getElementById('export-motion-row');
 const exportMotion = document.getElementById('export-motion');
+let exportMotionUserSelected = false;
 const exportRangeRow = document.getElementById('export-range-row');
 const exportRangeStart = document.getElementById('export-range-start');
 const exportRangeEnd = document.getElementById('export-range-end');
@@ -12651,13 +12652,15 @@ function paint() {
     drawAxisConstraint(camera, region);
   }
   if (state.view.mode === 'camera') ctx2d.restore();
-  if (!rendered) drawAxisGizmo(camera);
-  if (axisGizmoEl) axisGizmoEl.style.display = rendered ? 'none' : '';
+  // The axis gizmo is a navigation control, not a scene axis: keep it visible
+  // in Rendered mode so navigation and the FPS-meter placement stay stable.
+  drawAxisGizmo(camera);
+  if (axisGizmoEl) axisGizmoEl.style.display = '';
   state.overlayDebug = {
     renderMode: state.renderMode,
     grid: !rendered,
     axes: !rendered,
-    axisGizmo: !rendered,
+    axisGizmo: true,
     pageOutlines: !rendered,
     selectionOutlines: !rendered,
     cameraObjects: !rendered,
@@ -13150,11 +13153,16 @@ async function supportedMp4Codec(width, height, fps) {
 
 function animationMotionValue(options) {
   const motion = String(options.motion || 'play');
-  if (motion === 'play') return { mode: 'play', clip: null };
+  if (motion === 'play') return { mode: 'play', clip: null, cameraClip: null };
+  if (motion.startsWith('camera:')) {
+    const cameraClip = (state.cameraAnimations || []).find((entry) => entry.id === motion.slice(7)) || null;
+    if (cameraClip) return { mode: 'camera', clip: null, cameraClip };
+    return { mode: 'play', clip: null, cameraClip: null };
+  }
   const clipId = motion.startsWith('clip:') ? motion.slice(5) : motion;
   const clip = state.animations.find((entry) => entry.id === clipId) || null;
-  if (clip) return { mode: 'clip', clip };
-  return { mode: 'play', clip: null };
+  if (clip) return { mode: 'clip', clip, cameraClip: null };
+  return { mode: 'play', clip: null, cameraClip: null };
 }
 
 async function exportAnimatedScene(options) {
@@ -13177,8 +13185,33 @@ async function exportAnimatedScene(options) {
   const style = options.style === 'editor' ? 'editor' : 'rendered';
   let background = options.background || 'transparent';
   if (formatKey === 'mp4' && background === 'transparent') background = 'white';
-  const camera = source === 'camera' ? buildCameraObjectCamera(w, h) : buildOrbitCamera(w, h);
+  const orbitCamera = source === 'orbit' ? buildOrbitCamera(w, h) : null;
   const motion = animationMotionValue(options);
+  const baseCameraRecord = activeCameraRecord() || state.camera;
+  // Camera animation in an animated export: an explicit camera clip is used
+  // as-is; an object clip with a camera source also layers the active camera's
+  // selected clip so authored camera motion is not silently dropped. Play
+  // simulation instead reads the runtime camera from renderState each frame.
+  const cameraClip = source === 'camera' && motion.mode !== 'play'
+    ? (motion.cameraClip
+      || (motion.mode === 'clip' ? selectedCameraAnimationClip() : null))
+    : null;
+  const cameraForTime = (time, playCameraSpec = null) => {
+    if (source === 'orbit') return orbitCamera || buildOrbitCamera(w, h);
+    if (motion.mode === 'play' && playCameraSpec) {
+      return buildCameraObjectCamera(w, h, playCameraSpec);
+    }
+    if (cameraClip) {
+      const sampled = sampleCameraAnimation(
+        cameraClip,
+        cameraAnimationClipCamera(cameraClip) || baseCameraRecord,
+        time,
+      );
+      return buildCameraObjectCamera(w, h, sampled.camera);
+    }
+    return buildCameraObjectCamera(w, h, baseCameraRecord);
+  };
+  const camera = cameraForTime(rangeStart);
 
   let clipObject = null;
   if (motion.mode === 'clip') {
@@ -13227,13 +13260,17 @@ async function exportAnimatedScene(options) {
         const parts = objectPartPlaces(sample, clipObject.id, (part) => partPivotForTrack(clipObject, part));
         const matrix = applyObjectTracks(clipObject.matrix, tracks);
         const opacity = animationOpacity(tracks, clipObject.opacity ?? 1);
-        const visible = animationVisible(tracks, clipObject.visible !== false);
+        const visible = animationVisible(clipObject.visible !== false);
         const partStates = objectPartStates(sample, clipObject.id);
         state.exportOverride = {
           exclusive: false,
           entries: new Map([[clipObject.id, { matrix, parts, partStates, opacity, visible }]]),
         };
-        return;
+        return null;
+      }
+      if (motion.mode === 'camera') {
+        state.exportOverride = null;
+        return null;
       }
       while (playGame.clock + 1e-9 < time) playGame.stepFixed();
       const alpha = clamp(
@@ -13253,11 +13290,13 @@ async function exportAnimatedScene(options) {
         });
       }
       state.exportOverride = { exclusive: true, entries };
+      return rendered.camera || null;
     };
     const renderAt = (time, session) => {
-      sampleFrame(time);
+      const playCameraSpec = sampleFrame(time);
+      const frameCamera = cameraForTime(time, playCameraSpec);
       if (session) {
-        const frame = session.renderFrame(camera, background);
+        const frame = session.renderFrame(frameCamera, background);
         if (!frame.ok) {
           const error = new Error(`retained export unavailable: ${frame.reason || 'render'}`);
           error.gpuFallback = true;
@@ -13271,7 +13310,7 @@ async function exportAnimatedScene(options) {
         width: w,
         height: h,
         background,
-        camera,
+        camera: frameCamera,
       });
       return { canvas: rendered.canvas, timings: rendered.timings, acceleration: 'cpu' };
     };
@@ -13310,7 +13349,10 @@ async function exportAnimatedScene(options) {
           frames: frameCount,
           fps,
           range: [rangeStart, rangeEnd],
-          motion: motion.mode === 'clip' ? `clip:${motion.clip.id}` : 'play',
+          motion: motion.mode === 'clip'
+            ? `clip:${motion.clip.id}`
+            : (motion.mode === 'camera' ? `camera:${motion.cameraClip.id}` : 'play'),
+          cameraClipId: cameraClip?.id || null,
           acceleration,
           timings: {
             compile: compileMs,
@@ -13409,7 +13451,10 @@ async function exportAnimatedScene(options) {
           frames: frameCount,
           fps,
           range: [rangeStart, rangeEnd],
-          motion: motion.mode === 'clip' ? `clip:${motion.clip.id}` : 'play',
+          motion: motion.mode === 'clip'
+            ? `clip:${motion.clip.id}`
+            : (motion.mode === 'camera' ? `camera:${motion.cameraClip.id}` : 'play'),
+          cameraClipId: cameraClip?.id || null,
           codec: codecInfo.codec,
           acceleration,
           timings: {
@@ -13548,7 +13593,29 @@ function downloadBlob(blob, fileName) {
   setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
-function syncExportMotionOptions() {
+function preferredExportMotion(source = exportSource?.value || 'orbit') {
+  const activeCameraId = state.camera?.id || state.activeCameraId;
+  if (source === 'camera') {
+    for (const clip of state.cameraAnimations || []) {
+      if (!clip?.id) continue;
+      if (!activeCameraId || !clip.cameraId || clip.cameraId === activeCameraId) {
+        const selected = selectedCameraAnimationClip();
+        if (selected && (state.cameraAnimations || []).some((entry) => entry.id === selected.id)) {
+          return `camera:${selected.id}`;
+        }
+        return `camera:${clip.id}`;
+      }
+    }
+  }
+  const selected = selectedObject();
+  const machine = selected
+    ? state.stateMachines.find((entry) => entry.objectId === selected.id)
+    : null;
+  if (machine || !state.animations.length) return 'play';
+  return `clip:${state.animations[0].id}`;
+}
+
+function syncExportMotionOptions({ sourceChanged = false } = {}) {
   if (!exportMotion) return;
   const previous = exportMotion.value;
   exportMotion.replaceChildren();
@@ -13556,6 +13623,12 @@ function syncExportMotionOptions() {
   play.value = 'play';
   play.textContent = 'Play simulation';
   exportMotion.appendChild(play);
+  for (const clip of state.cameraAnimations || []) {
+    const option = document.createElement('option');
+    option.value = `camera:${clip.id}`;
+    option.textContent = `Camera Clip · ${clip.name || clip.id}`;
+    exportMotion.appendChild(option);
+  }
   for (const clip of state.animations) {
     const option = document.createElement('option');
     option.value = `clip:${clip.id}`;
@@ -13563,13 +13636,12 @@ function syncExportMotionOptions() {
     exportMotion.appendChild(option);
   }
   const values = [...exportMotion.options].map((option) => option.value);
-  if (!previous || !values.includes(previous)) {
-    const selected = selectedObject();
-    const machine = selected
-      ? state.stateMachines.find((entry) => entry.objectId === selected.id)
-      : null;
-    if (machine || !state.animations.length) exportMotion.value = 'play';
-    else exportMotion.value = `clip:${state.animations[0].id}`;
+  const source = exportSource?.value || 'orbit';
+  const preferred = preferredExportMotion(source);
+  const staleCameraMotion = source !== 'camera' && previous.startsWith('camera:');
+  if (sourceChanged || !exportMotionUserSelected || !previous || !values.includes(previous) || staleCameraMotion) {
+    exportMotion.value = values.includes(preferred) ? preferred : (values.includes('play') ? 'play' : values[0]);
+    if (sourceChanged) exportMotionUserSelected = false;
   } else {
     exportMotion.value = previous;
   }
@@ -13578,6 +13650,14 @@ function syncExportMotionOptions() {
 function setDefaultRangeForMotion() {
   if (!exportMotion || !exportRangeStart || !exportRangeEnd) return;
   const value = exportMotion.value;
+  if (value.startsWith('camera:')) {
+    const clip = (state.cameraAnimations || []).find((entry) => entry.id === value.slice(7));
+    if (clip) {
+      exportRangeStart.value = '0';
+      exportRangeEnd.value = String(Math.max(0.1, Number(cameraAnimationDuration(clip)) || 1));
+      return;
+    }
+  }
   if (value.startsWith('clip:')) {
     const clip = state.animations.find((entry) => entry.id === value.slice(5));
     if (clip) {
@@ -13713,11 +13793,12 @@ function syncExportSettings({ resetSize = false, sourceChanged = false } = {}) {
 function openExportPanel() {
   if (state.modal) confirmModal();
   syncExportAspectLockUI();
+  const previousSource = exportSource.value;
   exportSource.value = state.view.mode === 'camera' ? 'camera' : 'orbit';
   if (exportStyle) exportStyle.value = state.renderMode;
-  const hadMotion = Boolean(exportMotion?.value);
-  syncExportMotionOptions();
-  if (!hadMotion) setDefaultRangeForMotion();
+  const previousMotion = exportMotion?.value || '';
+  syncExportMotionOptions({ sourceChanged: previousSource !== exportSource.value });
+  if (!previousMotion || exportMotion.value !== previousMotion) setDefaultRangeForMotion();
   syncExportSettings({ sourceChanged: true });
   exportBackdrop.hidden = false;
   exportRunButton.disabled = false;
@@ -20889,9 +20970,14 @@ document.getElementById('export-cancel').addEventListener('click', closeExportPa
 exportBackdrop.addEventListener('click', (event) => {
   if (event.target === exportBackdrop) closeExportPanel();
 });
-exportSource.addEventListener('change', () => syncExportSettings({ sourceChanged: true }));
+exportSource.addEventListener('change', () => {
+  syncExportMotionOptions({ sourceChanged: true });
+  setDefaultRangeForMotion();
+  syncExportSettings({ sourceChanged: true });
+});
 exportFormat.addEventListener('change', () => syncExportSettings());
 exportMotion?.addEventListener('change', () => {
+  exportMotionUserSelected = true;
   setDefaultRangeForMotion();
   syncExportSettings();
 });

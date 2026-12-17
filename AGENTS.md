@@ -2355,9 +2355,10 @@ Each of these was a real bug. Do not reintroduce them.
      the path and nodes remain. The path overlay runs whenever a selected
      target has a clip in Editor (Timeline open or closed), and in Rendered
      only when the Timeline is open for the selected target. Rendered mode
-     skips the world grid, X/Y/Z axis guides, axis origin marker, axis gizmo
-     (DOM element hidden too), page/object outlines, selection boxes,
-     camera frustums and collision volumes; the underlay still draws the HDRI
+     skips the world grid, X/Y/Z axis guides, axis origin marker, page/object
+     outlines, selection boxes, camera frustums and collision volumes; the
+     top-right navigation gizmo remains (it is a navigation control, not a
+     scene axis); the underlay still draws the HDRI
      sky/background and camera letterbox mask. `measure().overlayDebug` reports
      each flag (`grid`, `axes`, `axisGizmo`, `pageOutlines`,
      `selectionOutlines`, `cameraObjects`, `collisionOverlays`,
@@ -2373,6 +2374,32 @@ Each of these was a real bug. Do not reintroduce them.
      opaque artwork patch in Editor vs unlit Rendered (0 px difference) while
      asserting the full frame differs (18,860 px, the removed overlays) and
      all `overlayDebug` flags are false.
+
+192. **Animated and video exports honor camera animation clips.** The Export
+     Motion select now lists camera clips (`camera:<id>`, labelled `Camera Clip
+     · ...`) alongside Play simulation and object clips. A Camera-source export
+     preselects the active camera's selected/bound clip and its duration when
+     opened or when the source changes; a manual motion choice survives reopen,
+     and a stale `camera:` choice is ignored for an Orbit-source export.
+     `preferredExportMotion` prioritises camera clips for camera source;
+     `exportSource`'s change handler re-syncs motion and range; opening the
+     dialog updates the range whenever the default motion changed.
+     `exportAnimatedScene` now computes a per-frame camera instead of passing
+     one fixed camera: an explicit camera clip samples
+     `sampleCameraAnimation(clip, baseCamera, time)` and uses
+     `buildCameraObjectCamera(w, h, sampled.camera)`; a clip export with a
+     Camera source layers the active camera's selected clip; Play simulation
+     uses `playGame.renderState(alpha).camera`; and the frame camera goes to
+     both `session.renderFrame(frameCamera, background)` and
+     `renderExportCanvas({ camera: frameCamera })`. The result reports
+     `cameraClipId`, and `motion` is `camera:<id>` for explicit camera motion.
+     Measured in `video-check`: a 1 s Camera Sweep clip exported as a 5-frame
+     160x90 PNG sequence at 5 fps gives first/last MAE 41.012, frame 0 matches
+     the authored camera still at MAE 0; an object-clip export with the same
+     camera source reports `cameraClipId: cameraAnimation1`; the same clip as a
+     10-frame 128x72 WebM is 16,721 bytes VP9 and decoded frames at 0 and 0.8 s
+     differ by MAE 45.99 with duration 1 s. Existing clipA export remains
+     MAE 2.311 / still MAE 0.
 
 ## Retained textured-plane runtime
 
@@ -2878,8 +2905,9 @@ selected object or camera also shows its **animation path** in the viewport:
 an amber polyline with a direction arrow and a diamond node at every keyframe,
 with the selected keyframe node highlighted white/amber. It appears in Editor
 mode whenever the selected target has a clip (Timeline open or closed) and in
-Rendered mode only while the Timeline is open; Rendered mode hides grid, axes,
-gizmo and object/selection outlines so the path and nodes are the only overlay.
+Rendered mode only while the Timeline is open; Rendered mode hides the world grid, scene axes, and object/selection outlines
+while keeping the top-right navigation gizmo, so the path and nodes are the
+only artwork overlay.
 Camera paths trace the animated eye through all camera tracks. The graph
 header has a Fullscreen button; it expands the workbench to the viewport,
 becomes Exit fullscreen, hides the dock tabs and grows the material preview from
@@ -2890,8 +2918,9 @@ primitive shapes and an alpha-bounds tint for vector/raster objects. Rendered
 mode is material-driven; there is no synthetic light pass, so an untouched
 vector asset's material appearance matches Editor mode and framing it never
 changes that appearance. Rendered mode removes the authoring viewport overlays
-(world grid/lattice, axis guides, origin marker, axis gizmo, page and object
-outlines, selection boxes, camera frustums and collision volumes); with the
+(world grid/lattice, axis guides, origin marker, page and object outlines,
+selection boxes, camera frustums and collision volumes) while keeping the
+top-right navigation gizmo; with the
 Timeline open it shows only the selected target's animation path and keyframe
 nodes. Closing the Timeline in Rendered mode leaves the clean artwork view. Opening the graph or entering Rendered mode does not apply the
 starter graph. Graph nodes are selected by clicking them; the
@@ -3327,8 +3356,11 @@ back from the viewport.
 - **Format:** PNG (lossless), JPEG (compressed), WebP (compressed), animated
   PNG sequence (ZIP), WebM (WebCodecs VP9/VP8) and MP4 (WebCodecs H.264).
   JPEG and WebP show a 1–100 quality slider; static PNG hides it. Choosing an
-  animated format reveals Motion (Play simulation or a clip), Range seconds
-  and FPS.
+  animated format reveals Motion (Play simulation, a camera clip or an object
+  clip), Range seconds and FPS. A Camera-source export preselects the active
+  camera's selected/bound camera clip and its duration; changing the source
+  switches to that source's preferred motion, while a manually chosen motion is
+  preserved on reopen.
 - **Background:** Transparent, Viewport gradient, White or Black. PNG and WebP
   preserve alpha. JPEG and MP4 have no alpha, so Transparent becomes White and
   the option is disabled.
@@ -3336,7 +3368,13 @@ back from the viewport.
 
 The export path builds a fresh camera for the output dimensions and allocates a
 fresh RGBA canvas per object, composites in the same depth/render-priority order
-as the viewport, then encodes the result. Editor-only overlays are omitted:
+as the viewport, then encodes the result. For an animated export each frame's
+camera is rebuilt from the sampled camera clip (`sampleCameraAnimation`) or, for
+Play simulation, from the runtime `renderState` camera, and the same frame
+camera is passed to both the retained WebGL2 session and the CPU compositor.
+Camera clips can therefore be exported explicitly (`camera:<id>`), default for
+a Camera-source video, or layered under an object clip. Editor-only overlays
+are omitted:
 grid, axes, page outlines, camera icon, selection boxes, transform constraints,
 the axis gizmo and the export dialog itself. Orbit export is therefore a clean
 render from the current orbit camera, not a screenshot of the editor.
@@ -4042,12 +4080,21 @@ interpretable.
   a plane clip with keys at 0/0.5/1 s and verifies the persistent 49-point path
   and 3 nodes before selection, selects the 0.5 s graph key and asserts the
   node highlight (`selectedNodeTime === 0.5`), keeps the path with the Timeline
-  closed in Editor mode, switches to Rendered mode and asserts grid, axes,
-  gizmo, page outlines, selection boxes, camera objects and collision volumes
-  are all hidden while the Timeline-open path/nodes remain (box null), then
+  closed in Editor mode, switches to Rendered mode and asserts grid, scene axes,
+  page outlines, selection boxes, camera objects and collision volumes are
+  hidden while the navigation gizmo stays and the Timeline-open path/nodes
+  remain (box null), then
   closes the Timeline and asserts the clean Rendered overlay. It also tests a
   cube local-3D path and a camera path with a selected camera key. Screenshots:
   `out/anim-check/editor-path.png`, `rendered-path.png`, `rendered-clean.png`.
+
+- Camera animation export checks: `node tools/video-check.mjs` adds a 1 s camera
+  sweep clip to the scene, verifies the export Motion select lists
+  `camera:<id>` and defaults to it in Camera mode with range end 1, exports a
+  5-frame PNG sequence whose first/last MAE is 41.012 and whose frame 0 matches
+  the authored camera still at MAE 0, asserts an object-clip export still
+  reports `cameraClipId`, and exports/decodes the same clip as a 10-frame
+  128x72 VP9 WebM (16,721 bytes, decoded 0 vs 0.8 s MAE 45.99, duration 1 s).
 
 - `corpus/gpu/` — five solid-fill probes: overlapping rects, circles/arcs, an
   even-odd donut with a triangle, a transformed multi-shape with fill-opacity
