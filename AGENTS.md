@@ -2290,11 +2290,27 @@ Each of these was a real bug. Do not reintroduce them.
      through the runtime camera only when the active camera differs or a clip
      is active, so camera navigation during unclipped Play still works;
      authored cameras are never mutated and Stop restores the saved view.
-     `camera-animation-check` covers 75 assertions, including runtime trigger
+     `camera-animation-check` covers 86 assertions, including runtime trigger
      ordering, one-shot hold, deterministic Play snapshots, and Lili renderer
      camera switching/playback; pixel diffs: camera switch 115,903 px (17.61 %),
-     animation mid 70,500 px (10.71 %), animation end 104,102 px (15.82 %),
-     Play camera switch 114,522 px (17.40 %).
+     animation mid 70,500 px (10.71 %), animation end 104,109 px (15.82 %),
+     Play camera switch 114,514 px (17.40 %).
+
+189. **Timeline key transforms update keys at the playhead for cameras and
+     every object kind, not the authored base.** With a camera clip active in
+     the Timeline, G/R/S and camera inspector/pinned/lens edits intercept the
+     transform and write camera position/rotation/fov/warp keys at the current
+     playhead; the authored camera record stays untouched and the preview
+     follows the updated key. Camera view G now measures pointer scale at a
+     reference point in front of the camera (`modal.grabPivot`), because the
+     camera eye itself projects at view z=0 and failed near clipping — the old
+     camera G in Camera view moved only ~0.0001 units. `Add key` auto-creates a
+     clip when the selected camera or any object (vector, shape/plane, cube,
+     voxel) has none; object position/rotation/scale keys remain relative to
+     the authored matrix while camera keys are absolute. `camera-animation-check`
+     exercises camera G/R/S, inspector key edits, plane auto-create + G +
+     inspector key edits, and checks authored matrices stay bit-identical:
+     86 assertions pass.
 
 ## Retained textured-plane runtime
 
@@ -3141,10 +3157,24 @@ camera mode: the clip list shows clips bound to that camera, the property
 selector offers `position`, `rotation`, `target`, `fov`, `warp` and
 `orthoHeight`, the track list and graph draw camera tracks, and **Add key**
 creates the camera clip if necessary then writes the selected channel at the
-playhead. Value inputs are seeded from the authored camera pose and refresh
-after camera drag/transform/inspector edits, so moving the camera, scrubbing
-and pressing Add key records the new pose into the clip. Scrub, graph key drag,
-Delete key and preview playback all operate on the camera clip. Capture key writes position, rotation, fov, warp and orthoHeight at the
+playhead. The same auto-create rule now applies to **every object kind**
+(vector, shape/plane, cube, voxel): pressing Add key with no clip creates one
+for the selected object instead of doing nothing. Value inputs are seeded from
+the authored camera pose and refresh after camera drag/transform/inspector
+edits, so moving the camera, scrubbing and pressing Add key records the new
+pose into the clip. Scrub, graph key drag, Delete key and preview playback all
+operate on the camera clip.
+
+While a Timeline camera clip is active, **G/R/S** and camera inspector / pinned
+card / lens edits write keys at the playhead instead of changing the authored
+camera record, matching vector part keyframing. In Camera view the camera eye
+cannot project into its own view, so camera grab measures pointer scale at a
+reference point in front of the camera (`modal.grabPivot`); rotate still pivots
+around the eye and scale writes the FOV key. Inspector edits display the
+sampled preview pose and write absolute camera position/rotation/fov keys.
+Object inspector and modal key edits remain relative offsets from the authored
+matrix; `Add key` auto-creation seeds neutral values for scale/opacity/visible
+when inputs are untouched. Capture key writes position, rotation, fov, warp and orthoHeight at the
 current playhead from the authored camera pose. Scrubbing or Play switches to
 Camera view and previews through `state.cameraAnimationPreview`, a
 non-destructive override used only while previewing; moving/rotating the
@@ -3181,8 +3211,8 @@ API: `createCameraAnimation`, `deleteCameraAnimation`, `saveCameraAnimation`,
   snapshots and scene reload.
 - Rendering parity in `camera-animation-check`: switching active cameras
   changed 115,903 px (17.61 %) of the viewport; mid-animation frame changed
-  70,500 px (10.71 %) from the start and 104,102 px (15.82 %) to the end;
-  Play camera switching changed 114,522 px (17.40 %). Two editor Play runs of
+  70,500 px (10.71 %) from the start and 104,109 px (15.82 %) to the end;
+  Play camera switching changed 114,514 px (17.40 %). Two editor Play runs of
   the same camera animation matched bit-for-bit.
 
 Not yet implemented: the gameplay follow-camera foundation (look-ahead, lag,
@@ -3825,15 +3855,17 @@ interpretable.
   project dirty while selecting an object does not. A raster fixture in
   `corpus/probe/` proves original image bytes survive the round-trip.
 
-- Camera/multi-camera checks: `node tools/camera-animation-check.mjs` (75
+- Camera/multi-camera checks: `node tools/camera-animation-check.mjs` (86
   assertions) pins schema camera migration/active mirror, camera animation
   normalization and sampling, runtime trigger actions (`setCamera`,
   `playCameraAnimation`, `stopCameraAnimation`), public game API routing, the
   editor camera list (+ Add camera, active badge, rename, delete/undo),
   scene.json round-trip, camera animation authoring/preview/Capture key,
-  non-destructive preview, deterministic one-shot playback, Play camera
-  switching and animation with authored data untouched, Stop restoration, and
-  the Lili renderer plugin camera contract. Screenshots and report go to
+  non-destructive preview, Timeline camera mode + Add key auto-create,
+  camera/plane G/R/S keyframe transforms and inspector key edits (authored
+  matrices unchanged), deterministic one-shot playback, Play camera switching
+  and animation with authored data untouched, Stop restoration, and the Lili
+  renderer plugin camera contract. Screenshots and report go to
   `out/camera-animation-check/`.
 
 - Resolution checks: `node tools/resolution-check.mjs` runs a DPR-2 scene,

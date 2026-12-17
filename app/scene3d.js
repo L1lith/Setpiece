@@ -3692,6 +3692,38 @@ function timelineEditingActive() {
     && Boolean(state.animationPreview);
 }
 
+function cameraTimelineKeyEditing() {
+  return cameraTimelineMode()
+    && timelineEditingActive()
+    && state.cameraAnimationPreviewActive === true
+    && Boolean(state.cameraAnimationPreview)
+    && Boolean(selectedCameraAnimationClip());
+}
+
+function writeCameraTimelineKeyPose(patch = {}) {
+  const clip = selectedCameraAnimationClip();
+  if (!clip) return false;
+  const time = Math.max(0, Number(state.timelineTime) || 0);
+  let changed = false;
+  const write = (property, value) => {
+    if (value === undefined || value === null) return;
+    setCameraAnimationKeyValue(clip, property, time, value, 'linear');
+    state.timelineKey = {
+      target: clip.cameraId || state.camera.id || 'camera',
+      part: null,
+      property,
+      time,
+    };
+    changed = true;
+  };
+  if (Array.isArray(patch.position)) write('position', patch.position);
+  if (Array.isArray(patch.rotation)) write('rotation', patch.rotation);
+  if (patch.fov != null) write('fov', Number(patch.fov));
+  if (patch.warp != null) write('warp', Math.max(0, Math.min(1, Number(patch.warp))));
+  if (patch.orthoHeight != null) write('orthoHeight', Number(patch.orthoHeight));
+  return changed;
+}
+
 function ensureTimelinePreviewEntry(object) {
   if (!state.animationPreview) return null;
   if (!(state.animationPreview.entries instanceof Map)) {
@@ -4536,13 +4568,34 @@ function addTimelineKey() {
     return result;
   }
   const object = selectedObject();
-  const clip = selectedTimelineClip();
-  if (!object || !clip || !timelinePropertySelect) return null;
+  if (!object || !timelinePropertySelect) return null;
+  const historyBefore = captureHistorySnapshot();
+  let clip = selectedTimelineClip();
+  let createdClip = false;
+  if (!clip) {
+    clip = {
+      id: nextAnimationId(),
+      name: `Clip ${state.animations.length + 1}`,
+      duration: 1,
+      loop: true,
+      tracks: [],
+    };
+    state.animations.push(clip);
+    state.animationClipId = clip.id;
+    state.timelineTime = 0;
+    state.timelineKey = null;
+    state.timelineStateName = null;
+    createdClip = true;
+  }
   const property = timelinePropertySelect.value;
   const part = timelinePartSelect?.value || null;
   const time = Math.max(0, Number(state.timelineTime) || 0);
-  const value = timelineValueFromInputs(property);
-  const historyBefore = captureHistorySnapshot();
+  let value = timelineValueFromInputs(property);
+  if (createdClip && timelineValueInputs.every((input) => !Number(input?.value))) {
+    if (property === 'scale') value = [1, 1, 1];
+    else if (property === 'opacity') value = 1;
+    else if (property === 'visible') value = true;
+  }
   const result = setTimelineKeyValue(clip, object.id, part, property, time, value, 'linear');
   if (!result) return null;
   state.timelineKey = { target: object.id, part: part || null, property, time };
@@ -7892,11 +7945,15 @@ function activeLens() {
 }
 
 function activeFov() {
-  return lensTargetIsCamera() ? state.camera.fov : state.view.fov;
+  if (!lensTargetIsCamera()) return state.view.fov;
+  if (cameraTimelineKeyEditing()) return state.cameraAnimationPreview.fov;
+  return state.camera.fov;
 }
 
 function activeWarp() {
-  return lensTargetIsCamera() ? state.camera.warp : state.view.warp;
+  if (!lensTargetIsCamera()) return state.view.warp;
+  if (cameraTimelineKeyEditing()) return state.cameraAnimationPreview.warp ?? state.camera.warp;
+  return state.camera.warp;
 }
 
 function setFovInputBounds() {
@@ -7936,11 +7993,15 @@ function syncLensControls() {
   cameraFovRange.disabled = false;
   fovInput.disabled = false;
   cameraFovSliderLabel.textContent = 'FOV';
-  cameraFovRange.value = String(Math.round(state.camera.fov));
-  fovInput.value = String(Math.round(state.camera.fov));
+  const displayCameraFov = cameraTimelineKeyEditing() ? state.cameraAnimationPreview.fov : state.camera.fov;
+  const displayCameraWarp = cameraTimelineKeyEditing()
+    ? (state.cameraAnimationPreview.warp ?? state.camera.warp)
+    : state.camera.warp;
+  cameraFovRange.value = String(Math.round(displayCameraFov));
+  fovInput.value = String(Math.round(displayCameraFov));
   cameraWarpRow.hidden = !cameraInspector || !cameraFisheye;
-  cameraWarpRange.value = String(Math.round(state.camera.warp * 100));
-  cameraWarpOutput.textContent = `${Math.round(state.camera.warp * 100)}%`;
+  cameraWarpRange.value = String(Math.round(displayCameraWarp * 100));
+  cameraWarpOutput.textContent = `${Math.round(displayCameraWarp * 100)}%`;
 }
 
 setFovInputBounds();
@@ -7949,10 +8010,21 @@ function setActiveFov(value) {
   const numeric = Number(value);
   const next = clamp(Number.isFinite(numeric) ? numeric : 42, FOV_MIN, FOV_MAX);
   if (lensTargetIsCamera()) {
-    clearCameraAnimationPreview();
-    state.camera.fov = next;
-    refreshCameraTimelineInputs();
-    markProjectDirty();
+    if (cameraTimelineKeyEditing()) {
+      const historyBefore = captureHistorySnapshot();
+      writeCameraTimelineKeyPose({ fov: next });
+      state.cameraAnimTime = state.timelineTime;
+      pushHistory(historyBefore);
+      markProjectDirty();
+      syncCameraAnimationUI();
+      syncTimelineUI();
+      applyTimelinePreview();
+    } else {
+      clearCameraAnimationPreview();
+      state.camera.fov = next;
+      refreshCameraTimelineInputs();
+      markProjectDirty();
+    }
   } else {
     state.view.fov = next;
   }
@@ -7964,10 +8036,21 @@ function setActiveFov(value) {
 function setActiveWarp(value) {
   const next = clamp(Number(value), 0, 1);
   if (lensTargetIsCamera()) {
-    clearCameraAnimationPreview();
-    state.camera.warp = next;
-    refreshCameraTimelineInputs();
-    markProjectDirty();
+    if (cameraTimelineKeyEditing()) {
+      const historyBefore = captureHistorySnapshot();
+      writeCameraTimelineKeyPose({ warp: next });
+      state.cameraAnimTime = state.timelineTime;
+      pushHistory(historyBefore);
+      markProjectDirty();
+      syncCameraAnimationUI();
+      syncTimelineUI();
+      applyTimelinePreview();
+    } else {
+      clearCameraAnimationPreview();
+      state.camera.warp = next;
+      refreshCameraTimelineInputs();
+      markProjectDirty();
+    }
   } else {
     state.view.warp = next;
   }
@@ -8741,6 +8824,22 @@ function applyPinnedCameraInputs(card) {
   const fov = lens === 'fisheye'
     ? 60
     : clamp(Number(value('fov')?.value) || state.camera.fov, FOV_MIN, FOV_MAX);
+  if (cameraTimelineKeyEditing()) {
+    const historyBefore = captureHistorySnapshot();
+    writeCameraTimelineKeyPose({ position, rotation, fov });
+    state.camera.lens = lens;
+    state.camera.resolution = resolution;
+    state.cameraAnimTime = state.timelineTime;
+    pushHistory(historyBefore);
+    markProjectDirty();
+    syncCameraAnimationUI();
+    syncTimelineUI();
+    applyTimelinePreview();
+    updateInspector();
+    syncPinnedCameraCard(card);
+    requestRender(1);
+    return;
+  }
   clearCameraAnimationPreview();
   const historyBefore = captureHistorySnapshot();
   state.camera.matrix = composeMatrix(position, rotation, [1, 1, 1]);
@@ -10262,7 +10361,10 @@ function updateInspector() {
   const object = selectedObject();
   const camera = cameraSelected();
   const preview = object ? previewEntry(object) : null;
-  const matrix = object ? (preview?.matrix || object.matrix) : state.camera.matrix;
+  const cameraKeyEditing = Boolean(camera && cameraTimelineKeyEditing());
+  const matrix = object
+    ? (preview?.matrix || object.matrix)
+    : (cameraKeyEditing ? state.cameraAnimationPreview.matrix : state.camera.matrix);
   const parts = decompose(matrix);
   const selectedPart = object ? selectedPartKey(object) : null;
   if (object && selectedPart) {
@@ -10322,7 +10424,7 @@ function updateInspector() {
   resRow.hidden = !camera;
   lensRow.hidden = !camera;
   if (camera) {
-    fovInput.value = String(Math.round(state.camera.fov));
+    fovInput.value = String(Math.round(cameraKeyEditing ? state.cameraAnimationPreview.fov : state.camera.fov));
     resWInput.value = String(state.camera.resolution[0]);
     resHInput.value = String(state.camera.resolution[1]);
     cameraLensSelect.value = state.camera.lens;
@@ -10339,7 +10441,9 @@ function updateInspector() {
       : (timelineEditingActive() && preview
         ? `Key ${state.timelineTime.toFixed(2)}s · G move · R rotate · S scale`
         : 'G move · R rotate · S scale · X/Y/Z axis'))
-    : 'Numpad 0 to view · G/R move and turn';
+    : (cameraTimelineKeyEditing()
+      ? `Key ${state.timelineTime.toFixed(2)}s · G move · R rotate · S scale`
+      : 'Numpad 0 to view · G/R move and turn');
   state.syncingInspector = false;
   updateMaterialProperties(object);
   setInspectorOpen(true);
@@ -10425,20 +10529,49 @@ function applyInspector() {
       return;
     }
   } else if (camera) {
-    const current = decompose(state.camera.matrix);
+    const keyEditing = cameraTimelineKeyEditing();
+    const currentCamera = keyEditing ? state.cameraAnimationPreview : state.camera;
+    const current = decompose(currentCamera.matrix);
+    const currentFov = Number.isFinite(Number(currentCamera.fov)) ? Number(currentCamera.fov) : 48;
     const nextFov = state.camera.lens === 'fisheye'
       ? 60
-      : clamp(Number(fovInput.value) || state.camera.fov, FOV_MIN, FOV_MAX);
+      : clamp(Number(fovInput.value) || currentFov, FOV_MIN, FOV_MAX);
     const nextResolution = [
       clamp(Math.round(Number(resWInput.value) || state.camera.resolution[0]), 16, 4096),
       clamp(Math.round(Number(resHInput.value) || state.camera.resolution[1]), 16, 4096),
     ];
-    if (closeNumbers(position, current.position) &&
-        closeNumbers(rotation, current.rotation) &&
-        Math.abs(nextFov - state.camera.fov) <= 1e-4 &&
-        nextResolution[0] === state.camera.resolution[0] &&
-        nextResolution[1] === state.camera.resolution[1] &&
-        cameraLensSelect.value === state.camera.lens) return;
+    const positionChanged = !closeNumbers(position, current.position);
+    const rotationChanged = !closeNumbers(rotation, current.rotation);
+    const fovChanged = Math.abs(nextFov - currentFov) > 1e-4;
+    const resolutionChanged = nextResolution[0] !== state.camera.resolution[0]
+      || nextResolution[1] !== state.camera.resolution[1];
+    const lensChanged = cameraLensSelect.value !== state.camera.lens;
+    if (!positionChanged && !rotationChanged && !fovChanged && !resolutionChanged && !lensChanged) return;
+    if (keyEditing) {
+      const historyBefore = captureHistorySnapshot();
+      writeCameraTimelineKeyPose({
+        position: positionChanged ? position : undefined,
+        rotation: rotationChanged ? rotation : undefined,
+        fov: fovChanged ? nextFov : undefined,
+      });
+      if (resolutionChanged) state.camera.resolution = nextResolution;
+      if (lensChanged) {
+        state.camera.lens = cameraLensSelect.value;
+        if (state.camera.lens === 'fisheye') {
+          state.camera.fov = 60;
+          if (state.camera.warp == null) state.camera.warp = 0.5;
+        }
+      }
+      state.cameraAnimTime = state.timelineTime;
+      pushHistory(historyBefore);
+      markProjectDirty();
+      syncCameraAnimationUI();
+      syncTimelineUI();
+      applyTimelinePreview();
+      updateInspector();
+      requestRender(1);
+      return;
+    }
   }
   const historyBefore = captureHistorySnapshot();
   if (object) {
@@ -10804,8 +10937,16 @@ lensWarp.addEventListener('input', () => {
 lensWarp.addEventListener('change', () => requestRender(1));
 
 cameraWarpRange.addEventListener('input', () => {
+  const next = clamp(Number(cameraWarpRange.value) / 100, 0, 1);
+  if (cameraTimelineKeyEditing()) {
+    writeCameraTimelineKeyPose({ warp: next });
+    state.cameraAnimTime = state.timelineTime;
+    applyTimelinePreview();
+    markProjectDirty();
+    return;
+  }
   clearCameraAnimationPreview();
-  state.camera.warp = clamp(Number(cameraWarpRange.value) / 100, 0, 1);
+  state.camera.warp = next;
   refreshCameraTimelineInputs();
   cameraWarpOutput.textContent = `${Math.round(state.camera.warp * 100)}%`;
   markProjectDirty();
@@ -10815,8 +10956,15 @@ cameraWarpRange.addEventListener('input', () => {
 cameraWarpRange.addEventListener('change', () => requestRender(1));
 
 cameraFovRange.addEventListener('input', () => {
-  clearCameraAnimationPreview();
   const next = Number(cameraFovRange.value);
+  if (cameraTimelineKeyEditing()) {
+    writeCameraTimelineKeyPose({ fov: clamp(next, FOV_MIN, FOV_MAX) });
+    state.cameraAnimTime = state.timelineTime;
+    applyTimelinePreview();
+    markProjectDirty();
+    return;
+  }
+  clearCameraAnimationPreview();
   state.camera.fov = clamp(next, FOV_MIN, FOV_MAX);
   refreshCameraTimelineInputs();
   fovInput.value = String(Math.round(state.camera.fov));
@@ -16069,11 +16217,12 @@ function startModal(action) {
   // a drag and made the Edit tool behave differently outside the panel.
   if (state.timelinePreviewPlaying) pauseTimelinePreview();
   const cameraMode = cameraSelected();
-  if (cameraMode) clearCameraAnimationPreview();
+  const cameraKeyEditing = cameraMode && cameraTimelineKeyEditing();
+  if (cameraMode && !cameraKeyEditing) clearCameraAnimationPreview();
   const objects = cameraMode ? [] : selectedObjects();
   const object = cameraMode ? null : selectedObject();
   if (!objects.length && !cameraMode) return;
-  const keyMode = !cameraMode && timelineEditingActive() && objects.length > 0;
+  const keyMode = timelineEditingActive() && (cameraMode ? cameraKeyEditing : objects.length > 0);
   const partEntries = cameraMode ? [] : partSelectionEntries();
   if (partEntries.length) {
     const primaryPart = state.selectedPart
@@ -16096,20 +16245,43 @@ function startModal(action) {
     startMatrices[entry.id] = pose.slice();
   }
   const matrix = cameraMode
-    ? state.camera.matrix.slice()
+    ? ((keyMode && state.cameraAnimationPreview)
+      ? state.cameraAnimationPreview.matrix.slice()
+      : state.camera.matrix.slice())
     : (startMatrices[object?.id] || object?.matrix || M4.identity()).slice();
   const pivot = objects.length > 1
     ? objectsWorldBounds(objects).center
     : positionOf(matrix);
+  // A camera cannot project its own eye into its own view (view z = 0 fails
+  // near clipping and worldPerPixelAt collapses to the near plane), which made
+  // camera view G in camera view move by microscopic amounts. Grab measures
+  // pointer scale at a reference point in front of the camera instead; rotate
+  // keeps the eye pivot so the camera turns in place.
+  let grabPivot = null;
+  if (cameraMode) {
+    const forward = [matrix[8], matrix[9], matrix[10]];
+    const eye = positionOf(matrix);
+    const center = sceneBounds().center;
+    const distance = Math.max(20, Math.min(5000,
+      dot3(forward, [center[0] - eye[0], center[1] - eye[1], center[2] - eye[2]])));
+    grabPivot = [
+      eye[0] + forward[0] * distance,
+      eye[1] + forward[1] * distance,
+      eye[2] + forward[2] * distance,
+    ];
+  }
   state.modal = {
     action,
     axis: null,
     kind: cameraMode ? 'camera' : 'object',
     keyMode,
+    grabPivot,
     objectIds: objects.map((entry) => entry.id),
     startMatrices,
     startMatrix: matrix.slice(),
-    startFov: state.camera.fov,
+    startFov: cameraMode && keyMode && state.cameraAnimationPreview
+      ? state.cameraAnimationPreview.fov
+      : state.camera.fov,
     startPointer: { x: state.pointer.x, y: state.pointer.y },
     pivot,
     rotationRaw: 0,
@@ -16274,7 +16446,19 @@ function updateModal(event) {
     fovMax: FOV_MAX,
   });
   if (!result) return;
-  if (result.fov != null) state.camera.fov = result.fov;
+  if (result.fov != null) {
+    if (modal.kind === 'camera' && modal.keyMode) {
+      const preview = state.cameraAnimationPreview || {
+        ...state.camera,
+        matrix: modal.startMatrix.slice(),
+        fov: modal.startFov,
+      };
+      state.cameraAnimationPreview = { ...preview, fov: result.fov };
+      state.cameraAnimationPreviewActive = true;
+    } else {
+      state.camera.fov = result.fov;
+    }
+  }
   if (modal.kind === 'object' && result.groupTransform) {
     for (const id of modal.objectIds) {
       const entry = state.objects.find((candidate) => candidate.id === id);
@@ -16284,8 +16468,21 @@ function updateModal(event) {
       else entry.matrix = next;
     }
   } else if (modal.kind === 'camera' && result.groupTransform) {
-    state.camera.matrix = M4.multiply(result.groupTransform, modal.startMatrix);
-    refreshCameraTimelineInputs();
+    if (modal.keyMode) {
+      const preview = state.cameraAnimationPreview || {
+        ...state.camera,
+        matrix: modal.startMatrix.slice(),
+        fov: modal.startFov,
+      };
+      state.cameraAnimationPreview = {
+        ...preview,
+        matrix: M4.multiply(result.groupTransform, modal.startMatrix),
+      };
+      state.cameraAnimationPreviewActive = true;
+    } else {
+      state.camera.matrix = M4.multiply(result.groupTransform, modal.startMatrix);
+      refreshCameraTimelineInputs();
+    }
   }
   updateInspector();
   updateModalHud();
@@ -16332,6 +16529,32 @@ function confirmModal() {
       if (target.object) refreshObjectPartTrackPivots(target.object);
     }
     pushHistory(modal.historyBefore);
+    updateObjectList();
+    updateInspector();
+    requestRender(1);
+    return;
+  }
+  if (modal.keyMode && modal.kind === 'camera') {
+    const preview = state.cameraAnimationPreview || {
+      ...state.camera,
+      matrix: modal.startMatrix.slice(),
+      fov: modal.startFov,
+    };
+    const pose = M4.decompose(preview.matrix);
+    const changed = modal.action === 'scale'
+      ? writeCameraTimelineKeyPose({ fov: preview.fov })
+      : writeCameraTimelineKeyPose({ position: pose.position, rotation: pose.rotation });
+    state.modal = null;
+    canvas.classList.remove('modal');
+    updateModalHud();
+    if (changed) {
+      state.cameraAnimTime = state.timelineTime;
+      pushHistory(modal.historyBefore);
+      markProjectDirty();
+    }
+    syncCameraAnimationUI();
+    syncTimelineUI();
+    applyTimelinePreview();
     updateObjectList();
     updateInspector();
     requestRender(1);
