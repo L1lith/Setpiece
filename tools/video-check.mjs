@@ -666,6 +666,191 @@ try {
     `dialog frame estimate ${dialog.meta}`);
   await page.screenshot({ path: join(OUT, 'export-dialog.png'), timeout: 20_000 });
 
+  // --- camera animation inside animated exports -----------------------------
+  // A camera clip is offered in the Motion select, defaults as the motion for a
+  // Camera-source export, and drives the frame camera for every frame of a PNG
+  // sequence and a real WebCodecs video file.
+  const cameraClipSetup = await page.evaluate(async () => {
+    const editor = window.__scene3d;
+    document.getElementById('export-close').click();
+    editor.select('camera');
+    editor.setViewMode('camera');
+    const clip = editor.createCameraAnimation({
+      name: 'Camera Sweep', cameraId: 'camera', duration: 1, loop: false, capturePose: false,
+    });
+    editor.setCameraAnimationKey({ clipId: clip.id, property: 'position', time: 0, value: [260, 180, -320] });
+    editor.setCameraAnimationKey({ clipId: clip.id, property: 'position', time: 1, value: [-180, 150, -250] });
+    editor.setCameraAnimationKey({ clipId: clip.id, property: 'target', time: 0, value: [0, 20, 0] });
+    editor.setCameraAnimationKey({ clipId: clip.id, property: 'target', time: 1, value: [0, 20, 0] });
+    document.getElementById('export-open').click();
+    const format = document.getElementById('export-format');
+    format.value = 'png-sequence';
+    format.dispatchEvent(new Event('change', { bubbles: true }));
+    const motion = document.getElementById('export-motion');
+    return {
+      clipId: clip.id,
+      source: document.getElementById('export-source').value,
+      options: [...motion.options].map((option) => option.value),
+      motionValue: motion.value,
+      rangeEnd: document.getElementById('export-range-end').value,
+    };
+  });
+  assert(cameraClipSetup.options.includes(`camera:${cameraClipSetup.clipId}`),
+    `camera clip is listed in export motion options (${cameraClipSetup.options.join(',')})`);
+  assert(cameraClipSetup.source === 'camera'
+    && cameraClipSetup.motionValue === `camera:${cameraClipSetup.clipId}`
+    && Number(cameraClipSetup.rangeEnd) === 1,
+  `camera-mode export defaults to the camera clip and its duration (${JSON.stringify(cameraClipSetup)})`);
+
+  const cameraExport = await page.evaluate(async (clipId) => {
+    const editor = window.__scene3d;
+    document.getElementById('export-close').click();
+    const result = await editor.exportImage({
+      format: 'png-sequence',
+      source: 'camera',
+      style: 'editor',
+      width: 160,
+      height: 90,
+      background: 'viewport',
+      motion: `camera:${clipId}`,
+      rangeStart: 0,
+      rangeEnd: 1,
+      fps: 5,
+    });
+    return {
+      dataUrl: result.dataUrl,
+      frames: result.frames,
+      motion: result.motion,
+      cameraClipId: result.cameraClipId,
+      acceleration: result.acceleration,
+    };
+  }, cameraClipSetup.clipId);
+  const cameraEntries = unzipSync(new Uint8Array(decodeDataUrl(cameraExport.dataUrl)));
+  const cameraFrameNames = Object.keys(cameraEntries).filter((name) => name.endsWith('.png')).sort();
+  const cameraFrames = cameraFrameNames.map((name) => decodePNG(Buffer.from(cameraEntries[name])));
+  const cameraMotionDiff = compareImages(cameraFrames[0], cameraFrames[cameraFrames.length - 1]);
+  assert(cameraExport.frames === 5 && cameraFrameNames.length === 5,
+    `camera clip exports 5 frames (${cameraExport.frames})`);
+  assert(cameraExport.motion === `camera:${cameraClipSetup.clipId}`
+    && cameraExport.cameraClipId === cameraClipSetup.clipId,
+  `camera export reports its camera clip (${cameraExport.motion})`);
+  assert(cameraMotionDiff.mae > 0.5,
+    `camera clip moves the exported frames (MAE ${cameraMotionDiff.mae.toFixed(2)})`);
+  const cameraStill = await page.evaluate(async () => {
+    const editor = window.__scene3d;
+    return editor.exportImage({
+      format: 'png', source: 'camera', style: 'editor', width: 160, height: 90, background: 'viewport',
+    });
+  });
+  const cameraFirstDiff = compareImages(decodePNG(decodeDataUrl(cameraStill.dataUrl)), cameraFrames[0]);
+  assert(cameraFirstDiff.mae < 0.5,
+    `camera clip frame 0 matches the authored camera still (MAE ${cameraFirstDiff.mae.toFixed(3)})`);
+
+  // An object clip with a camera source also keeps the selected camera clip so
+  // authored camera motion is not dropped when exporting a character clip.
+  const comboExport = await page.evaluate(async () => {
+    const editor = window.__scene3d;
+    const result = await editor.exportImage({
+      format: 'png-sequence',
+      source: 'camera',
+      style: 'editor',
+      width: 160,
+      height: 90,
+      background: 'viewport',
+      motion: 'clip:clipA',
+      rangeStart: 0,
+      rangeEnd: 1,
+      fps: 5,
+    });
+    return { cameraClipId: result.cameraClipId, motion: result.motion, frames: result.frames };
+  });
+  assert(comboExport.cameraClipId === cameraClipSetup.clipId && comboExport.motion === 'clip:clipA',
+    `object-clip export layers the active camera clip (${JSON.stringify(comboExport)})`);
+
+  let cameraWebm = null;
+  if (videoSupport) {
+    const encodedCamera = await page.evaluate(async (clipId) => {
+      const editor = window.__scene3d;
+      const result = await editor.exportImage({
+        format: 'webm',
+        source: 'camera',
+        style: 'editor',
+        width: 128,
+        height: 72,
+        background: 'black',
+        motion: `camera:${clipId}`,
+        rangeStart: 0,
+        rangeEnd: 1,
+        fps: 10,
+      });
+      return {
+        dataUrl: result.dataUrl,
+        bytes: result.bytes,
+        frames: result.frames,
+        motion: result.motion,
+        cameraClipId: result.cameraClipId,
+        codec: result.codec,
+      };
+    }, cameraClipSetup.clipId);
+    const cameraWebmBytes = decodeDataUrl(encodedCamera.dataUrl);
+    writeFileSync(join(OUT, 'camera-clip.webm'), cameraWebmBytes);
+    const decodedCamera = await page.evaluate(async (base64) => {
+      const binary = atob(base64);
+      const buffer = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) buffer[i] = binary.charCodeAt(i);
+      const blob = new Blob([buffer], { type: 'video/webm' });
+      const url = URL.createObjectURL(blob);
+      const video = document.createElement('video');
+      video.muted = true;
+      video.src = url;
+      try {
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('metadata timeout')), 5000);
+          video.addEventListener('loadeddata', () => { clearTimeout(timer); resolve(); }, { once: true });
+          video.addEventListener('error', () => { clearTimeout(timer); reject(new Error('video decode error')); }, { once: true });
+        });
+        const canvas = document.createElement('canvas');
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        const context = canvas.getContext('2d');
+        const grab = async (time) => {
+          video.currentTime = time;
+          await new Promise((resolve) => video.addEventListener('seeked', resolve, { once: true }));
+          context.drawImage(video, 0, 0);
+          return context.getImageData(0, 0, canvas.width, canvas.height).data;
+        };
+        const first = await grab(0);
+        const last = await grab(0.8);
+        let absolute = 0;
+        let count = 0;
+        for (let index = 0; index < first.length; index += 4) {
+          absolute += Math.abs(first[index] - last[index])
+            + Math.abs(first[index + 1] - last[index + 1])
+            + Math.abs(first[index + 2] - last[index + 2]);
+          count += 3;
+        }
+        return {
+          width: video.videoWidth,
+          height: video.videoHeight,
+          duration: Number.isFinite(video.duration) ? video.duration : null,
+          mae: count ? absolute / count : 0,
+        };
+      } catch (error) {
+        return { error: error.message };
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }, encodedCamera.dataUrl.split(',')[1]);
+    assert(encodedCamera.motion === `camera:${cameraClipSetup.clipId}`
+      && encodedCamera.cameraClipId === cameraClipSetup.clipId
+      && cameraWebmBytes.length > 1000,
+    `camera clip exports a WebM video (${encodedCamera.bytes} bytes)`);
+    assert(!decodedCamera.error && decodedCamera.width === 128 && decodedCamera.height === 72
+      && decodedCamera.mae > 0.5,
+    `decoded WebM frames show camera motion (MAE ${Number(decodedCamera.mae || 0).toFixed(2)}, ${decodedCamera.error || 'ok'})`);
+    cameraWebm = { ...encodedCamera, dataUrl: undefined, decoded: decodedCamera };
+  }
+
   // --- external encode tool smoke test -------------------------------------
   const encodeRun = execFileSync(process.execPath, [
     join(root, 'tools', 'video-encode.mjs'),
@@ -710,6 +895,14 @@ try {
     },
     webm,
     mp4,
+    camera: {
+      clipId: cameraClipSetup.clipId,
+      frames: cameraExport.frames,
+      motionMae: Number(cameraMotionDiff.mae.toFixed(3)),
+      stillMae: Number(cameraFirstDiff.mae.toFixed(4)),
+      comboClipId: comboExport.cameraClipId,
+      webm: cameraWebm ? { bytes: cameraWebm.bytes, frames: cameraWebm.frames, codec: cameraWebm.codec, decoded: cameraWebm.decoded } : null,
+    },
     acceleration: { clip: clipExport.acceleration, still: still.acceleration },
     external: encodeJson,
     externalMp4: encodeMp4Json,

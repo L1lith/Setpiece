@@ -612,9 +612,9 @@ try {
   const renderedOverlay = await page.evaluate(() => window.__scene3d.measure().overlayDebug);
   assert(renderedOverlay?.renderMode === 'rendered'
     && renderedOverlay.grid === false && renderedOverlay.axes === false
-    && renderedOverlay.axisGizmo === false && renderedOverlay.pageOutlines === false
+    && renderedOverlay.axisGizmo === true && renderedOverlay.pageOutlines === false
     && renderedOverlay.selectionOutlines === false && renderedOverlay.cameraObjects === false,
-    `Rendered mode reports grid/axes/outlines hidden (${JSON.stringify(renderedOverlay)})`);
+    `Rendered mode reports grid/scene axes/outlines hidden and navigation gizmo kept (${JSON.stringify(renderedOverlay)})`);
 
   // Return to Editor before loading the HDRI: it must stay hidden there.
   await page.evaluate(() => document.querySelector('#render-mode button[data-render="editor"]').click());
