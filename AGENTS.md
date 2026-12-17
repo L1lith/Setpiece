@@ -2279,18 +2279,22 @@ Each of these was a real bug. Do not reintroduce them.
      mutating the base record; loop wraps, one-shot clamps and reports finished.
      Editor preview scrubs/plays through a non-destructive camera override and
      exits preview on authored camera edits; Capture key writes all five
-     channels at the playhead. `runtime/game.js` advances animations on the
+     channels at the playhead. Selecting a camera switches the Timeline to
+     camera mode (camera clip list, camera channels, tracks/graph/Delete key)
+     and its Add key creates/appends the camera key from the seeded/edited
+     pose instead of doing nothing; camera clips are scoped to the selected
+     camera so switching cameras never silently edits another camera's clip. `runtime/game.js` advances animations on the
      fixed clock inside fixed steps, renderState interpolates the camera, and
      trigger actions + the public game API add `setCamera`,
      `playCameraAnimation` and `stopCameraAnimation`. Editor Play renders
      through the runtime camera only when the active camera differs or a clip
      is active, so camera navigation during unclipped Play still works;
      authored cameras are never mutated and Stop restores the saved view.
-     `camera-animation-check` covers 70 assertions, including runtime trigger
+     `camera-animation-check` covers 75 assertions, including runtime trigger
      ordering, one-shot hold, deterministic Play snapshots, and Lili renderer
-     camera switching/playback; pixel diffs: camera switch 115,935 px (17.62 %),
-     animation mid 70,498 px (10.71 %), animation end 104,114 px (15.82 %),
-     Play camera switch 114,482 px (17.40 %).
+     camera switching/playback; pixel diffs: camera switch 115,903 px (17.61 %),
+     animation mid 70,500 px (10.71 %), animation end 104,102 px (15.82 %),
+     Play camera switch 114,522 px (17.40 %).
 
 ## Retained textured-plane runtime
 
@@ -3132,7 +3136,15 @@ clips clamp and report `finished`.
 
 Editor authoring lives in the camera inspector's **Camera animation** block:
 Clip select (New/Delete), Duration, Loop, Time scrubber, Capture key, Play and
-Stop. Capture key writes position, rotation, fov, warp and orthoHeight at the
+Stop. When a camera is selected, the bottom **Timeline** workbench switches to
+camera mode: the clip list shows clips bound to that camera, the property
+selector offers `position`, `rotation`, `target`, `fov`, `warp` and
+`orthoHeight`, the track list and graph draw camera tracks, and **Add key**
+creates the camera clip if necessary then writes the selected channel at the
+playhead. Value inputs are seeded from the authored camera pose and refresh
+after camera drag/transform/inspector edits, so moving the camera, scrubbing
+and pressing Add key records the new pose into the clip. Scrub, graph key drag,
+Delete key and preview playback all operate on the camera clip. Capture key writes position, rotation, fov, warp and orthoHeight at the
 current playhead from the authored camera pose. Scrubbing or Play switches to
 Camera view and previews through `state.cameraAnimationPreview`, a
 non-destructive override used only while previewing; moving/rotating the
@@ -3168,9 +3180,9 @@ API: `createCameraAnimation`, `deleteCameraAnimation`, `saveCameraAnimation`,
   file list. Camera animation clips and camera records survive project bundles,
   snapshots and scene reload.
 - Rendering parity in `camera-animation-check`: switching active cameras
-  changed 115,935 px (17.62 %) of the viewport; mid-animation frame changed
-  70,498 px (10.71 %) from the start and 104,114 px (15.82 %) to the end;
-  Play camera switching changed 114,482 px (17.40 %). Two editor Play runs of
+  changed 115,903 px (17.61 %) of the viewport; mid-animation frame changed
+  70,500 px (10.71 %) from the start and 104,102 px (15.82 %) to the end;
+  Play camera switching changed 114,522 px (17.40 %). Two editor Play runs of
   the same camera animation matched bit-for-bit.
 
 Not yet implemented: the gameplay follow-camera foundation (look-ahead, lag,
@@ -3813,7 +3825,7 @@ interpretable.
   project dirty while selecting an object does not. A raster fixture in
   `corpus/probe/` proves original image bytes survive the round-trip.
 
-- Camera/multi-camera checks: `node tools/camera-animation-check.mjs` (70
+- Camera/multi-camera checks: `node tools/camera-animation-check.mjs` (75
   assertions) pins schema camera migration/active mirror, camera animation
   normalization and sampling, runtime trigger actions (`setCamera`,
   `playCameraAnimation`, `stopCameraAnimation`), public game API routing, the
