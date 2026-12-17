@@ -471,6 +471,67 @@ expectEye(persistedAnim.state.camera.matrix, [120, 90, -290],
   'camera animation survives scene save/load with identical sample');
 await page.evaluate(() => window.__scene3d.stopCameraAnimation());
 
+// Timeline camera mode: Add key must create/append keys for the selected camera
+// instead of silently doing nothing (the reported UI failure).
+const timelineCam = await page.evaluate(async () => {
+  const ed = window.__scene3d;
+  const temp = ed.addCamera({ name: 'Timeline Cam' });
+  document.getElementById('workbench-timeline').click();
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  const properties = [...document.getElementById('timeline-property').options].map((option) => option.value);
+  document.getElementById('timeline-add-key').click();
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const firstClip = ed.cameraAnimations().find((clip) => clip.cameraId === temp.id);
+  const firstKeys = firstClip?.tracks.find((track) => track.property === 'position')?.keys.length || 0;
+  const scrub = document.getElementById('timeline-scrub');
+  scrub.value = '0.4';
+  scrub.dispatchEvent(new Event('input', { bubbles: true }));
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  ed.setCamera({ position: [-50, 70, -400], rotation: [5, -10, 0], fov: 50, resolution: [1280, 800] });
+  const inputs = ['timeline-value-x', 'timeline-value-y', 'timeline-value-z']
+    .map((id) => document.getElementById(id).value);
+  document.getElementById('timeline-add-key').click();
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const secondClip = ed.cameraAnimations().find((clip) => clip.id === firstClip.id);
+  const positionTrack = secondClip?.tracks.find((track) => track.property === 'position');
+  const state = ed.timelineState();
+  const trackRows = [...document.querySelectorAll('.timeline-track')].map((row) => row.textContent);
+  const selectedBeforeDelete = Boolean(ed.timelineState().selection);
+  document.getElementById('timeline-delete-key').click();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const afterDelete = ed.cameraAnimations().find((clip) => clip.id === firstClip.id)
+    ?.tracks.find((track) => track.property === 'position')?.keys.length || 0;
+  const clipId = firstClip.id;
+  ed.deleteCameraAnimation(clipId);
+  ed.stopCameraAnimation();
+  ed.removeCamera(temp.id);
+  document.getElementById('workbench-close').click();
+  ed.select('camera2');
+  ed.setViewMode('camera');
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  return {
+    properties, clipId, firstKeys, inputs, secondClip, positionTrack, state,
+    trackRows, selectedBeforeDelete, afterDelete,
+    cameras: ed.cameras(),
+    clips: ed.cameraAnimations(),
+  };
+});
+check(timelineCam.properties.includes('target') && timelineCam.properties.includes('fov')
+  && timelineCam.properties.includes('warp') && timelineCam.properties.includes('orthoHeight'),
+  'Timeline property list switches to camera channels when a camera is selected');
+check(Boolean(timelineCam.clipId) && timelineCam.firstKeys === 1 && timelineCam.trackRows.length >= 1,
+  `Timeline Add key creates a camera clip and key (${timelineCam.firstKeys} key, rows ${timelineCam.trackRows.length})`);
+check(timelineCam.positionTrack?.keys.length === 2
+  && Math.abs(timelineCam.positionTrack.keys[1].value[0] + 50) < 1e-6
+  && timelineCam.inputs[0] === '-50',
+  'Timeline Add key appends a key from the moved camera pose at the playhead');
+check(timelineCam.state.cameraMode === true && timelineCam.state.cameraTime === 0.4
+  && timelineCam.selectedBeforeDelete && timelineCam.afterDelete === 1,
+  'Timeline camera key selection, preview time and Delete key work');
+check(timelineCam.cameras.cameras.length === 2 && timelineCam.cameras.activeCameraId === 'camera2'
+  && timelineCam.clips.length === 1 && timelineCam.clips[0].id === created.clip.id,
+  'Timeline camera test cleans up its temporary camera/clip and restores camera2');
+
 // Editor Play camera switching + camera animation without mutating authored data.
 const playSetup = await page.evaluate(async ({ wideMatrix, cutMatrix }) => {
   const ed = window.__scene3d;
