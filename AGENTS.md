@@ -1726,6 +1726,8 @@ Each of these was a real bug. Do not reintroduce them.
      (14 x 59 px) with a >20 px trajectory and >8 points, then clicks the scale
      key and asserts the corner trajectory mode; `anim-check` verifies the
      padding calculation. The overlay also works on the CPU compositor.
+     Item 191 generalizes this into a persistent motion path for every object
+     kind and camera with a node at every keyframe.
 
 
 162. **Vector assets are automatic outliner groups whose rows are their nested
@@ -2158,7 +2160,8 @@ Each of these was a real bug. Do not reintroduce them.
      per asset/rotation/intensity/exposure and draws it with tiled `drawImage`
      calls; camera orbit never samples the HDR per frame. Editor mode draws no
      sky (0 px change before/after loading); Rendered mode draws it behind the
-     grid/artwork (98.92 % of a background patch changed, rotation 98.86 %).
+     artwork; the workspace grid and outlines are hidden there (98.92 % of a
+     background patch changed, rotation 98.86 %).
      `world.hdri.background` only affects Rendered; `world.hdri.lighting`
      controls automatic image-based lighting, while material Environment nodes
      still sample the environment when it is off. Continuous rendering measured
@@ -2171,7 +2174,9 @@ Each of these was a real bug. Do not reintroduce them.
      (direction, position/target, range, cone angle/penumbra) plus material
      emitters. Directional/point/spot cards are authored in the World popover
      and serialized under `scene.world.lighting.lights`; `enabled` defaults
-     false so Rendered mode stays unlit and pixel-identical to Editor (0 px),
+     false so Rendered mode's unlit artwork stays pixel-identical to Editor
+     (0 px on an opaque artwork interior patch; the full viewport differs by
+     18,860 px because Rendered removes editor overlays),
      and disabling lighting restores unlit pixels exactly (0 px). Lighting
      factors are not clamped before multiplying texture albedo; gamma-2
      encode/decode is shared by CPU and GPU. Retained WebGL2 compiles separate
@@ -2328,6 +2333,46 @@ Each of these was a real bug. Do not reintroduce them.
      Orbit, verifies single-click stays Orbit, double-click enters Camera view,
      verifies scrub stays Orbit with preview/ghost poses, and covers 95
      assertions.
+
+191. **Selected animated objects and cameras show a persistent motion path
+     with a node at every keyframe in Editor mode, and in Rendered mode only
+     while the Timeline is open; Rendered mode otherwise removes editor
+     overlays.** `drawKeyframeOverlay` now resolves the selected object(s) (or
+     the selected/active camera), finds the clip carrying tracks for them, and
+     samples a 48-segment trajectory plus every key time. Object paths use the
+     document plane for SVG/shape/raster parts and a local 3D reference (centre
+     for position, far corner for rotation/scale) for cubes, extrusions and
+     voxels, so every object kind gets a path. Camera paths sample
+     `sampleCameraAnimation` and trace the eye across all camera tracks. Each
+     distinct key time across the target/part scope gets a diamond node; the
+     node matching the selected Timeline key is drawn larger with a white fill,
+     amber ring and glow and reported as `selected: true` with
+     `selectedNodeTime`. `measure().keyframeOverlay` exposes
+     `trajectory`, `nodes`, `selectedNodeTime`, and `paths`, while
+     `measure().animationPaths` carries all selected paths; Editor mode keeps
+     the selected-key box/corner ticks/label (demo-check arm 14 x 59 px and
+     corner trajectory still pass), and Rendered mode omits that box so only
+     the path and nodes remain. The path overlay runs whenever a selected
+     target has a clip in Editor (Timeline open or closed), and in Rendered
+     only when the Timeline is open for the selected target. Rendered mode
+     skips the world grid, X/Y/Z axis guides, axis origin marker, axis gizmo
+     (DOM element hidden too), page/object outlines, selection boxes,
+     camera frustums and collision volumes; the underlay still draws the HDRI
+     sky/background and camera letterbox mask. `measure().overlayDebug` reports
+     each flag (`grid`, `axes`, `axisGizmo`, `pageOutlines`,
+     `selectionOutlines`, `cameraObjects`, `collisionOverlays`,
+     `animationPaths`). Closing the workbench requests a render so a Rendered
+     path disappears immediately (late `setWorkbenchPanel` previously left the
+     cached path on screen). Retained overlay cache keys include `renderMode`
+     and the selected animation signature. `anim-check` covers a plane path
+     (49 trajectory points, 3 nodes, key selection highlights the 0.5 s
+     node), editor-closed retention, Rendered cleanup and path-only overlay
+     (box null), a cube local-3D path and a camera path (3 nodes, selected key
+     highlight), with screenshots `out/anim-check/editor-path.png`,
+     `rendered-path.png` and `rendered-clean.png`. `world-check` now compares an
+     opaque artwork patch in Editor vs unlit Rendered (0 px difference) while
+     asserting the full frame differs (18,860 px, the removed overlays) and
+     all `overlayDebug` flags are false.
 
 ## Retained textured-plane runtime
 
@@ -2828,7 +2873,14 @@ to scrub, use Duration/Loop/Add key/Delete key, and use the state-machine pills
 in the header (or the state rows below) to preview a state's clip. While the
 timeline is open and previewing, G/R/S in the viewport and transform/opacity
 edits in the inspector write the previewed keyframe at the playhead instead of
-mutating the authored matrix; Clear preview returns to normal editing. The graph
+mutating the authored matrix; Clear preview returns to normal editing. The
+selected object or camera also shows its **animation path** in the viewport:
+an amber polyline with a direction arrow and a diamond node at every keyframe,
+with the selected keyframe node highlighted white/amber. It appears in Editor
+mode whenever the selected target has a clip (Timeline open or closed) and in
+Rendered mode only while the Timeline is open; Rendered mode hides grid, axes,
+gizmo and object/selection outlines so the path and nodes are the only overlay.
+Camera paths trace the animated eye through all camera tracks. The graph
 header has a Fullscreen button; it expands the workbench to the viewport,
 becomes Exit fullscreen, hides the dock tabs and grows the material preview from
 64 to 128 px while leaving the top toolbar accessible. Escape exits fullscreen without closing the graph. Double-click
@@ -2836,8 +2888,12 @@ zoom is disabled in the graph area; wheel zoom and right-button drag-to-pan
 remain. A Rendered/Editor toolbar toggle uses `object.materialScene` for
 primitive shapes and an alpha-bounds tint for vector/raster objects. Rendered
 mode is material-driven; there is no synthetic light pass, so an untouched
-vector asset renders identically in both modes and framing it never changes its
-appearance. Opening the graph or entering Rendered mode does not apply the
+vector asset's material appearance matches Editor mode and framing it never
+changes that appearance. Rendered mode removes the authoring viewport overlays
+(world grid/lattice, axis guides, origin marker, axis gizmo, page and object
+outlines, selection boxes, camera frustums and collision volumes); with the
+Timeline open it shows only the selected target's animation path and keyframe
+nodes. Closing the Timeline in Rendered mode leaves the clean artwork view. Opening the graph or entering Rendered mode does not apply the
 starter graph. Graph nodes are selected by clicking them; the
 selection is outlined, Delete/Backspace removes selected nodes, and the graph
 header provides + Node and Delete buttons for the same actions. Deleting a node
@@ -3359,8 +3415,8 @@ before the LDR bitmap fallback. The editor requests a 1024x512 canvas once per a
 exposure and caches it in `state.worldCaches`; `drawHdriBackground` draws that
 cached panorama with two tiled `drawImage` calls, so camera orbit only transforms
 a cached bitmap. **The editor backdrop stays the neutral workspace gradient.** In
-Rendered mode the sky is drawn underneath the grid/page outlines/artwork and in
-Rendered viewport exports (`background: viewport`); Editor mode and explicit
+Rendered mode the sky is drawn underneath the artwork (the grid/page outlines
+are hidden in Rendered) and in Rendered viewport exports (`background: viewport`); Editor mode and explicit
 transparent/white/black exports never draw it. Rotating the HDRI shifts the
 sampled direction and the cached sky together so environment lighting and the
 visible sky agree.
@@ -3981,6 +4037,17 @@ interpretable.
   preview, and the displaced mesh returns through the screen-space overlay after
   release with its height map intact. It records
   `out/water-drag/drag.png` and `report.json`.
+
+- Animation path and Rendered overlay checks: `node tools/anim-check.mjs` builds
+  a plane clip with keys at 0/0.5/1 s and verifies the persistent 49-point path
+  and 3 nodes before selection, selects the 0.5 s graph key and asserts the
+  node highlight (`selectedNodeTime === 0.5`), keeps the path with the Timeline
+  closed in Editor mode, switches to Rendered mode and asserts grid, axes,
+  gizmo, page outlines, selection boxes, camera objects and collision volumes
+  are all hidden while the Timeline-open path/nodes remain (box null), then
+  closes the Timeline and asserts the clean Rendered overlay. It also tests a
+  cube local-3D path and a camera path with a selected camera key. Screenshots:
+  `out/anim-check/editor-path.png`, `rendered-path.png`, `rendered-clean.png`.
 
 - `corpus/gpu/` — five solid-fill probes: overlapping rects, circles/arcs, an
   even-odd donut with a triangle, a transformed multi-shape with fill-opacity

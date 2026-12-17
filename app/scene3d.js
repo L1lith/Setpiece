@@ -362,6 +362,7 @@ const cameraWarpRange = document.getElementById('camera-warp-range');
 const cameraWarpOutput = document.getElementById('camera-warp-output');
 const cameraFovSliderLabel = document.getElementById('camera-fov-slider-label');
 const cameraFovRange = document.getElementById('camera-fov-range');
+const axisGizmoEl = document.getElementById('axis-gizmo');
 const axisGizmoCanvas = document.getElementById('axis-gizmo-canvas');
 const axisGizmoCtx = axisGizmoCanvas.getContext('2d');
 const workbench = document.getElementById('workbench');
@@ -8358,6 +8359,7 @@ function setWorkbenchPanel(panel) {
     syncTimelinePreviewButton();
     startTimelinePreviewLoop();
   }
+  requestRender(1);
 }
 
 function setCardCollapsed(card, collapsed) {
@@ -12491,11 +12493,38 @@ function underlayCacheKey(w, h, gpu, camera, region, playing) {
   ].join('|');
 }
 
+function selectedAnimationOverlaySignature() {
+  const clips = [];
+  let targetKey = '';
+  if (cameraSelected()) {
+    targetKey = `cam:${state.camera?.id || state.activeCameraId || ''}`;
+    const clip = selectedCameraAnimationClip();
+    if (clip) clips.push(clip);
+  } else {
+    for (const object of selectedObjects()) {
+      targetKey += `${object.id},`;
+      const clip = overlayObjectClip(object);
+      if (clip && !clips.includes(clip)) clips.push(clip);
+    }
+  }
+  const selection = selectedTimelineKey();
+  const tracks = clips.map((clip) => (clip.tracks || []).map((track) => (
+    `${track.target || track.property || ''}:${track.part || ''}:${track.property || ''}:`
+    + (track.keys || []).map((key) => `${key.time}=${Array.isArray(key.value) ? key.value.join(',') : key.value}`).join(';')
+  )).join('|')).join('||');
+  return [
+    targetKey, state.animationClipId || '', state.cameraClipId || '',
+    state.workbenchPanel || '', state.timelineTime,
+    selection ? `${selection.track.property}:${selection.track.part || ''}:${selection.key.time}` : '',
+    tracks,
+  ].join('~');
+}
+
 function retainedOverlayCacheKey(w, h, gpu, camera, region, playing, waterVisible) {
   if (!gpu) return null;
   if (state.modal || state.dragging) return null;
   if (state.selectedPart || partSelectionEntries().length) return null;
-  if (state.workbenchPanel === 'timeline' && state.timelineKey) return null;
+  if (state.workbenchPanel === 'timeline') return null;
   const objects = state.objects.map((object) => {
     const matrix = objectDisplayMatrix(object, camera);
     return `${object.id}:${object.visible !== false ? 1 : 0}:${matrix.map((value) => value.toFixed(4)).join(',')}`;
@@ -12512,6 +12541,7 @@ function retainedOverlayCacheKey(w, h, gpu, camera, region, playing, waterVisibl
     state.camera.matrix.join(','), state.camera.fov, state.camera.resolution.join(','),
     state.sceneRadius, state.gridFloor ? 1 : 0, state.gridBackdrop ? 1 : 0, state.gridSide ? 1 : 0,
     state.editRevision, state.history.undo.length, waterVisible ? 1 : 0, objects,
+    state.renderMode, selectedAnimationOverlaySignature(),
   ].join('|');
 }
 
@@ -12532,6 +12562,7 @@ function paint() {
   }
   const { region, camera, composite } = state.last;
   const playing = Boolean(state.playback?.active);
+  const rendered = state.renderMode === 'rendered';
   // In retained mode the underlay holds only background, grid, page outlines
   // and axes. Animation playback leaves those untouched, so redrawing the full
   // Canvas2D layer every frame wasted the frame budget; keep it cached until a
@@ -12540,27 +12571,29 @@ function paint() {
   if (!gpu || state.underlayKey !== key) {
     drawBackground(w, h, camera);
     if (state.view.mode === 'orbit') {
-      // Grid and axes are navigation overlays and stay visible in Orbit view
-      // during Play too; page outlines are authoring-only.
-      drawWorldGrid(camera, region);
-      if (!playing) drawPageOutlines(camera, region);
-      drawAxisGuides(camera, region);
-      drawAxisGuideMarkers();
+      // Grid, axes and page/object outlines are editor navigation overlays.
+      // Rendered mode removes them so the viewport shows artwork alone.
+      if (!rendered) {
+        drawWorldGrid(camera, region);
+        if (!playing) drawPageOutlines(camera, region);
+        drawAxisGuides(camera, region);
+        drawAxisGuideMarkers();
+      }
     } else {
       drawCameraMask(region);
-      // The grid and world axes are navigation references, not scene artwork.
-      // Keep them under the camera image in camera view and editor Play so the
-      // floor and world origin stay readable while playing; exported frames skip
-      // paint() entirely and remain clean. Clip to the camera rectangle so the
+      // Keep grid/axes under the camera image in Editor/Play; Rendered mode is
+      // clean inside the camera rectangle too. Clip to the rect so the
       // letterbox mask is not crossed.
-      ctx2d.save();
-      ctx2d.beginPath();
-      ctx2d.rect(region.x, region.y, region.w, region.h);
-      ctx2d.clip();
-      drawWorldGrid(camera, region);
-      drawAxisGuides(camera, region);
-      drawAxisGuideMarkers();
-      ctx2d.restore();
+      if (!rendered) {
+        ctx2d.save();
+        ctx2d.beginPath();
+        ctx2d.rect(region.x, region.y, region.w, region.h);
+        ctx2d.clip();
+        drawWorldGrid(camera, region);
+        drawAxisGuides(camera, region);
+        drawAxisGuideMarkers();
+        ctx2d.restore();
+      }
     }
     state.underlayKey = gpu ? key : null;
   }
@@ -12607,14 +12640,30 @@ function paint() {
     ctx2d.rect(region.x, region.y, region.w, region.h);
     ctx2d.clip();
   }
-  if (!playing) drawCollisionOverlays(camera, region);
-  drawCameraObjects(camera, region);
-  drawSelection(camera, region);
+  if (!rendered) {
+    if (!playing) drawCollisionOverlays(camera, region);
+    drawCameraObjects(camera, region);
+    drawSelection(camera, region);
+  }
   drawKeyframeOverlay(camera, region);
-  drawAxisOriginMarker();
-  drawAxisConstraint(camera, region);
+  if (!rendered) {
+    drawAxisOriginMarker();
+    drawAxisConstraint(camera, region);
+  }
   if (state.view.mode === 'camera') ctx2d.restore();
-  drawAxisGizmo(camera);
+  if (!rendered) drawAxisGizmo(camera);
+  if (axisGizmoEl) axisGizmoEl.style.display = rendered ? 'none' : '';
+  state.overlayDebug = {
+    renderMode: state.renderMode,
+    grid: !rendered,
+    axes: !rendered,
+    axisGizmo: !rendered,
+    pageOutlines: !rendered,
+    selectionOutlines: !rendered,
+    cameraObjects: !rendered,
+    collisionOverlays: !rendered && !playing,
+    animationPaths: Boolean(state.keyframeOverlayDebug),
+  };
   state.overlayKey = gpu ? overlayKey : null;
   ctx2d = underlayCtx;
 }
@@ -14981,10 +15030,46 @@ function keyframeReferencePoint(bounds, property) {
   return [(x0 + x1) / 2, (y0 + y1) / 2];
 }
 
+function objectUsesDocumentPlane(object) {
+  return Boolean(object?.doc)
+    && (object.kind === 'svg' || object.kind === 'shape' || object.kind === 'raster');
+}
+
+function objectLocalReferenceDims(object) {
+  if (object?.kind === 'cube' || object?.kind === 'extrusion' || object?.kind === 'voxel') {
+    const [w, h] = object.size || [100, 100];
+    const depth = object.kind === 'extrusion'
+      ? (Number(object.depth) || 1)
+      : (Number(object.size?.[2]) || 100);
+    return [Number(w) || 100, Number(h) || 100, depth];
+  }
+  const [uw, uh] = object?.size || [100, 100];
+  return [Number(uw) || 100, Number(uh) || 100, 0];
+}
+
 function sampleKeyframeTarget(object, camera, clip, time, part, property) {
   const sample = sampleClip(clip, time);
   const pose = applyObjectTracks(object.matrix, sample.objects.get(object.id) || null);
   const places = combinePartPlaces4x4(authoredPartDeltas(object), objectPartPlaces(sample, object.id, (part) => partPivotForTrack(object, part)));
+  if (!objectUsesDocumentPlane(object)) {
+    // Cubes, extrusions and voxels have no 2D user plane. Trace their local
+    // centre (position) or far corner (rotation/scale) through the object pose
+    // so paths and keyframe nodes work for every object kind, not just SVGs.
+    const [w, h, d] = objectLocalReferenceDims(object);
+    const reference = (property === 'rotation' || property === 'scale')
+      ? [w / 2, h / 2, d / 2]
+      : [0, 0, 0];
+    const root = objectDisplayMatrix(object, camera, pose);
+    const projected = projectWorld(reference, root, camera);
+    return {
+      bounds: [-w / 2, -h / 2, w / 2, h / 2],
+      root,
+      reference,
+      projected,
+      local: true,
+      depth: d,
+    };
+  }
   let bounds;
   if (part) bounds = partUserBoundsAt(object, part, places);
   else {
@@ -15031,232 +15116,369 @@ function drawDiamondPath(x, y, radius) {
   ctx2d.closePath();
 }
 
-function drawKeyframeOverlay(camera, region) {
-  state.keyframeOverlayDebug = null;
-  if (state.workbenchPanel !== 'timeline') return;
-  if (state.playback?.active && !state.playback.paused) return;
-  const selection = selectedTimelineKey();
-  if (!selection) return;
-  const object = state.objects.find((candidate) => candidate.id === selection.track.target);
-  if (!object || !objectVisible(object)) return;
-  const { clip, track, key } = selection;
-  const part = track.part || null;
-  const property = track.property || 'position';
-  const canUseDocument = Boolean(object.doc) && (object.kind === 'svg' || object.kind === 'shape' || object.kind === 'raster');
+function overlayObjectClip(object) {
+  if (!object) return null;
+  const hasTracks = (clip) => (clip?.tracks || []).some((track) => track.target === object.id
+    && Array.isArray(track.keys) && track.keys.length > 0);
+  const selected = selectedTimelineClip();
+  if (!cameraTimelineMode() && selected && hasTracks(selected)) return selected;
+  return state.animations.find(hasTracks) || null;
+}
 
-  const currentEntry = displayAnimationEntry(object);
-  const currentPose = currentEntry?.matrix || object.matrix;
-  const currentPlaces = objectPartPlacesFor(object);
-  let currentBounds;
-  if (canUseDocument) {
-    if (part) currentBounds = partUserBoundsAt(object, part, currentPlaces);
-    else {
-      const [uw, uh] = object.size || [100, 100];
-      currentBounds = [0, 0, uw, uh];
+function overlayKeyTimes(tracks) {
+  const times = new Map();
+  for (const track of tracks || []) {
+    for (const key of track.keys || []) {
+      const time = Math.max(0, Number(key.time) || 0);
+      const keyed = Math.round(time * 1e5) / 1e5;
+      if (!times.has(keyed)) times.set(keyed, time);
     }
   }
-  if (!currentBounds && !canUseDocument) {
-    // Non-SVG objects keep a box around their whole object bounds even when the
-    // part-targeted overlay cannot be projected on the artwork plane.
-    const corners = objectCorners(object, camera)
-      .map((point) => projectWorld(point, M4.identity(), camera))
-      .filter(Boolean)
-      .map((point) => toScreen(point, region, camera));
-    if (corners.length >= 3) {
-      ctx2d.strokeStyle = '#ffd166';
-      ctx2d.lineWidth = 1.5;
-      ctx2d.beginPath();
-      ctx2d.moveTo(corners[0][0], corners[0][1]);
-      for (let index = 1; index < corners.length; index++) ctx2d.lineTo(corners[index][0], corners[index][1]);
-      ctx2d.closePath();
-      ctx2d.stroke();
-      state.keyframeOverlayDebug = {
-        target: track.target,
-        part: null,
-        property,
-        time: state.timelineTime,
-        keyTime: key.time,
-        box: corners.map(([x, y]) => [Math.round(x), Math.round(y)]),
-        trajectory: null,
-      };
-    }
-    return;
+  return [...times.values()].sort((a, b) => a - b);
+}
+
+function drawScreenMotionPath(screenPoints) {
+  let pathLength = 0;
+  for (let index = 1; index < screenPoints.length; index++) {
+    const a = screenPoints[index - 1];
+    const b = screenPoints[index];
+    if (a && b) pathLength += Math.hypot(b[0] - a[0], b[1] - a[1]);
   }
-  if (!currentBounds) return;
-
-  const currentRoot = M4.multiply(objectDisplayMatrix(object, camera, currentPose), artworkPlacement(object.doc));
-  const box = quadScreenPoints(currentRoot, currentBounds, camera, region);
-  if (!box) return;
-
-  const duration = Math.max(0.05, Number(clip.duration) || 1);
-  const referenceNow = keyframeReferencePoint(currentBounds, property);
-  const currentPoint = toScreenSafe(
-    projectWorld([referenceNow[0], referenceNow[1], 0], currentRoot, camera),
-    region,
-    camera,
-  );
-
-  // Trajectory samples across the selected clip plus exact key times.
-  let trajectory = null;
-  if (property !== 'opacity' && property !== 'visible') {
-    const times = new Set();
-    const steps = 48;
-    for (let index = 0; index <= steps; index++) {
-      times.add(Math.min(duration, (duration * index) / steps));
-    }
-    for (const entry of track.keys || []) {
-      times.add(Math.max(0, Math.min(duration, Number(entry.time) || 0)));
-    }
-    const ordered = [...times].sort((a, b) => a - b);
-    const rawPoints = ordered.map((time) => {
-      const sampled = sampleKeyframeTarget(object, camera, clip, Math.min(time, duration - 1e-6), part, property);
-      return {
-        time,
-        screen: sampled ? toScreenSafe(sampled.projected, region, camera) : null,
-      };
-    });
-    const screenPoints = rawPoints.map((entry) => entry.screen);
-    let pathLength = 0;
-    for (let index = 1; index < screenPoints.length; index++) {
-      const a = screenPoints[index - 1];
-      const b = screenPoints[index];
-      if (a && b) pathLength += Math.hypot(b[0] - a[0], b[1] - a[1]);
-    }
-    if (pathLength >= 2) {
-      // Soft glow underlay, then the crisp path.
-      ctx2d.save();
-      ctx2d.lineJoin = 'round';
-      ctx2d.lineCap = 'round';
-      for (const [width, color] of [
-        [7, 'rgba(255,209,102,0.14)'],
-        [4.4, 'rgba(10,12,16,0.6)'],
-        [1.8, '#ffd166'],
-      ]) {
-        ctx2d.lineWidth = width;
-        ctx2d.strokeStyle = color;
-        ctx2d.beginPath();
-        let drawing = false;
-        for (const point of screenPoints) {
-          if (!point) { drawing = false; continue; }
-          if (!drawing) { ctx2d.moveTo(point[0], point[1]); drawing = true; }
-          else ctx2d.lineTo(point[0], point[1]);
-        }
-        ctx2d.stroke();
-      }
-      // Direction arrow at roughly 58% of the path.
-      let travelled = 0;
-      const targetLength = pathLength * 0.58;
-      for (let index = 1; index < screenPoints.length; index++) {
-        const a = screenPoints[index - 1];
-        const b = screenPoints[index];
-        if (!a || !b) continue;
-        const dx = b[0] - a[0];
-        const dy = b[1] - a[1];
-        const length = Math.hypot(dx, dy);
-        if (length < 1e-3) continue;
-        if (travelled + length >= targetLength) {
-          const t = (targetLength - travelled) / length;
-          const ax = a[0] + dx * t;
-          const ay = a[1] + dy * t;
-          const ux = dx / length;
-          const uy = dy / length;
-          const size = 5.2;
-          ctx2d.fillStyle = 'rgba(255,209,102,0.95)';
-          ctx2d.beginPath();
-          ctx2d.moveTo(ax + ux * size, ay + uy * size);
-          ctx2d.lineTo(ax - ux * size * 0.55 - uy * size * 0.6, ay - uy * size * 0.55 + ux * size * 0.6);
-          ctx2d.lineTo(ax - ux * size * 0.55 + uy * size * 0.6, ay - uy * size * 0.55 - ux * size * 0.6);
-          ctx2d.closePath();
-          ctx2d.fill();
-          break;
-        }
-        travelled += length;
-      }
-      // Keyframe markers on the path.
-      for (const entry of track.keys || []) {
-        const sampled = sampleKeyframeTarget(object, camera, clip, Math.min(duration - 1e-6, Number(entry.time) || 0), part, property);
-        const point = sampled ? toScreenSafe(sampled.projected, region, camera) : null;
-        if (!point) continue;
-        const selectedKey = Math.abs(entry.time - key.time) < 1e-4;
-        drawDiamondPath(point[0], point[1], selectedKey ? 4.4 : 3.1);
-        ctx2d.fillStyle = selectedKey ? '#ffffff' : 'rgba(255,209,102,0.95)';
-        ctx2d.fill();
-        ctx2d.lineWidth = selectedKey ? 1.5 : 1;
-        ctx2d.strokeStyle = selectedKey ? '#ffd166' : '#111317';
-        ctx2d.stroke();
-      }
-      ctx2d.restore();
-      trajectory = {
-        points: screenPoints.filter(Boolean).map(([x, y]) => [Math.round(x * 10) / 10, Math.round(y * 10) / 10]),
-        length: Math.round(pathLength * 10) / 10,
-        reference: property === 'rotation' || property === 'scale' ? 'corner' : 'center',
-        keyTime: key.time,
-      };
-    }
-  }
-
-  // Current part box and playhead marker.
+  if (pathLength < 2) return pathLength;
   ctx2d.save();
-  ctx2d.beginPath();
-  ctx2d.moveTo(box[0][0], box[0][1]);
-  for (let index = 1; index < box.length; index++) ctx2d.lineTo(box[index][0], box[index][1]);
-  ctx2d.closePath();
-  ctx2d.fillStyle = 'rgba(255,209,102,0.09)';
-  ctx2d.fill();
-  ctx2d.strokeStyle = 'rgba(10,12,16,0.65)';
-  ctx2d.lineWidth = 3.2;
-  ctx2d.stroke();
-  ctx2d.strokeStyle = '#ffd166';
-  ctx2d.lineWidth = 1.7;
-  ctx2d.stroke();
-  // Corner ticks echo the object selection handles in amber.
-  ctx2d.fillStyle = '#ffd166';
-  ctx2d.strokeStyle = 'rgba(10,12,16,0.75)';
-  ctx2d.lineWidth = 1;
-  for (const [x, y] of box) {
-    ctx2d.fillRect(x - 2.4, y - 2.4, 4.8, 4.8);
-    ctx2d.strokeRect(x - 2.4, y - 2.4, 4.8, 4.8);
-  }
-  if (currentPoint) {
+  ctx2d.lineJoin = 'round';
+  ctx2d.lineCap = 'round';
+  for (const [width, color] of [
+    [7, 'rgba(255,209,102,0.14)'],
+    [4.4, 'rgba(10,12,16,0.6)'],
+    [1.8, '#ffd166'],
+  ]) {
+    ctx2d.lineWidth = width;
+    ctx2d.strokeStyle = color;
     ctx2d.beginPath();
-    ctx2d.arc(currentPoint[0], currentPoint[1], 4.2, 0, Math.PI * 2);
-    ctx2d.fillStyle = '#ffffff';
-    ctx2d.fill();
-    ctx2d.lineWidth = 2;
-    ctx2d.strokeStyle = '#ffd166';
+    let drawing = false;
+    for (const point of screenPoints) {
+      if (!point) { drawing = false; continue; }
+      if (!drawing) { ctx2d.moveTo(point[0], point[1]); drawing = true; }
+      else ctx2d.lineTo(point[0], point[1]);
+    }
     ctx2d.stroke();
   }
-  // Compact part label, kept inside the viewport.
-  const label = `${part || object.name || object.id} · ${property}`;
-  ctx2d.font = '600 10px ui-sans-serif, system-ui, sans-serif';
-  const textWidth = ctx2d.measureText(label).width;
-  const boxMinX = Math.min(...box.map((point) => point[0]));
-  const boxMinY = Math.min(...box.map((point) => point[1]));
-  let labelX = boxMinX;
-  let labelY = boxMinY - 19;
-  if (labelY < region.y + 2) labelY = boxMinY + 4;
-  if (labelX + textWidth + 10 > region.x + region.w) labelX = region.x + region.w - textWidth - 10;
-  if (labelX < region.x + 2) labelX = region.x + 2;
-  ctx2d.fillStyle = 'rgba(15,17,21,0.86)';
-  ctx2d.fillRect(labelX, labelY, textWidth + 10, 15);
-  ctx2d.fillStyle = '#ffd166';
-  ctx2d.textBaseline = 'middle';
-  ctx2d.fillText(label, labelX + 5, labelY + 8);
+  // Direction arrow at roughly 58% of the path.
+  let travelled = 0;
+  const targetLength = pathLength * 0.58;
+  for (let index = 1; index < screenPoints.length; index++) {
+    const a = screenPoints[index - 1];
+    const b = screenPoints[index];
+    if (!a || !b) continue;
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const length = Math.hypot(dx, dy);
+    if (length < 1e-3) continue;
+    if (travelled + length >= targetLength) {
+      const t = (targetLength - travelled) / length;
+      const ax = a[0] + dx * t;
+      const ay = a[1] + dy * t;
+      const ux = dx / length;
+      const uy = dy / length;
+      const size = 5.2;
+      ctx2d.fillStyle = 'rgba(255,209,102,0.95)';
+      ctx2d.beginPath();
+      ctx2d.moveTo(ax + ux * size, ay + uy * size);
+      ctx2d.lineTo(ax - ux * size * 0.55 - uy * size * 0.6, ay - uy * size * 0.55 + ux * size * 0.6);
+      ctx2d.lineTo(ax - ux * size * 0.55 + uy * size * 0.6, ay - uy * size * 0.55 - ux * size * 0.6);
+      ctx2d.closePath();
+      ctx2d.fill();
+      break;
+    }
+    travelled += length;
+  }
   ctx2d.restore();
+  return pathLength;
+}
 
-  state.keyframeOverlayDebug = {
-    target: track.target,
-    part,
-    property,
+function drawMotionKeyNode(point, selected) {
+  if (!point) return;
+  if (selected) {
+    ctx2d.save();
+    ctx2d.beginPath();
+    ctx2d.arc(point[0], point[1], 8.6, 0, Math.PI * 2);
+    ctx2d.fillStyle = 'rgba(255,209,102,0.22)';
+    ctx2d.fill();
+    ctx2d.restore();
+  }
+  drawDiamondPath(point[0], point[1], selected ? 4.9 : 3.1);
+  ctx2d.fillStyle = selected ? '#ffffff' : 'rgba(255,209,102,0.95)';
+  ctx2d.fill();
+  ctx2d.lineWidth = selected ? 1.9 : 1;
+  ctx2d.strokeStyle = selected ? '#ffd166' : '#111317';
+  ctx2d.stroke();
+}
+
+function pathDebugNodes(nodes) {
+  return nodes.map((node) => ({
+    time: Math.round(node.time * 1e4) / 1e4,
+    selected: Boolean(node.selected),
+    screen: node.screen ? [Math.round(node.screen[0] * 10) / 10, Math.round(node.screen[1] * 10) / 10] : null,
+  }));
+}
+
+function drawCameraAnimationPath(target, camera, region, selection, rendered) {
+  const { record, clip } = target;
+  if (!record || !clip) return null;
+  const selectionMatches = Boolean(selection && cameraTimelineMode()
+    && (selection.clip === clip || selection.clip?.id === clip.id));
+  const selectedTime = selectionMatches ? Number(selection.key.time) || 0 : null;
+  const duration = cameraAnimationDuration(clip);
+  const base = cameraAnimationClipCamera(clip) || record;
+  const sampleAt = (time) => {
+    const at = Math.max(0, Math.min(duration - 1e-6, time));
+    const sampled = sampleCameraAnimation(clip, base, at);
+    if (!sampled?.camera?.matrix) return null;
+    return toScreenSafe(projectWorld(positionOf(sampled.camera.matrix), M4.identity(), camera), region, camera);
+  };
+  const nodeTimes = overlayKeyTimes(clip.tracks || []);
+  const times = new Set();
+  const steps = 48;
+  for (let index = 0; index <= steps; index++) times.add(Math.min(duration - 1e-6, (duration * index) / steps));
+  for (const time of nodeTimes) times.add(Math.min(duration - 1e-6, time));
+  const ordered = [...times].sort((a, b) => a - b);
+  const screenPoints = ordered.map((time) => sampleAt(time));
+  const pathLength = drawScreenMotionPath(screenPoints);
+  const nodes = nodeTimes.map((time) => {
+    const screen = sampleAt(time);
+    const selected = selectedTime != null && Math.abs(time - selectedTime) < 1e-4;
+    return { time, screen, selected };
+  });
+  for (const node of nodes) drawMotionKeyNode(node.screen, node.selected);
+  const trajectory = pathLength >= 2 ? {
+    points: screenPoints.filter(Boolean).map(([x, y]) => [Math.round(x * 10) / 10, Math.round(y * 10) / 10]),
+    length: Math.round(pathLength * 10) / 10,
+    reference: 'center',
+    keyTime: selectedTime,
+  } : null;
+  const debug = {
+    target: clip.cameraId || record.id,
+    kind: 'camera',
+    part: null,
+    property: selectionMatches ? (selection.track.property || 'position') : 'position',
     time: state.timelineTime,
-    keyTime: key.time,
-    box: box.map(([x, y]) => [Math.round(x), Math.round(y)]),
-    boxSize: [
+    keyTime: selectedTime,
+    box: null,
+    boxSize: null,
+    current: null,
+    trajectory,
+    nodes: pathDebugNodes(nodes),
+    selectedNodeTime: selectedTime,
+  };
+  return { debug, primary: selectionMatches };
+}
+
+function drawObjectAnimationPath(target, camera, region, selection, rendered) {
+  const { object, clip } = target;
+  if (!object || !objectVisible(object)) return null;
+  const selectionMatches = Boolean(selection && selection.track.target === object.id
+    && (selection.clip === clip || selection.clip?.id === clip.id));
+  let part = selectionMatches ? (selection.track.part || null) : null;
+  let scopeTracks = (clip.tracks || []).filter((track) => track.target === object.id
+    && (track.part || null) === part && track.keys?.length);
+  if (!selectionMatches && !scopeTracks.length) {
+    if (state.selectedPart?.objectId === object.id
+        && (clip.tracks || []).some((track) => track.target === object.id
+          && (track.part || null) === state.selectedPart.part && track.keys?.length)) {
+      part = state.selectedPart.part;
+    } else {
+      const firstPart = (clip.tracks || []).find((track) => track.target === object.id && track.keys?.length);
+      if (firstPart?.part) part = firstPart.part;
+    }
+    scopeTracks = (clip.tracks || []).filter((track) => track.target === object.id
+      && (track.part || null) === part && track.keys?.length);
+  }
+  if (!scopeTracks.length) return null;
+  const spatial = ['position', 'rotation', 'scale', 'transform'];
+  const selectedProperty = selectionMatches ? (selection.track.property || 'position') : null;
+  let pathProperty = selectedProperty;
+  if (!pathProperty || !spatial.includes(pathProperty)) {
+    const spatialTrack = scopeTracks.find((track) => spatial.includes(track.property));
+    pathProperty = spatialTrack ? spatialTrack.property : (selectedProperty || scopeTracks[0].property || 'position');
+  }
+  const selectedTime = selectionMatches ? Number(selection.key.time) || 0 : null;
+  const duration = Math.max(0.05, Number(clip.duration) || 1);
+  const nodeTimes = overlayKeyTimes(scopeTracks);
+  const times = new Set();
+  const steps = 48;
+  for (let index = 0; index <= steps; index++) times.add(Math.min(duration - 1e-6, (duration * index) / steps));
+  for (const time of nodeTimes) times.add(Math.min(duration - 1e-6, time));
+  const ordered = [...times].sort((a, b) => a - b);
+  const screenAt = (time) => {
+    const sampled = sampleKeyframeTarget(object, camera, clip, Math.min(duration - 1e-6, Math.max(0, time)), part, pathProperty);
+    return sampled ? toScreenSafe(sampled.projected, region, camera) : null;
+  };
+  const screenPoints = ordered.map(screenAt);
+  const pathLength = drawScreenMotionPath(screenPoints);
+  const nodes = nodeTimes.map((time) => {
+    const screen = screenAt(time);
+    const selected = selectedTime != null && Math.abs(time - selectedTime) < 1e-4;
+    return { time, screen, selected };
+  });
+  for (const node of nodes) drawMotionKeyNode(node.screen, node.selected);
+  const trajectory = pathLength >= 2 ? {
+    points: screenPoints.filter(Boolean).map(([x, y]) => [Math.round(x * 10) / 10, Math.round(y * 10) / 10]),
+    length: Math.round(pathLength * 10) / 10,
+    reference: pathProperty === 'rotation' || pathProperty === 'scale' ? 'corner' : 'center',
+    keyTime: selectedTime,
+  } : null;
+
+  // Editor mode keeps the selected-key object/part box, corner ticks, current
+  // point and label around the motion path. Rendered mode shows only the path
+  // and keyframe nodes (no object outline shapes).
+  let box = null;
+  let currentPoint = null;
+  let drawBox = false;
+  if (selectionMatches && !rendered) {
+    const canUseDocument = objectUsesDocumentPlane(object);
+    if (canUseDocument) {
+      const currentEntry = displayAnimationEntry(object);
+      const currentPose = currentEntry?.matrix || object.matrix;
+      const currentPlaces = objectPartPlacesFor(object);
+      let currentBounds;
+      if (part) currentBounds = partUserBoundsAt(object, part, currentPlaces);
+      else {
+        const [uw, uh] = object.size || [100, 100];
+        currentBounds = [0, 0, uw, uh];
+      }
+      if (currentBounds) {
+        const currentRoot = M4.multiply(objectDisplayMatrix(object, camera, currentPose), artworkPlacement(object.doc));
+        const quad = quadScreenPoints(currentRoot, currentBounds, camera, region);
+        if (quad) {
+          box = quad;
+          drawBox = true;
+          const referenceNow = keyframeReferencePoint(currentBounds, selection.track.property || 'position');
+          currentPoint = toScreenSafe(projectWorld([referenceNow[0], referenceNow[1], 0], currentRoot, camera), region, camera);
+        }
+      }
+    } else {
+      const corners = objectCorners(object, camera)
+        .map((point) => projectWorld(point, M4.identity(), camera))
+        .filter(Boolean)
+        .map((point) => toScreen(point, region, camera));
+      if (corners.length >= 3) {
+        box = corners;
+        drawBox = true;
+      }
+      currentPoint = screenAt(state.timelineTime);
+    }
+  }
+  if (drawBox && box) {
+    ctx2d.save();
+    ctx2d.beginPath();
+    ctx2d.moveTo(box[0][0], box[0][1]);
+    for (let index = 1; index < box.length; index++) ctx2d.lineTo(box[index][0], box[index][1]);
+    ctx2d.closePath();
+    ctx2d.fillStyle = 'rgba(255,209,102,0.09)';
+    ctx2d.fill();
+    ctx2d.strokeStyle = 'rgba(10,12,16,0.65)';
+    ctx2d.lineWidth = 3.2;
+    ctx2d.stroke();
+    ctx2d.strokeStyle = '#ffd166';
+    ctx2d.lineWidth = 1.7;
+    ctx2d.stroke();
+    ctx2d.fillStyle = '#ffd166';
+    ctx2d.strokeStyle = 'rgba(10,12,16,0.75)';
+    ctx2d.lineWidth = 1;
+    for (const [x, y] of box) {
+      ctx2d.fillRect(x - 2.4, y - 2.4, 4.8, 4.8);
+      ctx2d.strokeRect(x - 2.4, y - 2.4, 4.8, 4.8);
+    }
+    if (currentPoint) {
+      ctx2d.beginPath();
+      ctx2d.arc(currentPoint[0], currentPoint[1], 4.2, 0, Math.PI * 2);
+      ctx2d.fillStyle = '#ffffff';
+      ctx2d.fill();
+      ctx2d.lineWidth = 2;
+      ctx2d.strokeStyle = '#ffd166';
+      ctx2d.stroke();
+    }
+    const label = `${part || object.name || object.id} · ${selection.track.property || pathProperty}`;
+    ctx2d.font = '600 10px ui-sans-serif, system-ui, sans-serif';
+    const textWidth = ctx2d.measureText(label).width;
+    const boxMinX = Math.min(...box.map((point) => point[0]));
+    const boxMinY = Math.min(...box.map((point) => point[1]));
+    let labelX = boxMinX;
+    let labelY = boxMinY - 19;
+    if (labelY < region.y + 2) labelY = boxMinY + 4;
+    if (labelX + textWidth + 10 > region.x + region.w) labelX = region.x + region.w - textWidth - 10;
+    if (labelX < region.x + 2) labelX = region.x + 2;
+    ctx2d.fillStyle = 'rgba(15,17,21,0.86)';
+    ctx2d.fillRect(labelX, labelY, textWidth + 10, 15);
+    ctx2d.fillStyle = '#ffd166';
+    ctx2d.textBaseline = 'middle';
+    ctx2d.fillText(label, labelX + 5, labelY + 8);
+    ctx2d.restore();
+  }
+
+  const boxMinX = box ? Math.min(...box.map((point) => point[0])) : 0;
+  const boxMinY = box ? Math.min(...box.map((point) => point[1])) : 0;
+  const debug = {
+    target: object.id,
+    kind: 'object',
+    part,
+    property: selectionMatches ? (selection.track.property || pathProperty) : pathProperty,
+    time: state.timelineTime,
+    keyTime: selectedTime,
+    box: box ? box.map(([x, y]) => [Math.round(x), Math.round(y)]) : null,
+    boxSize: box ? [
       Math.round(Math.max(...box.map((p) => p[0])) - boxMinX),
       Math.round(Math.max(...box.map((p) => p[1])) - boxMinY),
-    ],
+    ] : null,
     current: currentPoint ? [Math.round(currentPoint[0]), Math.round(currentPoint[1])] : null,
     trajectory,
+    nodes: pathDebugNodes(nodes),
+    selectedNodeTime: selectedTime,
+  };
+  return { debug, primary: selectionMatches };
+}
+
+function drawKeyframeOverlay(camera, region) {
+  state.keyframeOverlayDebug = null;
+  state.animationPathsDebug = [];
+  if (state.playback?.active && !state.playback.paused) return;
+  const rendered = state.renderMode === 'rendered';
+  // Editor mode shows the selected target's animation path whenever one exists.
+  // Rendered mode shows it only while the Timeline is open, for the selected
+  // object/camera, so the clean render stays uncluttered otherwise.
+  if (rendered && state.workbenchPanel !== 'timeline') return;
+  const selection = selectedTimelineKey();
+  const targets = [];
+  if (cameraSelected()) {
+    const record = activeCameraRecord();
+    const clip = selectedCameraAnimationClip();
+    if (record && clip && (clip.tracks || []).some((track) => track.keys?.length)) {
+      targets.push({ kind: 'camera', record, clip });
+    }
+  } else {
+    for (const object of selectedObjects().filter(objectVisible)) {
+      if (rendered && state.selected?.id && object.id !== state.selected.id) continue;
+      const clip = overlayObjectClip(object);
+      if (clip) targets.push({ kind: 'object', object, clip });
+    }
+  }
+  if (!targets.length) return;
+  const pathDebugs = [];
+  let primaryDebug = null;
+  for (const target of targets) {
+    const result = target.kind === 'camera'
+      ? drawCameraAnimationPath(target, camera, region, selection, rendered)
+      : drawObjectAnimationPath(target, camera, region, selection, rendered);
+    if (!result) continue;
+    pathDebugs.push(result.debug);
+    if (result.primary) primaryDebug = result.debug;
+  }
+  state.animationPathsDebug = pathDebugs;
+  if (!pathDebugs.length) return;
+  state.keyframeOverlayDebug = {
+    ...(primaryDebug || pathDebugs[0]),
+    paths: pathDebugs,
   };
 }
 
@@ -20292,6 +20514,8 @@ window.__scene3d = {
       alignPreserveGroups: state.alignPreserveGroups,
       pickDebug: state.lastPick || [],
       keyframeOverlay: state.keyframeOverlayDebug || null,
+      animationPaths: state.animationPathsDebug || [],
+      overlayDebug: state.overlayDebug || null,
       selected: state.selected,
       selectedIds: [...state.selectedIds],
       selectedPart: state.selectedPart && selectedPartKey() ? { ...state.selectedPart } : null,
