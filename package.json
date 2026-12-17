@@ -35,7 +35,8 @@
     "check:video": "node tools/video-check.mjs",
     "check:voxel": "node tools/voxel-check.mjs",
     "check:demo": "node tools/demo-check.mjs",
-    "check:world": "node tools/world-check.mjs"
+    "check:world": "node tools/world-check.mjs",
+    "check:camera-animation": "node tools/camera-animation-check.mjs"
   },
   "engines": {
     "node": ">=22"

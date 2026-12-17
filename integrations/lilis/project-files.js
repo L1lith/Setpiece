@@ -35,6 +35,7 @@ export const SETPIECE_VENDOR_FILES = [
   'engine/src/raster/material.js',
   'engine/src/resolution.js',
   'engine/src/scene-schema.js',
+  'engine/src/camera-animation.js',
   'engine/src/shapes.js',
   'engine/src/silhouette.js',
   'engine/src/state-machine.js',

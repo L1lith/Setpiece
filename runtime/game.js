@@ -20,6 +20,7 @@ import {
   objectVisible as animatedVisible,
 } from '../engine/src/animation.js';
 import { createStateMachine } from '../engine/src/state-machine.js';
+import { sampleCameraAnimation, cameraAnimationDuration } from '../engine/src/camera-animation.js';
 
 function readKey(input, code) {
   if (!input) return false;
@@ -201,6 +202,17 @@ export function createGame(options = {}) {
   let jumpHeld = false;
   let activeLevel = options.level || sections.play.startLevel || 'main';
   const levelNames = new Set([activeLevel, ...(sections.play.levels || [])]);
+  const cameraRecords = new Map(
+    (Array.isArray(scene.cameras) && scene.cameras.length
+      ? scene.cameras
+      : [{ id: 'camera', name: 'Camera', ...(scene.camera || {}) }])
+      .map((camera) => [camera.id, camera]),
+  );
+  let activeCameraId = cameraRecords.has(scene.activeCameraId)
+    ? scene.activeCameraId
+    : ([...cameraRecords.keys()][0] || 'camera');
+  const cameraClips = new Map((sections.cameraAnimations || []).map((clip) => [clip.id, clip]));
+  let cameraAnimation = null;
 
   const emit = (type, payload = {}) => {
     const event = { type, time: clock, ...payload };
@@ -256,6 +268,21 @@ export function createGame(options = {}) {
         emit('spawn', { action });
         continue;
       }
+      if (action.type === 'setCamera') {
+        setCamera(String(action.cameraId || action.id || ''));
+        continue;
+      }
+      if (action.type === 'playCameraAnimation') {
+        playCameraAnimation(
+          String(action.animationId || action.clipId || action.id || ''),
+          { loop: action.loop, speed: action.speed },
+        );
+        continue;
+      }
+      if (action.type === 'stopCameraAnimation') {
+        stopCameraAnimation();
+        continue;
+      }
       if (action.type === 'emit') {
         emit('trigger-event', {
           event: String(action.event || 'trigger'),
@@ -266,6 +293,44 @@ export function createGame(options = {}) {
       }
       emit('action', { action, triggerId: trigger?.id || null });
     }
+  };
+
+  const setCamera = (cameraId) => {
+    if (!cameraRecords.has(cameraId)) return false;
+    activeCameraId = cameraId;
+    cameraAnimation = null;
+    emit('camera', { cameraId });
+    return true;
+  };
+
+  const playCameraAnimation = (clipId, opts = {}) => {
+    const clip = cameraClips.get(clipId);
+    if (!clip) return false;
+    if (opts.cameraId && cameraRecords.has(opts.cameraId)) activeCameraId = opts.cameraId;
+    else if (clip.cameraId && cameraRecords.has(clip.cameraId)) activeCameraId = clip.cameraId;
+    const speed = Number(opts.speed);
+    cameraAnimation = {
+      clipId,
+      time: 0,
+      playing: true,
+      speed: Number.isFinite(speed) && Math.abs(speed) > 1e-6 ? speed : 1,
+      loop: opts.loop == null ? clip.loop !== false : Boolean(opts.loop),
+    };
+    emit('cameraAnimation', {
+      clipId,
+      cameraId: activeCameraId,
+      loop: cameraAnimation.loop,
+      speed: cameraAnimation.speed,
+    });
+    return true;
+  };
+
+  const stopCameraAnimation = () => {
+    if (!cameraAnimation) return false;
+    const clipId = cameraAnimation.clipId;
+    cameraAnimation = null;
+    emit('cameraAnimationStop', { clipId });
+    return true;
   };
 
   const setLevel = (level, spawn = null) => {
@@ -300,6 +365,22 @@ export function createGame(options = {}) {
     // Remember the previous fixed pose for render interpolation. Only moving
     // entities need it, but copying every active entity keeps the render map
     // uniform and cheap (a handful of objects per scene).
+    if (cameraAnimation?.playing) {
+      const clip = cameraClips.get(cameraAnimation.clipId);
+      if (clip) {
+        const duration = cameraAnimationDuration(clip);
+        cameraAnimation.time += dt * cameraAnimation.speed;
+        if (cameraAnimation.time >= duration) {
+          if (cameraAnimation.loop) {
+            cameraAnimation.time %= duration;
+          } else {
+            cameraAnimation.time = duration;
+            cameraAnimation.playing = false;
+            emit('cameraAnimationEnd', { clipId: cameraAnimation.clipId });
+          }
+        }
+      }
+    }
     for (const entity of activeEntities()) {
       entity.prev = { x: entity.x, y: entity.y, z: entity.z };
       entity.inputMove = {
@@ -363,12 +444,44 @@ export function createGame(options = {}) {
 
   const renderState = (alpha = 1) => {
     const blend = Math.max(0, Math.min(1, Number.isFinite(Number(alpha)) ? Number(alpha) : 1));
+    const baseCamera = cameraRecords.get(activeCameraId)
+      || cameraRecords.values().next().value
+      || scene.camera
+      || {};
+    let camera = {
+      ...baseCamera,
+      matrix: Array.isArray(baseCamera.matrix) ? baseCamera.matrix.slice() : baseCamera.matrix,
+      resolution: Array.isArray(baseCamera.resolution) ? baseCamera.resolution.slice() : baseCamera.resolution,
+    };
+    let cameraAnimationState = null;
+    if (cameraAnimation) {
+      const clip = cameraClips.get(cameraAnimation.clipId);
+      if (clip) {
+        let sampleTime = cameraAnimation.time;
+        if (cameraAnimation.playing && blend < 1) {
+          sampleTime += blend * fixedStep * cameraAnimation.speed;
+        }
+        const effectiveClip = cameraAnimation.loop ? clip : { ...clip, loop: false };
+        const sampled = sampleCameraAnimation(effectiveClip, baseCamera, sampleTime);
+        camera = sampled.camera;
+        cameraAnimationState = {
+          clipId: clip.id,
+          time: sampled.time,
+          playing: cameraAnimation.playing,
+          loop: cameraAnimation.loop,
+          speed: cameraAnimation.speed,
+          finished: sampled.finished,
+        };
+      }
+    }
     return {
       time: clock,
       fixedStep,
       stepCount,
       level: activeLevel,
-      camera: scene.camera,
+      cameraId: activeCameraId,
+      camera,
+      cameraAnimation: cameraAnimationState,
       entities: activeEntities().map((entity) => {
         const previous = entity.prev || entity;
         const x = previous.x + (entity.x - previous.x) * blend;
@@ -466,6 +579,34 @@ export function createGame(options = {}) {
     render,
     renderState,
     setLevel,
+    cameras() {
+      return [...cameraRecords.values()].map((camera) => ({
+        id: camera.id,
+        name: camera.name || camera.id,
+        active: camera.id === activeCameraId,
+      }));
+    },
+    cameraAnimations() {
+      return [...cameraClips.values()].map((clip) => ({
+        id: clip.id,
+        name: clip.name || clip.id,
+        cameraId: clip.cameraId || null,
+        duration: cameraAnimationDuration(clip),
+        loop: clip.loop !== false,
+      }));
+    },
+    setCamera,
+    playCameraAnimation,
+    stopCameraAnimation,
+    cameraState() {
+      const rendered = renderState(1);
+      return {
+        cameraId: rendered.cameraId,
+        animation: rendered.cameraAnimation,
+        camera: rendered.camera,
+      };
+    },
+    get cameraId() { return activeCameraId; },
     machineInstances,
     setAnimationParameter(objectId, name, value) {
       machineInstances.get(objectId)?.setParameter(name, value);
@@ -484,6 +625,8 @@ export function createGame(options = {}) {
         clock,
         stepCount,
         level: activeLevel,
+        cameraId: activeCameraId,
+        cameraAnimation: cameraAnimation ? { ...cameraAnimation } : null,
         rng: rng.getState(),
         physics: physics.snapshot(),
         machines: [...machineInstances].map(([objectId, machine]) => ({

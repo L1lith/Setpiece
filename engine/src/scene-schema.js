@@ -24,6 +24,7 @@ export const OPTIONAL_SECTIONS = [
   'voxel',
   'play',
   'world',
+  'cameraAnimations',
 ];
 
 // inverse(lookAt([-205.1, 125.8, -460.9], [0, 0, 0], [0, 1, 0])) — the editor's
@@ -178,6 +179,7 @@ export function emptyOptionalSections() {
     voxel: defaultVoxelSection(),
     play: defaultPlaySection(),
     world: defaultWorldSection(),
+    cameraAnimations: [],
   };
 }
 
@@ -205,6 +207,10 @@ function normalizeHexColor(value) {
   return /^#[0-9a-f]{6}$/.test(text) ? text : null;
 }
 
+export function defaultCameraRecord(id = 'camera', name = 'Camera') {
+  return { id, name, ...defaultCameraDocument() };
+}
+
 export function normalizeCameraDocument(camera) {
   const source = camera && typeof camera === 'object' ? camera : {};
   const matrix = Array.isArray(source.matrix) && source.matrix.length === 16
@@ -226,6 +232,75 @@ export function normalizeCameraDocument(camera) {
     cropAspect: source.cropAspect !== false,
     aimFit: source.aimFit === true,
   };
+}
+
+export function normalizeCameraRecord(camera, index = 0, fallback = null) {
+  const source = camera && typeof camera === 'object' ? camera : {};
+  const fallbackRecord = fallback && typeof fallback === 'object' ? fallback : null;
+  const baseSource = source.matrix ? source : (fallbackRecord || source);
+  const baseId = typeof source.id === 'string' && source.id.trim()
+    ? source.id.trim()
+    : (fallbackRecord?.id || (index === 0 ? 'camera' : `camera${index + 1}`));
+  const defaultName = index === 0 ? 'Camera' : `Camera ${index + 1}`;
+  const fallbackName = typeof fallbackRecord?.name === 'string' && fallbackRecord.name.trim()
+    ? fallbackRecord.name.trim()
+    : defaultName;
+  const name = typeof source.name === 'string' && source.name.trim()
+    ? source.name.trim()
+    : fallbackName;
+  return {
+    id: baseId,
+    name,
+    ...normalizeCameraDocument(baseSource),
+  };
+}
+
+export function normalizeCameraCollection(doc = {}) {
+  const raw = Array.isArray(doc.cameras) ? doc.cameras.filter((entry) => entry && typeof entry === 'object') : [];
+  let cameras;
+  if (raw.length) {
+    const seen = new Set();
+    cameras = raw.map((entry, index) => {
+      const record = normalizeCameraRecord(entry, index);
+      let id = record.id;
+      let suffix = 2;
+      while (seen.has(id)) {
+        id = `${record.id || 'camera'}-${suffix}`;
+        suffix += 1;
+      }
+      seen.add(id);
+      record.id = id;
+      return record;
+    });
+  } else {
+    cameras = [{ id: 'camera', name: 'Camera', ...normalizeCameraDocument(doc.camera) }];
+  }
+  const requestedActive = typeof doc.activeCameraId === 'string' && doc.activeCameraId
+    ? doc.activeCameraId
+    : null;
+  const activeCameraId = cameras.some((camera) => camera.id === requestedActive)
+    ? requestedActive
+    : cameras[0].id;
+  const active = cameras.find((camera) => camera.id === activeCameraId) || cameras[0];
+  return {
+    cameras,
+    activeCameraId,
+    camera: normalizeCameraDocument(active),
+  };
+}
+
+export function cameraRecordToDocument(camera) {
+  const record = normalizeCameraRecord(camera, 0);
+  return { id: record.id, name: record.name, ...normalizeCameraDocument(record) };
+}
+
+/** Return the active camera document record, or the legacy singular camera. */
+export function activeCameraFromDocument(doc = {}) {
+  const cameras = Array.isArray(doc.cameras) ? doc.cameras : [];
+  const active = cameras.find((camera) => camera && camera.id === doc.activeCameraId)
+    || cameras[0]
+    || doc.camera;
+  return normalizeCameraRecord(active || defaultCameraDocument(), 0);
 }
 
 export function normalizeGroups(groups) {
@@ -576,9 +651,63 @@ function normalizeStateMachine(entry, index) {
   return machine;
 }
 
+const CAMERA_ANIMATION_PROPERTIES = new Set([
+  'position', 'rotation', 'target', 'fov', 'warp', 'orthoHeight',
+]);
+
+function normalizeCameraAnimationValue(property, value) {
+  if (property === 'position' || property === 'rotation' || property === 'target') {
+    if (!Array.isArray(value) || value.length < 3) return null;
+    return [0, 1, 2].map((index) => finiteNumber(value[index], 0));
+  }
+  const numeric = Number(value);
+  return Number.isFinite(numeric) ? numeric : null;
+}
+
+function normalizeCameraAnimation(entry, index, cameraIds, fallbackCameraId) {
+  const clip = {
+    id: String(entry?.id || `cameraAnimation${index + 1}`),
+    name: String(entry?.name || entry?.id || `Camera Animation ${index + 1}`),
+    cameraId: cameraIds.has(entry?.cameraId) ? entry.cameraId : fallbackCameraId,
+    duration: Math.max(1e-4, finiteNumber(entry?.duration, 1)),
+    loop: entry?.loop !== false,
+    tracks: [],
+  };
+  for (const track of Array.isArray(entry?.tracks) ? entry.tracks : []) {
+    if (!track || typeof track !== 'object') continue;
+    const property = String(track.property || '');
+    if (!CAMERA_ANIMATION_PROPERTIES.has(property)) continue;
+    const keys = (Array.isArray(track.keys) ? track.keys : [])
+      .filter((key) => key && Number.isFinite(Number(key.time)))
+      .map((key) => {
+        const value = normalizeCameraAnimationValue(property, key.value);
+        if (value == null) return null;
+        return {
+          time: Math.max(0, Number(key.time)),
+          value,
+          easing: ['linear', 'step', 'easeIn', 'easeOut', 'easeInOut'].includes(key.easing)
+            ? key.easing
+            : 'linear',
+        };
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.time - b.time);
+    if (keys.length) clip.tracks.push({ property, keys });
+  }
+  return clip;
+}
+
 export function normalizeOptionalSections(doc = {}) {
   const voxel = doc.voxel && typeof doc.voxel === 'object' ? doc.voxel : {};
   const play = doc.play && typeof doc.play === 'object' ? doc.play : {};
+  const cameraIds = new Set((Array.isArray(doc.cameras) ? doc.cameras : [])
+    .map((camera) => camera?.id)
+    .filter((id) => typeof id === 'string' && id));
+  if (typeof doc.activeCameraId === 'string' && doc.activeCameraId) cameraIds.add(doc.activeCameraId);
+  if (!cameraIds.size) cameraIds.add('camera');
+  const fallbackCameraId = (typeof doc.activeCameraId === 'string' && cameraIds.has(doc.activeCameraId))
+    ? doc.activeCameraId
+    : [...cameraIds][0];
   return {
     colliders: (Array.isArray(doc.colliders) ? doc.colliders : [])
       .filter((entry) => entry && typeof entry === 'object')
@@ -610,6 +739,9 @@ export function normalizeOptionalSections(doc = {}) {
         : {},
     },
     world: normalizeWorldSection(doc.world),
+    cameraAnimations: (Array.isArray(doc.cameraAnimations) ? doc.cameraAnimations : [])
+      .filter((entry) => entry && typeof entry === 'object')
+      .map((entry, index) => normalizeCameraAnimation(entry, index, cameraIds, fallbackCameraId)),
     play: {
       ...defaultPlaySection(),
       startLevel: typeof play.startLevel === 'string' && play.startLevel ? play.startLevel : 'main',
@@ -660,7 +792,10 @@ export function migrateSceneDocument(input) {
   doc.name = String(doc.name || 'Untitled').trim() || 'Untitled';
   doc.assets = doc.assets && typeof doc.assets === 'object' ? doc.assets : {};
   doc.groups = normalizeGroups(doc.groups);
-  doc.camera = normalizeCameraDocument(doc.camera);
+  const normalizedCameras = normalizeCameraCollection(doc);
+  doc.cameras = normalizedCameras.cameras;
+  doc.activeCameraId = normalizedCameras.activeCameraId;
+  doc.camera = normalizedCameras.camera;
   doc.objects = (Array.isArray(doc.objects) ? doc.objects : [])
     .filter((entry) => entry && typeof entry === 'object')
     .map((entry) => normalizeObject(entry));
@@ -692,6 +827,8 @@ export function createSceneDocument(fields = {}) {
     assets: fields.assets || {},
     groups: fields.groups || [],
     camera: fields.camera || defaultCameraDocument(),
+    cameras: Array.isArray(fields.cameras) ? fields.cameras : [],
+    activeCameraId: fields.activeCameraId || null,
     objects: fields.objects || [],
     editor: fields.editor || {},
     ...emptyOptionalSections(),

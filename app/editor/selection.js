@@ -33,12 +33,26 @@ export function selectObjectInState(state, id, { additive = false, pinned = fals
   return true;
 }
 
-export function selectCameraInState(state, { additive = false, pinned = false } = {}) {
+export function selectCameraInState(state, { additive = false, pinned = false, id = null } = {}) {
+  const cameras = Array.isArray(state.cameras) && state.cameras.length
+    ? state.cameras
+    : (state.camera ? [state.camera] : []);
+  if (state.camera && !cameras.includes(state.camera)) cameras.push(state.camera);
+  const requested = id || state.activeCameraId || 'camera';
+  const record = cameras.find((camera) => camera.id === requested)
+    || cameras.find((camera) => camera.id === state.activeCameraId)
+    || cameras[0]
+    || state.camera;
+  if (!record) return false;
+  state.cameras = cameras;
+  if (!state.cameras.includes(record)) state.cameras.push(record);
+  state.camera = record;
+  state.activeCameraId = record.id || 'camera';
   state.inspectorDismissed = Boolean(pinned);
-  state.selectionAnchor = { kind: 'camera' };
+  state.selectionAnchor = { kind: 'camera', id: state.activeCameraId };
   state.cameraInSelection = true;
   if (!additive) state.selectedIds = [];
-  state.selected = { kind: 'camera' };
+  state.selected = { kind: 'camera', id: state.activeCameraId };
   return true;
 }
 

@@ -177,6 +177,7 @@ export function createPlayController({
       };
     }
     const player = session.game.player;
+    const cameraState = session.game.cameraState();
     return {
       active: true,
       paused: session.paused,
@@ -187,6 +188,17 @@ export function createPlayController({
       accumulator: session.game.accumulator,
       player: player ? { id: player.id, x: player.x, y: player.y, z: player.z } : null,
       entities: session.game.activeEntities().length,
+      cameraId: cameraState.cameraId,
+      cameraAnimation: cameraState.animation,
+      camera: {
+        id: cameraState.camera?.id || cameraState.cameraId,
+        matrix: cameraState.camera?.matrix?.slice() || null,
+        lens: cameraState.camera?.lens || 'perspective',
+        fov: cameraState.camera?.fov ?? 48,
+        warp: cameraState.camera?.warp ?? 0.5,
+        orthoHeight: cameraState.camera?.orthoHeight ?? 360,
+        resolution: cameraState.camera?.resolution?.slice() || [1280, 960],
+      },
       snapshot: session.game.snapshot(),
     };
   }
