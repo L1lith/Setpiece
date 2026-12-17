@@ -4660,7 +4660,6 @@ function applyTimelinePreview() {
     state.timelineTime = previewTime;
     state.cameraAnimTime = previewTime;
     state.cameraAnimationPreviewActive = true;
-    if (state.view.mode !== 'camera') setViewMode('camera');
     const sample = sampleCameraAnimation(clip, cameraAnimationClipCamera(clip), previewTime);
     state.cameraAnimationPreview = sample.camera;
     const preview = {
@@ -8642,7 +8641,6 @@ function setCameraAnimationPlaying(playing) {
   if (playing && !clip) return false;
   if (playing) {
     if (state.playback?.active && !state.playback.paused) playController.pause();
-    if (state.view.mode !== 'camera') setViewMode('camera');
     state.cameraAnimationPlaying = true;
     state.cameraAnimationPreviewActive = true;
     state.cameraAnimationLast = performance.now();
@@ -8673,7 +8671,6 @@ function advanceCameraAnimationPreview(dt = 0) {
   }
   state.cameraAnimTime = Math.max(0, Math.min(duration, next));
   state.cameraAnimationPreviewActive = true;
-  if (state.view.mode !== 'camera') setViewMode('camera');
   updateCameraAnimationPreview({ request: true });
   syncCameraAnimationTimeUI();
   return cameraAnimationStateSnapshot();
@@ -8685,7 +8682,6 @@ function setCameraAnimationTime(time, { preview = true, request = true } = {}) {
   const duration = cameraAnimationDuration(clip);
   state.cameraAnimTime = Math.max(0, Math.min(duration, Number(time) || 0));
   state.cameraAnimationPreviewActive = Boolean(preview);
-  if (preview && state.view.mode !== 'camera') setViewMode('camera');
   updateCameraAnimationPreview({ request });
   syncCameraAnimationTimeUI();
   return cameraAnimationStateSnapshot();
@@ -9915,6 +9911,12 @@ function updateObjectList() {
         pushHistory(historyBefore);
         markProjectDirty();
       }
+    });
+    cameraHit.addEventListener('dblclick', (event) => {
+      event.preventDefault();
+      activateCameraRecord(camera.id);
+      selectCamera({ id: camera.id });
+      setViewMode('camera');
     });
     cameraRow.append(cameraSpacer, cameraHit);
     objectsEl.appendChild(cameraRow);
@@ -12606,7 +12608,7 @@ function paint() {
     ctx2d.clip();
   }
   if (!playing) drawCollisionOverlays(camera, region);
-  if (state.view.mode === 'orbit') drawCameraObject(camera, region);
+  drawCameraObjects(camera, region);
   drawSelection(camera, region);
   drawKeyframeOverlay(camera, region);
   drawAxisOriginMarker();
@@ -14735,15 +14737,41 @@ function drawCameraMask(region) {
   ctx2d.strokeRect(region.x + 0.5, region.y + 0.5, region.w - 1, region.h - 1);
 }
 
-function drawCameraObject(camera, region) {
-  const matrix = state.camera.matrix;
+function cameraDisplayMatrix(record) {
+  if (!record) return state.camera.matrix;
+  const selected = cameraSelected() && record.id === (state.selected?.id || state.activeCameraId);
+  if (selected && state.cameraAnimationPreviewActive && state.cameraAnimationPreview) {
+    return state.cameraAnimationPreview.matrix;
+  }
+  return record.matrix;
+}
+
+function cameraDisplayLens(record) {
+  if (!record) return state.camera;
+  const selected = cameraSelected() && record.id === (state.selected?.id || state.activeCameraId);
+  if (selected && state.cameraAnimationPreviewActive && state.cameraAnimationPreview) {
+    return state.cameraAnimationPreview;
+  }
+  return record;
+}
+
+function matricesDiffer(a, b, tolerance = 1e-4) {
+  if (!Array.isArray(a) || !Array.isArray(b)) return true;
+  for (let index = 0; index < 16; index++) {
+    if (Math.abs(Number(a[index]) - Number(b[index])) > tolerance) return true;
+  }
+  return false;
+}
+
+function drawCameraFrustum(camera, region, matrix, fov, resolution, style) {
   const position = positionOf(matrix);
   const right = normalize3([matrix[0], matrix[1], matrix[2]]);
   const up = normalize3([matrix[4], matrix[5], matrix[6]]);
   const forward = normalize3([matrix[8], matrix[9], matrix[10]]);
   const depth = Math.max(state.sceneRadius * 0.28, 24);
-  const halfH = depth * Math.tan(rad(state.camera.fov) / 2);
-  const halfW = halfH * (state.camera.resolution[0] / Math.max(state.camera.resolution[1], 1));
+  const halfH = depth * Math.tan(rad(Number(fov) || 48) / 2);
+  const resolutionList = Array.isArray(resolution) && resolution.length >= 2 ? resolution : [1280, 960];
+  const halfW = halfH * (resolutionList[0] / Math.max(resolutionList[1], 1));
   const corners = [
     [1, 1], [1, -1], [-1, -1], [-1, 1],
   ].map(([sx, sy]) => [
@@ -14753,12 +14781,14 @@ function drawCameraObject(camera, region) {
   ]);
   const apex = projectWorld(position, M4.identity(), camera);
   const projected = corners.map((point) => projectWorld(point, M4.identity(), camera));
-  if (!apex || projected.some((point) => !point)) return;
-  const active = cameraSelected();
-  ctx2d.strokeStyle = active ? '#5b8cff' : 'rgba(201,168,91,0.36)';
-  ctx2d.lineWidth = active ? 1.4 : 1;
+  if (!apex || projected.some((point) => !point)) return null;
   const a = toScreen(apex, region, camera);
   const p = projected.map((point) => toScreen(point, region, camera));
+  ctx2d.save();
+  ctx2d.strokeStyle = style.stroke;
+  ctx2d.lineWidth = style.lineWidth;
+  ctx2d.globalAlpha = style.alpha ?? 1;
+  if (style.dashed) ctx2d.setLineDash([5, 4]);
   for (const corner of p) {
     ctx2d.beginPath();
     ctx2d.moveTo(a[0], a[1]);
@@ -14770,8 +14800,98 @@ function drawCameraObject(camera, region) {
   for (let i = 1; i < p.length; i++) ctx2d.lineTo(p[i][0], p[i][1]);
   ctx2d.closePath();
   ctx2d.stroke();
-  ctx2d.fillStyle = active ? '#5b8cff' : 'rgba(201,168,91,0.85)';
-  ctx2d.fillRect(a[0] - 3, a[1] - 3, 6, 6);
+  ctx2d.setLineDash([]);
+  ctx2d.fillStyle = style.fill;
+  if (style.dashed) {
+    ctx2d.beginPath();
+    ctx2d.arc(a[0], a[1], 4, 0, Math.PI * 2);
+    ctx2d.fill();
+  } else {
+    ctx2d.fillRect(a[0] - 3, a[1] - 3, 6, 6);
+  }
+  ctx2d.restore();
+  return a;
+}
+
+function drawCameraObjects(camera, region) {
+  const records = cameraRecords();
+  const inCameraView = state.view.mode === 'camera';
+  const selectedId = cameraSelected() ? (state.selected?.id || state.activeCameraId) : null;
+  const debug = [];
+  const ordered = records.slice().sort((a, b) => {
+    const aSelected = a.id === selectedId ? 1 : 0;
+    const bSelected = b.id === selectedId ? 1 : 0;
+    return aSelected - bSelected;
+  });
+  for (const record of ordered) {
+    const selected = record.id === selectedId;
+    const active = record.id === state.activeCameraId;
+    const matrix = cameraDisplayMatrix(record);
+    const lens = cameraDisplayLens(record);
+    const ghost = Boolean(selected && state.cameraAnimationPreviewActive
+      && matricesDiffer(matrix, record.matrix));
+    let screen = null;
+    const shouldDrawPrimary = !(inCameraView && selected);
+    if (shouldDrawPrimary) {
+      const apex = projectWorld(positionOf(matrix), M4.identity(), camera);
+      screen = apex ? toScreen(apex, region, camera) : null;
+      drawCameraFrustum(camera, region, matrix, lens.fov, record.resolution,
+        selected
+          ? { stroke: '#5b8cff', fill: '#5b8cff', lineWidth: 1.5, alpha: 1 }
+          : { stroke: 'rgba(201,168,91,0.55)', fill: 'rgba(201,168,91,0.85)', lineWidth: 1, alpha: 0.9 });
+      if (selected && screen) {
+        ctx2d.save();
+        ctx2d.fillStyle = 'rgba(210,220,255,0.92)';
+        ctx2d.font = '10px ui-sans-serif, system-ui, sans-serif';
+        ctx2d.fillText(record.name || record.id || 'Camera', screen[0] + 7, screen[1] - 7);
+        ctx2d.restore();
+      }
+    }
+    if (ghost) {
+      const ghostScreen = drawCameraFrustum(camera, region, record.matrix, record.fov, record.resolution, {
+        stroke: 'rgba(190,200,220,0.42)',
+        fill: 'rgba(190,200,220,0.55)',
+        lineWidth: 1,
+        alpha: 0.9,
+        dashed: true,
+      });
+      if (!screen && ghostScreen) screen = ghostScreen;
+    }
+    debug.push({
+      id: record.id,
+      active,
+      selected,
+      screen,
+      matrix: matrix.slice(),
+      authoredMatrix: record.matrix.slice(),
+      ghost,
+    });
+  }
+  state.cameraDebug = debug;
+}
+
+function cameraAtClientPoint(clientX, clientY) {
+  if (!state.lastCamera || !state.lastRegion) return null;
+  const rect = canvas.getBoundingClientRect();
+  const scale = canvasCssScale();
+  const cssX = (clientX - rect.left) * scale.x;
+  const cssY = (clientY - rect.top) * scale.y;
+  const camera = state.lastCamera;
+  const region = state.lastRegion;
+  const hitRadius = 16 * Math.max(scale.x, scale.y);
+  let best = null;
+  for (const record of cameraRecords()) {
+    const matrix = cameraDisplayMatrix(record);
+    const point = projectWorld(positionOf(matrix), M4.identity(), camera);
+    if (!point) continue;
+    const screen = toScreen(point, region, camera);
+    const distance = Math.hypot(screen[0] - cssX, screen[1] - cssY);
+    if (distance >= hitRadius) continue;
+    if (!best || distance < best.distance || (distance === best.distance && record.id === state.activeCameraId)) {
+      best = { record, distance };
+    }
+  }
+  return best?.record || null;
 }
 
 
@@ -15703,16 +15823,10 @@ async function pickAt(event) {
   }
   const camera = state.lastCamera;
 
-  if (state.view.mode === 'orbit') {
-    const cameraPoint = projectWorld(positionOf(state.camera.matrix), M4.identity(), camera);
-    if (cameraPoint) {
-      const screen = toScreen(cameraPoint, region, camera);
-      const hitRadius = 16 * Math.max(scale.x, scale.y);
-      if (Math.hypot(screen[0] - cssX, screen[1] - cssY) < hitRadius) {
-        selectCamera({ additive });
-        return;
-      }
-    }
+  const cameraHit = cameraAtClientPoint(event.clientX, event.clientY);
+  if (cameraHit) {
+    selectCamera({ additive, id: cameraHit.id });
+    return;
   }
 
   const renderX = ((cssX - region.x) * state.last.width) / region.w;
@@ -18591,6 +18705,15 @@ function stopCameraDragLoop() {
   state.dragLoop = null;
 }
 
+canvas.addEventListener('dblclick', (event) => {
+  if (state.playback?.active || state.modal || state.extrude) return;
+  const record = cameraAtClientPoint(event.clientX, event.clientY);
+  if (!record) return;
+  event.preventDefault();
+  selectCamera({ id: record.id });
+  if (state.view.mode !== 'camera') setViewMode('camera');
+});
+
 canvas.addEventListener('pointerdown', (event) => {
   const playing = Boolean(state.playback?.active);
   cancelViewSnap();
@@ -20299,6 +20422,7 @@ window.__scene3d = {
         })),
       },
       cameraAnimation: cameraAnimationStateSnapshot(),
+      cameraDebug: state.cameraDebug || [],
       cameraFitInfo: state.cameraFitInfo,
       renderCount: state.renderCount || 0,
       continuousRender: state.continuousRender,

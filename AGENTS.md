@@ -2290,10 +2290,10 @@ Each of these was a real bug. Do not reintroduce them.
      through the runtime camera only when the active camera differs or a clip
      is active, so camera navigation during unclipped Play still works;
      authored cameras are never mutated and Stop restores the saved view.
-     `camera-animation-check` covers 86 assertions, including runtime trigger
+     `camera-animation-check` covers 95 assertions, including runtime trigger
      ordering, one-shot hold, deterministic Play snapshots, and Lili renderer
-     camera switching/playback; pixel diffs: camera switch 115,903 px (17.61 %),
-     animation mid 70,500 px (10.71 %), animation end 104,109 px (15.82 %),
+     camera switching/playback; pixel diffs: camera switch 115,935 px (17.62 %),
+     animation mid 70,763 px (10.75 %), animation end 104,372 px (15.86 %),
      Play camera switch 114,514 px (17.40 %).
 
 189. **Timeline key transforms update keys at the playhead for cameras and
@@ -2311,6 +2311,23 @@ Each of these was a real bug. Do not reintroduce them.
      exercises camera G/R/S, inspector key edits, plane auto-create + G +
      inspector key edits, and checks authored matrices stay bit-identical:
      86 assertions pass.
+
+190. **Camera view is entered by explicit double-click, never by selection or
+     Timeline preview.** Single-clicking a camera icon in Orbit view (or a
+     camera row) selects/activates it and keeps the current view mode. The
+     camera animation scrub/play APIs and Timeline camera preview no longer
+     call `setViewMode('camera')`; Orbit view stays Orbit and shows the
+     selected camera frustum at its keyed preview pose plus a dashed ghost of
+     the authored base pose when they differ. Double-clicking the camera icon
+     in the world (or its row) enters Camera view. Orbit view draws all camera
+     records (selected blue, others gold) with names, picks the nearest icon
+     across all cameras, and reports each camera's display matrix/authored
+     matrix/screen apex/ghost in `measure().cameraDebug`. In Camera view the
+     active frustum is omitted, other cameras and the authored-pose ghost
+     remain visible. The camera animation check now runs camera key editing in
+     Orbit, verifies single-click stays Orbit, double-click enters Camera view,
+     verifies scrub stays Orbit with preview/ghost poses, and covers 95
+     assertions.
 
 ## Retained textured-plane runtime
 
@@ -3110,8 +3127,19 @@ Editor behaviour:
 - The scene list renders one `CAM` row per camera with a gold swatch; the active
   camera shows `ACTIVE` and a ring on its swatch. Clicking a row edits and
   activates that camera (and records one undo entry when the active id
-  changes). `+ Camera` in the scene header appends a camera cloned from the
+  changes) without changing the view mode; double-clicking the row enters its
+  Camera view. `+ Camera` in the scene header appends a camera cloned from the
   active one (`camera2`, `Camera 2`, ...), activates it and records undo.
+- Orbit view draws every camera's frustum (selected blue, others gold) and its
+  name. Single-clicking a camera icon selects/activates it and leaves the view
+  mode alone; double-clicking the icon enters that camera's view. In Camera
+  view the camera being looked through is not drawn, other cameras remain
+  visible and a dashed ghost of the selected camera's authored pose is drawn
+  whenever a preview/keyframe pose differs. Scrub, play or selecting a camera
+  keyframe never forces Camera view: Orbit view stays Orbit and shows the
+  selected camera frustum moving through its keyed poses with the authored
+  base pose dashed underneath (`measure().cameraDebug` reports each camera's
+  display matrix, authored matrix, screen apex and ghost flag).
 - The camera inspector shows the selected camera's name; Delete removes a
   camera only while more than one exists, reassigns any camera clips bound to
   it, and undoes as one step. Camera alignment/distribution and exports use the
@@ -3167,7 +3195,10 @@ operate on the camera clip.
 
 While a Timeline camera clip is active, **G/R/S** and camera inspector / pinned
 card / lens edits write keys at the playhead instead of changing the authored
-camera record, matching vector part keyframing. In Camera view the camera eye
+camera record, matching vector part keyframing. This works in Orbit view (the
+selected camera frustum visibly moves; the authored base remains as a dashed
+ghost) and in Camera view (the view itself moves and the authored ghost stays
+in the overlay). In Camera view the camera eye
 cannot project into its own view, so camera grab measures pointer scale at a
 reference point in front of the camera (`modal.grabPivot`); rotate still pivots
 around the eye and scale writes the FOV key. Inspector edits display the
@@ -3210,8 +3241,8 @@ API: `createCameraAnimation`, `deleteCameraAnimation`, `saveCameraAnimation`,
   file list. Camera animation clips and camera records survive project bundles,
   snapshots and scene reload.
 - Rendering parity in `camera-animation-check`: switching active cameras
-  changed 115,903 px (17.61 %) of the viewport; mid-animation frame changed
-  70,500 px (10.71 %) from the start and 104,109 px (15.82 %) to the end;
+  changed 115,935 px (17.62 %) of the viewport; mid-animation frame changed
+  70,763 px (10.75 %) from the start and 104,372 px (15.86 %) to the end;
   Play camera switching changed 114,514 px (17.40 %). Two editor Play runs of
   the same camera animation matched bit-for-bit.
 
@@ -3855,16 +3886,18 @@ interpretable.
   project dirty while selecting an object does not. A raster fixture in
   `corpus/probe/` proves original image bytes survive the round-trip.
 
-- Camera/multi-camera checks: `node tools/camera-animation-check.mjs` (86
+- Camera/multi-camera checks: `node tools/camera-animation-check.mjs` (95
   assertions) pins schema camera migration/active mirror, camera animation
   normalization and sampling, runtime trigger actions (`setCamera`,
   `playCameraAnimation`, `stopCameraAnimation`), public game API routing, the
   editor camera list (+ Add camera, active badge, rename, delete/undo),
   scene.json round-trip, camera animation authoring/preview/Capture key,
-  non-destructive preview, Timeline camera mode + Add key auto-create,
-  camera/plane G/R/S keyframe transforms and inspector key edits (authored
-  matrices unchanged), deterministic one-shot playback, Play camera switching
-  and animation with authored data untouched, Stop restoration, and the Lili
+  non-destructive preview, Orbit camera selection without view change,
+  double-click camera view entry, Orbit preview frustum + authored ghost
+  (`cameraDebug`), Timeline camera mode + Add key auto-create, camera/plane
+  G/R/S keyframe transforms and inspector key edits (authored matrices
+  unchanged), deterministic one-shot playback, Play camera switching and
+  animation with authored data untouched, Stop restoration, and the Lili
   renderer plugin camera contract. Screenshots and report go to
   `out/camera-animation-check/`.
 

@@ -377,6 +377,70 @@ check(undoCamera.before === 2 && undoCamera.removed === 1 && undoCamera.restored
   'remove camera is one undo step and restores the record');
 await page.evaluate(() => { window.__scene3d.select('camera2'); window.__scene3d.redo(); window.__scene3d.undo(); });
 
+// Selecting a camera in the world never enters Camera view by itself; a
+// double-click on the camera icon (or row) is the explicit view entry.
+const orbitEntry = await page.evaluate(async () => {
+  const ed = window.__scene3d;
+  ed.setViewMode('orbit');
+  ed.setTarget(80, 90, -300);
+  ed.setView(0, 5, 0.5);
+  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  ed.select('camera2');
+  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  const measured = ed.measure();
+  return {
+    mode: measured.mode,
+    active: measured.cameras.activeCameraId,
+    debug: measured.cameraDebug,
+  };
+});
+check(orbitEntry.mode === 'orbit' && orbitEntry.active === 'camera2',
+  'selecting a camera keeps Orbit view');
+const screenPointForCamera = async (id) => page.evaluate((cameraId) => {
+  const measured = window.__scene3d.measure();
+  const entry = measured.cameraDebug.find((camera) => camera.id === cameraId);
+  if (!entry?.screen) return null;
+  const canvas = document.getElementById('view');
+  const rect = canvas.getBoundingClientRect();
+  return {
+    x: rect.left + entry.screen[0] * rect.width / canvas.width,
+    y: rect.top + entry.screen[1] * rect.height / canvas.height,
+  };
+}, id);
+const camera1Point = await screenPointForCamera('camera');
+check(Boolean(camera1Point), `active cameras are drawn in Orbit view for picking (${JSON.stringify(orbitEntry.debug?.map((c) => [c.id, c.screen]))})`);
+if (camera1Point) {
+  await page.mouse.click(camera1Point.x, camera1Point.y);
+  await settle(page, 120);
+  const clicked = await page.evaluate(() => {
+    const measured = window.__scene3d.measure();
+    return { mode: measured.mode, active: measured.cameras.activeCameraId, selected: measured.selected };
+  });
+  check(clicked.mode === 'orbit' && clicked.active === 'camera'
+    && clicked.selected?.kind === 'camera' && clicked.selected?.id === 'camera',
+    'single-clicking a camera in the world selects it without entering Camera view');
+}
+const camera2Point = await screenPointForCamera('camera2');
+if (camera2Point) {
+  await page.mouse.click(camera2Point.x, camera2Point.y);
+  await new Promise((resolve) => setTimeout(resolve, 70));
+  await page.evaluate(({ x, y }) => {
+    document.getElementById('view').dispatchEvent(new MouseEvent('dblclick', {
+      bubbles: true, cancelable: true, clientX: x, clientY: y,
+    }));
+  }, camera2Point);
+  await settle(page, 180);
+  const dbl = await page.evaluate(() => {
+    const measured = window.__scene3d.measure();
+    return { mode: measured.mode, active: measured.cameras.activeCameraId, selected: measured.selected };
+  });
+  check(dbl.mode === 'camera' && dbl.active === 'camera2'
+    && dbl.selected?.kind === 'camera' && dbl.selected?.id === 'camera2',
+    `double-clicking a camera in the world enters its Camera view (${JSON.stringify({ dbl, camera1Point, camera2Point, screens: orbitEntry.debug?.map((c) => [c.id, c.screen]) })})`);
+} else {
+  check(false, `camera2 is pickable in Orbit view for double-click view entry (${JSON.stringify(orbitEntry.debug)})`);
+}
+
 // Camera animation authoring UI + preview.
 await page.evaluate(() => window.__scene3d.select('camera2'));
 const inspectorVisible = await page.evaluate(() => ({
@@ -403,6 +467,30 @@ check(created.clip.cameraId === 'camera2' && created.clip.tracks.length === 3,
   'camera animation clip stores position/target/fov tracks');
 check(created.state.previewActive && created.state.camera && created.state.time === 0,
   'scrubbing activates non-destructive camera preview');
+const orbitPreview = await page.evaluate(async () => {
+  const ed = window.__scene3d;
+  ed.setViewMode('orbit');
+  ed.setTarget(100, 90, -280);
+  ed.setView(0, 5, 0.5);
+  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  ed.setCameraAnimationTime(1);
+  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  const measured = ed.measure();
+  const debug = measured.cameraDebug.find((camera) => camera.id === 'camera2');
+  return { mode: measured.mode, debug, state: ed.cameraAnimationState() };
+});
+check(orbitPreview.mode === 'orbit',
+  'camera clip scrub keeps Orbit view instead of forcing Camera view');
+expectEye(orbitPreview.debug?.matrix || [], [120, 90, -290],
+  'Orbit view draws the selected camera at its previewed keyframe pose');
+expectEye(orbitPreview.debug?.authoredMatrix || [], [220, 120, -260],
+  'Orbit view keeps the authored camera pose separately');
+check(orbitPreview.debug?.ghost === true,
+  'Orbit view draws an authored-pose ghost while previewing a camera keyframe');
+await page.evaluate(() => {
+  window.__scene3d.setViewMode('camera');
+  window.__scene3d.setCameraAnimationTime(0);
+});
 const authoredBefore = await page.evaluate(() => window.__scene3d.measure().camera.matrix.slice());
 const frame0 = await screenshot(page, 'camera-anim-0.png');
 const frame1 = await page.evaluate(() => {
@@ -556,6 +644,10 @@ check(timelineCam.cameras.cameras.length === 2 && timelineCam.cameras.activeCame
 const camKeySetup = await page.evaluate(async () => {
   const ed = window.__scene3d;
   const temp = ed.addCamera({ name: 'Key Edit Cam' });
+  ed.setViewMode('orbit');
+  ed.setTarget(70, 75, -300);
+  ed.setView(0, 5, 0.5);
+  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   document.getElementById('workbench-timeline').click();
   await new Promise((resolve) => setTimeout(resolve, 150));
   const prop = document.getElementById('timeline-property');
@@ -581,22 +673,28 @@ const camKeySetup = await page.evaluate(async () => {
 check(camKeySetup.state.cameraMode === true && camKeySetup.state.cameraTime === 0.4,
   'camera Timeline clip is active for keyframe transform editing');
 await modalDrag(page, 'g', 90, 24);
-const camAfterG = await page.evaluate((clipId) => {
+const camAfterG = await page.evaluate(({ clipId, tempId }) => {
   const ed = window.__scene3d;
   const clip = ed.cameraAnimations().find((entry) => entry.id === clipId);
   const position = clip?.tracks.find((track) => track.property === 'position');
   const key = position?.keys.find((entry) => Math.abs(entry.time - 0.4) < 1e-4);
+  const measured = ed.measure();
   return {
     key: key?.value || null,
-    baseMatrix: ed.measure().camera.matrix.slice(),
-    preview: ed.measure().cameraAnimation?.camera?.matrix?.slice() || null,
+    baseMatrix: measured.camera.matrix.slice(),
+    preview: measured.cameraAnimation?.camera?.matrix?.slice() || null,
+    mode: measured.mode,
+    debug: measured.cameraDebug.find((camera) => camera.id === tempId),
   };
-}, camKeySetup.clipId);
+}, { clipId: camKeySetup.clipId, tempId: camKeySetup.tempId });
 check(camAfterG.key && Math.abs(camAfterG.key[0] - camKeySetup.baseMatrix[12]) > 1,
   `G updates the camera position key at the playhead (${camAfterG.key?.map((v) => v.toFixed(2)).join(', ')})`);
 check(camAfterG.baseMatrix.every((value, index) => Math.abs(value - camKeySetup.baseMatrix[index]) < 1e-9)
   && camAfterG.preview && Math.abs(camAfterG.preview[12] - camAfterG.key[0]) < 1e-3,
   'camera G key edit leaves the authored camera untouched and preview follows the key');
+check(camAfterG.mode === 'orbit' && camAfterG.debug?.ghost === true
+  && Math.abs(camAfterG.debug?.matrix?.[12] - camAfterG.key[0]) < 1e-3,
+  'Orbit view shows the moving preview camera with a ghost at its authored pose while editing a key');
 await modalDrag(page, 'r', 55, 0);
 const camAfterR = await page.evaluate(({ clipId, baseMatrix }) => {
   const ed = window.__scene3d;
