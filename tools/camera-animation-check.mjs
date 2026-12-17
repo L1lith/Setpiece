@@ -245,6 +245,24 @@ const diffImage = (a, b, region = null) => {
   return { changed, pct: 100 * changed / Math.max(1, count), mean: sum / Math.max(1, count) };
 };
 
+const modalDrag = async (targetPage, key, dx, dy) => {
+  const box = await targetPage.evaluate(() => {
+    const rect = document.querySelector('canvas').getBoundingClientRect();
+    return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+  });
+  const cx = box.x + box.width / 2;
+  const cy = box.y + box.height / 2;
+  await targetPage.mouse.move(cx, cy);
+  await targetPage.keyboard.press(key);
+  for (let index = 1; index <= 6; index++) {
+    await targetPage.mouse.move(cx + (dx * index) / 6, cy + (dy * index) / 6);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 160));
+  await targetPage.keyboard.press('Enter');
+  await new Promise((resolve) => setTimeout(resolve, 240));
+};
+
 const page = await browser.newPage();
 await page.setViewport({ width: 1280, height: 800 });
 await page.evaluateOnNewDocument(() => { Object.defineProperty(navigator, 'webdriver', { get: () => false }); });
@@ -532,6 +550,126 @@ check(timelineCam.cameras.cameras.length === 2 && timelineCam.cameras.activeCame
   && timelineCam.clips.length === 1 && timelineCam.clips[0].id === created.clip.id,
   'Timeline camera test cleans up its temporary camera/clip and restores camera2');
 
+// Transforming the camera while its Timeline clip is active edits keys at the
+// playhead (G/R/S + inspector), like vector part keyframing, and leaves the
+// authored camera record untouched.
+const camKeySetup = await page.evaluate(async () => {
+  const ed = window.__scene3d;
+  const temp = ed.addCamera({ name: 'Key Edit Cam' });
+  document.getElementById('workbench-timeline').click();
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const prop = document.getElementById('timeline-property');
+  prop.value = 'position';
+  prop.dispatchEvent(new Event('change', { bubbles: true }));
+  document.getElementById('timeline-add-key').click();
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const scrub = document.getElementById('timeline-scrub');
+  scrub.value = '0.4';
+  scrub.dispatchEvent(new Event('input', { bubbles: true }));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  document.getElementById('timeline-add-key').click();
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const clip = ed.cameraAnimations().find((entry) => entry.cameraId === temp.id);
+  return {
+    tempId: temp.id,
+    clipId: clip.id,
+    baseMatrix: ed.measure().camera.matrix.slice(),
+    baseFov: ed.measure().camera.fov,
+    state: ed.timelineState(),
+  };
+});
+check(camKeySetup.state.cameraMode === true && camKeySetup.state.cameraTime === 0.4,
+  'camera Timeline clip is active for keyframe transform editing');
+await modalDrag(page, 'g', 90, 24);
+const camAfterG = await page.evaluate((clipId) => {
+  const ed = window.__scene3d;
+  const clip = ed.cameraAnimations().find((entry) => entry.id === clipId);
+  const position = clip?.tracks.find((track) => track.property === 'position');
+  const key = position?.keys.find((entry) => Math.abs(entry.time - 0.4) < 1e-4);
+  return {
+    key: key?.value || null,
+    baseMatrix: ed.measure().camera.matrix.slice(),
+    preview: ed.measure().cameraAnimation?.camera?.matrix?.slice() || null,
+  };
+}, camKeySetup.clipId);
+check(camAfterG.key && Math.abs(camAfterG.key[0] - camKeySetup.baseMatrix[12]) > 1,
+  `G updates the camera position key at the playhead (${camAfterG.key?.map((v) => v.toFixed(2)).join(', ')})`);
+check(camAfterG.baseMatrix.every((value, index) => Math.abs(value - camKeySetup.baseMatrix[index]) < 1e-9)
+  && camAfterG.preview && Math.abs(camAfterG.preview[12] - camAfterG.key[0]) < 1e-3,
+  'camera G key edit leaves the authored camera untouched and preview follows the key');
+await modalDrag(page, 'r', 55, 0);
+const camAfterR = await page.evaluate(({ clipId, baseMatrix }) => {
+  const ed = window.__scene3d;
+  const clip = ed.cameraAnimations().find((entry) => entry.id === clipId);
+  const rotation = clip?.tracks.find((track) => track.property === 'rotation');
+  const key = rotation?.keys.find((entry) => Math.abs(entry.time - 0.4) < 1e-4);
+  const baseRotation = M4.decompose(baseMatrix).rotation;
+  return {
+    key: key?.value || null,
+    baseRotation,
+    baseMatrix: ed.measure().camera.matrix.slice(),
+  };
+}, { clipId: camKeySetup.clipId, baseMatrix: camKeySetup.baseMatrix }).catch(() => null);
+// M4 is not a browser global; read the authored rotation through a separate evaluate.
+let camRotationCheck = null;
+if (!camAfterR) {
+  camRotationCheck = await page.evaluate(({ clipId, baseMatrix }) => {
+    const ed = window.__scene3d;
+    const clip = ed.cameraAnimations().find((entry) => entry.id === clipId);
+    const rotation = clip?.tracks.find((track) => track.property === 'rotation');
+    const key = rotation?.keys.find((entry) => Math.abs(entry.time - 0.4) < 1e-4);
+    return {
+      key: key?.value || null,
+      baseRotation: ed.measure().camera.transform.rotation,
+      baseMatrix: ed.measure().camera.matrix.slice(),
+    };
+  }, { clipId: camKeySetup.clipId, baseMatrix: camKeySetup.baseMatrix });
+}
+const camRot = camRotationCheck || camAfterR;
+check(camRot?.key && Math.abs(camRot.key[1] - camRot.baseRotation[1]) > 1e-3,
+  `R updates the camera rotation key at the playhead (${camRot?.key?.map((v) => v.toFixed(2)).join(', ')})`);
+await modalDrag(page, 's', 60, -20);
+const camAfterS = await page.evaluate((clipId) => {
+  const ed = window.__scene3d;
+  const clip = ed.cameraAnimations().find((entry) => entry.id === clipId);
+  const fov= clip?.tracks.find((track) => track.property === 'fov');
+  const key = fov?.keys.find((entry) => Math.abs(entry.time - 0.4) < 1e-4);
+  return { key: key?.value ?? null, baseFov: ed.measure().camera.fov };
+}, camKeySetup.clipId);
+check(camAfterS.key != null && Math.abs(camAfterS.key - camKeySetup.baseFov) > 1
+  && Math.abs(camAfterS.baseFov - camKeySetup.baseFov) < 1e-6,
+  `S updates the camera fov key and leaves authored fov untouched (${camAfterS.key} vs ${camKeySetup.baseFov})`);
+const camInspectorEdit = await page.evaluate(async (clipId) => {
+  const ed = window.__scene3d;
+  const input = document.getElementById('pos-x');
+  input.value = '42';
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  await new Promise((resolve) => setTimeout(resolve, 140));
+  const clip = ed.cameraAnimations().find((entry) => entry.id === clipId);
+  const position = clip?.tracks.find((track) => track.property === 'position');
+  const key = position?.keys.find((entry) => Math.abs(entry.time - 0.4) < 1e-4);
+  return {
+    keyX: key?.value?.[0] ?? null,
+    baseX: ed.measure().camera.matrix[12],
+    previewX: ed.measure().cameraAnimation?.camera?.matrix?.[12] ?? null,
+  };
+}, camKeySetup.clipId);
+check(Math.abs(camInspectorEdit.keyX - 42) < 1e-4 && Math.abs(camInspectorEdit.previewX - 42) < 1e-3
+  && Math.abs(camInspectorEdit.baseX - camKeySetup.baseMatrix[12]) < 1e-6,
+  'camera inspector edit updates the keyframe at the playhead, not the authored camera');
+const camKeyCleanup = await page.evaluate(({ tempId, clipId }) => {
+  const ed = window.__scene3d;
+  ed.deleteCameraAnimation(clipId);
+  ed.stopCameraAnimation();
+  ed.removeCamera(tempId);
+  document.getElementById('workbench-close').click();
+  ed.select('camera2');
+  ed.setViewMode('camera');
+  return { cameras: ed.cameras().cameras.length, clips: ed.cameraAnimations().length };
+}, { tempId: camKeySetup.tempId, clipId: camKeySetup.clipId });
+check(camKeyCleanup.cameras === 2 && camKeyCleanup.clips === 1,
+  'camera key-edit test cleans up its temporary camera and clip');
+
 // Editor Play camera switching + camera animation without mutating authored data.
 const playSetup = await page.evaluate(async ({ wideMatrix, cutMatrix }) => {
   const ed = window.__scene3d;
@@ -615,6 +753,78 @@ check(JSON.stringify(deterministic.first) === JSON.stringify(deterministic.secon
 check(deterministic.mode === 'orbit' && deterministic.doc.cameras.length === 2
   && deterministic.doc.activeCameraId === 'camera2',
   'Stop restores the authored view and leaves camera data intact');
+
+// Any object kind gets the same Timeline Add key + transform keyframing:
+// Add key auto-creates a clip for a plane/shape with no clip yet, and G/S edit
+// the key at the playhead instead of moving the authored base matrix.
+const objectKeySetup = await page.evaluate(async () => {
+  const ed = window.__scene3d;
+  ed.setViewMode('orbit');
+  ed.addPlane();
+  const objects = ed.measure().objects;
+  const plane = objects[objects.length - 1];
+  ed.select(plane.id);
+  document.getElementById('workbench-timeline').click();
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const clipsBefore = ed.animations().length;
+  document.getElementById('timeline-add-key').click();
+  await new Promise((resolve) => setTimeout(resolve, 130));
+  const scrub = document.getElementById('timeline-scrub');
+  scrub.value = '0.5';
+  scrub.dispatchEvent(new Event('input', { bubbles: true }));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  return {
+    planeId: plane.id,
+    clipsBefore,
+    clips: ed.animations(),
+    baseMatrix: plane.matrix.slice(),
+    state: ed.timelineState(),
+  };
+});
+check(objectKeySetup.clips.length === objectKeySetup.clipsBefore + 1
+  && objectKeySetup.clips.at(-1).tracks.some((track) => track.target === objectKeySetup.planeId),
+  'Timeline Add key auto-creates an object clip for a plane/shape');
+await modalDrag(page, 'g', 70, 16);
+const objectAfterG = await page.evaluate((planeId) => {
+  const ed = window.__scene3d;
+  const plane = ed.measure().objects.find((object) => object.id === planeId);
+  const clip = ed.animations().find((entry) => entry.tracks.some((track) => track.target === planeId));
+  const track = clip?.tracks.find((entry) => entry.target === planeId && entry.property === 'position');
+  const key = track?.keys.find((entry) => Math.abs(entry.time - 0.5) < 1e-4);
+  return {
+    key: key?.value || null,
+    baseMatrix: plane.matrix.slice(),
+    displayMatrix: plane.displayMatrix.slice(),
+  };
+}, objectKeySetup.planeId);
+check(objectAfterG.key && (Math.abs(objectAfterG.key[0]) > 0.5 || Math.abs(objectAfterG.key[1]) > 0.5)
+  && objectAfterG.baseMatrix.every((value, index) => Math.abs(value - objectKeySetup.baseMatrix[index]) < 1e-9),
+  'G on a plane updates its keyframe offset and leaves the authored matrix untouched');
+check(objectAfterG.displayMatrix.some((value, index) => Math.abs(value - objectAfterG.baseMatrix[index]) > 1e-3),
+  'plane keyframe preview follows the updated key');
+const objectInspectorEdit = await page.evaluate(async (planeId) => {
+  const ed = window.__scene3d;
+  const input = document.getElementById('pos-x');
+  input.value = '63';
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  await new Promise((resolve) => setTimeout(resolve, 130));
+  const plane = ed.measure().objects.find((object) => object.id === planeId);
+  const clip = ed.animations().find((entry) => entry.tracks.some((track) => track.target === planeId));
+  const key = clip?.tracks.find((entry) => entry.target === planeId && entry.property === 'position')
+    ?.keys.find((entry) => Math.abs(entry.time - 0.5) < 1e-4);
+  return { keyX: key?.value?.[0] ?? null, base: plane.matrix.slice() };
+}, objectKeySetup.planeId);
+check(Math.abs(objectInspectorEdit.keyX - (63 - objectKeySetup.baseMatrix[12])) < 1e-4
+  && objectInspectorEdit.base.every((value, index) => Math.abs(value - objectKeySetup.baseMatrix[index]) < 1e-9),
+  'plane inspector edit writes the keyframe at the playhead, not the authored object');
+await page.evaluate((planeId) => {
+  const ed = window.__scene3d;
+  ed.remove(planeId);
+  document.getElementById('workbench-close').click();
+  ed.clearAnimationPreview();
+  ed.select('camera2');
+  ed.setViewMode('camera');
+}, objectKeySetup.planeId);
 
 // --- Lili renderer plugin camera contract -----------------------------------
 const liliPage = await browser.newPage();

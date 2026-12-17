@@ -131,7 +131,7 @@ export function modalTransform({
 }) {
   if (!modal || !camera || !region) return null;
   if (modal.action === 'grab') {
-    let delta = grabDelta(camera, modal.pivot, modal.axis, dx, dy, region);
+    let delta = grabDelta(camera, modal.grabPivot || modal.pivot, modal.axis, dx, dy, region);
     if (snapping) delta = delta.map((value) => snapToStep(value, SNAP_STEP.grab));
     return { groupTransform: M4.translate(delta[0], delta[1], delta[2]), fov: null };
   }
