@@ -599,8 +599,22 @@ try {
   await page.evaluate(() => document.querySelector('#render-mode button[data-render="rendered"]').click());
   const baseRendered = await screenshot(page, 'rendered-base-unlit');
   const renderedVsEditor = diffRegion(baseEditor, baseRendered, region);
-  assert(renderedVsEditor.changed === 0,
-    `unlit Rendered matches Editor for source vectors (${renderedVsEditor.changed} px differ)`);
+  // Rendered mode now deliberately removes the editor overlays (grid, axes,
+  // gizmo, outlines, selection, camera frustum), so the full frame differs.
+  // Compare an opaque interior patch of the artwork to prove the unlit
+  // material itself is unchanged, and assert the overlay flags went away.
+  const artworkPatch = { x: 640, y: 180, x1: 680, y1: 220 };
+  const renderedArtwork = diffRegion(baseEditor, baseRendered, artworkPatch);
+  assert(renderedArtwork.changed === 0,
+    `unlit Rendered matches Editor artwork pixels (${renderedArtwork.changed} px differ)`);
+  assert(renderedVsEditor.changed > 1000,
+    `Rendered mode removes editor overlays (${renderedVsEditor.changed} px differ)`);
+  const renderedOverlay = await page.evaluate(() => window.__scene3d.measure().overlayDebug);
+  assert(renderedOverlay?.renderMode === 'rendered'
+    && renderedOverlay.grid === false && renderedOverlay.axes === false
+    && renderedOverlay.axisGizmo === false && renderedOverlay.pageOutlines === false
+    && renderedOverlay.selectionOutlines === false && renderedOverlay.cameraObjects === false,
+    `Rendered mode reports grid/axes/outlines hidden (${JSON.stringify(renderedOverlay)})`);
 
   // Return to Editor before loading the HDRI: it must stay hidden there.
   await page.evaluate(() => document.querySelector('#render-mode button[data-render="editor"]').click());

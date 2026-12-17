@@ -723,6 +723,273 @@ try {
   }, actor.id);
   assert(playMachine.state === 'walk', `editor Play state machine entered ${playMachine.state}`);
 
+  // --- animation path tracks + keyframe nodes for all object kinds ----------
+  const pathSetup = await page.evaluate(async () => {
+    const editor = window.__scene3d;
+    editor.clearAnimationPreview();
+    await editor.setRenderStyleMode('editor');
+    editor.setRendererMode('cpu');
+    for (const object of editor.measure().objects) editor.remove(object.id);
+    editor.addPlane();
+    const plane = editor.measure().objects[0];
+    editor.select(plane.id);
+    editor.upsertAnimation({
+      id: 'path-plane',
+      name: 'Path Plane',
+      duration: 1,
+      loop: true,
+      tracks: [{
+        target: plane.id,
+        part: null,
+        property: 'position',
+        keys: [
+          { time: 0, value: [0, 0, 0] },
+          { time: 0.5, value: [45, 25, 0] },
+          { time: 1, value: [0, 0, 0] },
+        ],
+      }],
+    });
+    editor.setTimelineClip('path-plane');
+    const workbench = document.querySelector('.workbench');
+    if (!workbench?.classList.contains('open') || workbench.dataset.panel !== 'timeline') {
+      document.getElementById('workbench-timeline').click();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    editor.pauseTimelinePreview();
+    editor.setTimelineTime(0.5);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const measured = editor.measure();
+    return {
+      planeId: plane.id,
+      overlay: measured.keyframeOverlay,
+      paths: measured.animationPaths,
+      overlayDebug: measured.overlayDebug,
+      selection: editor.timelineState().selection,
+    };
+  });
+  const planePath = pathSetup.paths?.find((entry) => entry.kind === 'object' && entry.target === pathSetup.planeId);
+  assert(Boolean(planePath), `plane/shape exposes an animation path (${JSON.stringify(pathSetup.paths)})`);
+  assert((planePath?.trajectory?.points?.length || 0) > 8 && planePath.trajectory.length > 8,
+    `plane path traces its motion (${planePath?.trajectory?.length})`);
+  assert((planePath?.nodes?.length || 0) === 3
+    && planePath.nodes.filter((node) => node.screen).length === 3
+    && planePath.nodes.every((node) => node.selected === false),
+    `plane path draws a node at each keyframe before selection (${JSON.stringify(planePath?.nodes)})`);
+  assert(pathSetup.overlayDebug?.animationPaths === true
+    && pathSetup.overlayDebug.grid && pathSetup.overlayDebug.axes
+    && pathSetup.overlayDebug.pageOutlines && pathSetup.overlayDebug.selectionOutlines,
+    `Editor mode shows the selected object path with grid/axes/outlines (${JSON.stringify(pathSetup.overlayDebug)})`);
+  assert(pathSetup.overlay?.box === null,
+    'Editor path without a selected key draws no keyframe box');
+
+  const planeKeyPoint = await page.evaluate(() => {
+    const layout = window.__scene3d.timelineGraphLayout();
+    const row = layout?.rows?.find((entry) => entry);
+    const point = row?.keys?.find((entry) => Math.abs(entry.time - 0.5) < 1e-3);
+    if (!point) return null;
+    const rect = document.getElementById('timeline-canvas').getBoundingClientRect();
+    return { x: rect.left + point.x, y: rect.top + point.y };
+  });
+  assert(Boolean(planeKeyPoint), 'Timeline graph exposes the plane key at 0.5 s');
+  if (planeKeyPoint) {
+    await page.mouse.click(planeKeyPoint.x, planeKeyPoint.y);
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  }
+  const planeSelected = await page.evaluate(() => {
+    const editor = window.__scene3d;
+    const measured = editor.measure();
+    return {
+      selection: editor.timelineState().selection,
+      overlay: measured.keyframeOverlay,
+      paths: measured.animationPaths,
+    };
+  });
+  const planeSelectedPath = planeSelected.paths?.find((entry) => entry.kind === 'object' && entry.target === pathSetup.planeId);
+  assert(planeSelected.selection?.time === 0.5
+    && planeSelectedPath?.nodes?.filter((node) => node.selected).length === 1
+    && Math.abs(planeSelectedPath.nodes.find((node) => node.selected).time - 0.5) < 1e-4
+    && planeSelectedPath.selectedNodeTime === 0.5,
+    `selecting the 0.5 s key highlights its path node (${JSON.stringify(planeSelectedPath?.nodes)})`);
+  assert(planeSelected.overlay?.box && planeSelected.overlay.property === 'position',
+    'Editor mode keeps the selected-key box around the plane');
+  await page.screenshot({ path: join(OUT, 'editor-path.png'), timeout: 20_000 });
+
+  // Editor mode keeps showing the selected object path with the Timeline closed.
+  await page.evaluate(async () => {
+    document.getElementById('workbench-close').click();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  const editorClosed = await page.evaluate(() => {
+    const measured = window.__scene3d.measure();
+    return { paths: measured.animationPaths, overlayDebug: measured.overlayDebug };
+  });
+  assert(editorClosed.paths?.some((entry) => entry.kind === 'object' && entry.target === pathSetup.planeId),
+    'Editor mode keeps the selected object animation path with Timeline closed');
+  assert(editorClosed.overlayDebug?.grid === true && editorClosed.overlayDebug?.axes === true,
+    'Editor mode with Timeline closed keeps grid and axes');
+
+  // Rendered mode removes grid, axes, gizmo and outline shapes; with the
+  // Timeline open it still shows the selected object's path and key nodes.
+  await page.evaluate(async () => {
+    const editor = window.__scene3d;
+    const workbench = document.querySelector('.workbench');
+    if (!workbench?.classList.contains('open') || workbench.dataset.panel !== 'timeline') {
+      document.getElementById('workbench-timeline').click();
+    }
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    editor.pauseTimelinePreview();
+    editor.setTimelineTime(0.5);
+    await editor.setRenderStyleMode('rendered');
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  const renderedOpen = await page.evaluate(() => {
+    const measured = window.__scene3d.measure();
+    return {
+      paths: measured.animationPaths,
+      overlay: measured.keyframeOverlay,
+      overlayDebug: measured.overlayDebug,
+    };
+  });
+  const renderedPath = renderedOpen.paths?.find((entry) => entry.kind === 'object' && entry.target === pathSetup.planeId);
+  assert(renderedOpen.overlayDebug?.renderMode === 'rendered'
+    && renderedOpen.overlayDebug.grid === false
+    && renderedOpen.overlayDebug.axes === false
+    && renderedOpen.overlayDebug.axisGizmo === false
+    && renderedOpen.overlayDebug.pageOutlines === false
+    && renderedOpen.overlayDebug.selectionOutlines === false
+    && renderedOpen.overlayDebug.cameraObjects === false
+    && renderedOpen.overlayDebug.collisionOverlays === false,
+    `Rendered mode hides grid, axes, gizmo and outline shapes (${JSON.stringify(renderedOpen.overlayDebug)})`);
+  assert(renderedOpen.overlayDebug?.animationPaths === true
+    && (renderedPath?.trajectory?.points?.length || 0) > 8
+    && renderedPath?.nodes?.filter((node) => node.selected).length === 1,
+    `Rendered mode with Timeline open shows the selected path and highlighted node (${JSON.stringify(renderedPath?.nodes)})`);
+  assert(renderedOpen.overlay?.box === null,
+    'Rendered mode path overlay omits the object outline box even with a key selected');
+  await page.screenshot({ path: join(OUT, 'rendered-path.png'), timeout: 20_000 });
+
+  await page.evaluate(async () => {
+    document.getElementById('workbench-close').click();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  const renderedClosed = await page.evaluate(() => {
+    const measured = window.__scene3d.measure();
+    return { paths: measured.animationPaths, overlay: measured.keyframeOverlay, overlayDebug: measured.overlayDebug };
+  });
+  assert(renderedClosed.paths?.length === 0 && renderedClosed.overlay === null
+    && renderedClosed.overlayDebug?.animationPaths === false
+    && renderedClosed.overlayDebug?.grid === false && renderedClosed.overlayDebug?.axes === false
+    && renderedClosed.overlayDebug?.pageOutlines === false && renderedClosed.overlayDebug?.selectionOutlines === false,
+    `Rendered mode with Timeline closed is clean (${JSON.stringify(renderedClosed.overlayDebug)})`);
+  await page.screenshot({ path: join(OUT, 'rendered-clean.png'), timeout: 20_000 });
+
+  // Camera clips get the same path + keyframe nodes, and a cube uses its local
+  // 3D centre for the trajectory (no 2D document plane required).
+  const cameraAndCubePaths = await page.evaluate(async () => {
+    const editor = window.__scene3d;
+    await editor.setRenderStyleMode('editor');
+    editor.clearAnimationPreview();
+    editor.addCube();
+    const cube = editor.measure().objects.find((entry) => entry.kind === 'cube');
+    editor.select(cube.id);
+    editor.upsertAnimation({
+      id: 'path-cube',
+      name: 'Path Cube',
+      duration: 1,
+      loop: true,
+      tracks: [{
+        target: cube.id,
+        part: null,
+        property: 'position',
+        keys: [
+          { time: 0, value: [0, 0, 0] },
+          { time: 0.5, value: [50, 30, 0] },
+          { time: 1, value: [0, 0, 0] },
+        ],
+      }],
+    });
+    editor.setTimelineClip('path-cube');
+    if (!document.querySelector('.workbench')?.classList.contains('open')) {
+      document.getElementById('workbench-timeline').click();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    editor.pauseTimelinePreview();
+    editor.setTimelineTime(0);
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const cubePath = editor.measure().animationPaths?.find((entry) => entry.kind === 'object' && entry.target === cube.id);
+
+    editor.select('camera');
+    editor.createCameraAnimation({ name: 'Camera Path', cameraId: 'camera', duration: 1, loop: true, capturePose: false });
+    editor.setCameraAnimationKey({ property: 'position', time: 0, value: [-140, 80, -360] });
+    editor.setCameraAnimationKey({ property: 'position', time: 0.5, value: [60, 90, -350] });
+    editor.setCameraAnimationKey({ property: 'position', time: 1, value: [-140, 80, -360] });
+    editor.setCameraAnimationKey({ property: 'rotation', time: 0.5, value: [-8, 12, 0] });
+    if (!document.querySelector('.workbench')?.classList.contains('open')) {
+      document.getElementById('workbench-timeline').click();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    editor.pauseTimelinePreview();
+    editor.setCameraAnimationTime(0.4);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const cameraMeasured = editor.measure();
+    return {
+      cubeId: cube.id,
+      cubePath,
+      cameraPaths: cameraMeasured.animationPaths,
+      cameraOverlay: cameraMeasured.keyframeOverlay,
+      cameraDebug: cameraMeasured.cameraDebug?.find((entry) => entry.id === 'camera'),
+      cubePathCount: cameraMeasured.animationPaths?.length,
+    };
+  });
+  assert((cameraAndCubePaths.cubePath?.trajectory?.points?.length || 0) > 8
+    && cameraAndCubePaths.cubePath?.nodes?.length === 3,
+    `cube animation path uses its local 3D reference (${JSON.stringify(cameraAndCubePaths.cubePath?.trajectory?.length)})`);
+  const cameraPath = cameraAndCubePaths.cameraPaths?.find((entry) => entry.kind === 'camera');
+  assert(Boolean(cameraPath) && (cameraPath.trajectory?.points?.length || 0) > 8
+    && cameraPath.nodes.length >= 3 && cameraPath.nodes.every((node) => node.selected === false),
+    `camera animation path and key nodes are drawn (${JSON.stringify(cameraPath?.nodes)})`);
+  assert(cameraAndCubePaths.cameraOverlay?.kind === 'camera' && cameraAndCubePaths.cameraOverlay?.box === null,
+    'camera path overlay has no object box');
+
+  const cameraKeyPoint = await page.evaluate(() => {
+    const layout = window.__scene3d.timelineGraphLayout();
+    const point = layout?.rows?.flatMap((row) => row?.keys || [])
+      .find((entry) => Math.abs(entry.time - 0.5) < 1e-3);
+    if (!point) return null;
+    const rect = document.getElementById('timeline-canvas').getBoundingClientRect();
+    return { x: rect.left + point.x, y: rect.top + point.y };
+  });
+  if (cameraKeyPoint) {
+    await page.mouse.click(cameraKeyPoint.x, cameraKeyPoint.y);
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  }
+  const cameraSelected = await page.evaluate(() => {
+    const editor = window.__scene3d;
+    const measured = editor.measure();
+    const path = measured.animationPaths?.find((entry) => entry.kind === 'camera');
+    return { selection: editor.timelineState().selection, path };
+  });
+  assert(Boolean(cameraKeyPoint) && cameraSelected.selection?.time === 0.5
+    && cameraSelected.path?.nodes?.filter((node) => node.selected).length === 1
+    && cameraSelected.path.selectedNodeTime === 0.5,
+    `selecting a camera keyframe highlights its camera path node (${JSON.stringify(cameraSelected.path?.nodes)})`);
+
+  // Clean up the overlay test targets and return to Editor mode for the part
+  // preview check below.
+  await page.evaluate(async () => {
+    const editor = window.__scene3d;
+    document.getElementById('workbench-close').click();
+    const clips = editor.cameraAnimations();
+    for (const clip of clips) editor.deleteCameraAnimation(clip.id);
+    for (const object of editor.measure().objects) editor.remove(object.id);
+    editor.clearAnimationPreview();
+    await editor.setRenderStyleMode('editor');
+    editor.select('camera');
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+
   // A part track must reach the actual renderer. Load the parts probe, preview
   // the arm's offset at t=0 and t=1, and count changed canvas pixels.
   const partPreview = await page.evaluate(async () => {
