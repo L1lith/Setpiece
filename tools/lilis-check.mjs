@@ -33,6 +33,7 @@ const assert = (condition, message) => {
   if (!condition) failures.push(message);
 };
 const near = (a, b, tolerance = 1e-3) => Math.abs(a - b) <= tolerance;
+const eyeOfCamera = (matrix) => (Array.isArray(matrix) ? matrix.slice(12, 15).map((value) => Number(value.toFixed(3))) : null);
 
 const assetBytes = new Uint8Array(readFileSync('corpus/parts/p1-parts.svg'));
 const assetPath = 'assets/character.svg';
@@ -170,6 +171,14 @@ function makeSliceScene() {
         { from: 'idle', to: 'walk', conditions: [{ parameter: 'speed', op: '>', value: 1 }], blend: 0.1 },
         { from: 'walk', to: 'idle', conditions: [{ parameter: 'speed', op: '<=', value: 1 }], blend: 0.1 },
       ],
+    }],
+    attachments: [{
+      id: 'player-camera',
+      name: 'Third-person camera',
+      child: { kind: 'camera', id: 'camera' },
+      parent: { kind: 'object', id: 'actor' },
+      local: { position: [0, 70, 210], rotation: [0, 0, 0], scale: [1, 1, 1] },
+      follow: { positionLag: 0.03, rotationLag: 0.22, lookAt: { localPoint: [0, 4, 0] } },
     }],
     play: {
       playerObjectId: 'actor',
@@ -429,6 +438,8 @@ try {
       level: state.level,
       machines: state.snapshot.machines,
       stepCount: state.stepCount,
+      camera: state.camera?.matrix?.slice() || null,
+      cameraAttached: state.camera?.attachment ? true : false,
     };
   }, STEPS);
   assert(editorFrame.player, 'editor Play produced a player state');
@@ -448,6 +459,7 @@ try {
   assert(fileMap.has('game.js') && fileMap.has('user-plugin.js'), 'export includes game.js and user plugin');
   assert(fileMap.has('README.md') && fileMap.has('THIRD_PARTY_NOTICES.md'), 'export includes README and license notice');
   assert(fileMap.has('vendor/setpiece/integrations/lilis/renderer.js'), 'export vendors integration modules');
+  assert(fileMap.has('vendor/setpiece/engine/src/attachments.js'), 'export vendors the shared attachment solver');
   const packageJson = JSON.parse(fileMap.get('package.json').toString('utf8'));
   assert(packageJson.dependencies['lilis-engine'] === '1.1.6', 'package pins lilis-engine 1.1.6');
   const gameSource = fileMap.get('game.js').toString('utf8');
@@ -522,10 +534,25 @@ try {
       initialId,
       machine: api.animationState('actor'),
       draws: api.renderer.measure().draws,
+      cameraAttached: api.renderer.measure().camera?.attached === true,
+      cameraAttachmentId: api.renderer.measure().camera?.attachmentId || null,
+      actorRotationY: Number(api.entityForObject('actor')?.rotation?.y) || 0,
+      attachmentState: api.renderer.attachmentState(),
+      camera: api.renderer.cameraState().camera.matrix.slice(),
+      cameraState: api.renderer.cameraState(),
     };
   }, STEPS);
   assert(liliFrame.draws > 0, 'exported project rendered a frame');
+  assert(editorFrame.cameraAttached && Array.isArray(editorFrame.camera)
+    && Array.isArray(liliFrame.camera)
+    && editorFrame.camera.every((value, index) => Math.abs(value - liliFrame.camera[index]) < 1e-3),
+  `editor Play and Lili camera poses match with attachment lag (${JSON.stringify(eyeOfCamera(editorFrame.camera))} vs ${JSON.stringify(eyeOfCamera(liliFrame.camera))})`);
   assert(liliFrame.machine?.state === 'walk', `Lili animation state is walk (${liliFrame.machine?.state})`);
+  assert(liliFrame.cameraAttached && liliFrame.cameraAttachmentId === 'player-camera'
+    && liliFrame.attachmentState?.active?.some((entry) => entry.id === 'player-camera'),
+  `Lili renderer resolves the camera attachment (${JSON.stringify({ attached: liliFrame.cameraAttached, id: liliFrame.cameraAttachmentId })})`);
+  assert(near(liliFrame.actorRotationY, -90, 1e-6),
+    `Lili physics writes gameplay heading (${liliFrame.actorRotationY})`);
   assert(near(liliFrame.player.position[0], editorFrame.player.x, 1e-3),
     `player x matches editor (${liliFrame.player.position[0]} vs ${editorFrame.player.x})`);
   assert(near(liliFrame.player.position[1], editorFrame.player.y, 1e-3),

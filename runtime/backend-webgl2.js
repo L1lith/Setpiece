@@ -36,27 +36,23 @@ const LIT_VERTEX_SOURCE = `#version 300 es
   void main() {
     vec4 world = u_model * vec4(a_position, 0.0, 1.0);
     vec4 view = u_view * world;
-    if (view.z < u_near) {
-      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-      return;
-    }
-    float depth;
+    // Proper homogeneous near clipping: keep w = view.z and let the GPU clip
+    // triangles crossing the near plane. Discarding any vertex behind the
+    // camera erased large geometry (the floor cube) as soon as the camera stood
+    // inside its footprint, as a third-person camera does.
     if (u_ortho == 1) {
-      depth = (view.z - u_near) / max(u_far - u_near, 1e-6) * 2.0 - 1.0;
-    } else {
-      depth = ((u_far + u_near) - (2.0 * u_far * u_near) / max(view.z, 1e-6))
-        / max(u_far - u_near, 1e-6);
-    }
-    if (u_ortho == 1) {
+      float clipZ = (view.z - u_near) / max(u_far - u_near, 1e-6) * 2.0 - 1.0;
       gl_Position = vec4(
         view.x * 2.0 * u_ortho_scale / u_viewport.x,
         view.y * 2.0 * u_ortho_scale / u_viewport.y,
-        depth, 1.0);
+        clipZ, 1.0);
     } else {
+      float clipZ = ((u_far + u_near) * view.z - 2.0 * u_far * u_near)
+        / max(u_far - u_near, 1e-6);
       gl_Position = vec4(
         view.x * 2.0 * u_focal / u_viewport.x,
         view.y * 2.0 * u_focal / u_viewport.y,
-        depth * view.z,
+        clipZ,
         view.z);
     }
     vec3 worldNormal = normalize(mat3(u_model) * vec3(0.0, 0.0, 1.0));
@@ -81,27 +77,23 @@ const VERTEX_SOURCE = `#version 300 es
 
   void main() {
     vec4 view = u_view * u_model * vec4(a_position, 0.0, 1.0);
-    if (view.z < u_near) {
-      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-      return;
-    }
-    float depth;
+    // Proper homogeneous near clipping: keep w = view.z and let the GPU clip
+    // triangles crossing the near plane. Discarding any vertex behind the
+    // camera erased large geometry (the floor cube) as soon as the camera stood
+    // inside its footprint, as a third-person camera does.
     if (u_ortho == 1) {
-      depth = (view.z - u_near) / max(u_far - u_near, 1e-6) * 2.0 - 1.0;
-    } else {
-      depth = ((u_far + u_near) - (2.0 * u_far * u_near) / max(view.z, 1e-6))
-        / max(u_far - u_near, 1e-6);
-    }
-    if (u_ortho == 1) {
+      float clipZ = (view.z - u_near) / max(u_far - u_near, 1e-6) * 2.0 - 1.0;
       gl_Position = vec4(
         view.x * 2.0 * u_ortho_scale / u_viewport.x,
         view.y * 2.0 * u_ortho_scale / u_viewport.y,
-        depth, 1.0);
+        clipZ, 1.0);
     } else {
+      float clipZ = ((u_far + u_near) * view.z - 2.0 * u_far * u_near)
+        / max(u_far - u_near, 1e-6);
       gl_Position = vec4(
         view.x * 2.0 * u_focal / u_viewport.x,
         view.y * 2.0 * u_focal / u_viewport.y,
-        depth * view.z,
+        clipZ,
         view.z);
     }
     v_uv = vec2(a_uv.x, u_flip_y == 1 ? 1.0 - a_uv.y : a_uv.y);
@@ -168,30 +160,23 @@ const MESH_VERTEX_SOURCE = `#version 300 es
   void main() {
     vec4 world = u_model * vec4(a_position, 1.0);
     vec4 view = u_view * world;
-    if (view.z < u_near) {
-      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-      return;
-    }
-    // Depth must be affine in 1/view.z for the rasterizer's screen-space
-    // interpolation: linear-in-z looked correct on small cubes but inverted
-    // the 20-unit floor slab's top and bottom faces at grazing angles.
-    float depth;
+    // Proper homogeneous near clipping: keep w = view.z and let the GPU clip
+    // triangles crossing the near plane. Discarding any vertex behind the
+    // camera erased large geometry (the floor cube) as soon as the camera stood
+    // inside its footprint, as a third-person camera does.
     if (u_ortho == 1) {
-      depth = (view.z - u_near) / max(u_far - u_near, 1e-6) * 2.0 - 1.0;
-    } else {
-      depth = ((u_far + u_near) - (2.0 * u_far * u_near) / max(view.z, 1e-6))
-        / max(u_far - u_near, 1e-6);
-    }
-    if (u_ortho == 1) {
+      float clipZ = (view.z - u_near) / max(u_far - u_near, 1e-6) * 2.0 - 1.0;
       gl_Position = vec4(
         view.x * 2.0 * u_ortho_scale / u_viewport.x,
         view.y * 2.0 * u_ortho_scale / u_viewport.y,
-        depth, 1.0);
+        clipZ, 1.0);
     } else {
+      float clipZ = ((u_far + u_near) * view.z - 2.0 * u_far * u_near)
+        / max(u_far - u_near, 1e-6);
       gl_Position = vec4(
         view.x * 2.0 * u_focal / u_viewport.x,
         view.y * 2.0 * u_focal / u_viewport.y,
-        depth * view.z,
+        clipZ,
         view.z);
     }
     v_world = world.xyz;
@@ -243,27 +228,23 @@ const MESH_LIT_VERTEX_SOURCE = `#version 300 es
   void main() {
     vec4 world = u_model * vec4(a_position, 1.0);
     vec4 view = u_view * world;
-    if (view.z < u_near) {
-      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-      return;
-    }
-    float depth;
+    // Proper homogeneous near clipping: keep w = view.z and let the GPU clip
+    // triangles crossing the near plane. Discarding any vertex behind the
+    // camera erased large geometry (the floor cube) as soon as the camera stood
+    // inside its footprint, as a third-person camera does.
     if (u_ortho == 1) {
-      depth = (view.z - u_near) / max(u_far - u_near, 1e-6) * 2.0 - 1.0;
-    } else {
-      depth = ((u_far + u_near) - (2.0 * u_far * u_near) / max(view.z, 1e-6))
-        / max(u_far - u_near, 1e-6);
-    }
-    if (u_ortho == 1) {
+      float clipZ = (view.z - u_near) / max(u_far - u_near, 1e-6) * 2.0 - 1.0;
       gl_Position = vec4(
         view.x * 2.0 * u_ortho_scale / u_viewport.x,
         view.y * 2.0 * u_ortho_scale / u_viewport.y,
-        depth, 1.0);
+        clipZ, 1.0);
     } else {
+      float clipZ = ((u_far + u_near) * view.z - 2.0 * u_far * u_near)
+        / max(u_far - u_near, 1e-6);
       gl_Position = vec4(
         view.x * 2.0 * u_focal / u_viewport.x,
         view.y * 2.0 * u_focal / u_viewport.y,
-        depth * view.z,
+        clipZ,
         view.z);
     }
     v_world = world.xyz;

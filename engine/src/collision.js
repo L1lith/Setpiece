@@ -223,8 +223,19 @@ export function createPhysicsWorld(options = {}) {
       const speed = Number(entity.speed) || 120;
       const gravityScale = Number(entity.gravityScale ?? 1);
       const wasGrounded = entity.grounded === true;
-      entity.velocity.x = (entity.inputMove?.x ?? 0) * speed;
-      entity.velocity.z = (entity.inputMove?.z ?? 0) * speed;
+      const inputX = entity.inputMove?.x ?? 0;
+      const inputZ = entity.inputMove?.z ?? 0;
+      entity.velocity.x = inputX * speed;
+      entity.velocity.z = inputZ * speed;
+      if (Math.hypot(inputX, inputZ) > 1e-6) {
+        // Entity front is local -Z (matching face-camera); yaw that faces the
+        // movement direction is atan2(-x, -z). Attachments follow this gameplay
+        // heading, never the render-time billboard transform.
+        const yaw = (Math.atan2(-inputX, -inputZ) * 180) / Math.PI;
+        if (Array.isArray(entity.rotation)) entity.rotation[1] = yaw;
+        else if (entity.rotation && typeof entity.rotation === 'object') entity.rotation = { ...entity.rotation, y: yaw };
+        else entity.rotation = { x: 0, y: yaw, z: 0 };
+      }
       entity.velocity.y += gravity[1] * gravityScale * dt;
       if (entity.inputMove?.jump && wasGrounded) entity.velocity.y = Number(entity.jumpSpeed) || 220;
       entity.grounded = false;
