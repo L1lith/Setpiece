@@ -6,7 +6,7 @@
 // frame delta and explicit input, and the internal accumulator advances exact
 // fixed steps. The same step() calls therefore produce identical transforms on
 // the editor viewport and inside a Lili plugin.
-import { migrateSceneDocument, normalizeOptionalSections } from '../engine/src/scene-schema.js';
+import { migrateSceneDocument, normalizeOptionalSections, normalizeAttachment } from '../engine/src/scene-schema.js';
 import * as M4 from '../engine/src/mat4.js';
 import { createRng } from '../engine/src/random.js';
 import { createPhysicsWorld } from '../engine/src/collision.js';
@@ -21,6 +21,11 @@ import {
 } from '../engine/src/animation.js';
 import { createStateMachine } from '../engine/src/state-machine.js';
 import { sampleCameraAnimation, cameraAnimationDuration } from '../engine/src/camera-animation.js';
+import {
+  attachmentKey,
+  createAttachmentState,
+  resolveAttachments,
+} from '../engine/src/attachments.js';
 
 function readKey(input, code) {
   if (!input) return false;
@@ -213,6 +218,9 @@ export function createGame(options = {}) {
     : ([...cameraRecords.keys()][0] || 'camera');
   const cameraClips = new Map((sections.cameraAnimations || []).map((clip) => [clip.id, clip]));
   let cameraAnimation = null;
+  let attachments = (sections.attachments || []).map((entry) => JSON.parse(JSON.stringify(entry)));
+  let attachmentState = createAttachmentState();
+  let attachmentResult = { matrices: new Map(), state: attachmentState, order: [], active: [] };
 
   const emit = (type, payload = {}) => {
     const event = { type, time: clock, ...payload };
@@ -247,6 +255,32 @@ export function createGame(options = {}) {
     if (!machine.objectId || !entities.has(machine.objectId)) continue;
     machineInstances.set(machine.objectId, createStateMachine(machine, { clips: clipsById }));
   }
+
+  const attachmentForChild = (kind, id) => attachments.find((entry) => {
+    if (!entry || entry.enabled === false) return false;
+    return entry.child?.kind === kind && entry.child?.id === id;
+  }) || null;
+
+  const updateAttachments = (dt = 0) => {
+    const baseMatrices = new Map();
+    for (const entity of entityList()) {
+      baseMatrices.set(attachmentKey('object', entity.id), matrixFromEntity(entity));
+    }
+    for (const [id, camera] of cameraRecords) {
+      baseMatrices.set(
+        attachmentKey('camera', id),
+        Array.isArray(camera.matrix) && camera.matrix.length === 16 ? camera.matrix : M4.identity(),
+      );
+    }
+    attachmentResult = resolveAttachments({
+      attachments,
+      baseMatrices,
+      state: attachmentState,
+      dt,
+    });
+    attachmentState = attachmentResult.state;
+    return attachmentResult;
+  };
 
   const applyTriggerActions = (trigger) => {
     for (const action of Array.isArray(trigger?.actions) ? trigger.actions : []) {
@@ -422,6 +456,7 @@ export function createGame(options = {}) {
         jump: jumpPressed,
       });
     }
+    updateAttachments(dt);
     return dt;
   };
 
@@ -454,6 +489,7 @@ export function createGame(options = {}) {
       resolution: Array.isArray(baseCamera.resolution) ? baseCamera.resolution.slice() : baseCamera.resolution,
     };
     let cameraAnimationState = null;
+    let cameraAttachment = null;
     if (cameraAnimation) {
       const clip = cameraClips.get(cameraAnimation.clipId);
       if (clip) {
@@ -473,6 +509,22 @@ export function createGame(options = {}) {
           finished: sampled.finished,
         };
       }
+    } else {
+      const cameraKey = attachmentKey('camera', activeCameraId);
+      const solved = attachmentResult.active.find((entry) => entry.childKey === cameraKey);
+      if (solved) {
+        camera = {
+          ...baseCamera,
+          matrix: solved.matrix.slice(),
+          resolution: Array.isArray(baseCamera.resolution) ? baseCamera.resolution.slice() : baseCamera.resolution,
+        };
+        cameraAttachment = {
+          id: solved.id,
+          parent: solved.parent,
+          positionLag: solved.positionLag,
+          rotationLag: solved.rotationLag,
+        };
+      }
     }
     return {
       time: clock,
@@ -481,6 +533,8 @@ export function createGame(options = {}) {
       level: activeLevel,
       cameraId: activeCameraId,
       camera,
+      cameraAttachment,
+      cameraAttached: Boolean(cameraAttachment),
       cameraAnimation: cameraAnimationState,
       entities: activeEntities().map((entity) => {
         const previous = entity.prev || entity;
@@ -519,20 +573,37 @@ export function createGame(options = {}) {
           }
         }
         const baseMatrix = matrixFromEntity({ ...entity, x, y, z });
+        const entityBase = matrixFromEntity(entity);
+        const attached = attachmentResult.active.find((entry) => (
+          entry.childKey === attachmentKey('object', entity.id)
+        ));
+        const attachedBase = attached ? attached.matrix : entityBase;
+        const matrix = attached
+          ? attachedBase
+          : (tracks ? applyObjectTracks(baseMatrix, tracks) : baseMatrix);
+        const renderX = attached ? matrix[12] : x;
+        const renderY = attached ? matrix[13] : y;
+        const renderZ = attached ? matrix[14] : z;
         return {
           id: entity.id,
           name: entity.name,
           sourceId: entity.sourceId,
           kind: entity.kind,
-          x,
-          y,
-          z,
+          x: renderX,
+          y: renderY,
+          z: renderZ,
           width: entity.width,
           height: entity.height,
           depth: entity.depth,
           rotation: { ...entity.rotation },
           scale: { ...entity.scale },
-          matrix: tracks ? applyObjectTracks(baseMatrix, tracks) : baseMatrix,
+          matrix,
+          attachment: attached ? {
+            id: attached.id,
+            parent: attached.parent,
+            positionLag: attached.positionLag,
+            rotationLag: attached.rotationLag,
+          } : null,
           visible,
           opacity,
           renderPriority: entity.renderPriority,
@@ -541,6 +612,10 @@ export function createGame(options = {}) {
       }),
     };
   };
+
+  // Initialize follow state at the authored/parent pose so Play starts in the
+  // attached camera/object pose rather than flying in from a stale state.
+  updateAttachments(0);
 
   const render = (alpha = 1) => {
     const state = renderState(alpha);
@@ -603,10 +678,42 @@ export function createGame(options = {}) {
       return {
         cameraId: rendered.cameraId,
         animation: rendered.cameraAnimation,
+        attachment: rendered.cameraAttachment,
+        attached: rendered.cameraAttached,
         camera: rendered.camera,
       };
     },
     get cameraId() { return activeCameraId; },
+    attachments() {
+      return attachments.map((entry) => JSON.parse(JSON.stringify(entry)));
+    },
+    setAttachments(list = []) {
+      attachments = (Array.isArray(list) ? list : [])
+        .map((entry, index) => normalizeAttachment(entry, index))
+        .filter(Boolean);
+      attachmentState = createAttachmentState();
+      return updateAttachments(0).active.map((entry) => ({
+        id: entry.id,
+        child: entry.child,
+        parent: entry.parent,
+        matrix: entry.matrix.slice(),
+      }));
+    },
+    attachmentState() {
+      const rendered = renderState(1);
+      return {
+        camera: rendered.cameraAttachment,
+        cameraAttached: rendered.cameraAttached,
+        active: attachmentResult.active.map((entry) => ({
+          id: entry.id,
+          child: entry.child,
+          parent: entry.parent,
+          positionLag: entry.positionLag,
+          rotationLag: entry.rotationLag,
+          matrix: entry.matrix.slice(),
+        })),
+      };
+    },
     machineInstances,
     setAnimationParameter(objectId, name, value) {
       machineInstances.get(objectId)?.setParameter(name, value);
@@ -627,6 +734,20 @@ export function createGame(options = {}) {
         level: activeLevel,
         cameraId: activeCameraId,
         cameraAnimation: cameraAnimation ? { ...cameraAnimation } : null,
+        attachments: [...attachmentState]
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([key, pose]) => ({
+            key,
+            attachmentId: pose.attachmentId || null,
+            position: pose.position.slice(),
+            quaternion: pose.quaternion.slice(),
+          })),
+        attachmentMatrices: Object.fromEntries(
+          [...attachmentResult.matrices]
+            .filter(([key]) => key.startsWith('camera:') || attachmentResult.active.some((entry) => entry.childKey === key))
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([key, matrix]) => [key, matrix.slice()]),
+        ),
         rng: rng.getState(),
         physics: physics.snapshot(),
         machines: [...machineInstances].map(([objectId, machine]) => ({

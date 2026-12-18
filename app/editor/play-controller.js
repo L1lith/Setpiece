@@ -190,6 +190,8 @@ export function createPlayController({
       entities: session.game.activeEntities().length,
       cameraId: cameraState.cameraId,
       cameraAnimation: cameraState.animation,
+      cameraAttached: cameraState.attached === true,
+      cameraAttachment: cameraState.attachment || null,
       camera: {
         id: cameraState.camera?.id || cameraState.cameraId,
         matrix: cameraState.camera?.matrix?.slice() || null,
@@ -198,6 +200,8 @@ export function createPlayController({
         warp: cameraState.camera?.warp ?? 0.5,
         orthoHeight: cameraState.camera?.orthoHeight ?? 360,
         resolution: cameraState.camera?.resolution?.slice() || [1280, 960],
+        attached: cameraState.attached === true,
+        attachment: cameraState.attachment || null,
       },
       snapshot: session.game.snapshot(),
     };

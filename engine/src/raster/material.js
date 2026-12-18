@@ -107,7 +107,11 @@ export function renderMaterialMesh(mesh, {
       .filter(Boolean);
     if (vertices.length !== 3) continue;
     if (camera.nearClip !== false) {
-      vertices = clipTriangleNear(vertices, camera.near);
+      // projectView rejects z <= near, so clip an epsilon in front of it;
+      // otherwise every clipped vertex projects to NaN and the triangle is
+      // dropped (exposing other cube faces through the missing top face).
+      const clipNear = camera.near + Math.max(1e-6, camera.near * 1e-4);
+      vertices = clipTriangleNear(vertices, clipNear);
       if (vertices.length < 3) continue;
     }
     for (let fan = 1; fan < vertices.length - 1; fan++) {

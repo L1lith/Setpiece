@@ -215,6 +215,20 @@ export function createSetpiecePhysicsPlugin(entities, options = {}) {
         const sourceEntity = byId.get(entity.id);
         if (!sourceEntity) continue;
         writePosition(sourceEntity, [entity.x, entity.y, entity.z]);
+        const nextRotation = Array.isArray(entity.rotation) ? entity.rotation : entityRotation(entity);
+        const currentRotation = entityRotation(sourceEntity);
+        if (Math.abs(currentRotation[1] - nextRotation[1]) > 1e-9) {
+          if (Array.isArray(sourceEntity.rotation)) {
+            sourceEntity.rotation[1] = nextRotation[1];
+          } else {
+            sourceEntity.rotation = {
+              ...(sourceEntity.rotation && typeof sourceEntity.rotation === 'object' ? sourceEntity.rotation : {}),
+              x: currentRotation[0],
+              y: nextRotation[1],
+              z: currentRotation[2],
+            };
+          }
+        }
         if (sourceEntity.velocity && typeof sourceEntity.velocity === 'object') {
           if (sourceEntity.velocity.x !== entity.velocity.x) sourceEntity.velocity.x = entity.velocity.x;
           if (sourceEntity.velocity.y !== entity.velocity.y) sourceEntity.velocity.y = entity.velocity.y;

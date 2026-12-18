@@ -938,7 +938,12 @@
   .slider-row output { text-align: right; color: var(--text); font-variant-numeric: tabular-nums; font-size: 11px; }
   .slider-row.disabled { opacity: .45; }
   .inspector .hint { color: var(--faint); font-size: 10.5px; margin-top: 7px; }
-  .field-row.face-camera-row, .field-row.side-color-row { grid-template-columns: 74px 1fr; align-items: center; }
+  .field-row.face-camera-row, .field-row.side-color-row, .field-row.attachment-row { grid-template-columns: 74px 1fr; align-items: center; }
+  .field-row.attachment-lag-row { grid-template-columns: 58px 1fr 58px 1fr; align-items: center; }
+  .field-row.attachment-look-row { grid-template-columns: 48px 20px 1fr 1fr 1fr; align-items: center; }
+  .attachment-look-row input[type="checkbox"] { width: auto; margin: 0; accent-color: var(--accent); }
+  .attachment-actions { display: flex; gap: 5px; margin: 0 0 6px; }
+  .attachment-actions button { flex: 1 1 0; }
   .side-color-row .face-buttons { width: 100%; }
   .side-color-row .face-buttons button { flex: 1 1 0; }
   .side-color-row .side-color-mode[aria-pressed="true"] { background: #2a3346; border-color: #3d4f75; color: #fff; }
@@ -2314,6 +2319,46 @@
       <div class="face-buttons">
         <button type="button" class="face-mode" data-face-mode="active" title="Track the orbit or scene camera, whichever view is active" aria-pressed="true">Active view</button>
         <button type="button" class="face-mode" data-face-mode="camera" title="Always track the scene camera object; orbit navigation does not move it" aria-pressed="false">Scene camera</button>
+      </div>
+    </div>
+    <div class="field-row attachment-row" id="attachment-parent-row">
+      <span>Attached to</span>
+      <select id="attachment-parent" title="Attach to another object or camera"></select>
+    </div>
+    <div id="attachment-controls" hidden>
+      <div class="field-row">
+        <span>Offset</span>
+        <input id="att-pos-x" type="number" step="1" title="Local X offset">
+        <input id="att-pos-y" type="number" step="1" title="Local Y offset">
+        <input id="att-pos-z" type="number" step="1" title="Local Z offset">
+      </div>
+      <div class="field-row">
+        <span>Rotation</span>
+        <input id="att-rot-x" type="number" step="1" title="Local X rotation">
+        <input id="att-rot-y" type="number" step="1" title="Local Y rotation">
+        <input id="att-rot-z" type="number" step="1" title="Local Z rotation">
+      </div>
+      <div class="field-row">
+        <span>Scale</span>
+        <input id="att-scale-x" type="number" step="0.01" title="Local X scale">
+        <input id="att-scale-y" type="number" step="0.01" title="Local Y scale">
+        <input id="att-scale-z" type="number" step="0.01" title="Local Z scale">
+      </div>
+      <div class="field-row attachment-lag-row">
+        <span>Pos lag</span>
+        <input id="att-pos-lag" type="number" min="0" step="0.01" title="Position follow lag in seconds">
+        <span>Rot lag</span>
+        <input id="att-rot-lag" type="number" min="0" step="0.01" title="Rotation follow lag in seconds">
+      </div>
+      <div class="field-row attachment-look-row">
+        <span>Look at</span>
+        <input id="att-look-enabled" type="checkbox" title="Aim at a point in the parent's space">
+        <input id="att-look-x" type="number" step="1" title="Look-at local X">
+        <input id="att-look-y" type="number" step="1" title="Look-at local Y">
+        <input id="att-look-z" type="number" step="1" title="Look-at local Z">
+      </div>
+      <div class="attachment-actions">
+        <button id="attachment-detach" type="button" title="Detach and keep the current world pose">Detach</button>
       </div>
     </div>
     <div class="field-row slider-row" id="camera-fov-slider-row" hidden>

@@ -25,6 +25,7 @@ export const OPTIONAL_SECTIONS = [
   'play',
   'world',
   'cameraAnimations',
+  'attachments',
 ];
 
 // inverse(lookAt([-205.1, 125.8, -460.9], [0, 0, 0], [0, 1, 0])) — the editor's
@@ -180,6 +181,7 @@ export function emptyOptionalSections() {
     play: defaultPlaySection(),
     world: defaultWorldSection(),
     cameraAnimations: [],
+    attachments: [],
   };
 }
 
@@ -697,6 +699,54 @@ function normalizeCameraAnimation(entry, index, cameraIds, fallbackCameraId) {
   return clip;
 }
 
+function normalizeAttachmentTarget(value, fallbackKind = 'object') {
+  if (typeof value === 'string' && value) {
+    return { kind: fallbackKind === 'camera' ? 'camera' : 'object', id: value, anchor: 'root' };
+  }
+  if (!value || typeof value !== 'object') return null;
+  const kind = value.kind === 'camera' ? 'camera' : 'object';
+  const id = String(value.id || value.objectId || value.cameraId || '');
+  if (!id) return null;
+  return {
+    kind,
+    id,
+    anchor: typeof value.anchor === 'string' && value.anchor ? value.anchor : 'root',
+  };
+}
+
+export function normalizeAttachment(entry, index = 0) {
+  if (!entry || typeof entry !== 'object') return null;
+  const child = normalizeAttachmentTarget(entry.child || entry.target);
+  const parent = normalizeAttachmentTarget(entry.parent, 'object');
+  if (!child || !parent) return null;
+  const local = entry.local && typeof entry.local === 'object' ? entry.local : {};
+  const follow = entry.follow && typeof entry.follow === 'object' ? entry.follow : {};
+  const rawLook = follow.lookAt;
+  let lookAt = null;
+  if (Array.isArray(rawLook)) {
+    lookAt = { localPoint: vec3(rawLook) };
+  } else if (rawLook && typeof rawLook === 'object') {
+    lookAt = { localPoint: vec3(rawLook.localPoint ?? rawLook.point ?? rawLook) };
+  }
+  return {
+    id: String(entry.id || `attachment${index + 1}`),
+    name: String(entry.name || entry.id || `Attachment ${index + 1}`),
+    enabled: entry.enabled !== false,
+    child,
+    parent,
+    local: {
+      position: vec3(local.position ?? entry.position),
+      rotation: vec3(local.rotation ?? entry.rotation),
+      scale: vec3(local.scale, [1, 1, 1]),
+    },
+    follow: {
+      positionLag: Math.max(0, finiteNumber(follow.positionLag ?? follow.position?.lag, 0)),
+      rotationLag: Math.max(0, finiteNumber(follow.rotationLag ?? follow.rotation?.lag, 0)),
+      lookAt,
+    },
+  };
+}
+
 export function normalizeOptionalSections(doc = {}) {
   const voxel = doc.voxel && typeof doc.voxel === 'object' ? doc.voxel : {};
   const play = doc.play && typeof doc.play === 'object' ? doc.play : {};
@@ -742,6 +792,9 @@ export function normalizeOptionalSections(doc = {}) {
     cameraAnimations: (Array.isArray(doc.cameraAnimations) ? doc.cameraAnimations : [])
       .filter((entry) => entry && typeof entry === 'object')
       .map((entry, index) => normalizeCameraAnimation(entry, index, cameraIds, fallbackCameraId)),
+    attachments: (Array.isArray(doc.attachments) ? doc.attachments : [])
+      .map((entry, index) => normalizeAttachment(entry, index))
+      .filter(Boolean),
     play: {
       ...defaultPlaySection(),
       startLevel: typeof play.startLevel === 'string' && play.startLevel ? play.startLevel : 'main',

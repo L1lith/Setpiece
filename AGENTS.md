@@ -41,6 +41,7 @@ engine/src/            shared core, plain ESM, zero dependencies
   mat4.js              4x4 matrices, column-major, view space +Z forward
   camera.js            ortho / perspective / fisheye as project + ray pairs
   camera-animation.js  pure camera clip sampler (pose/look-at/lens tracks)
+  attachments.js       parent-space attachments + deterministic follow-lag solver
   resolution.js        DPR, raster and texture pixel budgets for view/export
   project.js           object -> screen: chord refinement, near clip, lines
   frame.js             browser-safe per-frame loop (parts -> compile -> raster)
@@ -150,6 +151,7 @@ node tools/parts.mjs corpus/user/X.svg --check <part> --at 10,-5 --rotate 20
 node tools/3d.mjs --self-test                  # 3D invariants (see below)
 node tools/camera-check.mjs                    # bounded FOV/fit/alignment assertion suite
 node tools/camera-animation-check.mjs           # multi-camera, camera clips, Play/Lili parity
+node tools/attachment-check.mjs                 # attachments, third-person follow lag, demo Play/Lili
 node tools/clip-check.mjs                      # crossing planes must flip per pixel
 node tools/pick-check.mjs                      # rendered-pixel picking, groups, scene names
 node tools/extrude-check.mjs                   # vector/face extrusion, history, project round-trip
@@ -1457,9 +1459,13 @@ Each of these was a real bug. Do not reintroduce them.
 147. **A browser-testable demo is a real scene document, loaded by URL.**
      `demos/slice/scene.json` plus `assets/hero.svg` is the Milestone A slice:
      a checker-material floor, an SVG cut-out character (`Pip`, part tracks on
-     `arm`/`head`), idle/walk/jump clips and a state machine, a voxel railing
-     with voxel-grid collision, an invisible wall, a loading-zone trigger that
-     swaps levels, and a return trigger. The editor accepts `?demo=<name>`
+     `arm`/`head`, camera-facing billboard), idle/walk/jump clips and a state
+     machine, a voxel railing with voxel-grid collision, an invisible wall, a
+     loading-zone trigger that swaps levels, and a return trigger. The active
+     camera is attached behind Pip (`player-camera` attachment, local
+     `[0,70,210]`, look-at local point `[0,4,0]`, position lag 0.03 s, rotation
+     lag 0.22 s) so Play opens as a third-person follow camera. The editor
+     accepts `?demo=<name>`
      (loads `/demos/<name>/scene.json`) and `?scene=<url>`, skips last-project
      restore for an explicit demo, and `?play=1` starts Play after the backend
      settles; `tools/serve.mjs` exposes `/demo` and `/play` redirects for the
@@ -2401,6 +2407,86 @@ Each of these was a real bug. Do not reintroduce them.
      differ by MAE 45.99 with duration 1 s. Existing clipA export remains
      MAE 2.311 / still MAE 0.
 
+193. **Attachments are scene document data resolved by one shared deterministic
+     solver.** The schema gained the optional `attachments` section (11 optional
+     sections total): `{ id, name, enabled, child:{kind,id,anchor},
+     parent:{kind,id,anchor}, local:{position,rotation,scale},
+     follow:{positionLag,rotationLag,lookAt:{localPoint}} }`, where child and
+     parent each reference an object or camera id. `engine/src/attachments.js`
+     is zero-dependency and pure: it resolves a topological parent-first order,
+     skips disabled/invalid entries and cycles, composes
+     `parentWorld * local`, supports a parent-space look-at orientation, and
+     returns resolved matrices plus follow state. `parent-local` conversion
+     uses `inverse(parentWorld) * childWorld`, so detaching can preserve the
+     child's exact world pose. Editor state/history/load/new-project/delete all
+     carry attachments; `attachTarget(child, parent, options)`,
+     `detachTarget(child, {keepWorld})`, `updateAttachment(child, patch)` and
+     `attachments()`/`attachmentState()` are exposed on `window.__scene3d`.
+     Editor Play and the scene editor resolve attached objects/cameras through
+     the same solver for display/picking/framing, while Play and Lili read the
+     runtime-solved matrices (no double application). The runtime resolves
+     attachments after physics, updates the character heading in the shared
+     collision core (`rotation.y = atan2(-inputX, -inputZ)` degrees, local -Z
+     front), and includes follow state in snapshots so equal-input runs are
+     bit-identical. Lili's renderer resolves the same attachments (seeded from
+     the authored scene before level entities load), its physics plugin writes
+     the heading back through Lili entity rotation, and `attachments.js` is in
+     `SETPIECE_VENDOR_FILES`. Editor inspector rows author parent, offset
+     position/rotation/scale, position/rotation lag, look-at local point and
+     Detach; G/R/S and inspector edits on an attached child update the
+     attachment local offset instead of its authored fallback matrix, and
+     cancel/undo restore it. Cycle creation is rejected. First-pass anchors are
+     object/camera roots (`anchor: "root"`); named SVG part attach points are
+     reserved by the schema for a later pass. `attachment-check` has 59
+     assertions covering schema normalization, rigid/lookAt/topological/cycle
+     math, parent-local round-trips, editor UI/API/modal/detach/undo/scene.json,
+     editor Play, runtime determinism/dynamic `setAttachments`, and the demo.
+194. **Follow lag smooths the parent's translation and rotation independently,
+     then composes the local rig; position responds near-instantly while the
+     orbit yaw lags without losing the subject.** Each fixed step decomposes the
+     parent matrix, smooths its position with `1 - exp(-dt / positionLag)` and
+     its rotation quaternion with `1 - exp(-dt / rotationLag)` (slerp, shortest
+     path), and composes the local offset/look-at against that effective parent.
+     This is why a third-person camera tracks player translation immediately
+     but swings its orbit around the player with delay, keeping the player
+     framed: smoothing the already-composed eye/rotation separately snapped the
+     eye to the new side while the aim still pointed away and threw the player
+     off-screen. First state snaps to the authored pose (`dt = 0`) so Play does
+     not fly in; smoothing state lives only in runtime/Play, never scene.json.
+     The slice demo authors `positionLag: 0.03`, `rotationLag: 0.22`; measured
+     in `attachment-check` after a 100-unit/90° parent jump: 0.1 s position
+     residual 3.567 units (~96 % caught) while rotation residual is 57.13°
+     (~36 % turned); after ~1.1 s residuals are 0.106 units / 0.61°. Runtime
+     camera aim dot stays 0.9999 during the lag and early eye z stays 176.37 on
+     the old side before settling; the demo boom stays 221.71 units from the
+     moved player. The slice demo's camera attachment (`player-camera` child
+     camera → parent actor, local `[0,70,210]`, look-at `[0,4,0]`) drives `/play`
+     with a face-camera billboard actor; editor Play and the Lili exported
+     project produce identical attached camera matrices (clamped <1e-3) and
+     Lili frame parity SSIM 0.9991 / MAE 0.1281. Explicit camera animation
+     still overrides an attached camera while running; attachment state resumes
+     when the clip stops. Destroying Play restores the authored camera/view and
+     leaves attachment data intact.
+195. **Large meshes need real homogeneous near clipping, and face-camera
+     billboards must not gate the retained path.** Two bugs surfaced when the
+     demo camera moved inside the floor cube footprint. (a) The retained
+     WebGL2 vertex shaders rejected any vertex with `view.z < near` by emitting
+     a clip-space corner; when the camera stood inside the 400-unit floor cube,
+     floor vertices behind the camera made the top face vanish and exposed the
+     far side strip. All four programs now emit linear homogeneous clip depth
+     with `w = view.z` (orthographic keeps `w = 1`) and let the GPU clip
+     triangles crossing the near plane; the CPU material oracle clips an
+     epsilon in front of `camera.near` because `projectView` returns NaN for
+     `z <= near`, which had silently dropped every near-clipped triangle and
+     painted the wrong cube face through the missing floor top. (b)
+     `compositeProblemRects` treated a billboard-camera card crossing the floor
+     plane as an intersecting-plane pair, dumping the whole Play demo to the
+     CPU fallback (`glReason: "intersect"`). Face-camera cards are render-time
+     billboards, not world planes; they now skip that per-pixel gate and rely
+     on priority/depth painter order. `demo-check` stays on retained WebGL2 at
+     60 FPS with the attached camera, `gpu-raster`/`gpu-parity`/`runtime-check`
+     remain green, and `world-check`'s unlit artwork patch stays 0 px diff.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
@@ -3195,6 +3281,49 @@ Objects with any AABB corner behind the near plane, or requiring more than the
 not the viewport, and records one undo step. `window.__scene3d.fitCameraToSelection({
 aim, distance, margin })` exposes the same operation.
 
+### Attachments and third-person follow camera
+
+`attachments` is an optional scene-document section. An attachment has one child
+(object or camera) and one parent (object or camera), a parent-local
+`position/rotation/scale`, and optional follow settings: `positionLag` and
+`rotationLag` in seconds plus a parent-space `lookAt.localPoint`. One effective
+attachment per child is allowed; cycles and missing targets are skipped.
+`engine/src/attachments.js` resolves attachments parent-first with a pure
+topological order.
+
+- **Editor:** select an object or camera; the inspector's **Attached to** select
+  attaches it (preserving its current world pose by converting into parent-local
+  space) or detaches it (keeping world pose). Offset position/rotation/scale,
+  position/rotation lag, and a local look-at point are editable; Detach removes
+  the relation. The parent list omits the item itself and anything that would
+  create a cycle. Moving a parent moves attached children in the viewport,
+  selection boxes, camera frustum and framing. G/R/S and inspector transforms on
+  an attached child edit its attachment local offset; cancel and undo restore
+  the previous offset. `window.__scene3d` exposes `attachments()`,
+  `attachmentState()`, `attachTarget(child,parent,options)`,
+  `detachTarget(child,{keepWorld})` and `updateAttachment(child,patch)`.
+- **Runtime / Play / Lili:** attachments are resolved after physics in the
+  fixed step. Character heading is set in `collision.js` from movement input
+  (`rotation.y = atan2(-inputX, -inputZ)` degrees; local -Z is the entity's
+  front, matching face-camera). Follow smoothing applies
+  `1 - exp(-dt / lag)` to the parent's translation and quaternion rotation
+  separately and then composes the local offset/look-at; position can therefore
+  track nearly instantly while orbit yaw trails, with the subject still framed.
+  First state snaps to the authored pose (`dt = 0`). Camera animation still
+  overrides an attached camera while it is running. Editor Play and the
+  exported Lili project advance the same solver with the same heading and
+  produce identical camera matrices; `setAttachments(list)` is available on
+  `createGame` for runtime changes.
+- **Slice demo:** `demos/slice/scene.json` carries `player-camera`:
+  camera child attached to `actor`, local position `[0,70,210]`, look-at local
+  point `[0,4,0]`, `positionLag: 0.03`, `rotationLag: 0.22`. Pip is a
+  camera-facing billboard, so `/play` is a Paper Mario-style third-person view:
+  position tracks almost immediately while yaw swings around smoothly. Measured
+  after a 90° turn: 0.1 s rotation residual 57.13°, position residual 3.567
+  units, aim dot 0.9999; settled after ~1.1 s at 0.61° and 0.106 units. The
+  editor shows the attached camera frustum; Lili parity for the attached scene
+  is SSIM 0.9991 / MAE 0.1281.
+
 ## Multiple cameras and camera animation
 
 The scene document (v2) stores cameras as records in `cameras`, with
@@ -3980,6 +4109,19 @@ interpretable.
   project dirty while selecting an object does not. A raster fixture in
   `corpus/probe/` proves original image bytes survive the round-trip.
 
+- Attachment and follow-camera checks: `node tools/attachment-check.mjs` (59
+  assertions) covers schema migration/normalization, rigid parent*local
+  composition, topological chains, cycle skipping, lookAt orientation,
+  parent-local round-trip, position vs rotation lag residuals and determinism;
+  runtime heading, attached object rendering, attached camera framing/lag,
+  snapshot determinism and `setAttachments`; editor inspector attach/offset/lag,
+  parent movement, cycle rejection, detach keep-world + undo, modal G on an
+  attached child, camera frustum following, editor Play, and `?demo=slice&play=1`
+  third-person start/turn/settle with screenshots in `out/attachment-check/`.
+  The Lili check now includes the attached third-person camera and asserts
+  editor Play and exported camera matrices agree (<1e-3) and rendered frames
+  match (SSIM 0.9991, MAE 0.1281).
+
 - Camera/multi-camera checks: `node tools/camera-animation-check.mjs` (95
   assertions) pins schema camera migration/active mirror, camera animation
   normalization and sampling, runtime trigger actions (`setCamera`,
@@ -4449,15 +4591,18 @@ version that exercises the real contract; polish belongs to Milestone B.
   records; Stop restores the authored view exactly. Exports use the active
   camera or the sampled clip pose. The Lili renderer plugin and game API expose
   the same camera actions.
-- **Gameplay camera foundation (next camera step):** follow camera with
-  look-ahead/lag/dead zone, camera zones/volumes and blended transitions,
-  camera-relative character movement, occlusion/collision avoidance, and
-  triggerable camera shakes/cutscene playback. This phase establishes the
-  multi-camera + clip contracts those build on.
+- **Gameplay camera foundation:** generalized object/camera attachments are in
+  (`attachments` optional section + `engine/src/attachments.js`) with rigid
+  local offsets, optional parent-space look-at, deterministic fixed-step
+  position/rotation follow lag, editor authoring and the slice demo's
+  third-person camera. Remaining camera work: look-ahead/dead zones,
+  camera zones/volumes and blended transitions, camera-relative character
+  movement, occlusion/collision avoidance, and triggerable shakes.
 - Exit: two cameras switch in editor Play and the exported Lili project with
   identical camera matrices; a keyed camera flythrough scrubs and plays back
-  deterministically; authored camera data is untouched by Play; scene
-  save/load and undo restore cameras and clips.
+  deterministically; an attached follow camera lags rotation while tracking
+  position and keeps the player framed; authored camera data is untouched by
+  Play; scene save/load and undo restore cameras, clips and attachments.
 
 **Milestone A exit criterion (the acceptance test):** from a clean project, author a small
 level with box/plane geometry and a seamless map material; place a rigged Inkscape character
@@ -4749,15 +4894,25 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
     WGSL shaders.
 
 
-29. Camera foundation limits: multiple cameras and keyframed camera clips are
-    implemented, but there is no gameplay follow camera yet (look-ahead, lag,
-    dead zone, camera zones/volumes with blended transitions, occlusion
-    avoidance, camera shake, camera-relative character movement), and there is
-    no automatic cross-fade between camera clips. Camera clips animate a clip's
-    bound camera on the fixed clock; moving a camera through the editor still
-    uses the existing modal transform tools. The Lili renderer resolves the
-    active camera and clips but, like the retained runtime, only implements
+29. Camera foundation limits: multiple cameras, keyframed camera clips and
+    generalized attached follow cameras (position/rotation lag + parent-space
+    look-at) are implemented, but look-ahead/dead zones, camera zones/volumes
+    with blended transitions, occlusion avoidance, camera shake and
+    camera-relative character movement are still missing, and there is no
+    automatic cross-fade between camera clips. Camera clips animate a clip's
+    bound camera on the fixed clock and override an attached camera while
+    running. The Lili renderer resolves the active camera, clips and
+    attachments but, like the retained runtime, only implements
     perspective/orthographic projection; fisheye remains an editor/export path.
+30. Attachment limits: one effective parent attachment per child (first in
+    list order); anchors are object/camera roots only—named SVG part attach
+    points are reserved by `anchor` but not resolved yet. Attachment transforms
+    do not create physics joints/constraints (attached colliders still follow
+    their own runtime transform rules), and Lili entity attachment data lives
+    in the scene document rather than on arbitrary Lili entities outside a
+    Setpiece scene. A camera attachment is authored/edited in the inspector,
+    not via a dedicated transform gizmo, and parent-space look-at overrides
+    local rotation while present.
 
 ## Conventions
 

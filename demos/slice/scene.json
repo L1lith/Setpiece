@@ -65,9 +65,9 @@
       "opacity": 1,
       "renderPriority": 1,
       "faceCamera": {
-        "x": false,
-        "y": false,
-        "z": false,
+        "x": true,
+        "y": true,
+        "z": true,
         "mode": "active"
       },
       "visible": true,
@@ -3815,6 +3815,51 @@
     }
   ],
   "rig": [],
+  "attachments": [
+    {
+      "id": "player-camera",
+      "name": "Third-person camera",
+      "enabled": true,
+      "child": {
+        "kind": "camera",
+        "id": "camera",
+        "anchor": "root"
+      },
+      "parent": {
+        "kind": "object",
+        "id": "actor",
+        "anchor": "root"
+      },
+      "local": {
+        "position": [
+          0,
+          70,
+          210
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ]
+      },
+      "follow": {
+        "positionLag": 0.03,
+        "rotationLag": 0.22,
+        "lookAt": {
+          "localPoint": [
+            0,
+            4,
+            0
+          ]
+        }
+      }
+    }
+  ],
   "animations": [
     {
       "id": "idle",

@@ -74,6 +74,7 @@ import {
   migrateSceneDocument,
   normalizePartVisibility,
   normalizePartOpacity,
+  normalizeAttachment,
   defaultWorldLight,
   defaultWorldSection,
 } from '../engine/src/scene-schema.js';
@@ -83,6 +84,12 @@ import {
   historySnapshotKey,
   cloneCameraStateFrom,
 } from './editor/store.js';
+import {
+  attachmentKey,
+  attachmentRefKey,
+  attachmentParentLocalMatrix,
+  resolveAttachments,
+} from '../engine/src/attachments.js';
 import {
   selectObjectInState,
   selectCameraInState,
@@ -338,6 +345,17 @@ const cameraClipPlay = document.getElementById('camera-clip-play');
 const cameraClipStop = document.getElementById('camera-clip-stop');
 const cameraClipHint = document.getElementById('camera-clip-hint');
 
+const attachmentParentRow = document.getElementById('attachment-parent-row');
+const attachmentParentSelect = document.getElementById('attachment-parent');
+const attachmentControls = document.getElementById('attachment-controls');
+const attachmentPosInputs = ['att-pos-x', 'att-pos-y', 'att-pos-z'].map((id) => document.getElementById(id));
+const attachmentRotInputs = ['att-rot-x', 'att-rot-y', 'att-rot-z'].map((id) => document.getElementById(id));
+const attachmentScaleInputs = ['att-scale-x', 'att-scale-y', 'att-scale-z'].map((id) => document.getElementById(id));
+const attachmentPositionLagInput = document.getElementById('att-pos-lag');
+const attachmentRotationLagInput = document.getElementById('att-rot-lag');
+const attachmentLookEnabled = document.getElementById('att-look-enabled');
+const attachmentLookInputs = ['att-look-x', 'att-look-y', 'att-look-z'].map((id) => document.getElementById(id));
+const attachmentDetachButton = document.getElementById('attachment-detach');
 const priorityRow = document.getElementById('priority-row');
 const priorityInput = document.getElementById('render-priority');
 const sideColorRow = document.getElementById('side-color-row');
@@ -1189,6 +1207,10 @@ function restoreHistorySnapshot(snapshot) {
   if (snapshot.cameraAnimations) {
     state.cameraAnimations = JSON.parse(JSON.stringify(snapshot.cameraAnimations));
   }
+  if (Array.isArray(snapshot.attachments)) {
+    state.attachments = JSON.parse(JSON.stringify(snapshot.attachments));
+  }
+  state.attachmentSeq = snapshot.attachmentSeq || state.attachments?.length || 0;
   state.cameraClipId = state.cameraAnimations?.[0]?.id || null;
   state.cameraAnimTime = 0;
   stopCameraAnimationPlayback();
@@ -1638,15 +1660,474 @@ function sceneNeedsRetainedPartTransforms() {
     || (object.partOpacity && Object.keys(object.partOpacity).length > 0));
 }
 
+function activeAttachmentList() {
+  return (state.attachments || []).filter((entry) => entry && entry.enabled !== false);
+}
+
+function attachmentForTarget(kind, id) {
+  if (!id) return null;
+  return activeAttachmentList().find((entry) => (
+    (entry.child?.kind || 'object') === kind && entry.child?.id === id
+  )) || null;
+}
+
+function attachmentForObject(object) {
+  return object ? attachmentForTarget('object', object.id) : null;
+}
+
+function attachmentForCamera(record) {
+  return record ? attachmentForTarget('camera', record.id) : null;
+}
+
+function attachmentBaseObjectMatrix(object) {
+  return previewEntry(object)?.matrix || object.matrix;
+}
+
+/**
+ * Resolve attachments for static editor previews (rigid snap, dt = 0). Play
+ * and export override maps already carry runtime-solved transforms, so they
+ * skip this path to avoid applying an attachment twice. Smoothing state lives
+ * in runtime/game.js and only advances on fixed simulation steps.
+ */
+function resolveEditorAttachmentMatrices() {
+  if (!state.attachments?.length || state.playback?.active || state.exportOverride) return null;
+  const baseMatrices = new Map();
+  for (const object of state.objects) {
+    baseMatrices.set(attachmentKey('object', object.id), attachmentBaseObjectMatrix(object));
+  }
+  for (const record of cameraRecords()) {
+    const matrix = record.id === state.camera?.id
+      && state.cameraAnimationPreviewActive && state.cameraAnimationPreview
+      ? state.cameraAnimationPreview.matrix
+      : record.matrix;
+    baseMatrices.set(attachmentKey('camera', record.id), matrix);
+  }
+  return resolveAttachments({
+    attachments: state.attachments,
+    baseMatrices,
+    dt: 0,
+  }).matrices;
+}
+
+function attachmentWorldMatrixForTarget(kind, id) {
+  if (state.attachments?.length) {
+    const resolved = resolveEditorAttachmentMatrices();
+    const matrix = resolved?.get(attachmentKey(kind, id));
+    if (matrix) return matrix;
+  }
+  if (kind === 'camera') {
+    return cameraRecords().find((record) => record.id === id)?.matrix || null;
+  }
+  const object = state.objects.find((entry) => entry.id === id);
+  return object ? attachmentBaseObjectMatrix(object) : null;
+}
+
+function updateAttachmentLocalFromWorld(attachment, worldMatrix) {
+  if (!attachment || !Array.isArray(worldMatrix)) return false;
+  const parentMatrix = attachmentWorldMatrixForTarget(attachment.parent?.kind || 'object', attachment.parent?.id);
+  if (!parentMatrix) return false;
+  const local = attachmentParentLocalMatrix(parentMatrix, worldMatrix);
+  if (!local) return false;
+  const pose = decompose(local);
+  attachment.local = {
+    ...(attachment.local || {}),
+    position: pose.position.slice(0, 3),
+    rotation: pose.rotation.slice(0, 3),
+    scale: pose.scale.map((value) => (Math.abs(value) > 1e-9 ? value : 1)),
+  };
+  return true;
+}
+
+function objectEffectiveAttachmentMatrix(object) {
+  if (!object || !state.attachments?.length || state.playback?.active || state.exportOverride) return null;
+  const attached = resolveEditorAttachmentMatrices()?.get(attachmentKey('object', object.id));
+  return attached || null;
+}
+
+function cameraEffectiveAttachmentMatrix(record) {
+  if (!record || !state.attachments?.length || state.playback?.active || state.exportOverride) return null;
+  return resolveEditorAttachmentMatrices()?.get(attachmentKey('camera', record.id)) || null;
+}
+
+function normalizeAttachmentRef(ref, fallbackKind = 'object') {
+  if (!ref) return null;
+  if (typeof ref === 'string') {
+    if (ref.startsWith('camera:') || ref.startsWith('object:')) {
+      const [prefix, ...rest] = ref.split(':');
+      return { kind: prefix === 'camera' ? 'camera' : 'object', id: rest.join(':') };
+    }
+    return { kind: fallbackKind === 'camera' ? 'camera' : 'object', id: ref };
+  }
+  if (typeof ref === 'object' && ref.id) {
+    return { kind: ref.kind === 'camera' ? 'camera' : 'object', id: String(ref.id) };
+  }
+  return null;
+}
+
+function attachmentRefExists(ref) {
+  if (!ref?.id) return false;
+  return ref.kind === 'camera'
+    ? cameraRecords().some((camera) => camera.id === ref.id)
+    : state.objects.some((object) => object.id === ref.id);
+}
+
+function attachmentRefLabel(ref) {
+  if (!ref) return 'None';
+  if (ref.kind === 'camera') {
+    const record = cameraRecords().find((camera) => camera.id === ref.id);
+    return `Camera · ${record?.name || ref.id}`;
+  }
+  const object = state.objects.find((entry) => entry.id === ref.id);
+  return `Object · ${object?.name || ref.id}`;
+}
+
+function nextAttachmentId() {
+  const used = new Set((state.attachments || []).map((entry) => entry.id));
+  let index = Math.max(1, (state.attachmentSeq || 0) + 1);
+  while (used.has(`attachment${index}`)) index += 1;
+  state.attachmentSeq = index;
+  return `attachment${index}`;
+}
+
+function attachmentWouldCycle(childRef, parentRef) {
+  if (!childRef || !parentRef) return true;
+  const childKey = attachmentRefKey(childRef);
+  if (childKey === attachmentRefKey(parentRef)) return true;
+  let current = { ...parentRef };
+  const seen = new Set();
+  while (current) {
+    const key = attachmentRefKey(current);
+    if (key === childKey) return true;
+    if (seen.has(key)) return true;
+    seen.add(key);
+    const parentAttachment = (state.attachments || []).find((entry) => (
+      entry.enabled !== false && entry.child?.kind === current.kind && entry.child?.id === current.id
+    ));
+    if (!parentAttachment?.parent) break;
+    current = { kind: parentAttachment.parent.kind || 'object', id: parentAttachment.parent.id };
+  }
+  return false;
+}
+
+function pruneAttachmentsForTargets(targets = []) {
+  const keys = new Set(targets.map((ref) => attachmentRefKey(ref)).filter(Boolean));
+  if (!keys.size || !state.attachments?.length) return 0;
+  const resolved = resolveEditorAttachmentMatrices();
+  const removed = state.attachments.filter((entry) => (
+    keys.has(attachmentRefKey(entry.child)) || keys.has(attachmentRefKey(entry.parent))
+  ));
+  if (!removed.length) return 0;
+  // Keep surviving children at their last attached world pose when their
+  // parent is deleted, instead of snapping to an old fallback matrix.
+  for (const entry of removed) {
+    const childKey = attachmentRefKey(entry.child);
+    const parentKey = attachmentRefKey(entry.parent);
+    if (keys.has(childKey) || !keys.has(parentKey)) continue;
+    const world = resolved?.get(childKey);
+    if (!world) continue;
+    if (entry.child?.kind === 'camera') {
+      const record = cameraRecords().find((camera) => camera.id === entry.child.id);
+      if (record) record.matrix = world.slice();
+    } else {
+      const object = state.objects.find((candidate) => candidate.id === entry.child?.id);
+      if (object) object.matrix = world.slice();
+    }
+  }
+  state.attachments = state.attachments.filter((entry) => !removed.includes(entry));
+  return removed.length;
+}
+
+function attachmentLocalSnapshot(attachment) {
+  const local = attachment?.local || {};
+  return {
+    position: Array.isArray(local.position) ? local.position.slice(0, 3) : [0, 0, 0],
+    rotation: Array.isArray(local.rotation) ? local.rotation.slice(0, 3) : [0, 0, 0],
+    scale: Array.isArray(local.scale) ? local.scale.slice(0, 3) : [1, 1, 1],
+  };
+}
+
+function attachmentFollowSnapshot(attachment) {
+  const follow = attachment?.follow || {};
+  const look = follow.lookAt?.localPoint;
+  return {
+    positionLag: Math.max(0, Number(follow.positionLag) || 0),
+    rotationLag: Math.max(0, Number(follow.rotationLag) || 0),
+    lookAt: Array.isArray(look) ? { localPoint: look.slice(0, 3).map((value) => Number(value) || 0) } : null,
+  };
+}
+
+function attachTarget(childInput, parentInput, options = {}) {
+  const child = normalizeAttachmentRef(childInput);
+  const parent = normalizeAttachmentRef(parentInput);
+  if (!child || !parent) throw new Error('attach requires child and parent');
+  if (!attachmentRefExists(child)) throw new Error(`attachment child ${child.kind}:${child.id} not found`);
+  if (!attachmentRefExists(parent)) throw new Error(`attachment parent ${parent.kind}:${parent.id} not found`);
+  if (attachmentWouldCycle(child, parent)) throw new Error('attachment would create a cycle');
+  const existing = (state.attachments || []).find((entry) => (
+    entry.child?.kind === child.kind && entry.child?.id === child.id
+  )) || null;
+  const historyBefore = options.history === false ? null : captureHistorySnapshot();
+  const childWorld = existing
+    ? attachmentWorldMatrixForTarget(child.kind, child.id)
+    : (child.kind === 'camera'
+      ? (cameraRecords().find((camera) => camera.id === child.id)?.matrix || M4.identity())
+      : (state.objects.find((object) => object.id === child.id)?.matrix || M4.identity()));
+  // Resolve parent world before replacing the child attachment (the parent can
+  // itself be attached to another object).
+  const parentWorld = attachmentWorldMatrixForTarget(parent.kind, parent.id) || M4.identity();
+  let local = options.local ? attachmentLocalSnapshot({ local: options.local }) : null;
+  if (!local && options.keepWorld !== false) {
+    const parentLocal = attachmentParentLocalMatrix(parentWorld, childWorld);
+    if (parentLocal) local = attachmentLocalSnapshot({ local: decompose(parentLocal) });
+  }
+  if (!local) local = { position: [0, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] };
+  const follow = options.follow
+    ? attachmentFollowSnapshot({ follow: options.follow })
+    : (existing ? attachmentFollowSnapshot(existing) : { positionLag: 0, rotationLag: 0, lookAt: null });
+  const index = existing ? state.attachments.indexOf(existing) : state.attachments.length;
+  const raw = {
+    id: existing?.id || nextAttachmentId(),
+    name: options.name || existing?.name || 'Attachment',
+    enabled: options.enabled == null ? (existing ? existing.enabled !== false : true) : Boolean(options.enabled),
+    child: { kind: child.kind, id: child.id, anchor: options.childAnchor || existing?.child?.anchor || 'root' },
+    parent: { kind: parent.kind, id: parent.id, anchor: options.parentAnchor || 'root' },
+    local,
+    follow,
+  };
+  const attachment = normalizeAttachment(raw, index);
+  if (existing) state.attachments[index] = attachment;
+  else state.attachments.push(attachment);
+  if (options.activateCamera && child.kind === 'camera') activateCameraRecord(child.id);
+  if (historyBefore) pushHistory(historyBefore);
+  markProjectDirty();
+  updateObjectList();
+  updateInspector();
+  requestRender(1);
+  return JSON.parse(JSON.stringify(attachment));
+}
+
+function detachTarget(childInput, options = {}) {
+  const child = normalizeAttachmentRef(childInput);
+  if (!child) return false;
+  const index = (state.attachments || []).findIndex((entry) => (
+    entry.child?.kind === child.kind && entry.child?.id === child.id
+  ));
+  if (index < 0) return false;
+  const attachment = state.attachments[index];
+  const historyBefore = options.history === false ? null : captureHistorySnapshot();
+  if (options.keepWorld !== false) {
+    const world = attachmentWorldMatrixForTarget(child.kind, child.id);
+    if (world) {
+      if (child.kind === 'camera') {
+        const record = cameraRecords().find((camera) => camera.id === child.id);
+        if (record) record.matrix = world.slice();
+      } else {
+        const object = state.objects.find((entry) => entry.id === child.id);
+        if (object) object.matrix = world.slice();
+      }
+    }
+  }
+  state.attachments.splice(index, 1);
+  if (historyBefore) pushHistory(historyBefore);
+  markProjectDirty();
+  updateObjectList();
+  updateInspector();
+  requestRender(1);
+  return true;
+}
+
+function updateAttachmentTarget(childInput, patch = {}) {
+  const child = normalizeAttachmentRef(childInput);
+  const attachment = child ? (state.attachments || []).find((entry) => (
+    entry.child?.kind === child.kind && entry.child?.id === child.id
+  )) : null;
+  if (!attachment) return null;
+  if (patch.parent) {
+    return attachTarget(child, patch.parent, {
+      keepWorld: patch.keepWorld !== false,
+      local: patch.local,
+      follow: patch.follow,
+      name: patch.name,
+      enabled: patch.enabled,
+    });
+  }
+  const historyBefore = patch.history === false ? null : captureHistorySnapshot();
+  const local = attachmentLocalSnapshot(attachment);
+  const follow = attachmentFollowSnapshot(attachment);
+  if (patch.local) {
+    const next = attachmentLocalSnapshot({ local: { ...local, ...patch.local } });
+    local.position = next.position;
+    local.rotation = next.rotation;
+    local.scale = next.scale;
+  }
+  if (patch.follow) {
+    const next = attachmentFollowSnapshot({ follow: { ...follow, ...patch.follow } });
+    follow.positionLag = next.positionLag;
+    follow.rotationLag = next.rotationLag;
+    follow.lookAt = next.lookAt;
+  }
+  const raw = {
+    ...attachment,
+    name: typeof patch.name === 'string' && patch.name ? patch.name : attachment.name,
+    enabled: patch.enabled == null ? attachment.enabled !== false : Boolean(patch.enabled),
+    local,
+    follow,
+  };
+  const next = normalizeAttachment(raw, state.attachments.indexOf(attachment));
+  state.attachments[state.attachments.indexOf(attachment)] = next;
+  if (historyBefore) pushHistory(historyBefore);
+  markProjectDirty();
+  updateInspector();
+  requestRender(1);
+  return JSON.parse(JSON.stringify(next));
+}
+
+function selectedAttachmentChildRef() {
+  if (cameraSelected()) return { kind: 'camera', id: state.camera?.id || state.activeCameraId };
+  const object = selectedObject();
+  return object ? { kind: 'object', id: object.id } : null;
+}
+
+function syncAttachmentInspector(object, camera) {
+  if (!attachmentParentSelect || !attachmentParentRow) return;
+  const child = camera
+    ? { kind: 'camera', id: state.camera?.id || state.activeCameraId }
+    : (object && !selectedPartKey(object) ? { kind: 'object', id: object.id } : null);
+  attachmentParentRow.hidden = !child;
+  if (!child) {
+    if (attachmentControls) attachmentControls.hidden = true;
+    return;
+  }
+  const attachment = (state.attachments || []).find((entry) => (
+    entry.child?.kind === child.kind && entry.child?.id === child.id
+  )) || null;
+  const options = [];
+  const none = document.createElement('option');
+  none.value = '';
+  none.textContent = 'None';
+  options.push(none);
+  for (const entry of state.objects) {
+    const ref = { kind: 'object', id: entry.id };
+    if (child.kind === 'object' && child.id === entry.id) continue;
+    if (attachmentWouldCycle(child, ref)) continue;
+    options.push({ value: `object:${entry.id}`, label: `Object · ${entry.name || entry.id}` });
+  }
+  for (const record of cameraRecords()) {
+    const ref = { kind: 'camera', id: record.id };
+    if (child.kind === 'camera' && child.id === record.id) continue;
+    if (attachmentWouldCycle(child, ref)) continue;
+    options.push({ value: `camera:${record.id}`, label: `Camera · ${record.name || record.id}` });
+  }
+  attachmentParentSelect.replaceChildren(...options.map((option) => {
+    if (option instanceof HTMLOptionElement) return option;
+    const element = document.createElement('option');
+    element.value = option.value;
+    element.textContent = option.label;
+    return element;
+  }));
+  attachmentParentSelect.value = attachment?.parent
+    ? `${attachment.parent.kind || 'object'}:${attachment.parent.id}`
+    : '';
+  if (!attachmentControls) return;
+  attachmentControls.hidden = !attachment;
+  if (!attachment) return;
+  const local = attachmentLocalSnapshot(attachment);
+  const follow = attachmentFollowSnapshot(attachment);
+  attachmentPosInputs.forEach((input, index) => { if (input) input.value = roundText(local.position[index]); });
+  attachmentRotInputs.forEach((input, index) => { if (input) input.value = roundText(local.rotation[index]); });
+  attachmentScaleInputs.forEach((input, index) => { if (input) input.value = roundText(local.scale[index]); });
+  if (attachmentPositionLagInput) attachmentPositionLagInput.value = String(Number(follow.positionLag.toFixed(3)));
+  if (attachmentRotationLagInput) attachmentRotationLagInput.value = String(Number(follow.rotationLag.toFixed(3)));
+  const look = follow.lookAt?.localPoint || [0, 0, 0];
+  if (attachmentLookEnabled) attachmentLookEnabled.checked = Boolean(follow.lookAt);
+  attachmentLookInputs.forEach((input, index) => {
+    if (!input) return;
+    input.value = roundText(look[index]);
+    input.disabled = !follow.lookAt;
+  });
+}
+
+function readAttachmentOffsetInputs() {
+  return {
+    position: attachmentPosInputs.map((input) => Number(input?.value) || 0),
+    rotation: attachmentRotInputs.map((input) => Number(input?.value) || 0),
+    scale: attachmentScaleInputs.map((input) => {
+      const value = Number(input?.value);
+      return Number.isFinite(value) && Math.abs(value) > 1e-6 ? value : 1;
+    }),
+  };
+}
+
+attachmentParentSelect?.addEventListener('change', () => {
+  const child = selectedAttachmentChildRef();
+  if (!child) return;
+  const value = attachmentParentSelect.value;
+  try {
+    if (!value) detachTarget(child, { keepWorld: true });
+    else attachTarget(child, value, { keepWorld: true });
+  } catch (error) {
+    badgeEl.textContent = `attach failed: ${error.message}`;
+    updateInspector();
+  }
+});
+for (const input of [...attachmentPosInputs, ...attachmentRotInputs, ...attachmentScaleInputs]) {
+  input?.addEventListener('change', () => {
+    const child = selectedAttachmentChildRef();
+    if (!child || !attachmentForTarget(child.kind, child.id)) return;
+    updateAttachmentTarget(child, { local: readAttachmentOffsetInputs() });
+  });
+}
+for (const input of [attachmentPositionLagInput, attachmentRotationLagInput]) {
+  input?.addEventListener('change', () => {
+    const child = selectedAttachmentChildRef();
+    if (!child || !attachmentForTarget(child.kind, child.id)) return;
+    updateAttachmentTarget(child, {
+      follow: {
+        positionLag: Math.max(0, Number(attachmentPositionLagInput?.value) || 0),
+        rotationLag: Math.max(0, Number(attachmentRotationLagInput?.value) || 0),
+      },
+    });
+  });
+}
+attachmentLookEnabled?.addEventListener('change', () => {
+  const child = selectedAttachmentChildRef();
+  if (!child || !attachmentForTarget(child.kind, child.id)) return;
+  const enabled = attachmentLookEnabled.checked;
+  updateAttachmentTarget(child, {
+    follow: {
+      lookAt: enabled
+        ? { localPoint: attachmentLookInputs.map((input) => Number(input?.value) || 0) }
+        : null,
+    },
+  });
+});
+for (const input of attachmentLookInputs) {
+  input?.addEventListener('change', () => {
+    const child = selectedAttachmentChildRef();
+    if (!child || !attachmentForTarget(child.kind, child.id) || !attachmentLookEnabled?.checked) return;
+    updateAttachmentTarget(child, {
+      follow: { lookAt: { localPoint: attachmentLookInputs.map((entry) => Number(entry?.value) || 0) } },
+    });
+  });
+}
+attachmentDetachButton?.addEventListener('click', () => {
+  const child = selectedAttachmentChildRef();
+  if (child) detachTarget(child, { keepWorld: true });
+});
+
 function objectDisplayMatrix(object, camera = null, baseOverride = null) {
   // Play overrides the authored matrix with the interpolated simulation pose;
   // a timeline scrub preview does the same without mutating the document.
   // Overlay visualisations pass a sampled pose as baseOverride.
-  const baseMatrix = baseOverride
+  let baseMatrix = baseOverride
     || exportOverrideEntry(object)?.matrix
     || previewEntry(object)?.matrix
     || playbackMatrix(object)
     || object.matrix;
+  if (!baseOverride) {
+    const attached = objectEffectiveAttachmentMatrix(object);
+    if (attached) baseMatrix = attached;
+  }
   const face = object.faceCamera;
   const tracking = trackingView(face, camera);
   if (!tracking) return baseMatrix;
@@ -1725,7 +2206,8 @@ function cubeFaceRoot(object, face, camera) {
 }
 
 function objectCenter(object) {
-  const matrix = exportOverrideEntry(object)?.matrix
+  const matrix = objectEffectiveAttachmentMatrix(object)
+    || exportOverrideEntry(object)?.matrix
     || playbackMatrix(object)
     || object.matrix;
   return positionOf(matrix);
@@ -7868,6 +8350,8 @@ function deleteSelectedObject() {
   const doomed = new Set(state.selectedIds);
   if (!doomed.size) return;
   const historyBefore = captureHistorySnapshot(true);
+  // Resolve surviving attached children while the doomed parent still exists.
+  pruneAttachmentsForTargets([...doomed].map((id) => ({ kind: 'object', id })));
   state.objects = state.objects.filter((entry) => !doomed.has(entry.id));
   pruneEmptyGroups();
   state.selected = null;
@@ -8113,14 +8597,17 @@ function playbackCameraSpec() {
   if (!playback?.renderState) return null;
   const renderState = playback.renderState;
   const differs = Boolean(renderState.cameraId && renderState.cameraId !== state.activeCameraId);
-  if (renderState.cameraAnimation || differs) return renderState.camera;
+  if (renderState.cameraAnimation || renderState.cameraAttached || differs) return renderState.camera;
   return null;
 }
 
 function viewportCameraSpec() {
-  return playbackCameraSpec()
-    || (state.cameraAnimationPreviewActive ? state.cameraAnimationPreview : null)
-    || state.camera;
+  const playback = playbackCameraSpec();
+  if (playback) return playback;
+  if (state.cameraAnimationPreviewActive && state.cameraAnimationPreview) return state.cameraAnimationPreview;
+  const attached = cameraEffectiveAttachmentMatrix(state.camera);
+  if (attached) return { ...state.camera, matrix: attached };
+  return state.camera;
 }
 
 function buildCameraObjectCamera(width, height, specOverride = null) {
@@ -8713,6 +9200,8 @@ function removeCameraRecord(id) {
   const index = records.findIndex((camera) => camera.id === id);
   if (index < 0) return false;
   const removed = records[index];
+  // Resolve child attachments while the deleted camera still exists.
+  pruneAttachmentsForTargets([{ kind: 'camera', id }]);
   records.splice(index, 1);
   const fallback = records[Math.min(index, records.length - 1)] || records[0];
   for (const clip of state.cameraAnimations || []) {
@@ -10367,9 +10856,13 @@ function updateInspector() {
   const camera = cameraSelected();
   const preview = object ? previewEntry(object) : null;
   const cameraKeyEditing = Boolean(camera && cameraTimelineKeyEditing());
+  const attachedObjectMatrix = object ? objectEffectiveAttachmentMatrix(object) : null;
+  const attachedCameraMatrix = camera ? cameraEffectiveAttachmentMatrix(state.camera) : null;
   const matrix = object
-    ? (preview?.matrix || object.matrix)
-    : (cameraKeyEditing ? state.cameraAnimationPreview.matrix : state.camera.matrix);
+    ? (preview?.matrix || attachedObjectMatrix || object.matrix)
+    : (cameraKeyEditing
+      ? state.cameraAnimationPreview.matrix
+      : (attachedCameraMatrix || state.camera.matrix));
   const parts = decompose(matrix);
   const selectedPart = object ? selectedPartKey(object) : null;
   if (object && selectedPart) {
@@ -10449,6 +10942,7 @@ function updateInspector() {
     : (cameraTimelineKeyEditing()
       ? `Key ${state.timelineTime.toFixed(2)}s · G move · R rotate · S scale`
       : 'Numpad 0 to view · G/R move and turn');
+  syncAttachmentInspector(object, camera);
   state.syncingInspector = false;
   updateMaterialProperties(object);
   setInspectorOpen(true);
@@ -10488,7 +10982,8 @@ function applyInspector() {
     }
     const preview = previewEntry(object);
     const keyEditing = Boolean(timelineEditingActive() && preview);
-    const current = decompose(keyEditing ? preview.matrix : object.matrix);
+    const attachedObject = objectEffectiveAttachmentMatrix(object);
+    const current = decompose(keyEditing ? preview.matrix : (attachedObject || object.matrix));
     const scale = scaleInputs.map((input) => Math.max(0.001, Math.abs(Number(input.value) || 0)));
     const nextPriority = Math.trunc(Number(priorityInput.value) || 0);
     if (closeNumbers(position, current.position) &&
@@ -10536,7 +11031,10 @@ function applyInspector() {
   } else if (camera) {
     const keyEditing = cameraTimelineKeyEditing();
     const currentCamera = keyEditing ? state.cameraAnimationPreview : state.camera;
-    const current = decompose(currentCamera.matrix);
+    const currentMatrix = keyEditing
+      ? state.cameraAnimationPreview.matrix
+      : (cameraEffectiveAttachmentMatrix(state.camera) || state.camera.matrix);
+    const current = decompose(currentMatrix);
     const currentFov = Number.isFinite(Number(currentCamera.fov)) ? Number(currentCamera.fov) : 48;
     const nextFov = state.camera.lens === 'fisheye'
       ? 60
@@ -10581,11 +11079,17 @@ function applyInspector() {
   const historyBefore = captureHistorySnapshot();
   if (object) {
     const scale = scaleInputs.map((input) => Math.max(0.001, Math.abs(Number(input.value) || 0)));
-    object.matrix = composeMatrix(position, rotation, scale);
+    const nextWorld = composeMatrix(position, rotation, scale);
+    const attachment = attachmentForObject(object);
+    if (attachment) updateAttachmentLocalFromWorld(attachment, nextWorld);
+    else object.matrix = nextWorld;
     object.renderPriority = Math.trunc(Number(priorityInput.value) || 0);
   } else if (camera) {
     clearCameraAnimationPreview();
-    state.camera.matrix = composeMatrix(position, rotation, [1, 1, 1]);
+    const nextWorld = composeMatrix(position, rotation, [1, 1, 1]);
+    const attachment = attachmentForCamera(state.camera);
+    if (attachment) updateAttachmentLocalFromWorld(attachment, nextWorld);
+    else state.camera.matrix = nextWorld;
     state.camera.fov = clamp(Number(fovInput.value) || state.camera.fov, FOV_MIN, FOV_MAX);
     state.camera.resolution = [
       clamp(Math.round(Number(resWInput.value) || state.camera.resolution[0]), 16, 4096),
@@ -11436,6 +11940,13 @@ function compositeProblemRects(images, width, height, camera) {
       if (a.object.id === b.object.id) continue;
       const rb = objectRects.get(b.object.id);
       if (!ra || !rb || !rectsOverlap(ra, rb)) continue;
+      // A face-camera card is a render-time billboard, not a world plane that
+      // can cross another object; painter priority/depth already places it.
+      const billboard = (entry) => {
+        const face = entry.object.faceCamera;
+        return Boolean(face && (face.x || face.y || face.z));
+      };
+      if (billboard(a) || billboard(b)) continue;
       const pa = entryViewPlane(a.root, camera);
       const pb = entryViewPlane(b.root, camera);
       const dot = pa.nx * pb.nx + pa.ny * pb.ny + pa.nz * pb.nz;
@@ -14873,7 +15384,16 @@ function cameraDisplayMatrix(record) {
   if (selected && state.cameraAnimationPreviewActive && state.cameraAnimationPreview) {
     return state.cameraAnimationPreview.matrix;
   }
-  return record.matrix;
+  if (state.playback?.active) {
+    const runtime = state.playback.renderState;
+    if (record.id === state.activeCameraId && runtime?.camera?.matrix
+      && (runtime.cameraAttached || runtime.cameraAnimation)) {
+      return runtime.camera.matrix;
+    }
+    return record.matrix;
+  }
+  const attached = cameraEffectiveAttachmentMatrix(record);
+  return attached || record.matrix;
 }
 
 function cameraDisplayLens(record) {
@@ -16652,19 +17172,47 @@ function startModal(action) {
       return;
     }
   }
+  const resolvedAttachments = keyMode ? null : resolveEditorAttachmentMatrices();
+  const startAttachments = {};
+  for (const entry of objects) {
+    const attachment = attachmentForObject(entry);
+    if (attachment) {
+      startAttachments[attachmentKey('object', entry.id)] = {
+        ...JSON.parse(JSON.stringify(attachment)),
+        local: attachmentLocalSnapshot(attachment),
+        follow: attachmentFollowSnapshot(attachment),
+      };
+    }
+  }
+  if (cameraMode && !keyMode) {
+    const attachment = attachmentForCamera(state.camera);
+    if (attachment) {
+      startAttachments[attachmentKey('camera', state.camera.id)] = {
+        ...JSON.parse(JSON.stringify(attachment)),
+        local: attachmentLocalSnapshot(attachment),
+        follow: attachmentFollowSnapshot(attachment),
+      };
+    }
+  }
   const startMatrices = {};
   for (const entry of objects) {
     let pose = entry.matrix;
     if (keyMode) {
       const preview = ensureTimelinePreviewEntry(entry);
       if (preview?.matrix) pose = preview.matrix;
+    } else {
+      const attached = resolvedAttachments?.get(attachmentKey('object', entry.id));
+      if (attached) pose = attached;
     }
     startMatrices[entry.id] = pose.slice();
   }
+  const cameraAttached = cameraMode && !keyMode
+    ? resolvedAttachments?.get(attachmentKey('camera', state.camera.id))
+    : null;
   const matrix = cameraMode
     ? ((keyMode && state.cameraAnimationPreview)
       ? state.cameraAnimationPreview.matrix.slice()
-      : state.camera.matrix.slice())
+      : (cameraAttached || state.camera.matrix).slice())
     : (startMatrices[object?.id] || object?.matrix || M4.identity()).slice();
   const pivot = objects.length > 1
     ? objectsWorldBounds(objects).center
@@ -16695,6 +17243,7 @@ function startModal(action) {
     grabPivot,
     objectIds: objects.map((entry) => entry.id),
     startMatrices,
+    startAttachments,
     startMatrix: matrix.slice(),
     startFov: cameraMode && keyMode && state.cameraAnimationPreview
       ? state.cameraAnimationPreview.fov
@@ -16882,7 +17431,11 @@ function updateModal(event) {
       if (!entry) continue;
       const next = M4.multiply(result.groupTransform, modal.startMatrices[id]);
       if (modal.keyMode) setTimelinePreviewMatrix(id, next);
-      else entry.matrix = next;
+      else {
+        const attachment = attachmentForObject(entry);
+        if (attachment) updateAttachmentLocalFromWorld(attachment, next);
+        else entry.matrix = next;
+      }
     }
   } else if (modal.kind === 'camera' && result.groupTransform) {
     if (modal.keyMode) {
@@ -16897,7 +17450,10 @@ function updateModal(event) {
       };
       state.cameraAnimationPreviewActive = true;
     } else {
-      state.camera.matrix = M4.multiply(result.groupTransform, modal.startMatrix);
+      const nextCamera = M4.multiply(result.groupTransform, modal.startMatrix);
+      const attachment = attachmentForCamera(state.camera);
+      if (attachment) updateAttachmentLocalFromWorld(attachment, nextCamera);
+      else state.camera.matrix = nextCamera;
       refreshCameraTimelineInputs();
     }
   }
@@ -17049,14 +17605,39 @@ function cancelModal() {
     requestRender(1);
     return;
   }
+  const startAttachments = state.modal.startAttachments || {};
   if (state.modal.kind === 'object') {
     for (const id of state.modal.objectIds || []) {
       const object = state.objects.find((entry) => entry.id === id);
-      if (object) object.matrix = state.modal.startMatrices[id].slice();
+      if (!object) continue;
+      const key = attachmentKey('object', id);
+      const snapshot = startAttachments[key];
+      if (snapshot) {
+        const current = attachmentForObject(object) || (state.attachments || []).find((entry) => (
+          entry.child?.kind === 'object' && entry.child?.id === id
+        ));
+        if (current) {
+          current.local = attachmentLocalSnapshot(snapshot);
+          current.follow = attachmentFollowSnapshot(snapshot);
+        }
+      } else {
+        object.matrix = state.modal.startMatrices[id].slice();
+      }
     }
   } else {
-    state.camera.matrix = state.modal.startMatrix;
-    state.camera.fov = state.modal.startFov;
+    const snapshot = startAttachments[attachmentKey('camera', state.camera.id)];
+    if (snapshot) {
+      const current = attachmentForCamera(state.camera) || (state.attachments || []).find((entry) => (
+        entry.child?.kind === 'camera' && entry.child?.id === state.camera.id
+      ));
+      if (current) {
+        current.local = attachmentLocalSnapshot(snapshot);
+        current.follow = attachmentFollowSnapshot(snapshot);
+      }
+    } else {
+      state.camera.matrix = state.modal.startMatrix;
+      state.camera.fov = state.modal.startFov;
+    }
   }
   state.modal = null;
   canvas.classList.remove('modal');
@@ -18193,6 +18774,8 @@ async function applySceneDocument(input, sources = {}) {
   state.play = sections.play;
   state.world = sections.world;
   state.cameraAnimations = sections.cameraAnimations || [];
+  state.attachments = sections.attachments || [];
+  state.attachmentSeq = state.attachments.length;
   state.cameraClipId = state.cameraAnimations[0]?.id || null;
   state.cameraAnimTime = 0;
   stopCameraAnimationPlayback();
@@ -18661,6 +19244,8 @@ function newProject() {
   state.activeCameraId = state.camera.id;
   state.cameraSeq = 1;
   state.cameraAnimations = [];
+  state.attachments = [];
+  state.attachmentSeq = 0;
   state.cameraClipId = null;
   state.cameraAnimTime = 0;
   stopCameraAnimationPlayback();
@@ -20074,6 +20659,36 @@ window.__scene3d = {
   cameraAnimations() {
     return (state.cameraAnimations || []).map((clip) => JSON.parse(JSON.stringify(clip)));
   },
+  attachments() {
+    return (state.attachments || []).map((entry) => JSON.parse(JSON.stringify(entry)));
+  },
+  attachmentState() {
+    const resolved = state.playback?.active ? null : resolveEditorAttachmentMatrices();
+    return {
+      list: (state.attachments || []).map((entry) => {
+        const key = attachmentRefKey(entry.child);
+        const matrix = resolved?.get(key) || null;
+        return {
+          ...JSON.parse(JSON.stringify(entry)),
+          matrix: matrix ? matrix.slice() : null,
+        };
+      }),
+      playback: state.playback?.renderState ? {
+        cameraAttached: Boolean(state.playback.renderState.cameraAttached),
+        cameraAttachment: state.playback.renderState.cameraAttachment || null,
+        camera: state.playback.renderState.camera?.matrix?.slice() || null,
+      } : null,
+    };
+  },
+  attachTarget(child, parent, options = {}) {
+    return attachTarget(child, parent, options);
+  },
+  detachTarget(child, options = {}) {
+    return detachTarget(child, options);
+  },
+  updateAttachment(child, patch = {}) {
+    return updateAttachmentTarget(child, patch);
+  },
   createCameraAnimation(options = {}) {
     const historyBefore = captureHistorySnapshot();
     const clip = createCameraAnimationRecord(options);
@@ -20569,6 +21184,8 @@ window.__scene3d = {
           entities: info.entities,
           cameraId: info.cameraId || null,
           cameraAnimation: info.cameraAnimation || null,
+          cameraAttached: info.cameraAttached === true,
+          cameraAttachment: info.cameraAttachment || null,
           camera: info.camera || null,
         };
       })(),
@@ -20727,6 +21344,9 @@ window.__scene3d = {
         })),
       },
       cameraAnimation: cameraAnimationStateSnapshot(),
+      attachments: state.attachments
+        ? state.attachments.map((entry) => JSON.parse(JSON.stringify(entry)))
+        : [],
       cameraDebug: state.cameraDebug || [],
       cameraFitInfo: state.cameraFitInfo,
       renderCount: state.renderCount || 0,

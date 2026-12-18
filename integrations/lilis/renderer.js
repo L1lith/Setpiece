@@ -37,6 +37,11 @@ import {
 } from '../../engine/src/animation.js';
 import { createStateMachine } from '../../engine/src/state-machine.js';
 import { sampleCameraAnimation, cameraAnimationDuration } from '../../engine/src/camera-animation.js';
+import {
+  attachmentKey,
+  createAttachmentState,
+  resolveAttachments,
+} from '../../engine/src/attachments.js';
 import { createWebGL2Backend } from '../../runtime/backend-webgl2.js';
 import * as M4 from '../../engine/src/mat4.js';
 import * as M2 from '../../engine/src/matrix.js';
@@ -133,6 +138,9 @@ export function createSetpiecePlugin(entities, options = {}) {
   let cameraClips = new Map();
   let activeCameraId = 'camera';
   let cameraAnimation = null;
+  let attachments = [];
+  let attachmentState = createAttachmentState();
+  let attachmentResult = { matrices: new Map(), state: attachmentState, order: [], active: [] };
   let backend = null;
   let canvas = options.canvas || null;
   let ownsCanvas = false;
@@ -293,6 +301,32 @@ export function createSetpiecePlugin(entities, options = {}) {
     });
   };
 
+  const updateAttachments = (dt = 0) => {
+    const baseMatrices = new Map();
+    for (const entity of flattenEntities(entities)) {
+      const objectId = entity.setpieceId || entity.sourceId || entity.id;
+      if (!objectId) continue;
+      baseMatrices.set(
+        attachmentKey('object', objectId),
+        M4.composeMatrix(entityPosition(entity), entityRotation(entity), entityScale(entity)),
+      );
+    }
+    for (const [id, record] of cameraRecords) {
+      baseMatrices.set(
+        attachmentKey('camera', id),
+        Array.isArray(record.matrix) && record.matrix.length === 16 ? record.matrix : M4.identity(),
+      );
+    }
+    attachmentResult = resolveAttachments({
+      attachments,
+      baseMatrices,
+      state: attachmentState,
+      dt,
+    });
+    attachmentState = attachmentResult.state;
+    return attachmentResult;
+  };
+
   const mount = async (core = null) => {
     gameCore = core;
     scene = await loadScene(options.scene, sceneUrl);
@@ -307,6 +341,32 @@ export function createSetpiecePlugin(entities, options = {}) {
       ? scene.activeCameraId
       : ([...cameraRecords.keys()][0] || 'camera');
     cameraClips = new Map((sections.cameraAnimations || []).map((clip) => [clip.id, clip]));
+    attachments = (sections.attachments || []).map((entry) => JSON.parse(JSON.stringify(entry)));
+    attachmentState = createAttachmentState();
+    // Seed follow state from the authored scene before the level loader has
+    // populated entities, so the first Lili tick continues from the same pose
+    // the editor Play runtime starts with instead of snapping after movement.
+    if (attachments.length) {
+      const seedMatrices = new Map();
+      for (const object of scene.objects || []) {
+        seedMatrices.set(
+          attachmentKey('object', object.id),
+          Array.isArray(object.matrix) && object.matrix.length === 16 ? object.matrix : M4.identity(),
+        );
+      }
+      for (const [id, record] of cameraRecords) {
+        seedMatrices.set(
+          attachmentKey('camera', id),
+          Array.isArray(record.matrix) && record.matrix.length === 16 ? record.matrix : M4.identity(),
+        );
+      }
+      attachmentState = resolveAttachments({
+        attachments,
+        baseMatrices: seedMatrices,
+        state: attachmentState,
+        dt: 0,
+      }).state;
+    }
     cameraAnimation = null;
     worldEnvironment = await loadWorldEnvironment(world, scene.assets, sceneUrl).catch((error) => {
       stats.errors.push(`world HDRI: ${error.message || error}`);
@@ -329,6 +389,7 @@ export function createSetpiecePlugin(entities, options = {}) {
     await Promise.all((scene.objects || []).map((object) => prepareObject(object).catch((error) => {
       stats.errors.push(`${object.id}: ${error.message || error}`);
     })));
+    updateAttachments(0);
     ready = true;
     mounted = true;
     return true;
@@ -379,6 +440,7 @@ export function createSetpiecePlugin(entities, options = {}) {
         gameCore?.events?.emit?.('setpiece-animation', detail);
       }
     }
+    updateAttachments(dt);
   };
 
   const sampleFor = (objectId) => {
@@ -438,7 +500,8 @@ export function createSetpiecePlugin(entities, options = {}) {
       const animation = sampleFor(objectId);
       const tracks = animation?.sample?.objects?.get(objectId) || null;
       const parts = animation?.sample ? objectPartPlaces(animation.sample, objectId) : null;
-      const matrix = applyObjectTracks(baseMatrix, tracks);
+      const attached = attachmentResult.active.find((entry) => entry.childKey === attachmentKey('object', objectId));
+      const matrix = attached ? attached.matrix : applyObjectTracks(baseMatrix, tracks);
       const opacity = Math.max(0, Math.min(1, objectOpacity(tracks, Number(entity.opacity ?? 1))));
       const visible = objectVisible(tracks, entity.visible !== false);
       if (!visible) continue;
@@ -503,9 +566,30 @@ export function createSetpiecePlugin(entities, options = {}) {
 
   const currentCamera = () => {
     const base = cameraRecords.get(activeCameraId) || scene?.camera || {};
-    if (!cameraAnimation) return { spec: base, animation: null };
+    if (!cameraAnimation) {
+      const solved = attachmentResult.active.find((entry) => (
+        entry.childKey === attachmentKey('camera', activeCameraId)
+      ));
+      if (solved) {
+        return {
+          spec: {
+            ...base,
+            matrix: solved.matrix.slice(),
+            resolution: Array.isArray(base.resolution) ? base.resolution.slice() : base.resolution,
+          },
+          animation: null,
+          attachment: {
+            id: solved.id,
+            parent: solved.parent,
+            positionLag: solved.positionLag,
+            rotationLag: solved.rotationLag,
+          },
+        };
+      }
+      return { spec: base, animation: null, attachment: null };
+    }
     const clip = cameraClips.get(cameraAnimation.clipId);
-    if (!clip) return { spec: base, animation: null };
+    if (!clip) return { spec: base, animation: null, attachment: null };
     const effectiveClip = cameraAnimation.loop ? clip : { ...clip, loop: false };
     const sampled = sampleCameraAnimation(effectiveClip, base, cameraAnimation.time);
     return {
@@ -518,6 +602,7 @@ export function createSetpiecePlugin(entities, options = {}) {
         speed: cameraAnimation.speed,
         finished: sampled.finished,
       },
+      attachment: null,
     };
   };
 
@@ -631,11 +716,28 @@ export function createSetpiecePlugin(entities, options = {}) {
       cameraAnimation = null;
       return true;
     },
+    attachmentState() {
+      const { attachment } = currentCamera();
+      return {
+        cameraAttached: Boolean(attachment),
+        cameraAttachment: attachment || null,
+        active: attachmentResult.active.map((entry) => ({
+          id: entry.id,
+          child: entry.child,
+          parent: entry.parent,
+          matrix: entry.matrix.slice(),
+          positionLag: entry.positionLag,
+          rotationLag: entry.rotationLag,
+        })),
+      };
+    },
     cameraState() {
-      const { spec, animation } = currentCamera();
+      const { spec, animation, attachment } = currentCamera();
       return {
         cameraId: activeCameraId,
         animation,
+        attachment: attachment || null,
+        attached: Boolean(attachment),
         camera: {
           ...spec,
           matrix: Array.isArray(spec.matrix) ? spec.matrix.slice() : spec.matrix,
@@ -673,7 +775,10 @@ export function createSetpiecePlugin(entities, options = {}) {
           activeCameraId,
           cameras: cameraRecords.size,
           animation: cameraAnimation ? { ...cameraAnimation } : null,
+          attached: Boolean(currentCamera().attachment),
+          attachmentId: currentCamera().attachment?.id || null,
         },
+        attachments: attachments.length,
         errors: stats.errors.slice(),
       };
     },
