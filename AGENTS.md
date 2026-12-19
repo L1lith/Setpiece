@@ -2615,17 +2615,25 @@ Each of these was a real bug. Do not reintroduce them.
      `renderPriority: 0`. `runtime/backend-webgl2.js` accepts an opt-in
      `depthTest` used by `app/scene-gl2.js`: objects are drawn in priority
      groups (depth buffer cleared at each group boundary so higher priority
-     still overrides depth), textured quads alpha-clip transparent texels so an
-     SVG's empty corner cannot write depth, and solid meshes share the same
-     buffer. The legacy CPU compositor treats cube/voxel entries as ray/box
-     intersections and includes face-camera billboards in its per-pixel depth
-     rects. `tools/depth-check.mjs` measures actor leg pixels: in front 2219
-     (CPU) / 2384 (WebGL2); behind the railing 60 / 91; from below the floor
-     0 orange, 61 brown and 75 antialias-fringe blue on both backends, with
-     WebGL2 retained and no fallback. Editor overlays have a persisted
-     **Outlines through geometry** setting (`setpiece-xray-outlines`); off it
-     hides page/selection outlines, triggers and camera wireframes whose
-     screen-centre ray is occluded by a nearer or higher-priority entry.
+     still overrides depth), solid meshes write depth, and textured quads
+     depth-test read-only (`gl.depthMask(false)`) so coplanar SVG part quads do
+     not z-fight and cut seams through the character. `gl.depthMask(true)` is
+     set before every depth clear: `gl.clear` honours the mask, and leaving it
+     false skipped the clear and let the previous frame's depth reject newly
+     exposed pixels when the camera followed a jump. The legacy CPU compositor
+     treats cube/voxel entries as ray/box intersections and includes
+     face-camera billboards in its per-pixel depth rects. `tools/depth-check.mjs`
+     measures actor leg pixels: in front 2219 (CPU) / 2386 (WebGL2); behind the
+     railing 60 / 631 (WebGL2 sees the legs through the railing's windows);
+     from below the floor 0 orange, 61 brown and 75 antialias-fringe blue on
+     both backends, with WebGL2 retained and no fallback. It also raises the
+     Jump head key to -40 user units (outside the 40x44 viewBox), plays the
+     clip and measures 1338 skin pixels in the retained WebGL2 frame, proving
+     the elevated part is whole rather than clipped at the old container.
+     Editor overlays have a persisted **Outlines through geometry** setting
+     (`setpiece-xray-outlines`); off it hides page/selection outlines, triggers
+     and camera wireframes whose screen-centre ray is occluded by a nearer or
+     higher-priority entry.
 
 ## Retained textured-plane runtime
 
@@ -4306,8 +4314,10 @@ interpretable.
   demo priority is 0, then renders the player in front of, behind and underneath
   the railing/floor in both CPU and retained WebGL2. It checks leg/railing pixel
   counts (front legs visible, behind legs occluded by the voxel railing, below
-  floor sees only the floor), that WebGL2 stays retained with no fallback, and
-  that the **Outlines through geometry** setting toggles.
+  floor sees only the floor), that WebGL2 stays retained with no fallback,
+  that the **Outlines through geometry** setting toggles, and that a Jump head
+  raised -40 units outside the SVG viewBox still renders whole (1338 skin
+  pixels).
 
 - Input / locked-camera checks: `node tools/input-check.mjs` (52 assertions)
   covers schema defaults and custom bindings, keyboard diagonal normalization,

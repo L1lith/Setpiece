@@ -134,6 +134,44 @@ try {
         `outline X-ray setting toggles (${JSON.stringify(xray)})`);
       metrics.xray = xray;
     }
+    // Parts moving far outside the original SVG viewBox must stay whole:
+    // raise the Jump head -40 user units, play the clip and inspect the head
+    // pixels above the body. This also catches a stale depth buffer rejecting
+    // newly exposed pixels when the object jumps and the camera follows.
+    if (mode === 'webgl2') await page.evaluate(async (mode) => {
+      const ed = window.__scene3d;
+      const doc = await (await fetch('/demos/slice/scene.json')).json();
+      const jump = doc.animations.find((clip) => clip.id === 'jump');
+      const head = jump.tracks.find((track) => track.part === 'head' && track.property === 'position');
+      for (const key of head.keys) if (key.value[1] < 0) key.value[1] = -40;
+      const bytes = new Uint8Array(await (await fetch('/demos/slice/assets/hero.svg')).arrayBuffer());
+      await ed.applySceneJSON(doc, [{ src: 'assets/hero.svg', bytes }]);
+      ed.setRendererMode(mode);
+      ed.setRenderStyleMode('rendered');
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await ed.play();
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      ed.pausePlay();
+      ed.setPlayInput([]);
+      ed.playAdvance(1);
+      ed.setPlayInput(['Space']);
+      ed.playAdvance(1);
+      ed.setPlayInput([]);
+      ed.playAdvance(15);
+      const py = ed.playState().player?.y ?? 22;
+      ed.setViewMode('orbit');
+      ed.setTarget(0, py + 30, 0);
+      ed.setView(-16, 8, 0.55);
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    }, mode);
+    if (mode === 'webgl2') {
+      const highPath = join(OUT, `${mode}-head-high.png`);
+      await page.screenshot({ path: highPath, clip: viewRect, timeout: 20_000 });
+      const highImage = decodePNG(readFileSync(highPath));
+      const headSkin = countPixels(highImage, (r, g, b, a) => a > 200 && r > 235 && g > 185 && g < 228 && b > 110 && b < 170);
+      metrics[mode].headSkin = headSkin;
+      check(headSkin > 200, `${mode}: elevated head part is not clipped (${headSkin} skin pixels)`);
+    }
     await page.close();
   }
 } finally {

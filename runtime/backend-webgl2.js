@@ -675,8 +675,10 @@ export function createWebGL2Backend(canvas, options = {}) {
       gl.viewport(0, 0, width, height);
     }
     // The band mesh uses the depth test, so the depth buffer must be reset with
-    // the colour buffer each frame. Textured quads still paint in painter order
-    // with the test off and must not be occluded by a mesh drawn earlier.
+    // the colour buffer each frame. gl.clear honours depthMask: leaving it
+    // false from the previous frame's textured quads skipped the depth clear
+    // and let the old camera's depth reject the whole next frame.
+    gl.depthMask(true);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     const focal = width / (2 * Math.tan((camera.fov * Math.PI) / 360));
     const orthoScale = height / Math.max(camera.orthoHeight, 1e-6);
@@ -733,14 +735,14 @@ export function createWebGL2Backend(canvas, options = {}) {
         gl.uniform1f(targetUniforms.rotCos, 1);
         gl.uniform1f(targetUniforms.rotSin, 0);
       } else if (depthTest) {
-        // Scene-editor depth mode: textured planes participate in the same
-        // buffer as solid meshes so a floor seen from below or a railing in
-        // front of the player occludes correctly. Fragment shader discards
-        // transparent texels (u_alpha_clip) so an SVG quad's empty corners do
-        // not write depth.
+        // Scene-editor depth mode: textured quads depth-test against solid
+        // meshes already drawn (floor, voxel, cube) but do not write depth.
+        // Coplanar SVG part quads would otherwise z-fight against each other
+        // and cut seams through the character; painter order inside one object
+        // (and between quad objects sorted far-to-near) still composites them.
         gl.enable(gl.DEPTH_TEST);
         gl.depthFunc(gl.LEQUAL);
-        gl.depthMask(true);
+        gl.depthMask(false);
       } else {
         gl.disable(gl.DEPTH_TEST);
         gl.depthMask(false);
@@ -754,7 +756,9 @@ export function createWebGL2Backend(canvas, options = {}) {
         if (lastPriority === null || priority !== lastPriority) {
           // renderPriority stays a whole-object override: each priority group
           // starts with a fresh depth buffer so a higher-priority object still
-          // paints over nearer lower-priority geometry.
+          // paints over nearer lower-priority geometry. gl.clear needs the
+          // depth write mask enabled or it clears nothing.
+          gl.depthMask(true);
           gl.clear(gl.DEPTH_BUFFER_BIT);
           lastPriority = priority;
         }
@@ -799,13 +803,13 @@ export function createWebGL2Backend(canvas, options = {}) {
         if (depthTest) {
           gl.enable(gl.DEPTH_TEST);
           gl.depthFunc(gl.LEQUAL);
-          gl.depthMask(true);
+          gl.depthMask(false);
         }
         gl.enable(gl.BLEND);
         gl.bindVertexArray(vao);
         gl.uniformMatrix4fv(quadUniforms.model, false, new Float32Array(object.model));
         gl.uniform1f(quadUniforms.opacity, object.opacity);
-        gl.uniform1f(quadUniforms.alphaClip, depthTest ? 0.004 : 0);
+        gl.uniform1f(quadUniforms.alphaClip, 0);
         if (quadUniforms.roughness != null) gl.uniform1f(quadUniforms.roughness, object.lighting?.roughness ?? 0.55);
         if (quadUniforms.metallic != null) gl.uniform1f(quadUniforms.metallic, object.lighting?.metallic ?? 0);
         if (quadUniforms.emission != null) gl.uniform3fv(quadUniforms.emission, object.lighting?.emission || [0, 0, 0]);
