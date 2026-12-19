@@ -32,7 +32,7 @@ assert(doc.triggers.some((trigger) => trigger.actions?.some((action) => action.t
 const game = createGame({ scene: doc });
 for (let index = 0; index < 30; index++) game.stepFixed();
 assert(near(game.player.y, 22), `demo player settles on floor (${game.player.y})`);
-game.input.keys.add('KeyD');
+game.input.keys.add('KeyA');
 for (let index = 0; index < 70; index++) game.stepFixed();
 assert(game.player.x > 25 && game.player.x < 34, `voxel railing blocks walking (${game.player.x})`);
 game.input.keys.add('Space');
@@ -1279,12 +1279,12 @@ try {
     editor.setPlayInput([]);
     editor.playAdvance(30);
     const landed = editor.playState().player;
-    editor.setPlayInput(['KeyD']);
+    editor.setPlayInput(['KeyA']);
     editor.playAdvance(70);
     const blocked = editor.playState().player;
-    editor.setPlayInput(['KeyD', 'Space']);
+    editor.setPlayInput(['KeyA', 'Space']);
     editor.playAdvance(1);
-    editor.setPlayInput(['KeyD']);
+    editor.setPlayInput(['KeyA']);
     editor.playAdvance(45);
     const state = editor.playState();
     const status = document.getElementById('play-status')?.textContent || '';

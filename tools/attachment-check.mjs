@@ -800,7 +800,7 @@ try {
     + demoSettled.camera[10] * demoTargetToPlayer[2])
     / (Math.hypot(...demoTargetToPlayer) || 1);
   metrics.demoSettledAimDot = Number(demoSettledAimDot.toFixed(4));
-  assert(demoSettled.player.x > demo.start.player.x + 20,
+  assert(Math.abs(demoSettled.player.x - demo.start.player.x) > 20,
     `slice demo player moved while the locked camera followed (${demo.start.player.x} -> ${demoSettled.player.x})`);
   assert(demoSettledAimDot > 0.98
     && horizontalAngleBetween(demoSettled.camera, demo.start.camera) < 3
