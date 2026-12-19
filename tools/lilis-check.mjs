@@ -50,6 +50,48 @@ function makeSliceScene() {
       fov: 48,
       resolution: [640, 360],
     },
+    cameras: [
+      {
+        id: 'camera',
+        name: 'Camera',
+        matrix: M4.invert(M4.lookAt([390, 270, -420], [0, 25, 0], [0, 1, 0])),
+        lens: 'perspective',
+        fov: 48,
+        resolution: [640, 360],
+      },
+      {
+        id: 'reveal',
+        name: 'Reveal camera',
+        matrix: M4.invert(M4.lookAt([140, 110, 120], [20, 25, 0], [0, 1, 0])),
+        lens: 'perspective',
+        fov: 52,
+        resolution: [640, 360],
+      },
+    ],
+    activeCameraId: 'camera',
+    cameraAnimations: [{
+      id: 'reveal-fly',
+      name: 'Reveal fly',
+      cameraId: 'reveal',
+      duration: 0.8,
+      loop: false,
+      tracks: [{
+        property: 'position',
+        keys: [
+          { time: 0, value: [140, 110, 120], easing: 'easeInOut' },
+          { time: 0.8, value: [40, 80, 150], easing: 'easeOut' },
+        ],
+      }],
+    }],
+    cameraShots: [{
+      id: 'reveal-shot',
+      name: 'Reveal shot',
+      cameraId: 'reveal',
+      animationId: 'reveal-fly',
+      enter: { duration: 0.2, easing: 'sineInOut' },
+      exit: { duration: 0.25, easing: 'easeInOut' },
+      lockInput: true,
+    }],
     objects: [
       {
         id: 'actor',
@@ -430,6 +472,9 @@ try {
     shot.height = region.h;
     shot.getContext('2d').drawImage(view, region.x, region.y, region.w, region.h, 0, 0, region.w, region.h);
     const state = editor.playState();
+    editor.playCameraShot('reveal-shot');
+    editor.playAdvance(20);
+    const shotState = editor.playState();
     editor.stopPlay();
     return {
       dataUrl: shot.toDataURL('image/png'),
@@ -440,6 +485,9 @@ try {
       stepCount: state.stepCount,
       camera: state.camera?.matrix?.slice() || null,
       cameraAttached: state.camera?.attachment ? true : false,
+      shotCamera: shotState.camera?.matrix?.slice() || null,
+      shotState: shotState.cameraShot || null,
+      shotPhase: shotState.cameraShot?.phase || null,
     };
   }, STEPS);
   assert(editorFrame.player, 'editor Play produced a player state');
@@ -526,23 +574,47 @@ try {
     shot.height = canvas.height;
     shot.getContext('2d').drawImage(canvas, 0, 0);
     const state = api.state();
+    const machine = api.animationState('actor');
+    const draws = api.renderer.measure().draws;
+    const cameraAttached = api.renderer.measure().camera?.attached === true;
+    const cameraAttachmentId = api.renderer.measure().camera?.attachmentId || null;
+    const actorRotationY = Number(api.entityForObject('actor')?.rotation?.y) || 0;
+    const attachmentState = api.renderer.attachmentState();
+    const cameraState = api.renderer.cameraState();
+    const camera = cameraState.camera.matrix.slice();
+    api.playCameraShot('reveal-shot');
+    await api.step(1000 / 60, 20);
+    const shotState = api.state();
+    const shotSnapshot = api.cameraShotState();
+    const shotCamera = shotState.camera?.camera?.matrix?.slice() || null;
+    api.stopCameraShot();
+    await api.step(1000 / 60, 18);
     return {
       dataUrl: shot.toDataURL('image/png'),
       player: state.player,
       level: state.level,
       events,
       initialId,
-      machine: api.animationState('actor'),
-      draws: api.renderer.measure().draws,
-      cameraAttached: api.renderer.measure().camera?.attached === true,
-      cameraAttachmentId: api.renderer.measure().camera?.attachmentId || null,
-      actorRotationY: Number(api.entityForObject('actor')?.rotation?.y) || 0,
-      attachmentState: api.renderer.attachmentState(),
-      camera: api.renderer.cameraState().camera.matrix.slice(),
-      cameraState: api.renderer.cameraState(),
+      machine,
+      draws,
+      shotCamera,
+      shotState: shotSnapshot,
+      shotPhase: shotSnapshot?.phase || null,
+      cameraAttached,
+      cameraAttachmentId,
+      actorRotationY,
+      attachmentState,
+      camera,
+      cameraState,
     };
   }, STEPS);
   assert(liliFrame.draws > 0, 'exported project rendered a frame');
+  assert(editorFrame.shotState?.active && editorFrame.shotPhase === 'play'
+    && liliFrame.shotState?.active && liliFrame.shotPhase === 'play',
+  `camera reveal shot plays in editor Play and Lili (${editorFrame.shotPhase}/${liliFrame.shotPhase})`);
+  assert(Array.isArray(liliFrame.shotCamera) && liliFrame.shotCamera.length === 16
+    && liliFrame.shotCamera.every((value, index) => Math.abs(value - editorFrame.shotCamera[index]) < 1e-2),
+  `Lili reveal shot camera matches editor Play (${JSON.stringify(eyeOfCamera(liliFrame.shotCamera))} vs ${JSON.stringify(eyeOfCamera(editorFrame.shotCamera))})`);
   assert(editorFrame.cameraAttached && Array.isArray(editorFrame.camera)
     && Array.isArray(liliFrame.camera)
     && editorFrame.camera.every((value, index) => Math.abs(value - liliFrame.camera[index]) < 1e-3),

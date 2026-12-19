@@ -210,7 +210,10 @@ export function createSetpiecePhysicsPlugin(entities, options = {}) {
       const playerSource = source.find((entity) => (
         entity.controller === 'character' || entity.isPlayer === true || entity.setpiece?.player === true
       )) || source[0] || null;
-      const actions = resolveActionState(controlOf(playerSource), inputConfig);
+      const rawActions = resolveActionState(controlOf(playerSource), inputConfig);
+      const actions = options.isInputLocked?.()
+        ? { ...rawActions, move: { x: 0, y: 0 }, jump: false, rotateCamera: false }
+        : rawActions;
       const activeCameraId = options.getActiveCameraId?.() || 'camera';
       let cameraYaw = null;
       if (cameraRig) {

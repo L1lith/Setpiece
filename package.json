@@ -39,7 +39,8 @@
     "check:camera-animation": "node tools/camera-animation-check.mjs",
     "check:attachments": "node tools/attachment-check.mjs",
     "check:input": "node tools/input-check.mjs",
-    "check:easing": "node tools/easing-check.mjs"
+    "check:easing": "node tools/easing-check.mjs",
+    "check:camera-shots": "node tools/camera-shot-check.mjs"
   },
   "engines": {
     "node": ">=22"

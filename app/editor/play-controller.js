@@ -268,6 +268,7 @@ export function createPlayController({
       cameraAnimation: cameraState.animation,
       actions: session.game.actions(),
       cameraTurn: cameraState.cameraTurn || null,
+      cameraShot: cameraState.shot || { active: false },
       controller: session.pad?.status?.() || { connected: false, count: 0, controller: null },
       cameraAttached: cameraState.attached === true,
       cameraAttachment: cameraState.attachment || null,

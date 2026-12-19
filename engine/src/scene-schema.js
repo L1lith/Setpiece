@@ -34,6 +34,7 @@ export const OPTIONAL_SECTIONS = [
   'cameraAnimations',
   'attachments',
   'input',
+  'cameraShots',
 ];
 
 // inverse(lookAt([-205.1, 125.8, -460.9], [0, 0, 0], [0, 1, 0])) — the editor's
@@ -192,6 +193,7 @@ export function emptyOptionalSections() {
     cameraAnimations: [],
     attachments: [],
     input: defaultInputSection(),
+    cameraShots: [],
   };
 }
 
@@ -757,6 +759,42 @@ export function normalizeAttachment(entry, index = 0) {
   };
 }
 
+export function normalizeCameraShot(entry, index = 0, cameraIds = new Set(), clipIds = new Set(), fallbackCameraId = 'camera') {
+  if (!entry || typeof entry !== 'object') return null;
+  const cameraId = cameraIds.has(entry.cameraId) ? entry.cameraId : fallbackCameraId;
+  const animationId = typeof entry.animationId === 'string' && clipIds.has(entry.animationId)
+    ? entry.animationId
+    : null;
+  const enter = entry.enter && typeof entry.enter === 'object' ? entry.enter : {};
+  const exit = entry.exit && typeof entry.exit === 'object' ? entry.exit : {};
+  const play = entry.play && typeof entry.play === 'object' ? entry.play : {};
+  const playDuration = play.duration == null ? null : finiteNumber(play.duration, null);
+  return {
+    id: String(entry.id || `cameraShot${index + 1}`),
+    name: String(entry.name || entry.id || `Camera Shot ${index + 1}`),
+    cameraId,
+    animationId,
+    enter: {
+      duration: Math.max(0, finiteNumber(enter.duration, 0.5)),
+      easing: normalizeEasing(enter.easing ?? 'easeInOut'),
+    },
+    exit: {
+      duration: Math.max(0, finiteNumber(exit.duration, 0.5)),
+      easing: normalizeEasing(exit.easing ?? 'easeInOut'),
+    },
+    play: {
+      start: Math.max(0, finiteNumber(play.start, 0)),
+      speed: Math.abs(finiteNumber(play.speed, 1)) > 1e-6 ? finiteNumber(play.speed, 1) : 1,
+      loop: play.loop === true,
+      duration: Number.isFinite(Number(playDuration)) && Number(playDuration) > 0
+        ? Number(playDuration)
+        : null,
+    },
+    returnTo: typeof entry.returnTo === 'string' && cameraIds.has(entry.returnTo) ? entry.returnTo : null,
+    lockInput: entry.lockInput === true,
+  };
+}
+
 export function normalizeOptionalSections(doc = {}) {
   const voxel = doc.voxel && typeof doc.voxel === 'object' ? doc.voxel : {};
   const play = doc.play && typeof doc.play === 'object' ? doc.play : {};
@@ -768,6 +806,13 @@ export function normalizeOptionalSections(doc = {}) {
   const fallbackCameraId = (typeof doc.activeCameraId === 'string' && cameraIds.has(doc.activeCameraId))
     ? doc.activeCameraId
     : [...cameraIds][0];
+  const cameraAnimations = (Array.isArray(doc.cameraAnimations) ? doc.cameraAnimations : [])
+    .filter((entry) => entry && typeof entry === 'object')
+    .map((entry, index) => normalizeCameraAnimation(entry, index, cameraIds, fallbackCameraId));
+  const cameraClipIds = new Set(cameraAnimations.map((clip) => clip.id));
+  const cameraShots = (Array.isArray(doc.cameraShots) ? doc.cameraShots : [])
+    .map((entry, index) => normalizeCameraShot(entry, index, cameraIds, cameraClipIds, fallbackCameraId))
+    .filter(Boolean);
   return {
     colliders: (Array.isArray(doc.colliders) ? doc.colliders : [])
       .filter((entry) => entry && typeof entry === 'object')
@@ -799,13 +844,12 @@ export function normalizeOptionalSections(doc = {}) {
         : {},
     },
     world: normalizeWorldSection(doc.world),
-    cameraAnimations: (Array.isArray(doc.cameraAnimations) ? doc.cameraAnimations : [])
-      .filter((entry) => entry && typeof entry === 'object')
-      .map((entry, index) => normalizeCameraAnimation(entry, index, cameraIds, fallbackCameraId)),
+    cameraAnimations,
     attachments: (Array.isArray(doc.attachments) ? doc.attachments : [])
       .map((entry, index) => normalizeAttachment(entry, index))
       .filter(Boolean),
     input: normalizeInputSection(doc.input),
+    cameraShots,
     play: {
       ...defaultPlaySection(),
       startLevel: typeof play.startLevel === 'string' && play.startLevel ? play.startLevel : 'main',
