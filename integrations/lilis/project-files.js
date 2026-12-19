@@ -45,6 +45,7 @@ export const SETPIECE_VENDOR_FILES = [
   'engine/src/silhouette.js',
   'engine/src/state-machine.js',
   'engine/src/stroke.js',
+  'engine/src/timeline-events.js',
   'engine/src/style.js',
   'engine/src/units.js',
   'engine/src/xml.js',
@@ -143,6 +144,7 @@ const api = createSetpieceGameApi({
   player,
 });
 const triggers = createSetpieceTriggerPlugin(api);
+renderer.setTimelineActionHandler((event) => api.runTimelineAction(event));
 const user = createUserPlugin(api);
 const inputPlugin = {
   types: ['setpiece-input'],

@@ -39,6 +39,10 @@ import { createStateMachine, stateMachineBlendWeight } from '../../engine/src/st
 import { sampleCameraAnimation, cameraAnimationDuration } from '../../engine/src/camera-animation.js';
 import { createCameraRigState, cameraRigBaseMatricesFromScene } from '../../engine/src/camera-rig.js';
 import {
+  createTimelineEventTrackers,
+  updateTimelineEventTracker,
+} from '../../engine/src/timeline-events.js';
+import {
   createCameraShotState,
   startCameraShot,
   stopCameraShot as stopCameraShotState,
@@ -148,6 +152,10 @@ export function createSetpiecePlugin(entities, options = {}) {
   let cameraClips = new Map();
   let activeCameraId = 'camera';
   let cameraAnimation = null;
+  let cameraAnimationSession = 0;
+  let timelineEventTrackers = createTimelineEventTrackers();
+  let machineTimelineState = new Map();
+  let timelineActionHandler = null;
   let attachments = [];
   let cameraShots = [];
   let cameraShotState = createCameraShotState();
@@ -418,6 +426,43 @@ export function createSetpiecePlugin(entities, options = {}) {
     return true;
   };
 
+  const emitTimelineFired = (fired, clip) => {
+    if (!fired?.length) return;
+    for (const entry of fired) {
+      const payload = {
+        clipId: clip?.id || null,
+        eventId: entry.event?.id || null,
+        name: entry.event?.name || entry.event?.id || null,
+        edge: entry.edge,
+        action: entry.action || null,
+        time: Number((entry.time || 0).toFixed(6)),
+      };
+      gameCore?.events?.emit?.('setpiece-timelineEvent', payload);
+      try {
+        timelineActionHandler?.(payload);
+      } catch (error) {
+        stats.errors.push(`timeline event ${payload.eventId}: ${error.message || error}`);
+      }
+    }
+  };
+
+  const runClipEvents = (events, clip, nextTime, options = {}) => {
+    if (!events?.length) return [];
+    const fired = updateTimelineEventTracker(
+      timelineEventTrackers,
+      options.key,
+      events,
+      nextTime,
+      {
+        loop: options.loop,
+        duration: options.duration,
+        restart: options.restart === true,
+      },
+    );
+    emitTimelineFired(fired, clip);
+    return fired;
+  };
+
   const tick = (timing = {}) => {
     if (!mounted) return;
     const dt = Math.max(0, Math.min(0.1, Number(timing?.delta) / 1000 || 0));
@@ -435,6 +480,13 @@ export function createSetpiecePlugin(entities, options = {}) {
             cameraAnimation.playing = false;
             gameCore?.events?.emit?.('setpiece-cameraAnimationEnd', { clipId: cameraAnimation.clipId });
           }
+        }
+        if (clip.events?.length) {
+          runClipEvents(clip.events, clip, cameraAnimation.time, {
+            key: `camera:${clip.id}:${cameraAnimation.session || 0}`,
+            loop: cameraAnimation.loop,
+            duration,
+          });
         }
       }
     }
@@ -461,6 +513,24 @@ export function createSetpiecePlugin(entities, options = {}) {
           clip: machine.sample().clip?.id || null,
         };
         gameCore?.events?.emit?.('setpiece-animation', detail);
+      }
+      const mapping = machine.sample();
+      const clip = mapping.clip;
+      if (clip?.events?.length) {
+        const previousTracker = machineTimelineState.get(objectId);
+        const same = previousTracker && previousTracker.state === mapping.state && previousTracker.clipId === clip.id;
+        const epoch = same ? previousTracker.epoch : (previousTracker?.epoch || 0) + 1;
+        machineTimelineState.set(objectId, {
+          state: mapping.state,
+          clipId: clip.id,
+          epoch,
+          time: mapping.time,
+        });
+        runClipEvents(clip.events, clip, mapping.time, {
+          key: `machine:${objectId}:${mapping.state}:${clip.id}:${epoch}`,
+          loop: mapping.loop !== false,
+          duration: Math.max(1e-4, Number(clip.duration) || 1),
+        });
       }
     }
     updateAttachments(dt);
@@ -804,10 +874,12 @@ export function createSetpiecePlugin(entities, options = {}) {
       if (opts.cameraId && cameraRecords.has(opts.cameraId)) activeCameraId = opts.cameraId;
       else if (clip.cameraId && cameraRecords.has(clip.cameraId)) activeCameraId = clip.cameraId;
       const speed = Number(opts.speed);
+      cameraAnimationSession += 1;
       cameraAnimation = {
         clipId,
         time: 0,
         playing: true,
+        session: cameraAnimationSession,
         speed: Number.isFinite(speed) && Math.abs(speed) > 1e-6 ? speed : 1,
         loop: opts.loop == null ? clip.loop !== false : Boolean(opts.loop),
       };
@@ -835,6 +907,10 @@ export function createSetpiecePlugin(entities, options = {}) {
     setCameraRig(rig) {
       cameraRig = rig || cameraRig;
       return cameraRig;
+    },
+    setTimelineActionHandler(handler) {
+      timelineActionHandler = typeof handler === 'function' ? handler : null;
+      return timelineActionHandler;
     },
     attachmentState() {
       const { attachment } = currentCamera();

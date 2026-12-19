@@ -161,6 +161,20 @@ export function createSetpieceGameApi(options = {}) {
         emit('cameraShotStop', { triggerId: event?.triggerId || null });
         continue;
       }
+      if (action.type === 'triggerAnimation') {
+        const objectId = action.objectId || playerEntity()?.id;
+        const name = action.name || action.trigger || action.animation;
+        if (objectId && name) renderer?.triggerAnimation?.(objectId, name);
+        emit('animationTrigger', { objectId, name, action });
+        continue;
+      }
+      if (action.type === 'setAnimationParameter' || action.type === 'setStateParameter') {
+        const objectId = action.objectId || playerEntity()?.id;
+        const name = action.parameter || action.name;
+        if (objectId && name) renderer?.setAnimationParameter?.(objectId, name, action.value);
+        emit('animationParameter', { objectId, name, value: action.value, action });
+        continue;
+      }
       if (action.type === 'emit') {
         const name = String(action.event || 'trigger');
         emit('trigger-event', {
@@ -327,6 +341,15 @@ export function createSetpieceGameApi(options = {}) {
     },
     cameraShotState() {
       return renderer?.cameraShotState?.() || { active: false };
+    },
+    runTimelineAction(payload = {}) {
+      if (!payload?.action || typeof payload.action !== 'object') return false;
+      emit('timelineEvent', { ...payload });
+      track(runTriggerActions({
+        triggerId: payload.eventId || null,
+        trigger: { id: payload.eventId || null, actions: [payload.action] },
+      }));
+      return true;
     },
     setMaterialOverride(objectId, material) {
       renderer?.setMaterialOverride?.(objectId, material);

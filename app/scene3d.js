@@ -79,6 +79,7 @@ import {
   defaultWorldSection,
   defaultPlaySection,
   normalizeCameraShot,
+  normalizeTimelineEvent,
 } from '../engine/src/scene-schema.js';
 import {
   createCameraShotState,
@@ -458,6 +459,14 @@ const timelineEaseInputs = {
   position: document.getElementById('timeline-ease-position'),
 };
 const timelineEasingPreview = document.getElementById('timeline-easing-preview');
+const timelineEventAddButton = document.getElementById('timeline-event-add');
+const timelineEventDeleteButton = document.getElementById('timeline-event-delete');
+const timelineEventNameInput = document.getElementById('timeline-event-name');
+const timelineEventTimeInput = document.getElementById('timeline-event-time');
+const timelineEventDurationInput = document.getElementById('timeline-event-duration');
+const timelineEventActionType = document.getElementById('timeline-event-action-type');
+const timelineEventActionTarget = document.getElementById('timeline-event-action-target');
+const timelineEventActionParam = document.getElementById('timeline-event-action-param');
 const timelineScrub = document.getElementById('timeline-scrub');
 const timelineTimeEl = document.getElementById('timeline-time');
 const timelineClearPreview = document.getElementById('timeline-clear-preview');
@@ -4479,6 +4488,224 @@ for (const input of Object.values(timelineEaseInputs)) {
   });
 }
 
+function timelineEventLayoutFor(clip) {
+  const events = Array.isArray(clip?.events) ? clip.events : [];
+  const rows = [];
+  const placed = [];
+  events.forEach((event, index) => {
+    const start = Math.max(0, Number(event.time) || 0);
+    const duration = Math.max(0, Number(event.duration) || 0);
+    const end = start + duration;
+    let row = 0;
+    while (row < rows.length && start <= rows[row] + 1e-4) row += 1;
+    if (row === rows.length) rows.push(end);
+    else rows[row] = Math.max(rows[row], end);
+    placed.push({ event, index, row, start, end });
+  });
+  const instantPairs = [];
+  for (const from of placed) {
+    for (const to of placed) {
+      if (from === to) continue;
+      if (Math.abs(from.end - to.start) > 1e-4) continue;
+      if (from.row === to.row) continue;
+      if (to.start < from.start - 1e-9) continue;
+      if (Math.abs(to.start - from.start) <= 1e-9 && to.index <= from.index) continue;
+      if (!instantPairs.some((pair) => pair.fromId === from.event.id && pair.toId === to.event.id)) {
+        instantPairs.push({
+          fromId: from.event.id,
+          toId: to.event.id,
+          rowFrom: from.row,
+          rowTo: to.row,
+          time: from.end,
+        });
+      }
+    }
+  }
+  const rowCount = rows.length;
+  return {
+    placed,
+    instantPairs,
+    rowCount,
+    laneHeight: clip ? Math.max(32, 12 + Math.max(1, rowCount) * 14) : 0,
+  };
+}
+
+function selectedTimelineEvent() {
+  const clip = selectedTimelineClip();
+  const id = state.timelineEventId;
+  if (!clip || !id) return null;
+  const index = (clip.events || []).findIndex((event) => event.id === id);
+  if (index < 0) return null;
+  return { clip, event: clip.events[index], index };
+}
+
+function timelineEventActionFromUI(type) {
+  const target = timelineEventActionTarget?.value?.trim() || '';
+  const param = timelineEventActionParam?.value?.trim() || '';
+  switch (type) {
+    case 'emit':
+      return { type, event: target || 'event' };
+    case 'playCameraShot':
+      return { type, shotId: target || state.cameraShots?.[0]?.id || '' };
+    case 'stopCameraShot':
+    case 'stopCameraAnimation':
+      return { type };
+    case 'playCameraAnimation':
+      return { type, animationId: target || state.cameraAnimations?.[0]?.id || '' };
+    case 'setCamera':
+      return { type, cameraId: target || state.activeCameraId || 'camera' };
+    case 'loadLevel':
+      return { type, level: target || 'main' };
+    case 'triggerAnimation':
+      return { type, name: param || 'trigger', ...(target ? { objectId: target } : {}) };
+    case 'setAnimationParameter': {
+      const [name, ...rest] = param.split('=');
+      const rawValue = rest.join('=').trim();
+      const value = rawValue === 'true' ? true : rawValue === 'false' ? false
+        : (rawValue !== '' && Number.isFinite(Number(rawValue)) ? Number(rawValue) : rawValue);
+      return {
+        type,
+        ...(target ? { objectId: target } : {}),
+        parameter: (name || 'param').trim(),
+        value,
+      };
+    }
+    default:
+      return { type: type || 'emit', event: target || 'event' };
+  }
+}
+
+function timelineEventActionFields(action) {
+  const type = action?.type || 'emit';
+  let target = '';
+  let param = '';
+  if (type === 'emit') target = action?.event || '';
+  else if (type === 'playCameraShot') target = action?.shotId || '';
+  else if (type === 'playCameraAnimation') target = action?.animationId || action?.clipId || '';
+  else if (type === 'setCamera') target = action?.cameraId || action?.id || '';
+  else if (type === 'loadLevel') target = action?.level || '';
+  else if (type === 'triggerAnimation') {
+    target = action?.objectId || '';
+    param = action?.name || action?.trigger || '';
+  } else if (type === 'setAnimationParameter' || type === 'setStateParameter') {
+    target = action?.objectId || '';
+    param = `${action?.parameter || action?.name || 'param'}=${action?.value ?? ''}`;
+  }
+  return { type, target, param };
+}
+
+function syncTimelineEventUI(clip) {
+  const selection = selectedTimelineEvent();
+  if (!selection) state.timelineEventId = null;
+  if (timelineEventAddButton) timelineEventAddButton.disabled = !clip;
+  if (timelineEventDeleteButton) timelineEventDeleteButton.disabled = !selection;
+  for (const input of [timelineEventNameInput, timelineEventTimeInput, timelineEventDurationInput,
+    timelineEventActionType, timelineEventActionTarget, timelineEventActionParam]) {
+    if (input) input.disabled = !selection;
+  }
+  if (!selection) {
+    if (timelineEventNameInput) timelineEventNameInput.value = '';
+    if (timelineEventTimeInput) timelineEventTimeInput.value = '';
+    if (timelineEventDurationInput) timelineEventDurationInput.value = '';
+    if (timelineEventActionTarget) timelineEventActionTarget.value = '';
+    if (timelineEventActionParam) timelineEventActionParam.value = '';
+    return;
+  }
+  const { event } = selection;
+  const action = timelineEventActionFields(event.action);
+  if (timelineEventNameInput) timelineEventNameInput.value = event.name || event.id;
+  if (timelineEventTimeInput) timelineEventTimeInput.value = String(Number((Number(event.time) || 0).toFixed(3)));
+  if (timelineEventDurationInput) timelineEventDurationInput.value = String(Number((Number(event.duration) || 0).toFixed(3)));
+  if (timelineEventActionType) timelineEventActionType.value = action.type;
+  if (timelineEventActionTarget) timelineEventActionTarget.value = action.target;
+  if (timelineEventActionParam) timelineEventActionParam.value = action.param;
+}
+
+function addEditorTimelineEvent(patch = {}) {
+  const clip = selectedTimelineClip();
+  if (!clip) return null;
+  const historyBefore = captureHistorySnapshot();
+  if (!Array.isArray(clip.events)) clip.events = [];
+  const used = new Set(clip.events.map((event) => event.id));
+  let index = clip.events.length + 1;
+  while (used.has(`event${index}`)) index += 1;
+  const raw = {
+    id: `event${index}`,
+    name: patch.name || `Event ${index}`,
+    time: patch.time ?? state.timelineTime,
+    duration: patch.duration ?? 0,
+    action: patch.action || { type: 'emit', event: patch.event || 'event' },
+  };
+  const event = normalizeTimelineEvent(raw, clip.events.length, clip.duration);
+  clip.events.push(event);
+  clip.events.sort((a, b) => a.time - b.time);
+  state.timelineEventId = event.id;
+  pushHistory(historyBefore);
+  markProjectDirty();
+  syncTimelineUI();
+  scheduleTimelineGraph();
+  return JSON.parse(JSON.stringify(event));
+}
+
+function updateEditorTimelineEvent(id, patch = {}, options = {}) {
+  const clip = selectedTimelineClip();
+  if (!clip || !Array.isArray(clip.events)) return null;
+  const index = clip.events.findIndex((event) => event.id === id);
+  if (index < 0) return null;
+  const current = clip.events[index];
+  const historyBefore = options.history === false ? null : captureHistorySnapshot();
+  const next = normalizeTimelineEvent({
+    ...current,
+    ...patch,
+    id: current.id,
+    action: patch.action !== undefined ? patch.action : current.action,
+    endAction: patch.endAction !== undefined ? patch.endAction : current.endAction,
+  }, index, clip.duration);
+  clip.events[index] = next;
+  clip.events.sort((a, b) => a.time - b.time);
+  if (historyBefore) pushHistory(historyBefore);
+  markProjectDirty();
+  syncTimelineUI();
+  scheduleTimelineGraph();
+  return JSON.parse(JSON.stringify(next));
+}
+
+function deleteEditorTimelineEvent(id) {
+  const clip = selectedTimelineClip();
+  if (!clip || !Array.isArray(clip.events)) return false;
+  const index = clip.events.findIndex((event) => event.id === id);
+  if (index < 0) return false;
+  const historyBefore = captureHistorySnapshot();
+  clip.events.splice(index, 1);
+  if (state.timelineEventId === id) state.timelineEventId = null;
+  pushHistory(historyBefore);
+  markProjectDirty();
+  syncTimelineUI();
+  scheduleTimelineGraph();
+  return true;
+}
+
+function commitTimelineEventFields() {
+  const selection = selectedTimelineEvent();
+  if (!selection) return;
+  const type = timelineEventActionType?.value || 'emit';
+  updateEditorTimelineEvent(selection.event.id, {
+    name: timelineEventNameInput?.value?.trim() || selection.event.name || selection.event.id,
+    time: Math.max(0, Number(timelineEventTimeInput?.value) || 0),
+    duration: Math.max(0, Number(timelineEventDurationInput?.value) || 0),
+    action: timelineEventActionFromUI(type),
+  });
+}
+
+timelineEventAddButton?.addEventListener('click', () => addEditorTimelineEvent());
+timelineEventDeleteButton?.addEventListener('click', () => {
+  if (state.timelineEventId) deleteEditorTimelineEvent(state.timelineEventId);
+});
+for (const input of [timelineEventNameInput, timelineEventTimeInput, timelineEventDurationInput,
+  timelineEventActionType, timelineEventActionTarget, timelineEventActionParam]) {
+  input?.addEventListener('change', commitTimelineEventFields);
+}
+
 function ensureTimelineEditable() {
   if (!state.playback?.active) return false;
   if (!state.playback.paused) {
@@ -4870,6 +5097,12 @@ function syncTimelineTracks(clip) {
     timelineTracksEl.appendChild(empty);
     return;
   }
+  const eventLane = timelineEventLayoutFor(clip);
+  const eventGutter = document.createElement('div');
+  eventGutter.className = 'timeline-event-gutter';
+  eventGutter.style.height = `${eventLane.laneHeight}px`;
+  eventGutter.textContent = `Events${(clip.events || []).length ? ` · ${clip.events.length}` : ''}`;
+  timelineTracksEl.appendChild(eventGutter);
   if (!clip.tracks.length) {
     const empty = document.createElement('div');
     empty.className = 'timeline-empty-text';
@@ -5460,6 +5693,7 @@ function syncTimelineUI() {
     if (!active || (clip && active.clip !== clip.id)) state.timelineStateName = null;
   }
   if (timelineDeleteKeyButton) timelineDeleteKeyButton.disabled = !selection;
+  syncTimelineEventUI(clip);
   syncTimelinePreviewButton();
   syncTimelineTracks(clip);
   syncTimelineStateSwitch();
@@ -5875,7 +6109,10 @@ function drawTimelineGraph() {
   if (!(cssWidth > 20)) return;
   const clip = selectedTimelineClip();
   const tracks = clip?.tracks || [];
-  const cssHeight = Math.max(220, TIMELINE_GRAPH_RULER + Math.max(1, tracks.length) * TIMELINE_GRAPH_ROW + 8);
+  const eventLayout = timelineEventLayoutFor(clip);
+  const eventLaneHeight = eventLayout.laneHeight;
+  const cssHeight = Math.max(220, TIMELINE_GRAPH_RULER + eventLaneHeight
+    + Math.max(1, tracks.length) * TIMELINE_GRAPH_ROW + 8);
   const dpr = Math.min(2, window.devicePixelRatio || 1);
   const pixelWidth = Math.max(1, Math.round(cssWidth * dpr));
   const pixelHeight = Math.max(1, Math.round(cssHeight * dpr));
@@ -5897,7 +6134,7 @@ function drawTimelineGraph() {
   const timeToX = (time) => plotLeft + (Math.max(0, Math.min(duration, Number(time) || 0)) / duration) * plotWidth;
   const selection = selectedTimelineKey();
   const selectedTrack = selection?.track || null;
-  const rowTop = (index) => TIMELINE_GRAPH_RULER + index * TIMELINE_GRAPH_ROW;
+  const rowTop = (index) => TIMELINE_GRAPH_RULER + eventLaneHeight + index * TIMELINE_GRAPH_ROW;
   const layout = {
     width: cssWidth,
     height: cssHeight,
@@ -5906,9 +6143,12 @@ function drawTimelineGraph() {
     plotWidth,
     ruler: TIMELINE_GRAPH_RULER,
     rowHeight: TIMELINE_GRAPH_ROW,
+    eventLane: { top: TIMELINE_GRAPH_RULER, height: eventLaneHeight },
     rows: [],
     easingSegments: [],
     instantKeys: [],
+    eventBlocks: [],
+    instantEventPairs: [],
   };
   if (!clip) {
     ctx.fillStyle = '#5f626b';
@@ -5980,11 +6220,118 @@ function drawTimelineGraph() {
       ctx.fillText(label, x + 3, 15);
     }
   }
+  // Event lane: blocks above value tracks. Events that touch/overlap (including
+  // sequential zero-gap handoffs) are assigned separate rows and stacked above
+  // each other with an instant connector at the shared boundary.
+  ctx.fillStyle = 'rgba(91,140,255,0.035)';
+  ctx.fillRect(0, TIMELINE_GRAPH_RULER, cssWidth, eventLaneHeight);
+  ctx.strokeStyle = 'rgba(255,255,255,0.07)';
+  ctx.beginPath();
+  ctx.moveTo(0, TIMELINE_GRAPH_RULER + eventLaneHeight + 0.5);
+  ctx.lineTo(cssWidth, TIMELINE_GRAPH_RULER + eventLaneHeight + 0.5);
+  ctx.stroke();
+  ctx.fillStyle = 'rgba(125,132,145,0.55)';
+  ctx.font = '8.5px ui-sans-serif, system-ui, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('EVENTS', 4, TIMELINE_GRAPH_RULER + 11);
+  const eventRowTop = (row) => TIMELINE_GRAPH_RULER + 4 + row * 14;
+  const eventBlockHeight = 12;
+  const eventColorFor = (actionType) => {
+    if (actionType === 'playCameraShot' || actionType === 'playCameraAnimation') return '#ffb347';
+    if (actionType === 'emit') return '#38d39f';
+    if (actionType === 'loadLevel') return '#c084fc';
+    if (actionType === 'triggerAnimation' || actionType === 'setAnimationParameter') return '#f472b6';
+    if (actionType === 'setCamera') return '#5b8cff';
+    return '#8a919e';
+  };
+  for (const { event, row, start, end } of eventLayout.placed) {
+    const eventDuration = Math.max(0, end - start);
+    const xStart = timeToX(start);
+    const xEnd = timeToX(Math.min(Number(clip.duration) || 1, start + eventDuration));
+    const width = eventDuration > 1e-4 ? Math.max(14, xEnd - xStart) : 14;
+    const x = eventDuration > 1e-4 ? xStart : Math.max(plotLeft, Math.min(plotRight - width, xStart - width / 2));
+    const y = eventRowTop(row);
+    const type = event.action?.type || 'emit';
+    const colour = eventColorFor(type);
+    const selectedEvent = state.timelineEventId === event.id;
+    ctx.save();
+    ctx.fillStyle = selectedEvent ? 'rgba(91,140,255,0.6)' : 'rgba(24,28,36,0.94)';
+    ctx.strokeStyle = selectedEvent ? '#ffffff' : colour;
+    ctx.lineWidth = selectedEvent ? 1.6 : 1.15;
+    ctx.beginPath();
+    const radius = 3;
+    ctx.moveTo(x + radius, y);
+    ctx.lineTo(x + width - radius, y);
+    ctx.quadraticCurveTo(x + width, y, x + width, y + radius);
+    ctx.lineTo(x + width, y + eventBlockHeight - radius);
+    ctx.quadraticCurveTo(x + width, y + eventBlockHeight, x + width - radius, y + eventBlockHeight);
+    ctx.lineTo(x + radius, y + eventBlockHeight);
+    ctx.quadraticCurveTo(x, y + eventBlockHeight, x, y + eventBlockHeight - radius);
+    ctx.lineTo(x, y + radius);
+    ctx.quadraticCurveTo(x, y, x + radius, y);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = selectedEvent ? '#ffffff' : colour;
+    ctx.beginPath();
+    ctx.arc(x + 5, y + eventBlockHeight / 2, 2, 0, Math.PI * 2);
+    ctx.fill();
+    if (width > 22) {
+      ctx.fillStyle = selectedEvent ? '#ffffff' : '#d7d9df';
+      ctx.font = '8.5px ui-sans-serif, system-ui, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x + 9, y, Math.max(0, width - 12), eventBlockHeight);
+      ctx.clip();
+      ctx.fillText(event.name || event.id, x + 9, y + 8.5);
+      ctx.restore();
+    }
+    ctx.restore();
+    layout.eventBlocks.push({
+      id: event.id,
+      eventId: event.id,
+      name: event.name || event.id,
+      time: start,
+      duration: eventDuration,
+      row,
+      x,
+      y,
+      width,
+      height: eventBlockHeight,
+      actionType: type,
+    });
+  }
+  for (const pair of eventLayout.instantPairs) {
+    const x = timeToX(pair.time);
+    const fromEntry = layout.eventBlocks.find((block) => block.id === pair.fromId);
+    const toEntry = layout.eventBlocks.find((block) => block.id === pair.toId);
+    if (!fromEntry || !toEntry) continue;
+    const yFrom = fromEntry.y + eventBlockHeight / 2;
+    const yTo = toEntry.y + eventBlockHeight / 2;
+    ctx.save();
+    ctx.strokeStyle = '#ffb347';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(x, yFrom);
+    ctx.lineTo(x, yTo);
+    ctx.stroke();
+    ctx.fillStyle = '#ffb347';
+    drawTimelineDiamond(ctx, x, (yFrom + yTo) / 2, 3.2);
+    ctx.fill();
+    ctx.restore();
+    layout.instantEventPairs.push({
+      ...pair,
+      x,
+      yFrom,
+      yTo,
+    });
+  }
   if (!tracks.length) {
     ctx.fillStyle = '#5f626b';
     ctx.font = '11px ui-sans-serif, system-ui, sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText('No keyframes', cssWidth / 2, TIMELINE_GRAPH_RULER + 54);
+    ctx.fillText('No keyframes', cssWidth / 2, TIMELINE_GRAPH_RULER + eventLaneHeight + 54);
     drawTimelinePlayhead(ctx, timeToX(state.timelineTime), cssHeight);
     timelineGraphLayout = layout;
     return;
@@ -6199,6 +6546,18 @@ function timelineGraphHitKey(x, y) {
   return best;
 }
 
+function timelineGraphHitEvent(x, y) {
+  if (!timelineGraphLayout?.eventBlocks?.length) return null;
+  for (let index = timelineGraphLayout.eventBlocks.length - 1; index >= 0; index--) {
+    const block = timelineGraphLayout.eventBlocks[index];
+    if (x >= block.x - 2 && x <= block.x + block.width + 2
+      && y >= block.y - 2 && y <= block.y + block.height + 2) {
+      return block;
+    }
+  }
+  return null;
+}
+
 function timelineGraphTimeAt(x) {
   const layout = timelineGraphLayout;
   if (!layout) return state.timelineTime;
@@ -6227,8 +6586,37 @@ function onTimelineGraphPointerDown(event) {
   const clip = selectedTimelineClip();
   if (!clip || !timelineGraphLayout) return;
   const { x, y } = timelineGraphPoint(event);
+  const eventHit = timelineGraphHitEvent(x, y);
+  if (eventHit) {
+    event.preventDefault();
+    const targetEvent = (clip.events || []).find((entry) => entry.id === eventHit.id) || null;
+    if (!targetEvent) return;
+    state.timelineEventId = targetEvent.id;
+    state.timelineKey = null;
+    state.timelineTime = targetEvent.time;
+    if (cameraTimelineMode()) state.cameraAnimTime = targetEvent.time;
+    if (timelineScrub) timelineScrub.value = String(state.timelineTime);
+    if (timelineTimeEl) timelineTimeEl.textContent = `${targetEvent.time.toFixed(2)} s`;
+    state.timelineDrag = {
+      kind: 'event',
+      pointerId: event.pointerId,
+      startX: x,
+      startY: y,
+      eventRef: targetEvent,
+      startTime: targetEvent.time,
+      layoutDuration: Math.max(0.01, Number(clip.duration) || 1),
+      plotWidth: Math.max(1, timelineGraphLayout.plotWidth),
+      historyBefore: null,
+      moved: false,
+    };
+    syncTimelineUI();
+    scheduleTimelineGraph();
+    try { timelineGraphCanvas.setPointerCapture(event.pointerId); } catch {}
+    return;
+  }
   const hit = timelineGraphHitKey(x, y);
   if (hit) {
+    state.timelineEventId = null;
     event.preventDefault();
     const track = clip.tracks[hit.trackIndex];
     const key = hit.point.key;
@@ -6280,7 +6668,10 @@ function onTimelineGraphPointerDown(event) {
 function onTimelineGraphPointerMove(event) {
   const drag = state.timelineDrag;
   if (!drag || drag.pointerId !== event.pointerId) {
-    if (timelineGraphLayout && timelineGraphHitKey(...Object.values(timelineGraphPoint(event)))) {
+    const point = timelineGraphPoint(event);
+    if (timelineGraphLayout && timelineGraphHitEvent(point.x, point.y)) {
+      timelineGraphCanvas.style.cursor = 'pointer';
+    } else if (timelineGraphLayout && timelineGraphHitKey(point.x, point.y)) {
       timelineGraphCanvas.style.cursor = 'grab';
     } else if (timelineGraphCanvas) {
       timelineGraphCanvas.style.cursor = 'crosshair';
@@ -6292,6 +6683,37 @@ function onTimelineGraphPointerMove(event) {
   const { x, y } = timelineGraphPoint(event);
   if (drag.kind === 'scrub') {
     applyTimelineScrubTime(timelineGraphTimeAt(x));
+    scheduleTimelineGraph();
+    return;
+  }
+  if (drag.kind === 'event') {
+    const dxEvent = x - drag.startX;
+    if (!drag.moved && Math.hypot(dxEvent, y - drag.startY) < 2) return;
+    if (!drag.moved) {
+      drag.moved = true;
+      drag.historyBefore = captureHistorySnapshot();
+    }
+    const clip = selectedTimelineClip();
+    let nextTime = drag.startTime + (dxEvent / drag.plotWidth) * drag.layoutDuration;
+    nextTime = Math.round(nextTime / 0.01) * 0.01;
+    // Snap a dragged event onto another event's end/start so a sequential
+    // handoff becomes an exact instant change (and stacks in the event lane).
+    const event = drag.eventRef;
+    const duration = Math.max(0, Number(event.duration) || 0);
+    for (const other of clip?.events || []) {
+      if (other === event) continue;
+      const otherEnd = (Number(other.time) || 0) + Math.max(0, Number(other.duration) || 0);
+      if (Math.abs(nextTime - otherEnd) <= 0.08) nextTime = otherEnd;
+      if (duration > 0 && Math.abs(nextTime + duration - (Number(other.time) || 0)) <= 0.08) {
+        nextTime = (Number(other.time) || 0) - duration;
+      }
+    }
+    event.time = Math.max(0, Math.min(drag.layoutDuration, Number(nextTime.toFixed(4))));
+    state.timelineTime = event.time;
+    if (cameraTimelineMode()) state.cameraAnimTime = event.time;
+    if (timelineScrub) timelineScrub.value = String(event.time);
+    if (timelineTimeEl) timelineTimeEl.textContent = `${event.time.toFixed(2)} s`;
+    if (timelineEventTimeInput) timelineEventTimeInput.value = String(Number(event.time.toFixed(3)));
     scheduleTimelineGraph();
     return;
   }
@@ -6358,6 +6780,13 @@ function onTimelineGraphPointerUp(event) {
     syncTimelineUI();
     applyTimelinePreview();
   }
+  if (drag.kind === 'event' && drag.moved) {
+    const clip = selectedTimelineClip();
+    if (clip?.events) clip.events.sort((a, b) => a.time - b.time);
+    pushHistory(drag.historyBefore);
+    markProjectDirty();
+    syncTimelineUI();
+  }
 }
 
 function onTimelineGraphPointerCancel(event) {
@@ -6365,6 +6794,14 @@ function onTimelineGraphPointerCancel(event) {
   if (!drag || drag.pointerId !== event.pointerId) return;
   state.timelineDrag = null;
   try { timelineGraphCanvas.releasePointerCapture(event.pointerId); } catch {}
+  if (drag.kind === 'event') {
+    drag.eventRef.time = drag.startTime;
+    if (state.timelineEventId === drag.eventRef.id) {
+      syncTimelineUI();
+    }
+    scheduleTimelineGraph();
+    return;
+  }
   if (drag.kind === 'key' && drag.moved) {
     drag.keyRef.time = drag.startTime;
     drag.keyRef.value = cloneTimelineValue(drag.startValue);
@@ -6393,6 +6830,7 @@ timelineClipSelect?.addEventListener('change', () => {
   if (cameraTimelineMode()) state.cameraAnimTime = 0;
   state.timelineKey = null;
   state.timelineStateName = null;
+  state.timelineEventId = null;
   state.timelineTransition = null;
   syncTimelineUI();
   applyTimelinePreview();
@@ -19768,6 +20206,7 @@ async function applySceneDocument(input, sources = {}) {
   state.animationPreview = null;
   state.timelineTransition = null;
   state.timelineKey = null;
+  state.timelineEventId = null;
   state.timelineStateName = null;
   state.animationClipId = null;
   state.timelineTime = 0;
@@ -21441,7 +21880,7 @@ window.__scene3d = {
     return advanceTimelinePreview(Number(dt) || 0);
   },
   timelineState() {
-    return timelineStateSnapshot();
+    return { ...timelineStateSnapshot(), eventId: state.timelineEventId || null };
   },
   previewTimelineState(name, time = 0) {
     return previewTimelineState(name, { time });
@@ -21475,7 +21914,31 @@ window.__scene3d = {
         ...entry,
         keys: entry.keys.slice(),
       })),
+      eventLane: timelineGraphLayout.eventLane ? { ...timelineGraphLayout.eventLane } : { top: 0, height: 0 },
+      eventBlocks: (timelineGraphLayout.eventBlocks || []).map((entry) => ({ ...entry })),
+      instantEventPairs: (timelineGraphLayout.instantEventPairs || []).map((entry) => ({ ...entry })),
     };
+  },
+  timelineEvents() {
+    const clip = selectedTimelineClip();
+    return (clip?.events || []).map((event) => JSON.parse(JSON.stringify(event)));
+  },
+  addTimelineEvent(patch = {}) {
+    return addEditorTimelineEvent(patch);
+  },
+  updateTimelineEvent(id, patch = {}) {
+    return updateEditorTimelineEvent(id, patch);
+  },
+  deleteTimelineEvent(id) {
+    return deleteEditorTimelineEvent(id);
+  },
+  selectTimelineEvent(id) {
+    const clip = selectedTimelineClip();
+    const event = (clip?.events || []).find((entry) => entry.id === id) || null;
+    state.timelineEventId = event?.id || null;
+    syncTimelineUI();
+    scheduleTimelineGraph();
+    return event ? JSON.parse(JSON.stringify(event)) : null;
   },
   timelineSelectedEasing() {
     const selection = selectedTimelineKey();

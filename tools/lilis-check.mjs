@@ -197,6 +197,10 @@ function makeSliceScene() {
           property: 'position',
           keys: [{ time: 0, value: [0, 0, 0] }, { time: 0.8, value: [0, 4, 0] }],
         }],
+        events: [{
+          id: 'walk-beat', name: 'Walk beat', time: 0.1, duration: 0,
+          action: { type: 'emit', event: 'walk-beat' },
+        }],
       },
     ],
     stateMachines: [{
@@ -488,6 +492,7 @@ try {
       shotCamera: shotState.camera?.matrix?.slice() || null,
       shotState: shotState.cameraShot || null,
       shotPhase: shotState.cameraShot?.phase || null,
+      timelineEvents: (state.snapshot?.timelineEvents || []).map((event) => event.name),
     };
   }, STEPS);
   assert(editorFrame.player, 'editor Play produced a player state');
@@ -609,6 +614,9 @@ try {
     };
   }, STEPS);
   assert(liliFrame.draws > 0, 'exported project rendered a frame');
+  assert(editorFrame.timelineEvents.some((name) => name === 'Walk beat' || name === 'walk-beat')
+    && liliFrame.events.includes('walk-beat'),
+  `timeline clip events fire in editor Play and Lili (${JSON.stringify(editorFrame.timelineEvents)} / ${JSON.stringify(liliFrame.events)})`);
   assert(editorFrame.shotState?.active && editorFrame.shotPhase === 'play'
     && liliFrame.shotState?.active && liliFrame.shotPhase === 'play',
   `camera reveal shot plays in editor Play and Lili (${editorFrame.shotPhase}/${liliFrame.shotPhase})`);

@@ -584,6 +584,36 @@ function normalizeMaterial(entry, index) {
   return material;
 }
 
+function normalizeTimelineAction(value, fallbackType = 'emit') {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const action = clone(value);
+    action.type = String(action.type || fallbackType);
+    return action;
+  }
+  return { type: fallbackType };
+}
+
+export function normalizeTimelineEvent(entry, index = 0, clipDuration = 1) {
+  if (!entry || typeof entry !== 'object') return null;
+  const action = normalizeTimelineAction(entry.action || (entry.type ? entry : null));
+  if (action.type === 'emit' && !action.event && typeof entry.event === 'string') {
+    action.event = entry.event;
+  }
+  const maxTime = Math.max(0, finiteNumber(clipDuration, 1));
+  const time = Math.max(0, Math.min(maxTime, finiteNumber(entry.time, 0)));
+  const duration = Math.max(0, Math.min(maxTime - time, finiteNumber(entry.duration, 0)));
+  return {
+    id: String(entry.id || `event${index + 1}`),
+    name: String(entry.name || entry.id || `Event ${index + 1}`),
+    time,
+    duration,
+    action,
+    ...(entry.endAction && typeof entry.endAction === 'object'
+      ? { endAction: normalizeTimelineAction(entry.endAction) }
+      : {}),
+  };
+}
+
 function normalizeAnimation(entry, index) {
   const clip = {
     id: String(entry?.id || `animation${index + 1}`),
@@ -613,6 +643,10 @@ function normalizeAnimation(entry, index) {
         : {}),
     });
   }
+  clip.events = (Array.isArray(entry?.events) ? entry.events : [])
+    .map((event, eventIndex) => normalizeTimelineEvent(event, eventIndex, clip.duration))
+    .filter(Boolean)
+    .sort((a, b) => a.time - b.time);
   return clip;
 }
 
@@ -707,6 +741,10 @@ function normalizeCameraAnimation(entry, index, cameraIds, fallbackCameraId) {
       .sort((a, b) => a.time - b.time);
     if (keys.length) clip.tracks.push({ property, keys });
   }
+  clip.events = (Array.isArray(entry?.events) ? entry.events : [])
+    .map((event, eventIndex) => normalizeTimelineEvent(event, eventIndex, clip.duration))
+    .filter(Boolean)
+    .sort((a, b) => a.time - b.time);
   return clip;
 }
 

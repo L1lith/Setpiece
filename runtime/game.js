@@ -20,6 +20,10 @@ import {
   objectVisible as animatedVisible,
 } from '../engine/src/animation.js';
 import { createStateMachine, stateMachineBlendWeight } from '../engine/src/state-machine.js';
+import {
+  createTimelineEventTrackers,
+  updateTimelineEventTracker,
+} from '../engine/src/timeline-events.js';
 import { sampleCameraAnimation, cameraAnimationDuration } from '../engine/src/camera-animation.js';
 import {
   createCameraShotState,
@@ -221,6 +225,10 @@ export function createGame(options = {}) {
   const lockedRigs = new Map();
   const cameraShots = (sections.cameraShots || []).map((entry) => JSON.parse(JSON.stringify(entry)));
   const cameraShotState = createCameraShotState();
+  const timelineEventTrackers = createTimelineEventTrackers();
+  const machineTimelineState = new Map();
+  let cameraAnimationSession = 0;
+  const firedTimelineEvents = [];
 
   const emit = (type, payload = {}) => {
     const event = { type, time: clock, ...payload };
@@ -509,6 +517,20 @@ export function createGame(options = {}) {
         stopCameraShot();
         continue;
       }
+      if (action.type === 'setAnimationParameter' || action.type === 'setStateParameter') {
+        const objectId = action.objectId || playerEntity()?.id;
+        const name = action.parameter || action.name;
+        if (objectId && name) machineInstances.get(objectId)?.setParameter(name, action.value);
+        emit('animationParameter', { objectId, name, value: action.value, action });
+        continue;
+      }
+      if (action.type === 'triggerAnimation') {
+        const objectId = action.objectId || playerEntity()?.id;
+        const name = action.name || action.trigger || action.animation;
+        if (objectId && name) machineInstances.get(objectId)?.trigger(name);
+        emit('animationTrigger', { objectId, name, action });
+        continue;
+      }
       if (action.type === 'emit') {
         emit('trigger-event', {
           event: String(action.event || 'trigger'),
@@ -519,6 +541,42 @@ export function createGame(options = {}) {
       }
       emit('action', { action, triggerId: trigger?.id || null });
     }
+  };
+
+  const runTimelineFired = (fired, clip) => {
+    if (!fired?.length) return;
+    for (const entry of fired) {
+      const payload = {
+        clipId: clip?.id || null,
+        eventId: entry.event?.id || null,
+        name: entry.event?.name || entry.event?.id || null,
+        edge: entry.edge,
+        action: entry.action || null,
+        time: Number((entry.time || 0).toFixed(6)),
+      };
+      firedTimelineEvents.push(payload);
+      emit('timelineEvent', payload);
+      if (entry.action && typeof entry.action === 'object') {
+        applyTriggerActions({ id: entry.event?.id || null, actions: [entry.action] });
+      }
+    }
+  };
+
+  const runClipEvents = (events, clip, previousTime, nextTime, options = {}) => {
+    if (!events?.length) return [];
+    const fired = updateTimelineEventTracker(
+      timelineEventTrackers,
+      options.key,
+      events,
+      nextTime,
+      {
+        loop: options.loop,
+        duration: options.duration,
+        restart: options.restart === true,
+      },
+    );
+    runTimelineFired(fired, clip);
+    return fired;
   };
 
   const setCamera = (cameraId) => {
@@ -535,10 +593,12 @@ export function createGame(options = {}) {
     if (opts.cameraId && cameraRecords.has(opts.cameraId)) activeCameraId = opts.cameraId;
     else if (clip.cameraId && cameraRecords.has(clip.cameraId)) activeCameraId = clip.cameraId;
     const speed = Number(opts.speed);
+    cameraAnimationSession += 1;
     cameraAnimation = {
       clipId,
       time: 0,
       playing: true,
+      session: cameraAnimationSession,
       speed: Number.isFinite(speed) && Math.abs(speed) > 1e-6 ? speed : 1,
       loop: opts.loop == null ? clip.loop !== false : Boolean(opts.loop),
     };
@@ -661,6 +721,13 @@ export function createGame(options = {}) {
             emit('cameraAnimationEnd', { clipId: cameraAnimation.clipId });
           }
         }
+        if (clip.events?.length) {
+          runClipEvents(clip.events, clip, 0, cameraAnimation.time, {
+            key: `camera:${clip.id}:${cameraAnimation.session || 0}`,
+            loop: cameraAnimation.loop,
+            duration,
+          });
+        }
       }
     }
     const shotPresented = cameraShotPresented(cameraShotState);
@@ -717,6 +784,24 @@ export function createGame(options = {}) {
         inputJump: jumpPressed,
         jump: jumpPressed,
       });
+      const mapping = machine.sample();
+      const clip = mapping.clip;
+      if (clip?.events?.length) {
+        const previous = machineTimelineState.get(entity.id);
+        const same = previous && previous.state === mapping.state && previous.clipId === clip.id;
+        const epoch = same ? previous.epoch : (previous?.epoch || 0) + 1;
+        machineTimelineState.set(entity.id, {
+          state: mapping.state,
+          clipId: clip.id,
+          epoch,
+          time: mapping.time,
+        });
+        runClipEvents(clip.events, clip, same ? previous.time : 0, mapping.time, {
+          key: `machine:${entity.id}:${mapping.state}:${clip.id}:${epoch}`,
+          loop: mapping.loop !== false,
+          duration: Math.max(1e-4, Number(clip.duration) || 1),
+        });
+      }
     }
     previousActions = rawActions;
     lastActions = actions;
@@ -1015,6 +1100,7 @@ export function createGame(options = {}) {
           move: lastActions.move ? { ...lastActions.move } : { x: 0, y: 0 },
         },
         cameraShot: cameraShotSnapshot(cameraShotState),
+        timelineEvents: firedTimelineEvents.slice(-64).map((entry) => ({ ...entry })),
         movementFrame: inputConfig.movementFrame,
         cameraTurn: cameraTurnSnapshot(),
         attachments: [...attachmentState]
