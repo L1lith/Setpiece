@@ -2014,6 +2014,8 @@
         <select id="play-trigger-action">
           <option value="">None</option>
           <option value="loadLevel">Load level</option>
+          <option value="playCameraShot">Play camera shot</option>
+          <option value="stopCameraShot">Stop camera shot</option>
           <option value="emit">Emit event</option>
         </select>
       </label>
@@ -2028,6 +2030,10 @@
       <label class="play-field" id="play-trigger-event-row" hidden>
         <span>Event</span>
         <input id="play-trigger-event" type="text" placeholder="door" spellcheck="false">
+      </label>
+      <label class="play-field" id="play-trigger-shot-row" hidden>
+        <span>Shot</span>
+        <select id="play-trigger-shot" title="Camera reveal shot"></select>
       </label>
       <p class="hint" id="play-hint">WASD / left stick move · Space jump</p>
     </div>
@@ -2511,6 +2517,50 @@
         <button id="camera-clip-stop" type="button" title="Return to the authored camera">Stop</button>
       </div>
       <p class="hint" id="camera-clip-hint"></p>
+    </div>
+    <div id="camera-shot-controls" hidden>
+      <div class="camera-fit-title">Reveal shot</div>
+      <div class="field-row camera-fit-row">
+        <span>Shot</span>
+        <span class="camera-anim-inline">
+          <select id="camera-shot-select" title="Camera reveal shot for this camera"></select>
+          <button id="camera-shot-new" class="mini" type="button" title="Create a reveal shot for this camera">New</button>
+          <button id="camera-shot-delete" class="mini" type="button" title="Delete this reveal shot">×</button>
+        </span>
+      </div>
+      <div class="field-row camera-fit-row">
+        <span>Animation</span>
+        <select id="camera-shot-animation" title="Camera animation clip played during the reveal"></select>
+      </div>
+      <div class="field-row camera-fit-row">
+        <span>Enter</span>
+        <span class="camera-anim-inline">
+          <input id="camera-shot-enter-duration" type="number" min="0" step="0.05" value="0.5" title="Glide-in seconds">
+          <select id="camera-shot-enter-easing" title="Glide-in easing"></select>
+        </span>
+      </div>
+      <div class="field-row camera-fit-row">
+        <span>Exit</span>
+        <span class="camera-anim-inline">
+          <input id="camera-shot-exit-duration" type="number" min="0" step="0.05" value="0.5" title="Glide-back seconds">
+          <select id="camera-shot-exit-easing" title="Glide-back easing"></select>
+        </span>
+      </div>
+      <div class="field-row camera-fit-row">
+        <span>Return</span>
+        <select id="camera-shot-return" title="Camera to return to; default is the active camera"></select>
+      </div>
+      <div class="field-row camera-fit-row">
+        <span>Input</span>
+        <span class="camera-anim-inline">
+          <label class="camera-anim-check" title="Lock player controls during the reveal"><input id="camera-shot-lock-input" type="checkbox"> Lock input</label>
+        </span>
+      </div>
+      <div class="actions fit-actions">
+        <button id="camera-shot-preview" type="button" title="Preview the reveal shot and glide back">Preview</button>
+        <button id="camera-shot-stop" type="button" title="Stop the shot preview">Stop</button>
+      </div>
+      <p class="hint" id="camera-shot-hint"></p>
     </div>
     <p class="hint" id="selection-hint"></p>
     </div></div>

@@ -22,6 +22,16 @@ import {
 import { createStateMachine, stateMachineBlendWeight } from '../engine/src/state-machine.js';
 import { sampleCameraAnimation, cameraAnimationDuration } from '../engine/src/camera-animation.js';
 import {
+  createCameraShotState,
+  startCameraShot,
+  stopCameraShot as stopCameraShotState,
+  updateCameraShot,
+  cameraShotSnapshot,
+  cameraShotPresented,
+  cameraShotLockInput,
+  cameraPoseFromRecord,
+} from '../engine/src/camera-shot.js';
+import {
   attachmentKey,
   attachmentRefKey,
   attachmentYawFromMatrix,
@@ -209,6 +219,8 @@ export function createGame(options = {}) {
   let lastActions = {};
   let previousActions = {};
   const lockedRigs = new Map();
+  const cameraShots = (sections.cameraShots || []).map((entry) => JSON.parse(JSON.stringify(entry)));
+  const cameraShotState = createCameraShotState();
 
   const emit = (type, payload = {}) => {
     const event = { type, time: clock, ...payload };
@@ -405,6 +417,55 @@ export function createGame(options = {}) {
     return Array.isArray(base.matrix) && base.matrix.length === 16 ? base.matrix : M4.identity();
   };
 
+  const cameraForShot = (cameraId) => cameraRecords.get(cameraId) || null;
+  const clipForShot = (cameraId, animationId) => {
+    const clip = cameraClips.get(animationId);
+    if (!clip) return null;
+    return (clip.cameraId && clip.cameraId !== cameraId) ? null : clip;
+  };
+  const cameraShotDefaultPose = () => {
+    const returnId = cameraShotState.active?.returnCameraId || activeCameraId;
+    if (returnId === activeCameraId) return resolveActiveCamera().camera;
+    const record = cameraRecords.get(returnId) || {};
+    const solved = attachmentResult.active.find((entry) => (
+      entry.childKey === attachmentKey('camera', returnId)
+    ));
+    return solved ? { ...record, matrix: solved.matrix.slice() } : { ...record };
+  };
+  const emitShotEvents = (events = []) => {
+    for (const event of events) {
+      if (!event?.type) continue;
+      const { type, ...payload } = event;
+      emit(type, payload);
+    }
+  };
+  const playCameraShot = (shotId) => {
+    const shot = cameraShots.find((entry) => entry.id === shotId);
+    if (!shot) return false;
+    const defaultPose = cameraShotDefaultPose();
+    const currentPose = cameraShotPresented(cameraShotState) || defaultPose;
+    const result = startCameraShot(cameraShotState, shot, {
+      currentPose,
+      defaultPose,
+      defaultCameraId: activeCameraId,
+      cameraFor: cameraForShot,
+      clipFor: clipForShot,
+    });
+    if (!result) return false;
+    emitShotEvents(result.events);
+    emit('cameraShotState', cameraShotSnapshot(cameraShotState));
+    return true;
+  };
+  const stopCameraShot = () => {
+    if (!cameraShotState.active) return false;
+    const result = stopCameraShotState(cameraShotState, {
+      currentPose: cameraShotPresented(cameraShotState),
+      defaultPose: cameraShotDefaultPose(),
+    });
+    emitShotEvents(result.events);
+    return result.stopped === true;
+  };
+
   const applyTriggerActions = (trigger) => {
     for (const action of Array.isArray(trigger?.actions) ? trigger.actions : []) {
       if (!action || typeof action !== 'object') continue;
@@ -438,6 +499,14 @@ export function createGame(options = {}) {
       }
       if (action.type === 'stopCameraAnimation') {
         stopCameraAnimation();
+        continue;
+      }
+      if (action.type === 'playCameraShot') {
+        playCameraShot(String(action.shotId || action.id || ''));
+        continue;
+      }
+      if (action.type === 'stopCameraShot') {
+        stopCameraShot();
         continue;
       }
       if (action.type === 'emit') {
@@ -512,108 +581,7 @@ export function createGame(options = {}) {
     }
   };
 
-  const stepFixed = () => {
-    const dt = fixedStep;
-    clock += dt;
-    stepCount += 1;
-    const actions = resolveActionState(input, inputConfig);
-    updateCameraTurn(actions, dt);
-    // Remember the previous fixed pose for render interpolation. Only moving
-    // entities need it, but copying every active entity keeps the render map
-    // uniform and cheap (a handful of objects per scene).
-    if (cameraAnimation?.playing) {
-      const clip = cameraClips.get(cameraAnimation.clipId);
-      if (clip) {
-        const duration = cameraAnimationDuration(clip);
-        cameraAnimation.time += dt * cameraAnimation.speed;
-        if (cameraAnimation.time >= duration) {
-          if (cameraAnimation.loop) {
-            cameraAnimation.time %= duration;
-          } else {
-            cameraAnimation.time = duration;
-            cameraAnimation.playing = false;
-            emit('cameraAnimationEnd', { clipId: cameraAnimation.clipId });
-          }
-        }
-      }
-    }
-    const lockedRig = activeLockedRig();
-    const cameraYaw = lockedRig && !cameraAnimation ? lockedRig.targetYaw : null;
-    const move = movementFromActions(actions, {
-      frame: inputConfig.movementFrame,
-      cameraYaw,
-      cameraMatrix: cameraYaw == null ? currentCameraMatrixForMovement() : null,
-      entityYawDegrees: playerEntity()?.rotation?.y || 0,
-    });
-    const jump = Boolean(actions.jump);
-    const jumpPressed = jump && !jumpHeld;
-    jumpHeld = jump;
-    for (const entity of activeEntities()) {
-      entity.prev = { x: entity.x, y: entity.y, z: entity.z };
-      entity.inputMove = {
-        x: move.x,
-        z: move.z,
-        jump: jumpPressed,
-      };
-    }
-    const stepEvents = physics.step(activeEntities(), input, dt);
-    for (const event of stepEvents) {
-      if (event.type === 'triggerenter' || event.type === 'triggerexit') {
-        emit(event.type, {
-          triggerId: event.triggerId,
-          entityId: event.entityId,
-          name: event.trigger?.name || event.triggerId,
-          actions: event.trigger?.actions || [],
-        });
-      } else if (event.type === 'collisionstart' || event.type === 'collisionend') {
-        emit(event.type, {
-          colliderId: event.colliderId,
-          entityId: event.entityId,
-          tag: event.tag,
-        });
-      }
-    }
-    for (const event of stepEvents) {
-      if (event.type === 'triggerenter') applyTriggerActions(event.trigger);
-    }
-    for (const entity of activeEntities()) {
-      const machine = machineInstances.get(entity.id);
-      if (!machine) continue;
-      const speed = Math.hypot(entity.velocity.x || 0, entity.velocity.z || 0);
-      machine.update(dt, {
-        speed,
-        grounded: entity.grounded === true,
-        moving: speed > 1,
-        jumping: (entity.velocity.y || 0) > 1,
-        inputJump: jumpPressed,
-        jump: jumpPressed,
-      });
-    }
-    previousActions = actions;
-    lastActions = actions;
-    updateAttachments(dt);
-    return dt;
-  };
-
-  const step = (dtSeconds) => {
-    const dt = Number(dtSeconds);
-    if (!Number.isFinite(dt) || dt <= 0) return 0;
-    accumulator += dt;
-    let steps = 0;
-    // Bound a long tab stall so a single frame cannot run thousands of fixed
-    // steps; gameplay determinism for normal frames is unaffected.
-    const maxSteps = 240;
-    while (accumulator + 1e-12 >= fixedStep && steps < maxSteps) {
-      stepFixed();
-      accumulator -= fixedStep;
-      steps += 1;
-    }
-    if (steps === maxSteps) accumulator = Math.min(accumulator, fixedStep);
-    return steps;
-  };
-
-  const renderState = (alpha = 1) => {
-    const blend = Math.max(0, Math.min(1, Number.isFinite(Number(alpha)) ? Number(alpha) : 1));
+  const resolveActiveCamera = (blend = 1) => {
     const baseCamera = cameraRecords.get(activeCameraId)
       || cameraRecords.values().next().value
       || scene.camera
@@ -663,6 +631,140 @@ export function createGame(options = {}) {
         };
       }
     }
+    return { camera, cameraAnimationState, cameraAttachment };
+  };
+
+  const stepFixed = () => {
+    const dt = fixedStep;
+    clock += dt;
+    stepCount += 1;
+    const rawActions = resolveActionState(input, inputConfig);
+    const inputLocked = cameraShotLockInput(cameraShotState);
+    const actions = inputLocked
+      ? { ...rawActions, move: { x: 0, y: 0 }, jump: false, rotateCamera: false }
+      : rawActions;
+    updateCameraTurn(actions, dt);
+    // Remember the previous fixed pose for render interpolation. Only moving
+    // entities need it, but copying every active entity keeps the render map
+    // uniform and cheap (a handful of objects per scene).
+    if (cameraAnimation?.playing) {
+      const clip = cameraClips.get(cameraAnimation.clipId);
+      if (clip) {
+        const duration = cameraAnimationDuration(clip);
+        cameraAnimation.time += dt * cameraAnimation.speed;
+        if (cameraAnimation.time >= duration) {
+          if (cameraAnimation.loop) {
+            cameraAnimation.time %= duration;
+          } else {
+            cameraAnimation.time = duration;
+            cameraAnimation.playing = false;
+            emit('cameraAnimationEnd', { clipId: cameraAnimation.clipId });
+          }
+        }
+      }
+    }
+    const shotPresented = cameraShotPresented(cameraShotState);
+    const lockedRig = activeLockedRig();
+    const cameraYaw = !shotPresented && lockedRig && !cameraAnimation ? lockedRig.targetYaw : null;
+    const move = movementFromActions(actions, {
+      frame: inputConfig.movementFrame,
+      cameraYaw,
+      cameraMatrix: shotPresented
+        ? shotPresented.matrix
+        : (cameraYaw == null ? currentCameraMatrixForMovement() : null),
+      entityYawDegrees: playerEntity()?.rotation?.y || 0,
+    });
+    const jump = Boolean(actions.jump);
+    const jumpPressed = jump && !jumpHeld;
+    jumpHeld = jump;
+    for (const entity of activeEntities()) {
+      entity.prev = { x: entity.x, y: entity.y, z: entity.z };
+      entity.inputMove = {
+        x: move.x,
+        z: move.z,
+        jump: jumpPressed,
+      };
+    }
+    const stepEvents = physics.step(activeEntities(), input, dt);
+    for (const event of stepEvents) {
+      if (event.type === 'triggerenter' || event.type === 'triggerexit') {
+        emit(event.type, {
+          triggerId: event.triggerId,
+          entityId: event.entityId,
+          name: event.trigger?.name || event.triggerId,
+          actions: event.trigger?.actions || [],
+        });
+      } else if (event.type === 'collisionstart' || event.type === 'collisionend') {
+        emit(event.type, {
+          colliderId: event.colliderId,
+          entityId: event.entityId,
+          tag: event.tag,
+        });
+      }
+    }
+    for (const event of stepEvents) {
+      if (event.type === 'triggerenter') applyTriggerActions(event.trigger);
+    }
+    for (const entity of activeEntities()) {
+      const machine = machineInstances.get(entity.id);
+      if (!machine) continue;
+      const speed = Math.hypot(entity.velocity.x || 0, entity.velocity.z || 0);
+      machine.update(dt, {
+        speed,
+        grounded: entity.grounded === true,
+        moving: speed > 1,
+        jumping: (entity.velocity.y || 0) > 1,
+        inputJump: jumpPressed,
+        jump: jumpPressed,
+      });
+    }
+    previousActions = rawActions;
+    lastActions = actions;
+    updateAttachments(dt);
+    if (cameraShotState.active) {
+      const shotUpdate = updateCameraShot(cameraShotState, dt, {
+        defaultPose: cameraShotDefaultPose(),
+        cameraFor: cameraForShot,
+        clipFor: clipForShot,
+      });
+      emitShotEvents(shotUpdate.events);
+    }
+    return dt;
+  };
+
+  const step = (dtSeconds) => {
+    const dt = Number(dtSeconds);
+    if (!Number.isFinite(dt) || dt <= 0) return 0;
+    accumulator += dt;
+    let steps = 0;
+    // Bound a long tab stall so a single frame cannot run thousands of fixed
+    // steps; gameplay determinism for normal frames is unaffected.
+    const maxSteps = 240;
+    while (accumulator + 1e-12 >= fixedStep && steps < maxSteps) {
+      stepFixed();
+      accumulator -= fixedStep;
+      steps += 1;
+    }
+    if (steps === maxSteps) accumulator = Math.min(accumulator, fixedStep);
+    return steps;
+  };
+
+  const renderState = (alpha = 1) => {
+    const blend = Math.max(0, Math.min(1, Number.isFinite(Number(alpha)) ? Number(alpha) : 1));
+    const resolvedCamera = resolveActiveCamera(blend);
+    let camera = resolvedCamera.camera;
+    const cameraAnimationState = resolvedCamera.cameraAnimationState;
+    const cameraAttachment = resolvedCamera.cameraAttachment;
+    const cameraShot = cameraShotSnapshot(cameraShotState);
+    const shotPose = cameraShotPresented(cameraShotState);
+    if (shotPose) {
+      camera = {
+        ...camera,
+        ...shotPose,
+        matrix: shotPose.matrix.slice(),
+        resolution: Array.isArray(shotPose.resolution) ? shotPose.resolution.slice() : camera.resolution,
+      };
+    }
     return {
       time: clock,
       fixedStep,
@@ -673,6 +775,7 @@ export function createGame(options = {}) {
       cameraAttachment,
       cameraAttached: Boolean(cameraAttachment),
       cameraAnimation: cameraAnimationState,
+      cameraShot,
       actions: {
         ...lastActions,
         move: lastActions.move ? { ...lastActions.move } : { x: 0, y: 0 },
@@ -828,8 +931,17 @@ export function createGame(options = {}) {
         attached: rendered.cameraAttached,
         locked: rendered.cameraAttachment?.rotationMode === 'locked',
         cameraTurn: rendered.cameraTurn,
+        shot: rendered.cameraShot || { active: false },
         camera: rendered.camera,
       };
+    },
+    cameraShots() {
+      return cameraShots.map((shot) => JSON.parse(JSON.stringify(shot)));
+    },
+    playCameraShot,
+    stopCameraShot,
+    cameraShotState() {
+      return cameraShotSnapshot(cameraShotState);
     },
     inputConfig() {
       return JSON.parse(JSON.stringify(inputConfig));
@@ -902,6 +1014,7 @@ export function createGame(options = {}) {
           ...lastActions,
           move: lastActions.move ? { ...lastActions.move } : { x: 0, y: 0 },
         },
+        cameraShot: cameraShotSnapshot(cameraShotState),
         movementFrame: inputConfig.movementFrame,
         cameraTurn: cameraTurnSnapshot(),
         attachments: [...attachmentState]

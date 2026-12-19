@@ -150,6 +150,17 @@ export function createSetpieceGameApi(options = {}) {
         emit('cameraAnimationStop', { triggerId: event?.triggerId || null });
         continue;
       }
+      if (action.type === 'playCameraShot') {
+        const shotId = String(action.shotId || action.id || '');
+        renderer?.playCameraShot?.(shotId);
+        emit('cameraShot', { shotId, triggerId: event?.triggerId || null });
+        continue;
+      }
+      if (action.type === 'stopCameraShot') {
+        renderer?.stopCameraShot?.();
+        emit('cameraShotStop', { triggerId: event?.triggerId || null });
+        continue;
+      }
       if (action.type === 'emit') {
         const name = String(action.event || 'trigger');
         emit('trigger-event', {
@@ -304,6 +315,18 @@ export function createSetpieceGameApi(options = {}) {
     },
     cameraAnimations() {
       return renderer?.cameraAnimations?.() || [];
+    },
+    cameraShots() {
+      return renderer?.cameraShots?.() || [];
+    },
+    playCameraShot(shotId) {
+      return renderer?.playCameraShot?.(String(shotId || '')) === true;
+    },
+    stopCameraShot() {
+      return renderer?.stopCameraShot?.() === true;
+    },
+    cameraShotState() {
+      return renderer?.cameraShotState?.() || { active: false };
     },
     setMaterialOverride(objectId, material) {
       renderer?.setMaterialOverride?.(objectId, material);

@@ -14,6 +14,7 @@ export const SETPIECE_VENDOR_FILES = [
   'engine/src/attachments.js',
   'engine/src/camera.js',
   'engine/src/camera-rig.js',
+  'engine/src/camera-shot.js',
   'engine/src/collision.js',
   'engine/src/colors.js',
   'engine/src/compile.js',
@@ -129,6 +130,7 @@ const physics = createSetpiecePhysicsPlugin(entities, {
   getPadActions: () => shared.padActions || {},
   getActiveCameraId: () => renderer.cameraState().cameraId,
   getCameraMatrix: () => renderer.cameraState().camera.matrix,
+  isInputLocked: () => renderer.inputLocked?.() === true,
 });
 const luxInput = createLuxPadInput({ config: scene.input });
 const api = createSetpieceGameApi({

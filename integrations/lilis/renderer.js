@@ -39,6 +39,15 @@ import { createStateMachine, stateMachineBlendWeight } from '../../engine/src/st
 import { sampleCameraAnimation, cameraAnimationDuration } from '../../engine/src/camera-animation.js';
 import { createCameraRigState, cameraRigBaseMatricesFromScene } from '../../engine/src/camera-rig.js';
 import {
+  createCameraShotState,
+  startCameraShot,
+  stopCameraShot as stopCameraShotState,
+  updateCameraShot,
+  cameraShotSnapshot,
+  cameraShotPresented,
+  cameraShotLockInput,
+} from '../../engine/src/camera-shot.js';
+import {
   attachmentKey,
   createAttachmentState,
   resolveAttachments,
@@ -140,6 +149,8 @@ export function createSetpiecePlugin(entities, options = {}) {
   let activeCameraId = 'camera';
   let cameraAnimation = null;
   let attachments = [];
+  let cameraShots = [];
+  let cameraShotState = createCameraShotState();
   let cameraRig = options.cameraRig || null;
   let attachmentState = createAttachmentState();
   let attachmentResult = { matrices: new Map(), state: attachmentState, order: [], active: [] };
@@ -345,6 +356,8 @@ export function createSetpiecePlugin(entities, options = {}) {
       : ([...cameraRecords.keys()][0] || 'camera');
     cameraClips = new Map((sections.cameraAnimations || []).map((clip) => [clip.id, clip]));
     attachments = (sections.attachments || []).map((entry) => JSON.parse(JSON.stringify(entry)));
+    cameraShots = (sections.cameraShots || []).map((entry) => JSON.parse(JSON.stringify(entry)));
+    cameraShotState = createCameraShotState();
     attachmentState = createAttachmentState();
     // Seed follow state from the authored scene before the level loader has
     // populated entities, so the first Lili tick continues from the same pose
@@ -451,6 +464,18 @@ export function createSetpiecePlugin(entities, options = {}) {
       }
     }
     updateAttachments(dt);
+    if (cameraShotState.active) {
+      const defaultResult = baseCurrentCamera();
+      const shotUpdate = updateCameraShot(cameraShotState, dt, {
+        defaultPose: defaultResult.spec,
+        cameraFor: (cameraId) => cameraRecords.get(cameraId) || null,
+        clipFor: (cameraId, animationId) => {
+          const clip = cameraClips.get(animationId);
+          return clip && (!clip.cameraId || clip.cameraId === cameraId) ? clip : null;
+        },
+      });
+      emitShotEvents(shotUpdate.events);
+    }
   };
 
   const sampleFor = (objectId) => {
@@ -574,7 +599,7 @@ export function createSetpiecePlugin(entities, options = {}) {
     return list;
   };
 
-  const currentCamera = () => {
+  const baseCurrentCamera = () => {
     const base = cameraRecords.get(activeCameraId) || scene?.camera || {};
     if (!cameraAnimation) {
       const solved = attachmentResult.active.find((entry) => (
@@ -615,6 +640,71 @@ export function createSetpiecePlugin(entities, options = {}) {
         finished: sampled.finished,
       },
       attachment: null,
+    };
+  };
+
+  const emitShotEvents = (events = []) => {
+    for (const event of events) {
+      if (!event?.type) continue;
+      const { type, ...payload } = event;
+      gameCore?.events?.emit?.(`setpiece-${type}`, payload);
+    }
+  };
+
+  const cameraShotDefaultPose = () => {
+    const active = cameraShotState.active;
+    const returnId = active?.returnCameraId || activeCameraId;
+    if (returnId === activeCameraId) return baseCurrentCamera().spec;
+    const record = cameraRecords.get(returnId) || {};
+    const solved = attachmentResult.active.find((entry) => (
+      entry.childKey === attachmentKey('camera', returnId)
+    ));
+    return solved ? { ...record, matrix: solved.matrix.slice() } : { ...record };
+  };
+
+  const playCameraShot = (shotId) => {
+    const shot = cameraShots.find((entry) => entry.id === shotId);
+    if (!shot) return false;
+    const defaultPose = cameraShotDefaultPose();
+    const currentPose = cameraShotPresented(cameraShotState) || defaultPose;
+    const result = startCameraShot(cameraShotState, shot, {
+      currentPose,
+      defaultPose,
+      defaultCameraId: activeCameraId,
+      cameraFor: (cameraId) => cameraRecords.get(cameraId) || null,
+      clipFor: (cameraId, animationId) => {
+        const clip = cameraClips.get(animationId);
+        return clip && (!clip.cameraId || clip.cameraId === cameraId) ? clip : null;
+      },
+    });
+    if (!result) return false;
+    emitShotEvents(result.events);
+    return true;
+  };
+
+  const stopCameraShot = () => {
+    if (!cameraShotState.active) return false;
+    const result = stopCameraShotState(cameraShotState, {
+      currentPose: cameraShotPresented(cameraShotState),
+      defaultPose: cameraShotDefaultPose(),
+    });
+    emitShotEvents(result.events);
+    return result.stopped === true;
+  };
+
+  const currentCamera = () => {
+    const base = baseCurrentCamera();
+    const shotPose = cameraShotPresented(cameraShotState);
+    if (!shotPose) return { ...base, shot: cameraShotSnapshot(cameraShotState) };
+    return {
+      ...base,
+      spec: {
+        ...base.spec,
+        ...shotPose,
+        matrix: shotPose.matrix.slice(),
+        resolution: Array.isArray(shotPose.resolution) ? shotPose.resolution.slice() : base.spec.resolution,
+      },
+      shot: cameraShotSnapshot(cameraShotState),
     };
   };
 
@@ -731,6 +821,17 @@ export function createSetpiecePlugin(entities, options = {}) {
     cameraRigState() {
       return cameraRig?.snapshot?.(activeCameraId) || null;
     },
+    cameraShots() {
+      return cameraShots.map((shot) => JSON.parse(JSON.stringify(shot)));
+    },
+    playCameraShot,
+    stopCameraShot,
+    cameraShotState() {
+      return cameraShotSnapshot(cameraShotState);
+    },
+    inputLocked() {
+      return cameraShotLockInput(cameraShotState);
+    },
     setCameraRig(rig) {
       cameraRig = rig || cameraRig;
       return cameraRig;
@@ -753,7 +854,7 @@ export function createSetpiecePlugin(entities, options = {}) {
       };
     },
     cameraState() {
-      const { spec, animation, attachment } = currentCamera();
+      const { spec, animation, attachment, shot } = currentCamera();
       return {
         cameraId: activeCameraId,
         animation,
@@ -761,6 +862,7 @@ export function createSetpiecePlugin(entities, options = {}) {
         attached: Boolean(attachment),
         locked: attachment?.rotationMode === 'locked',
         cameraTurn: cameraRig?.snapshot?.(activeCameraId) || null,
+        shot: shot || cameraShotSnapshot(cameraShotState),
         camera: {
           ...spec,
           matrix: Array.isArray(spec.matrix) ? spec.matrix.slice() : spec.matrix,
@@ -802,6 +904,7 @@ export function createSetpiecePlugin(entities, options = {}) {
           attachmentId: currentCamera().attachment?.id || null,
           locked: currentCamera().attachment?.rotationMode === 'locked',
           cameraTurn: cameraRig?.snapshot?.(activeCameraId) || null,
+          shot: cameraShotSnapshot(cameraShotState),
         },
         cameraRig: cameraRig ? cameraRig.snapshot(activeCameraId) : null,
         attachments: attachments.length,
