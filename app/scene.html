@@ -1917,6 +1917,101 @@
   .modal-hud .axis-x { color: var(--x); }
   .modal-hud .axis-y { color: var(--y); }
   .modal-hud .axis-z { color: var(--z); }
+
+  /* Voxel Studio --------------------------------------------------------- */
+  body.voxel-studio-active #sidebar,
+  body.voxel-studio-active #sidebar-toggle,
+  body.voxel-studio-active .toolbar,
+  body.voxel-studio-active .mouse-modes,
+  body.voxel-studio-active .inspector-stack,
+  body.voxel-studio-active .workbench,
+  body.voxel-studio-active .axis-gizmo,
+  body.voxel-studio-active .fps-meter,
+  body.voxel-studio-active .badge,
+  body.voxel-studio-active .modal-hud,
+  body.voxel-studio-active .zoom,
+  body.voxel-studio-active #water-view { display: none !important; }
+  body.voxel-studio-active canvas { cursor: crosshair; }
+  body.voxel-studio-active canvas.dragging { cursor: grabbing; }
+  .voxel-studio { position: absolute; inset: 0; z-index: 24; pointer-events: none; }
+  .voxel-studio > * { pointer-events: auto; }
+  .voxel-topbar {
+    position: absolute; top: 10px; left: 50%; transform: translateX(-50%);
+    display: flex; align-items: center; gap: 10px;
+    max-width: calc(100% - 24px);
+    padding: 6px 10px 6px 8px;
+    background: rgba(20,21,24,.94); border: 1px solid var(--line);
+    border-radius: 10px; box-shadow: 0 10px 28px rgba(0,0,0,.35);
+    backdrop-filter: blur(10px);
+  }
+  .voxel-topbar button, .voxel-panel button, .voxel-palette-panel button {
+    border: 1px solid var(--line); background: #1b1d21; color: var(--text);
+    border-radius: 6px; padding: 5px 9px; font: inherit; font-size: 11.5px; cursor: pointer;
+  }
+  .voxel-topbar button:hover, .voxel-panel button:hover, .voxel-palette-panel button:hover { background: #252930; border-color: #354052; }
+  .voxel-topbar button[aria-pressed="true"], .voxel-panel button.active { background: #2b3a57; border-color: #4d6fa9; color: #fff; }
+  .voxel-topbar button:disabled, .voxel-panel button:disabled { opacity: .4; cursor: default; }
+  .voxel-done { background: #2e3f5e !important; border-color: #4b6da6 !important; font-weight: 600; }
+  .voxel-title-wrap { display: flex; flex-direction: column; min-width: 84px; line-height: 1.15; }
+  .voxel-title-wrap strong { font-size: 12px; font-weight: 600; }
+  .voxel-title-wrap span { color: var(--faint); font-size: 10px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .voxel-tabs { display: flex; gap: 3px; padding: 2px; background: #14161a; border: 1px solid var(--line); border-radius: 7px; }
+  .voxel-tabs button { border-color: transparent; background: transparent; padding: 4px 10px; }
+  .voxel-tabs button[aria-pressed="true"] { background: #2b3a57; border-color: #4d6fa9; }
+  .voxel-top-spacer { flex: 1 1 auto; min-width: 4px; }
+  .voxel-mirror, .voxel-top-actions { display: flex; align-items: center; gap: 4px; color: var(--faint); font-size: 10.5px; }
+  .voxel-mirror button { width: 26px; padding: 4px 0; text-align: center; }
+  .voxel-panel, .voxel-palette-panel {
+    position: absolute; top: 66px;
+    display: flex; flex-direction: column; gap: 9px;
+    max-height: calc(100% - 140px); overflow: auto;
+    padding: 11px;
+    background: rgba(20,21,24,.94); border: 1px solid var(--line);
+    border-radius: 10px; box-shadow: 0 12px 30px rgba(0,0,0,.32);
+    backdrop-filter: blur(10px);
+  }
+  .voxel-panel { left: 14px; width: 226px; }
+  .voxel-palette-panel { right: 14px; width: 214px; }
+  .voxel-panel-title { color: var(--muted); font-size: 10.5px; letter-spacing: .06em; text-transform: uppercase; }
+  .voxel-field { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 11.5px; }
+  .voxel-field > span { flex: 0 0 auto; }
+  .voxel-field select, .voxel-field input[type="number"] {
+    min-width: 0; flex: 1 1 auto; max-width: 132px;
+    background: #1b1d21; color: var(--text); border: 1px solid var(--line);
+    border-radius: 5px; padding: 4px 6px; font: inherit; font-size: 11.5px; outline: none;
+  }
+  .voxel-field input[type="range"] { flex: 1 1 auto; min-width: 0; accent-color: var(--accent); }
+  .voxel-row { display: flex; gap: 6px; align-items: center; }
+  .voxel-row .voxel-field { flex: 1 1 0; }
+  .voxel-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+  .voxel-grid.three { grid-template-columns: 1fr 1fr 1fr; }
+  .voxel-panel button { padding: 5px 6px; }
+  .voxel-hint { color: var(--faint); font-size: 10.5px; line-height: 1.35; }
+  .voxel-info { color: var(--muted); font-size: 10.5px; line-height: 1.35; font-variant-numeric: tabular-nums; }
+  .voxel-shared { padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+  .voxel-palette { display: grid; grid-template-columns: repeat(6, 1fr); gap: 5px; }
+  .voxel-swatch {
+    aspect-ratio: 1; min-width: 0; padding: 0 !important; border-radius: 5px !important;
+    border: 1px solid rgba(255,255,255,.18) !important;
+    box-shadow: inset 0 0 0 1px rgba(0,0,0,.25);
+  }
+  .voxel-swatch.selected { outline: 2px solid var(--accent); outline-offset: 1px; border-color: #fff !important; }
+  .voxel-palette-empty { grid-column: 1 / -1; color: var(--faint); font-size: 10.5px; }
+  .voxel-color-row { display: flex; gap: 5px; align-items: center; }
+  .voxel-color-row input[type="color"] {
+    width: 34px; height: 28px; padding: 2px; border: 1px solid var(--line);
+    border-radius: 6px; background: #1b1d21; cursor: pointer;
+  }
+  .voxel-color-row button { flex: 1 1 auto; padding: 5px 4px !important; }
+  .voxel-hud {
+    position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%);
+    max-width: min(92%, 860px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    padding: 6px 12px; border-radius: 7px;
+    background: rgba(20,21,24,.9); border: 1px solid var(--line);
+    color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums;
+    pointer-events: none !important;
+  }
+
 </style>
 </head>
 <body>
@@ -2688,6 +2783,193 @@
   </div>
   <div class="badge" id="badge"></div>
   <div class="modal-hud" id="modal-hud" hidden></div>
+
+  <div class="voxel-studio" id="voxel-studio" hidden>
+    <div class="voxel-topbar">
+      <button type="button" class="voxel-done" id="voxel-done" title="Exit voxel editing (Esc)">Done</button>
+      <div class="voxel-title-wrap"><strong id="voxel-title">Voxel</strong><span id="voxel-stats"></span></div>
+      <div class="voxel-tabs" role="tablist" aria-label="Voxel tools">
+        <button type="button" data-voxel-tool="brush" aria-pressed="true" title="Brush (B)">Brush</button>
+        <button type="button" data-voxel-tool="shape" aria-pressed="false" title="Shapes">Shapes</button>
+        <button type="button" data-voxel-tool="select" aria-pressed="false" title="Select and clipboard">Select</button>
+        <button type="button" data-voxel-tool="paint" aria-pressed="false" title="Paint and eyedropper">Paint</button>
+        <button type="button" data-voxel-tool="sculpt" aria-pressed="false" title="Terrain sculpt">Sculpt</button>
+      </div>
+      <span class="voxel-top-spacer"></span>
+      <div class="voxel-mirror" role="group" aria-label="Mirror axes">
+        <span>Mirror</span>
+        <button type="button" data-voxel-mirror="x" aria-pressed="false" title="Mirror X">X</button>
+        <button type="button" data-voxel-mirror="y" aria-pressed="false" title="Mirror Y">Y</button>
+        <button type="button" data-voxel-mirror="z" aria-pressed="false" title="Mirror Z">Z</button>
+      </div>
+      <div class="voxel-top-actions">
+        <button type="button" id="voxel-trim" title="Trim empty border cells">Trim</button>
+        <button type="button" id="voxel-undo" title="Undo (Ctrl/Cmd+Z)">Undo</button>
+        <button type="button" id="voxel-redo" title="Redo (Ctrl/Cmd+Shift+Z)">Redo</button>
+      </div>
+    </div>
+
+    <div class="voxel-panel" id="voxel-panel">
+      <div class="voxel-shared">
+        <div class="voxel-field"><span>Block</span>
+          <select id="voxel-block-kind" aria-label="Block shape">
+            <option value="cube">Cube</option>
+            <option value="slab">Slab (bottom)</option>
+            <option value="slab_top">Slab (top)</option>
+            <option value="slope">Slope</option>
+          </select>
+        </div>
+        <div class="voxel-row" id="voxel-slope-row" hidden>
+          <div class="voxel-field"><span>Height</span>
+            <select id="voxel-slope-height" aria-label="Slope height">
+              <option value="1">1/4</option>
+              <option value="2" selected>1/2</option>
+              <option value="3">3/4</option>
+              <option value="4">1</option>
+            </select>
+          </div>
+          <div class="voxel-field"><span>Rises</span>
+            <select id="voxel-slope-dir" aria-label="Slope direction">
+              <option value="+x">+X</option>
+              <option value="-x">−X</option>
+              <option value="+z">+Z</option>
+              <option value="-z">−Z</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="voxel-tool-panel" data-voxel-panel="brush">
+        <div class="voxel-field"><span>Mode</span>
+          <select id="voxel-brush-mode">
+            <option value="place">Place</option>
+            <option value="erase">Erase</option>
+            <option value="paint">Paint</option>
+            <option value="reshape">Apply block</option>
+          </select>
+        </div>
+        <div class="voxel-field"><span>Brush</span>
+          <select id="voxel-brush-shape">
+            <option value="single">Single cell</option>
+            <option value="cube">Cube</option>
+            <option value="sphere">Sphere</option>
+            <option value="cylinder">Cylinder</option>
+            <option value="diamond">Diamond</option>
+          </select>
+        </div>
+        <div class="voxel-field"><span>Size</span>
+          <input type="range" id="voxel-brush-size" min="0" max="16" value="1">
+          <b id="voxel-brush-size-value">1</b>
+        </div>
+        <div class="voxel-field" id="voxel-brush-axis-row" hidden><span>Axis</span>
+          <select id="voxel-brush-axis"><option value="y">Y</option><option value="x">X</option><option value="z">Z</option></select>
+        </div>
+        <div class="voxel-hint">Left-drag places the current block. Shift erases. Right-drag orbits.</div>
+      </div>
+
+      <div class="voxel-tool-panel" data-voxel-panel="shape" hidden>
+        <div class="voxel-field"><span>Shape</span>
+          <select id="voxel-shape-kind">
+            <option value="box">Box</option>
+            <option value="sphere">Sphere</option>
+            <option value="cylinder">Cylinder</option>
+            <option value="line">Line</option>
+          </select>
+        </div>
+        <div class="voxel-field" id="voxel-box-mode-row"><span>Fill</span>
+          <select id="voxel-box-mode">
+            <option value="fill">Solid</option>
+            <option value="hollow">Hollow</option>
+            <option value="walls">Walls</option>
+          </select>
+        </div>
+        <div class="voxel-field" id="voxel-shape-radius-row" hidden><span>Radius</span>
+          <input type="number" id="voxel-shape-radius" min="1" max="32" value="2">
+        </div>
+        <div class="voxel-field" id="voxel-shape-height-row" hidden><span>Height</span>
+          <input type="number" id="voxel-shape-height" min="1" max="512" value="3">
+        </div>
+        <div class="voxel-field" id="voxel-shape-axis-row" hidden><span>Axis</span>
+          <select id="voxel-shape-axis"><option value="y">Y</option><option value="x">X</option><option value="z">Z</option></select>
+        </div>
+        <div class="voxel-hint">Click the start cell, then the end cell. Cylinder places on one click from its base. Esc cancels the anchor.</div>
+      </div>
+
+      <div class="voxel-tool-panel" data-voxel-panel="select" hidden>
+        <div class="voxel-grid">
+          <button type="button" id="voxel-select-box" class="active">Box select</button>
+          <button type="button" id="voxel-select-wand">Magic wand</button>
+          <button type="button" id="voxel-select-all">Select all</button>
+          <button type="button" id="voxel-select-clear">Clear</button>
+        </div>
+        <div class="voxel-grid">
+          <button type="button" id="voxel-fill">Fill</button>
+          <button type="button" id="voxel-replace">Replace colour</button>
+          <button type="button" id="voxel-delete">Delete</button>
+          <button type="button" id="voxel-copy">Copy</button>
+          <button type="button" id="voxel-cut">Cut</button>
+          <button type="button" id="voxel-paste" disabled>Paste</button>
+        </div>
+        <div class="voxel-row">
+          <div class="voxel-field"><span>Axis</span>
+            <select id="voxel-stack-axis"><option value="x">X</option><option value="y">Y</option><option value="z">Z</option></select>
+          </div>
+          <div class="voxel-field"><span>Count</span>
+            <input type="number" id="voxel-stack-count" min="2" max="64" value="2">
+          </div>
+        </div>
+        <button type="button" id="voxel-stack" disabled>Stack clipboard</button>
+        <div class="voxel-grid three">
+          <button type="button" id="voxel-rotate" title="Rotate selection 90° around Y">Rotate 90°</button>
+          <button type="button" id="voxel-flip-x" title="Mirror selection in X">Flip X</button>
+          <button type="button" id="voxel-flip-z" title="Mirror selection in Z">Flip Z</button>
+        </div>
+        <div class="voxel-info" id="voxel-selection-info">No selection</div>
+      </div>
+
+      <div class="voxel-tool-panel" data-voxel-panel="paint" hidden>
+        <div class="voxel-field"><span>Mode</span>
+          <select id="voxel-paint-mode">
+            <option value="paint">Voxel paint</option>
+            <option value="face">Face paint</option>
+            <option value="eyedropper">Eyedropper</option>
+          </select>
+        </div>
+        <div class="voxel-field" id="voxel-paint-size-row"><span>Size</span>
+          <input type="range" id="voxel-paint-size" min="0" max="16" value="1">
+          <b id="voxel-paint-size-value">1</b>
+        </div>
+        <div class="voxel-hint">Voxel paint recolours cells and keeps their block shape. Face paint overrides one face. Eyedropper copies a voxel colour into the palette colour.</div>
+      </div>
+
+      <div class="voxel-tool-panel" data-voxel-panel="sculpt" hidden>
+        <div class="voxel-field"><span>Mode</span>
+          <select id="voxel-sculpt-mode">
+            <option value="raise">Raise</option>
+            <option value="lower">Lower</option>
+          </select>
+        </div>
+        <div class="voxel-field"><span>Size</span>
+          <input type="range" id="voxel-sculpt-size" min="1" max="16" value="1">
+          <b id="voxel-sculpt-size-value">1</b>
+        </div>
+        <div class="voxel-hint">Raise places the current block in a sphere brush; Lower removes a sphere of cells.</div>
+      </div>
+    </div>
+
+    <div class="voxel-palette-panel">
+      <div class="voxel-panel-title">Palette</div>
+      <div class="voxel-palette" id="voxel-palette"></div>
+      <div class="voxel-color-row">
+        <input type="color" id="voxel-color-input" value="#ffffff" aria-label="Paint colour">
+        <button type="button" id="voxel-color-add" title="Add this colour to the palette">Add</button>
+        <button type="button" id="voxel-color-recolor" title="Apply this colour to the selected palette slot">Recolour</button>
+      </div>
+      <div class="voxel-info" id="voxel-palette-label">#ffffff</div>
+    </div>
+
+    <div class="voxel-hud" id="voxel-hud"></div>
+  </div>
 </main>
 <div class="export-backdrop" id="export-backdrop" hidden>
   <section class="export-dialog" role="dialog" aria-modal="true" aria-labelledby="export-title">

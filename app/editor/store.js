@@ -13,6 +13,7 @@ import {
   defaultWorldSection,
 } from '../../engine/src/scene-schema.js';
 import { defaultInputSection } from '../../engine/src/input.js';
+import { voxelVolumeDigest } from '../../engine/src/voxel-edit.js';
 
 export function createEditorState({ initialProjectMode = () => 'folder', cameraMatrix = null } = {}) {
   const matrix = cameraMatrix || defaultCameraDocument().matrix;
@@ -107,6 +108,7 @@ export function createEditorState({ initialProjectMode = () => 'folder', cameraM
       orthoHeight: 360,
     },
     sceneRadius: 120,
+    voxelStudioObjectId: null,
     cameraFitInfo: null,
     alignAsGroup: false,
     alignPreserveGroups: false,
@@ -260,7 +262,7 @@ export function historySnapshotKey(snapshot) {
         object.visible === false ? 0 : 1, object.groupId || '', object.order ?? 0,
         object.materialId || '', object.level || '',
         object.kind === 'voxel' && object.voxel
-          ? [object.voxel.dimensions, object.voxel.palette.length, object.voxel.cells.length]
+          ? voxelVolumeDigest(object.voxel)
           : null,
         object.partTransforms
           ? Object.entries(object.partTransforms)

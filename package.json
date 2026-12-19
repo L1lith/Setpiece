@@ -42,7 +42,8 @@
     "check:easing": "node tools/easing-check.mjs",
     "check:camera-shots": "node tools/camera-shot-check.mjs",
     "check:timeline-events": "node tools/timeline-event-check.mjs",
-    "check:depth": "node tools/depth-check.mjs"
+    "check:depth": "node tools/depth-check.mjs",
+    "check:voxel-edit": "node tools/voxel-edit-check.mjs"
   },
   "engines": {
     "node": ">=22"

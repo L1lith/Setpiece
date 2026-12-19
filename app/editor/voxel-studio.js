@@ -1,0 +1,1564 @@
+// Voxel Studio: focused voxel editing mode inside the scene editor.
+//
+// The scene-editor shell supplies host callbacks for state, camera rays,
+// history and retained rendering; this module owns the toolbox UI, pointer
+// gestures, live previews and pure edit commands. Volumes are edited
+// immutably through engine/src/voxel-edit.js so undo and mesh caches stay
+// identity-driven.
+
+import {
+  addVoxelPaletteColor,
+  boxShapeCells,
+  brushCells,
+  copyVoxelSelection,
+  cylinderShapeCells,
+  eraseVoxelCells,
+  interpolateStrokeCells,
+  lineCells,
+  normalizeVoxelHex,
+  paintVoxelCells,
+  pasteVoxelClipboard,
+  placeVoxelCells,
+  replaceVoxelColor,
+  selectionBounds,
+  sphereShapeCells,
+  stackVoxelClipboard,
+  transformVoxelClipboard,
+  trimVoxelVolume,
+  wandSelectionCells,
+} from '../../engine/src/voxel-edit.js';
+import {
+  normalizeVoxelShape,
+  shapeHeight,
+  voxelShapeCode,
+} from '../../engine/src/voxel-shapes.js';
+
+function byId(id) {
+  return document.getElementById(id);
+}
+
+function cellKey(cell) {
+  return `${cell.x ?? cell[0]},${cell.y ?? cell[1]},${cell.z ?? cell[2]}`;
+}
+
+function asCell(cell) {
+  if (Array.isArray(cell)) return { x: cell[0], y: cell[1], z: cell[2] };
+  return { x: cell.x, y: cell.y, z: cell.z };
+}
+
+function uniqueCells(cells) {
+  const seen = new Set();
+  const out = [];
+  for (const cell of cells) {
+    const normalized = asCell(cell);
+    const key = cellKey(normalized);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(normalized);
+  }
+  return out;
+}
+
+function normalOffset(normal) {
+  if (!Array.isArray(normal)) return [0, 1, 0];
+  let axis = 0;
+  if (Math.abs(normal[1]) > Math.abs(normal[axis])) axis = 1;
+  if (Math.abs(normal[2]) > Math.abs(normal[axis])) axis = 2;
+  const sign = (Number(normal[axis]) || 0) >= 0 ? 1 : -1;
+  const offset = [0, 0, 0];
+  offset[axis] = sign;
+  return offset;
+}
+
+function faceNameFromNormal(normal) {
+  if (!Array.isArray(normal)) return 'top';
+  let axis = 0;
+  if (Math.abs(normal[1]) > Math.abs(normal[axis])) axis = 1;
+  if (Math.abs(normal[2]) > Math.abs(normal[axis])) axis = 2;
+  const sign = (Number(normal[axis]) || 0) >= 0;
+  if (axis === 0) return sign ? 'right' : 'left';
+  if (axis === 1) return sign ? 'top' : 'bottom';
+  return sign ? 'front' : 'back';
+}
+
+export function createVoxelStudio(host) {
+  const dom = {
+    root: byId('voxel-studio'),
+    done: byId('voxel-done'),
+    title: byId('voxel-title'),
+    stats: byId('voxel-stats'),
+    toolButtons: [...document.querySelectorAll('[data-voxel-tool]')],
+    panels: [...document.querySelectorAll('[data-voxel-panel]')],
+    mirrorButtons: [...document.querySelectorAll('[data-voxel-mirror]')],
+    trim: byId('voxel-trim'),
+    undo: byId('voxel-undo'),
+    redo: byId('voxel-redo'),
+    blockKind: byId('voxel-block-kind'),
+    slopeRow: byId('voxel-slope-row'),
+    slopeHeight: byId('voxel-slope-height'),
+    slopeDir: byId('voxel-slope-dir'),
+    brushMode: byId('voxel-brush-mode'),
+    brushShape: byId('voxel-brush-shape'),
+    brushSize: byId('voxel-brush-size'),
+    brushSizeValue: byId('voxel-brush-size-value'),
+    brushAxis: byId('voxel-brush-axis'),
+    brushAxisRow: byId('voxel-brush-axis-row'),
+    shapeKind: byId('voxel-shape-kind'),
+    shapeBoxMode: byId('voxel-box-mode'),
+    shapeBoxModeRow: byId('voxel-box-mode-row'),
+    shapeRadius: byId('voxel-shape-radius'),
+    shapeRadiusRow: byId('voxel-shape-radius-row'),
+    shapeHeight: byId('voxel-shape-height'),
+    shapeHeightRow: byId('voxel-shape-height-row'),
+    shapeAxis: byId('voxel-shape-axis'),
+    shapeAxisRow: byId('voxel-shape-axis-row'),
+    selectBox: byId('voxel-select-box'),
+    selectWand: byId('voxel-select-wand'),
+    selectAll: byId('voxel-select-all'),
+    selectClear: byId('voxel-select-clear'),
+    fill: byId('voxel-fill'),
+    replace: byId('voxel-replace'),
+    deleteSel: byId('voxel-delete'),
+    copy: byId('voxel-copy'),
+    cut: byId('voxel-cut'),
+    paste: byId('voxel-paste'),
+    stackAxis: byId('voxel-stack-axis'),
+    stackCount: byId('voxel-stack-count'),
+    stack: byId('voxel-stack'),
+    rotate: byId('voxel-rotate'),
+    flipX: byId('voxel-flip-x'),
+    flipZ: byId('voxel-flip-z'),
+    selectionInfo: byId('voxel-selection-info'),
+    paintMode: byId('voxel-paint-mode'),
+    paintSize: byId('voxel-paint-size'),
+    paintSizeValue: byId('voxel-paint-size-value'),
+    paintSizeRow: byId('voxel-paint-size-row'),
+    sculptMode: byId('voxel-sculpt-mode'),
+    sculptSize: byId('voxel-sculpt-size'),
+    sculptSizeValue: byId('voxel-sculpt-size-value'),
+    palette: byId('voxel-palette'),
+    colorInput: byId('voxel-color-input'),
+    colorAdd: byId('voxel-color-add'),
+    colorRecolor: byId('voxel-color-recolor'),
+    paletteLabel: byId('voxel-palette-label'),
+    hud: byId('voxel-hud'),
+  };
+
+  const state = {
+    active: false,
+    objectId: null,
+    tool: 'brush',
+    blockKind: 'cube',
+    slopeHeight: 2,
+    slopeDir: '+x',
+    brushMode: 'place',
+    brushShape: 'single',
+    brushRadius: 1,
+    brushAxis: 'y',
+    shapeKind: 'box',
+    shapeBoxMode: 'fill',
+    shapeRadius: 2,
+    shapeHeight: 3,
+    shapeAxis: 'y',
+    paintMode: 'paint',
+    paintRadius: 1,
+    sculptMode: 'raise',
+    sculptRadius: 1,
+    colorHex: '#ffffff',
+    swatchIndex: 0,
+    selectedSwatch: 0,
+    mirror: { x: false, y: false, z: false },
+    hover: null,
+    previewCells: [],
+    previewKind: 'brush',
+    anchor: null,
+    selection: null, // { kind: 'box', min, max } | { kind: 'cells', cells }
+    clipboard: null,
+    clipboardOrigin: null,
+    pastePending: false,
+    stroke: null,
+    selectionMode: 'box',
+  };
+
+  let bound = false;
+
+  function object() {
+    return state.objectId ? host.getObject(state.objectId) : null;
+  }
+
+  function volume() {
+    return object()?.voxel || null;
+  }
+
+  function dims() {
+    return volume()?.dimensions || [0, 0, 0];
+  }
+
+  function blockShapeCode() {
+    if (state.blockKind === 'slab') return 'slab';
+    if (state.blockKind === 'slab_top') return 'slab_top';
+    if (state.blockKind === 'slope') {
+      return `slope:${state.slopeDir}:${state.slopeHeight}`;
+    }
+    return 'cube';
+  }
+
+  function colorHex() {
+    return normalizeVoxelHex(state.colorHex || '#ffffff');
+  }
+
+  function currentCells() {
+    const v = volume();
+    return v?.cells || [];
+  }
+
+  function selectedCells() {
+    const sel = state.selection;
+    const v = volume();
+    if (!sel || !v) return [];
+    if (sel.kind === 'box') {
+      return (v.cells || []).filter((cell) => (
+        cell.x >= sel.min[0] && cell.x <= sel.max[0]
+        && cell.y >= sel.min[1] && cell.y <= sel.max[1]
+        && cell.z >= sel.min[2] && cell.z <= sel.max[2]
+      ));
+    }
+    return sel.cells || [];
+  }
+
+  function selectionRegionCells() {
+    const sel = state.selection;
+    if (!sel) return [];
+    if (sel.kind === 'box') {
+      const min = sel.min;
+      const max = sel.max;
+      const count = (max[0] - min[0] + 1) * (max[1] - min[1] + 1) * (max[2] - min[2] + 1);
+      if (count > 65536) return selectedCells();
+      const out = [];
+      for (let z = min[2]; z <= max[2]; z++) {
+        for (let y = min[1]; y <= max[1]; y++) {
+          for (let x = min[0]; x <= max[0]; x++) out.push({ x, y, z });
+        }
+      }
+      return out;
+    }
+    return selectedCells();
+  }
+
+  function mirrorCells(cells) {
+    const v = volume();
+    if (!v || (!state.mirror.x && !state.mirror.y && !state.mirror.z)) return uniqueCells(cells);
+    const d = v.dimensions || [0, 0, 0];
+    const cx = d[0] - 1;
+    const cy = d[1] - 1;
+    const cz = d[2] - 1;
+    const out = [];
+    for (const cell of cells) {
+      const base = asCell(cell);
+      const xs = state.mirror.x ? [base.x, cx - base.x] : [base.x];
+      const ys = state.mirror.y ? [base.y, cy - base.y] : [base.y];
+      const zs = state.mirror.z ? [base.z, cz - base.z] : [base.z];
+      for (const x of xs) for (const y of ys) for (const z of zs) out.push({ x, y, z });
+    }
+    return uniqueCells(out);
+  }
+
+  function placementCell(hit) {
+    if (!hit?.cell) return null;
+    const offset = normalOffset(hit.normal);
+    return [hit.cell[0] + offset[0], hit.cell[1] + offset[1], hit.cell[2] + offset[2]];
+  }
+
+  function cellBrush(center, { shape, radius, axis }) {
+    return mirrorCells(brushCells(center, { shape, radius, axis }));
+  }
+
+  function syncPaletteSelection() {
+    const v = volume();
+    const palette = v?.palette || [];
+    const hex = colorHex();
+    const index = palette.findIndex((entry) => String(entry).toLowerCase() === hex);
+    state.swatchIndex = index;
+    if (dom.colorInput) dom.colorInput.value = hex;
+    if (dom.paletteLabel) dom.paletteLabel.textContent = `${hex}${index >= 0 ? ` · slot ${index + 1}` : ' · new colour'}`;
+  }
+
+  function renderPalette() {
+    if (!dom.palette) return;
+    const v = volume();
+    const palette = v?.palette || [];
+    dom.palette.replaceChildren();
+    if (!palette.length) {
+      const empty = document.createElement('div');
+      empty.className = 'voxel-palette-empty';
+      empty.textContent = 'No colours yet';
+      dom.palette.appendChild(empty);
+    }
+    palette.forEach((hex, index) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'voxel-swatch';
+      button.style.background = hex;
+      button.title = `${hex} · slot ${index + 1}`;
+      button.dataset.color = hex;
+      button.dataset.index = String(index);
+      if (String(hex).toLowerCase() === colorHex()) button.classList.add('selected');
+      button.addEventListener('click', () => {
+        state.colorHex = normalizeVoxelHex(hex);
+        state.selectedSwatch = index;
+        syncPaletteSelection();
+        renderPalette();
+        refreshPreview();
+      });
+      dom.palette.appendChild(button);
+    });
+    syncPaletteSelection();
+  }
+
+  function updateStats() {
+    const v = volume();
+    if (!v) return;
+    const stats = host.voxelStats?.(object()) || {};
+    const dimensions = (v.dimensions || [0, 0, 0]).join('×');
+    const parts = [`${dimensions}`, `${v.cells?.length || 0} cells`];
+    if (stats.faces != null) parts.push(`${stats.faces} faces`);
+    if (dom.stats) dom.stats.textContent = parts.join(' · ');
+    if (dom.title) dom.title.textContent = object()?.name || 'Voxel';
+  }
+
+  function updateSelectionInfo() {
+    if (!dom.selectionInfo) return;
+    const sel = state.selection;
+    if (!sel) {
+      dom.selectionInfo.textContent = 'No selection';
+      return;
+    }
+    const count = selectedCells().length;
+    const bounds = sel.kind === 'box' ? { min: sel.min, max: sel.max } : selectionBounds(sel.cells || []);
+    if (!bounds) {
+      dom.selectionInfo.textContent = 'No selection';
+      return;
+    }
+    dom.selectionInfo.textContent = `Selection ${bounds.min.join(',')} → ${bounds.max.join(',')} · ${count} cells`;
+  }
+
+  function hintFor() {
+    if (state.pastePending) return 'Click a surface to place the clipboard · Esc cancels';
+    if (state.tool === 'brush') {
+      if (state.brushMode === 'erase') return 'Left-drag erase brush · Shift places · RMB orbit';
+      if (state.brushMode === 'paint') return 'Left-drag paint brush · RMB orbit';
+      if (state.brushMode === 'reshape') return 'Left-drag apply block shape · RMB orbit';
+      return 'Left-drag place brush · Shift erases · RMB orbit';
+    }
+    if (state.tool === 'shape') {
+      if (state.anchor) return 'Click the end point · Esc cancels';
+      if (state.shapeKind === 'cylinder') return 'Click the base cell to place the cylinder';
+      return 'Click the start cell';
+    }
+    if (state.tool === 'select') {
+      if (state.selectionMode === 'wand') return 'Click a voxel to select its connected colour';
+      if (state.anchor) return 'Click the opposite corner · Esc cancels';
+      return 'Click two corners to select a box · or pick Magic wand';
+    }
+    if (state.tool === 'paint') {
+      if (state.paintMode === 'face') return 'Click a face to paint that face only';
+      if (state.paintMode === 'eyedropper') return 'Click a voxel to pick its colour';
+      return 'Left-drag to paint voxels · RMB orbit';
+    }
+    if (state.tool === 'sculpt') {
+      return state.sculptMode === 'lower'
+        ? 'Left-drag to dig · RMB orbit'
+        : 'Left-drag to raise terrain · RMB orbit';
+    }
+    return 'RMB orbit · Middle-drag pan · Wheel zoom';
+  }
+
+  function updateHud() {
+    if (!dom.hud) return;
+    const hit = state.hover;
+    const coords = hit?.cell ? `cell ${hit.cell[0]},${hit.cell[1]},${hit.cell[2]}` : 'no hit';
+    const mode = state.tool === 'brush'
+      ? `${state.brushShape} ${state.brushRadius} · ${state.brushMode}`
+      : (state.tool === 'shape' ? `${state.shapeKind}` : (state.tool === 'paint' ? state.paintMode : state.tool));
+    const shape = blockShapeCode() === 'cube' ? 'cube' : blockShapeCode();
+    dom.hud.textContent = `${hintFor()}  ·  ${mode}  ·  ${shape}  ·  ${coords}`;
+  }
+
+  function syncControls() {
+    if (dom.blockKind) dom.blockKind.value = state.blockKind;
+    if (dom.slopeHeight) dom.slopeHeight.value = String(state.slopeHeight);
+    if (dom.slopeDir) dom.slopeDir.value = state.slopeDir;
+    if (dom.slopeRow) dom.slopeRow.hidden = state.blockKind !== 'slope';
+    if (dom.brushMode) dom.brushMode.value = state.brushMode;
+    if (dom.brushShape) dom.brushShape.value = state.brushShape;
+    if (dom.brushSize) dom.brushSize.value = String(state.brushRadius);
+    if (dom.brushSizeValue) dom.brushSizeValue.textContent = String(state.brushRadius);
+    if (dom.brushAxis) dom.brushAxis.value = state.brushAxis;
+    if (dom.brushAxisRow) dom.brushAxisRow.hidden = state.brushShape !== 'cylinder';
+    if (dom.shapeKind) dom.shapeKind.value = state.shapeKind;
+    if (dom.shapeBoxMode) dom.shapeBoxMode.value = state.shapeBoxMode;
+    if (dom.shapeBoxModeRow) dom.shapeBoxModeRow.hidden = state.shapeKind !== 'box';
+    if (dom.shapeRadius) dom.shapeRadius.value = String(state.shapeRadius);
+    if (dom.shapeRadiusRow) dom.shapeRadiusRow.hidden = state.shapeKind !== 'cylinder';
+    if (dom.shapeHeight) dom.shapeHeight.value = String(state.shapeHeight);
+    if (dom.shapeHeightRow) dom.shapeHeightRow.hidden = state.shapeKind !== 'cylinder';
+    if (dom.shapeAxis) dom.shapeAxis.value = state.shapeAxis;
+    if (dom.shapeAxisRow) dom.shapeAxisRow.hidden = state.shapeKind !== 'cylinder';
+    if (dom.paintMode) dom.paintMode.value = state.paintMode;
+    if (dom.paintSize) dom.paintSize.value = String(state.paintRadius);
+    if (dom.paintSizeValue) dom.paintSizeValue.textContent = String(state.paintRadius);
+    if (dom.paintSizeRow) dom.paintSizeRow.hidden = state.paintMode !== 'paint';
+    if (dom.sculptMode) dom.sculptMode.value = state.sculptMode;
+    if (dom.sculptSize) dom.sculptSize.value = String(state.sculptRadius);
+    if (dom.sculptSizeValue) dom.sculptSizeValue.textContent = String(state.sculptRadius);
+    for (const button of dom.toolButtons) {
+      button.setAttribute('aria-pressed', String(button.dataset.voxelTool === state.tool));
+    }
+    for (const panel of dom.panels) {
+      panel.hidden = panel.dataset.voxelPanel !== state.tool;
+    }
+    for (const button of dom.mirrorButtons) {
+      const axis = button.dataset.voxelMirror;
+      button.setAttribute('aria-pressed', String(Boolean(state.mirror[axis])));
+    }
+    if (dom.selectBox) dom.selectBox.classList.toggle('active', state.selectionMode === 'box');
+    if (dom.selectWand) dom.selectWand.classList.toggle('active', state.selectionMode === 'wand');
+    if (dom.paste) dom.paste.disabled = !state.clipboard;
+    if (dom.stack) dom.stack.disabled = !state.clipboard;
+    updateSelectionInfo();
+    updateHud();
+  }
+
+  function setTool(tool) {
+    if (!['brush', 'shape', 'select', 'paint', 'sculpt'].includes(tool)) return;
+    state.tool = tool;
+    state.stroke = null;
+    clearPreviewTransient();
+    syncControls();
+    refreshPreview();
+    host.requestRender(1);
+  }
+
+  function clearPreviewTransient() {
+    state.anchor = null;
+    state.pastePending = false;
+  }
+
+  function previewKindForMode() {
+    if (state.pastePending) return 'paste';
+    if (state.tool === 'select') return 'selection';
+    if (state.tool === 'paint') return state.paintMode === 'face' ? 'face' : (state.paintMode === 'eyedropper' ? 'sample' : 'paint');
+    if (state.tool === 'brush' && state.brushMode === 'erase') return 'erase';
+    if (state.tool === 'brush' && state.brushMode === 'paint') return 'paint';
+    if (state.tool === 'sculpt' && state.sculptMode === 'lower') return 'erase';
+    return 'place';
+  }
+
+  function computePreviewCells(hit) {
+    const v = volume();
+    if (!v || !hit) return [];
+    if (state.pastePending && state.clipboard) {
+      const target = placementCell(hit);
+      if (!target) return [];
+      return state.clipboard.cells.map((entry) => ({
+        x: target[0] + entry.dx,
+        y: target[1] + entry.dy,
+        z: target[2] + entry.dz,
+      }));
+    }
+    if (state.tool === 'brush' || (state.tool === 'paint' && state.paintMode === 'paint') || state.tool === 'sculpt') {
+      if (state.tool === 'brush') {
+        const target = state.brushMode === 'place' ? placementCell(hit) : hit.cell;
+        if (!target) return [];
+        return cellBrush(target, { shape: state.brushShape, radius: state.brushRadius, axis: state.brushAxis });
+      }
+      if (state.tool === 'paint') {
+        if (state.paintMode !== 'paint') return [{ x: hit.cell[0], y: hit.cell[1], z: hit.cell[2] }];
+        return cellBrush(hit.cell, { shape: 'sphere', radius: state.paintRadius, axis: 'y' });
+      }
+      const target = state.sculptMode === 'lower' ? hit.cell : placementCell(hit);
+      if (!target) return [];
+      return cellBrush(target, { shape: 'sphere', radius: state.sculptRadius, axis: 'y' });
+    }
+    if (state.tool === 'shape') {
+      const target = placementCell(hit);
+      if (!target) return [];
+      if (state.shapeKind === 'cylinder') {
+        return mirrorCells(cylinderShapeCells(target, state.shapeRadius, state.shapeHeight, state.shapeAxis));
+      }
+      if (!state.anchor) return [{ x: target[0], y: target[1], z: target[2] }];
+      if (state.shapeKind === 'box') {
+        return mirrorCells(boxShapeCells(state.anchor, target, state.shapeBoxMode));
+      }
+      if (state.shapeKind === 'line') return mirrorCells(lineCells(state.anchor, target));
+      if (state.shapeKind === 'sphere') {
+        const radius = Math.ceil(Math.hypot(
+          target[0] - state.anchor[0],
+          target[1] - state.anchor[1],
+          target[2] - state.anchor[2],
+        ));
+        return mirrorCells(sphereShapeCells(state.anchor, radius));
+      }
+      return [];
+    }
+    if (state.tool === 'select') {
+      if (state.selectionMode === 'wand') return [];
+      if (!state.anchor) return [{ x: hit.cell[0], y: hit.cell[1], z: hit.cell[2] }];
+      const min = [
+        Math.min(state.anchor[0], hit.cell[0]),
+        Math.min(state.anchor[1], hit.cell[1]),
+        Math.min(state.anchor[2], hit.cell[2]),
+      ];
+      const max = [
+        Math.max(state.anchor[0], hit.cell[0]),
+        Math.max(state.anchor[1], hit.cell[1]),
+        Math.max(state.anchor[2], hit.cell[2]),
+      ];
+      const cells = [];
+      for (let x = min[0]; x <= max[0]; x++) {
+        for (let y = min[1]; y <= max[1]; y++) {
+          for (let z = min[2]; z <= max[2]; z++) cells.push({ x, y, z });
+        }
+      }
+      return cells.slice(0, 4096);
+    }
+    return [];
+  }
+
+  function refreshPreview(event = null) {
+    if (!state.active) return;
+    const obj = object();
+    if (!obj) return;
+    if (event) state.hover = host.voxelHitAt(event, obj);
+    state.previewCells = computePreviewCells(state.hover);
+    state.previewKind = previewKindForMode();
+    updateHud();
+    if (!event) host.requestRender(1);
+  }
+
+  function afterMutation({ refreshPalette = true } = {}) {
+    if (refreshPalette) renderPalette();
+    updateStats();
+    updateSelectionInfo();
+    if (state.selection) {
+      const v = volume();
+      if (state.selection.kind === 'box') {
+        const max = state.selection.max;
+        const d = v?.dimensions || [0, 0, 0];
+        state.selection.max = [Math.min(max[0], d[0] - 1), Math.min(max[1], d[1] - 1), Math.min(max[2], d[2] - 1)];
+      }
+    }
+    refreshPreview();
+  }
+
+  function shiftSelectionForResult(result) {
+    const shift = result?.shift;
+    if (!Array.isArray(shift) || !shift.some((value) => Math.abs(Number(value) || 0) > 1e-9)) return;
+    if (state.selection?.kind === 'box') {
+      state.selection.min = [state.selection.min[0] + shift[0], state.selection.min[1] + shift[1], state.selection.min[2] + shift[2]];
+      state.selection.max = [state.selection.max[0] + shift[0], state.selection.max[1] + shift[1], state.selection.max[2] + shift[2]];
+    } else if (state.selection?.kind === 'cells') {
+      state.selection.cells = (state.selection.cells || []).map((cell) => ({
+        x: cell.x + shift[0], y: cell.y + shift[1], z: cell.z + shift[2],
+      }));
+    }
+    if (state.anchor) state.anchor = [state.anchor[0] + shift[0], state.anchor[1] + shift[1], state.anchor[2] + shift[2]];
+    if (state.clipboardOrigin) {
+      state.clipboardOrigin = [
+        state.clipboardOrigin[0] + shift[0],
+        state.clipboardOrigin[1] + shift[1],
+        state.clipboardOrigin[2] + shift[2],
+      ];
+    }
+  }
+
+  function commitVolumeResult(result, { before = null } = {}) {
+    const out = host.applyVolumeResult(state.objectId, result, { history: false, before });
+    if (out) shiftSelectionForResult(result);
+    return out;
+  }
+
+  function applyResult(result, { before = null } = {}) {
+    if (!result) return null;
+    const historyBefore = before || host.captureHistory();
+    const out = commitVolumeResult(result, { before });
+    host.pushHistory(historyBefore);
+    afterMutation();
+    return out;
+  }
+
+  function applyVolumeCommand(nextVolume, localOffset = [0, 0, 0]) {
+    return applyResult({ volume: nextVolume, localOffset, changed: true });
+  }
+
+  function currentSelectionCellsForOps() {
+    const occupied = selectedCells();
+    if (state.selection?.kind === 'box') return selectionRegionCells();
+    return occupied;
+  }
+
+  function editBrushAt(hit, { before, mode }) {
+    const v = volume();
+    if (!v || !hit) return false;
+    const effectiveMode = hit.shift ? (mode === 'place' ? 'erase' : mode === 'erase' ? 'place' : mode) : mode;
+    if (effectiveMode === 'erase') {
+      const cells = cellBrush(hit.cell, { shape: state.brushShape, radius: state.brushRadius, axis: state.brushAxis });
+      const result = eraseVoxelCells(v, cells);
+      if (!result.changed) return false;
+      return Boolean(commitVolumeResult(result, { before }));
+    }
+    if (effectiveMode === 'paint') {
+      const cells = cellBrush(hit.cell, { shape: state.brushShape, radius: state.brushRadius, axis: state.brushAxis });
+      const result = paintVoxelCells(v, cells, { color: colorHex() });
+      if (!result.changed) return false;
+      return Boolean(commitVolumeResult(result, { before }));
+    }
+    if (effectiveMode === 'reshape') {
+      const cells = cellBrush(hit.cell, { shape: state.brushShape, radius: state.brushRadius, axis: state.brushAxis });
+      const result = paintVoxelCells(v, cells, { shape: blockShapeCode() });
+      if (!result.changed) return false;
+      return Boolean(commitVolumeResult(result, { before }));
+    }
+    const target = placementCell(hit);
+    if (!target) return false;
+    const cells = cellBrush(target, { shape: state.brushShape, radius: state.brushRadius, axis: state.brushAxis });
+    const result = placeVoxelCells(v, cells, { color: colorHex(), shape: blockShapeCode() });
+    if (!result.changed) return false;
+    return Boolean(commitVolumeResult(result, { before }));
+  }
+
+  function applyBrushStrokeSegment(fromCell, toCell, { mode, shape, radius, axis, before }) {
+    const v = volume();
+    if (!v) return false;
+    const centers = interpolateStrokeCells(fromCell, toCell);
+    let cells = [];
+    for (const center of centers) {
+      cells.push(...brushCells([center.x, center.y, center.z], { shape, radius, axis }));
+    }
+    cells = mirrorCells(cells);
+    let result;
+    if (mode === 'erase') result = eraseVoxelCells(v, cells);
+    else if (mode === 'paint') result = paintVoxelCells(v, cells, { color: colorHex() });
+    else if (mode === 'reshape') result = paintVoxelCells(v, cells, { shape: blockShapeCode() });
+    else result = placeVoxelCells(v, cells, { color: colorHex(), shape: blockShapeCode() });
+    if (!result.changed) return false;
+    return Boolean(commitVolumeResult(result, { before }));
+  }
+
+  function strokeBrushSettings() {
+    if (state.tool === 'paint') return { shape: 'sphere', radius: state.paintRadius, axis: 'y' };
+    if (state.tool === 'sculpt') return { shape: 'sphere', radius: state.sculptRadius, axis: 'y' };
+    return { shape: state.brushShape, radius: state.brushRadius, axis: state.brushAxis };
+  }
+
+  function beginStroke(hit, mode, event) {
+    const before = host.captureHistory();
+    const settings = strokeBrushSettings();
+    const strokeCell = mode === 'place' ? placementCell(hit) : [hit.cell[0], hit.cell[1], hit.cell[2]];
+    state.stroke = {
+      pointerId: event?.pointerId ?? null,
+      mode,
+      before,
+      last: strokeCell,
+      changed: false,
+      tool: state.tool,
+      shape: settings.shape,
+      radius: settings.radius,
+      axis: settings.axis,
+    };
+    const cells = cellBrush(strokeCell, settings);
+    let result;
+    if (mode === 'place') result = placeVoxelCells(volume(), cells, { color: colorHex(), shape: blockShapeCode() });
+    else if (mode === 'erase') result = eraseVoxelCells(volume(), cells);
+    else if (mode === 'paint') result = paintVoxelCells(volume(), cells, { color: colorHex() });
+    else result = paintVoxelCells(volume(), cells, { shape: blockShapeCode() });
+    if (result.changed) {
+      commitVolumeResult(result, { before });
+      state.stroke.changed = true;
+    }
+    afterMutation();
+  }
+
+  function finishStroke() {
+    if (!state.stroke) return;
+    const stroke = state.stroke;
+    state.stroke = null;
+    if (stroke.changed) host.pushHistory(stroke.before);
+    afterMutation();
+  }
+
+  function cancelStroke() {
+    if (!state.stroke) return;
+    const stroke = state.stroke;
+    state.stroke = null;
+    if (stroke.changed) host.pushHistory(stroke.before);
+    afterMutation();
+  }
+
+  function applyShapeAtHit(hit) {
+    const target = placementCell(hit);
+    if (!target) return;
+    const cells = computePreviewCells(hit);
+    if (!cells.length) return;
+    const result = placeVoxelCells(volume(), cells, { color: colorHex(), shape: blockShapeCode() });
+    if (result.changed) applyResult(result);
+    state.anchor = null;
+  }
+
+  function handlePointerDown(event) {
+    if (!state.active || event.button !== 0) return false;
+    const obj = object();
+    if (!obj) return true;
+    const hit = host.voxelHitAt(event, obj);
+    state.hover = hit;
+    if (!hit) {
+      // Clicking empty space clears transient shape/selection anchors but keeps
+      // paste mode arming until Escape.
+      if (!state.pastePending) {
+        state.anchor = null;
+        refreshPreview();
+      }
+      return true;
+    }
+    if (state.pastePending && state.clipboard) {
+      const target = placementCell(hit);
+      if (target) {
+        const result = pasteVoxelClipboard(volume(), state.clipboard, target, { replace: true });
+        if (result.changed) applyResult(result);
+      }
+      state.pastePending = false;
+      refreshPreview();
+      return true;
+    }
+    if (state.tool === 'brush') {
+      const mode = event.shiftKey
+        ? (state.brushMode === 'place' ? 'erase' : state.brushMode === 'erase' ? 'place' : state.brushMode)
+        : state.brushMode;
+      beginStroke(hit, mode, event);
+      return true;
+    }
+    if (state.tool === 'shape') {
+      if (state.shapeKind === 'cylinder') {
+        applyShapeAtHit(hit);
+        return true;
+      }
+      const target = placementCell(hit) || hit.cell;
+      if (!state.anchor) {
+        state.anchor = target;
+        refreshPreview();
+        return true;
+      }
+      const cells = computePreviewCells(hit);
+      if (cells.length) {
+        const result = placeVoxelCells(volume(), cells, { color: colorHex(), shape: blockShapeCode() });
+        if (result.changed) applyResult(result);
+      }
+      state.anchor = null;
+      refreshPreview();
+      return true;
+    }
+    if (state.tool === 'select') {
+      if (state.selectionMode === 'wand') {
+        const cells = wandSelectionCells(volume(), hit.cell);
+        state.selection = cells.length ? { kind: 'cells', cells } : null;
+        updateSelectionInfo();
+        refreshPreview();
+        return true;
+      }
+      if (!state.anchor) {
+        state.anchor = hit.cell.slice();
+        refreshPreview();
+        return true;
+      }
+      const min = [
+        Math.min(state.anchor[0], hit.cell[0]),
+        Math.min(state.anchor[1], hit.cell[1]),
+        Math.min(state.anchor[2], hit.cell[2]),
+      ];
+      const max = [
+        Math.max(state.anchor[0], hit.cell[0]),
+        Math.max(state.anchor[1], hit.cell[1]),
+        Math.max(state.anchor[2], hit.cell[2]),
+      ];
+      state.selection = { kind: 'box', min, max };
+      state.anchor = null;
+      updateSelectionInfo();
+      refreshPreview();
+      return true;
+    }
+    if (state.tool === 'paint') {
+      if (state.paintMode === 'eyedropper') {
+        const v = volume();
+        const cell = currentCells().find((entry) => entry.x === hit.cell[0] && entry.y === hit.cell[1] && entry.z === hit.cell[2]);
+        if (cell) {
+          const hex = normalizeVoxelHex(v.palette?.[cell.c] || '#ffffff');
+          state.colorHex = hex;
+          syncPaletteSelection();
+          renderPalette();
+        }
+        refreshPreview();
+        return true;
+      }
+      if (state.paintMode === 'face') {
+        const face = hit.face || faceNameFromNormal(hit.normal);
+        const result = paintVoxelCells(volume(), [{ x: hit.cell[0], y: hit.cell[1], z: hit.cell[2] }], {
+          face,
+          faceColor: colorHex(),
+        });
+        if (result.changed) applyResult(result);
+        return true;
+      }
+      beginStroke(hit, 'paint', event);
+      return true;
+    }
+    if (state.tool === 'sculpt') {
+      const mode = state.sculptMode === 'lower' ? 'erase' : 'place';
+      beginStroke(hit, mode, event);
+      return true;
+    }
+    return true;
+  }
+
+  function handlePointerMove(event) {
+    if (!state.active) return false;
+    const obj = object();
+    if (!obj) return false;
+    const hit = host.voxelHitAt(event, obj);
+    state.hover = hit;
+    if (state.stroke && hit) {
+      const next = state.stroke.mode === 'place'
+        ? placementCell(hit)
+        : [hit.cell[0], hit.cell[1], hit.cell[2]];
+      if (next && state.stroke.last) {
+        const last = state.stroke.last;
+        if (last[0] !== next[0] || last[1] !== next[1] || last[2] !== next[2]) {
+          const mode = state.stroke.mode;
+          const changed = applyBrushStrokeSegment(last, next, {
+            mode,
+            shape: state.stroke.shape,
+            radius: state.stroke.radius,
+            axis: state.stroke.axis,
+            before: state.stroke.before,
+          });
+          state.stroke.changed = state.stroke.changed || changed;
+          state.stroke.last = next;
+          afterMutation();
+        }
+      }
+    } else {
+      state.previewCells = computePreviewCells(hit);
+      state.previewKind = previewKindForMode();
+      updateHud();
+    }
+    if (state.hover && !state.stroke) host.requestRender(1);
+    else if (state.stroke) host.requestRender(1);
+    return true;
+  }
+
+  function handlePointerUp() {
+    if (!state.active) return false;
+    if (state.stroke) finishStroke();
+    return true;
+  }
+
+  function handleContextMenu(event) {
+    if (!state.active) return false;
+    event.preventDefault();
+    if (state.pastePending) state.pastePending = false;
+    else if (state.anchor) state.anchor = null;
+    else if (state.stroke) cancelStroke();
+    syncControls();
+    refreshPreview();
+    host.requestRender(1);
+    return true;
+  }
+
+  function selectAllVoxels() {
+    const v = volume();
+    if (!v) return;
+    state.selection = {
+      kind: 'box',
+      min: [0, 0, 0],
+      max: [v.dimensions[0] - 1, v.dimensions[1] - 1, v.dimensions[2] - 1],
+    };
+    state.selectionMode = 'box';
+    syncControls();
+    refreshPreview();
+  }
+
+  function fillSelection() {
+    if (!state.selection) return;
+    const cells = currentSelectionCellsForOps();
+    if (!cells.length) return;
+    const result = placeVoxelCells(volume(), cells, { color: colorHex(), shape: blockShapeCode(), replace: true });
+    if (result.changed) applyResult(result);
+  }
+
+  function replaceSelectionColor() {
+    if (!state.selection) return;
+    const cells = selectedCells();
+    if (!cells.length) return;
+    const result = replaceVoxelColor(volume(), cells, colorHex());
+    if (result.changed) applyResult(result);
+  }
+
+  function deleteSelection() {
+    if (!state.selection) return;
+    const cells = selectedCells();
+    if (!cells.length) return;
+    const result = eraseVoxelCells(volume(), cells);
+    if (result.changed) applyResult(result);
+  }
+
+  function copySelection() {
+    const cells = selectedCells();
+    if (!cells.length) return;
+    const clip = copyVoxelSelection(volume(), cells);
+    if (!clip) return;
+    state.clipboard = clip;
+    const bounds = selectionBounds(cells);
+    state.clipboardOrigin = bounds?.min?.slice() || null;
+    syncControls();
+    updateHud();
+  }
+
+  function cutSelection() {
+    copySelection();
+    deleteSelection();
+  }
+
+  function pasteClipboard() {
+    if (!state.clipboard) return;
+    state.pastePending = true;
+    state.tool = 'select';
+    state.anchor = null;
+    syncControls();
+    refreshPreview();
+    host.requestRender(1);
+  }
+
+  function stackSelection() {
+    if (!state.clipboard) return;
+    const axis = dom.stackAxis?.value || 'x';
+    const count = Math.max(2, Math.min(64, Math.trunc(Number(dom.stackCount?.value) || 2)));
+    const offset = state.clipboardOrigin || [0, 0, 0];
+    const result = stackVoxelClipboard(volume(), state.clipboard, { axis, count, offset });
+    if (result.changed) applyResult(result);
+    if (state.selection && state.selection.kind === 'box') {
+      // Leave the selection covering the stacked result so repeated commands
+      // keep operating on the same region.
+      const v = volume();
+      const sel = state.selection;
+      sel.max = [
+        Math.min(v.dimensions[0] - 1, sel.max[0]),
+        Math.min(v.dimensions[1] - 1, sel.max[1]),
+        Math.min(v.dimensions[2] - 1, sel.max[2]),
+      ];
+    }
+  }
+
+  function transformSelection({ rotateY = 0, flipX = false, flipZ = false } = {}) {
+    const cells = selectedCells();
+    if (!cells.length) return;
+    const v = volume();
+    const clip = copyVoxelSelection(v, cells);
+    const bounds = selectionBounds(cells);
+    if (!clip || !bounds) return;
+    const before = host.captureHistory();
+    let working = eraseVoxelCells(v, cells);
+    const transformed = transformVoxelClipboard(clip, { rotateY, flipX, flipZ });
+    const pasted = pasteVoxelClipboard(working.volume, transformed, bounds.min, { replace: true });
+    const localOffset = [0, 1, 2].map((axis) => working.localOffset[axis] + pasted.localOffset[axis]);
+    if (!working.changed && !pasted.changed) return;
+    const result = { volume: pasted.volume, localOffset, changed: true };
+    applyResult(result, { before });
+    const growth = pasted.shift || working.shift || [0, 0, 0];
+    const newMin = [
+      bounds.min[0] + growth[0],
+      bounds.min[1] + growth[1],
+      bounds.min[2] + growth[2],
+    ];
+    const newMax = [
+      newMin[0] + transformed.size[0] - 1,
+      newMin[1] + transformed.size[1] - 1,
+      newMin[2] + transformed.size[2] - 1,
+    ];
+    const d = volume()?.dimensions || [1, 1, 1];
+    state.selection = {
+      kind: 'box',
+      min: [Math.max(0, newMin[0]), Math.max(0, newMin[1]), Math.max(0, newMin[2])],
+      max: [
+        Math.min(d[0] - 1, newMax[0]),
+        Math.min(d[1] - 1, newMax[1]),
+        Math.min(d[2] - 1, newMax[2]),
+      ],
+    };
+    afterMutation();
+  }
+
+  function trimVolume() {
+    const result = trimVoxelVolume(volume());
+    if (!result.resized) {
+      host.notify?.('No empty border to trim');
+      return;
+    }
+    applyResult(result);
+    state.selection = null;
+    afterMutation();
+  }
+
+  function addColor() {
+    const v = volume();
+    if (!v) return;
+    const added = addVoxelPaletteColor(v, colorHex());
+    if (!added.added) {
+      syncPaletteSelection();
+      renderPalette();
+      return;
+    }
+    applyResult({ volume: added.volume, localOffset: [0, 0, 0], changed: true });
+    state.colorHex = colorHex();
+    syncPaletteSelection();
+    renderPalette();
+  }
+
+  function recolorSwatch() {
+    const v = volume();
+    if (!v) return;
+    const selectedIndex = state.selectedSwatch;
+    const hex = colorHex();
+    if (!Number.isInteger(selectedIndex) || selectedIndex < 0 || selectedIndex >= (v.palette || []).length) {
+      host.notify?.('Select a palette swatch to recolour');
+      return;
+    }
+    const palette = v.palette.slice();
+    if (String(palette[selectedIndex]).toLowerCase() === hex) return;
+    palette[selectedIndex] = hex;
+    applyResult({ volume: { ...v, palette }, localOffset: [0, 0, 0], changed: true });
+    syncPaletteSelection();
+    renderPalette();
+  }
+
+  function bindEvents() {
+    if (bound) return;
+    bound = true;
+    dom.done?.addEventListener('click', () => exit());
+    for (const button of dom.toolButtons) {
+      button.addEventListener('click', () => setTool(button.dataset.voxelTool));
+    }
+    for (const button of dom.mirrorButtons) {
+      button.addEventListener('click', () => {
+        const axis = button.dataset.voxelMirror;
+        state.mirror[axis] = !state.mirror[axis];
+        syncControls();
+        refreshPreview();
+        host.requestRender(1);
+      });
+    }
+    dom.undo?.addEventListener('click', () => { host.undo(); refreshFromHistory(); });
+    dom.redo?.addEventListener('click', () => { host.redo(); refreshFromHistory(); });
+    dom.trim?.addEventListener('click', trimVolume);
+    dom.blockKind?.addEventListener('change', () => { state.blockKind = dom.blockKind.value; syncControls(); refreshPreview(); });
+    dom.slopeHeight?.addEventListener('change', () => { state.slopeHeight = Math.max(1, Math.min(4, Number(dom.slopeHeight.value) || 2)); syncControls(); refreshPreview(); });
+    dom.slopeDir?.addEventListener('change', () => { state.slopeDir = dom.slopeDir.value; refreshPreview(); });
+    dom.brushMode?.addEventListener('change', () => { state.brushMode = dom.brushMode.value; syncControls(); refreshPreview(); });
+    dom.brushShape?.addEventListener('change', () => { state.brushShape = dom.brushShape.value; syncControls(); refreshPreview(); });
+    dom.brushSize?.addEventListener('input', () => { state.brushRadius = Math.max(0, Math.min(32, Math.trunc(Number(dom.brushSize.value) || 0))); syncControls(); refreshPreview(); host.requestRender(1); });
+    dom.brushAxis?.addEventListener('change', () => { state.brushAxis = dom.brushAxis.value; refreshPreview(); });
+    dom.shapeKind?.addEventListener('change', () => { state.shapeKind = dom.shapeKind.value; state.anchor = null; syncControls(); refreshPreview(); });
+    dom.shapeBoxMode?.addEventListener('change', () => { state.shapeBoxMode = dom.shapeBoxMode.value; refreshPreview(); });
+    dom.shapeRadius?.addEventListener('input', () => { state.shapeRadius = Math.max(1, Math.min(32, Math.trunc(Number(dom.shapeRadius.value) || 1))); refreshPreview(); host.requestRender(1); });
+    dom.shapeHeight?.addEventListener('input', () => { state.shapeHeight = Math.max(1, Math.min(512, Math.trunc(Number(dom.shapeHeight.value) || 1))); refreshPreview(); host.requestRender(1); });
+    dom.shapeAxis?.addEventListener('change', () => { state.shapeAxis = dom.shapeAxis.value; refreshPreview(); });
+    dom.paintMode?.addEventListener('change', () => { state.paintMode = dom.paintMode.value; syncControls(); refreshPreview(); });
+    dom.paintSize?.addEventListener('input', () => { state.paintRadius = Math.max(0, Math.min(32, Math.trunc(Number(dom.paintSize.value) || 0))); syncControls(); refreshPreview(); host.requestRender(1); });
+    dom.sculptMode?.addEventListener('change', () => { state.sculptMode = dom.sculptMode.value; syncControls(); refreshPreview(); });
+    dom.sculptSize?.addEventListener('input', () => { state.sculptRadius = Math.max(1, Math.min(32, Math.trunc(Number(dom.sculptSize.value) || 1))); syncControls(); refreshPreview(); host.requestRender(1); });
+    dom.colorInput?.addEventListener('input', () => {
+      state.colorHex = normalizeVoxelHex(dom.colorInput.value);
+      syncPaletteSelection();
+      renderPalette();
+      refreshPreview();
+    });
+    dom.colorInput?.addEventListener('change', () => {
+      state.colorHex = normalizeVoxelHex(dom.colorInput.value);
+      syncPaletteSelection();
+      renderPalette();
+    });
+    dom.colorAdd?.addEventListener('click', addColor);
+    dom.colorRecolor?.addEventListener('click', recolorSwatch);
+    dom.selectBox?.addEventListener('click', () => { state.selectionMode = 'box'; state.anchor = null; syncControls(); refreshPreview(); });
+    dom.selectWand?.addEventListener('click', () => { state.selectionMode = 'wand'; state.anchor = null; syncControls(); refreshPreview(); });
+    dom.selectAll?.addEventListener('click', selectAllVoxels);
+    dom.selectClear?.addEventListener('click', () => { state.selection = null; state.anchor = null; syncControls(); refreshPreview(); host.requestRender(1); });
+    dom.fill?.addEventListener('click', fillSelection);
+    dom.replace?.addEventListener('click', replaceSelectionColor);
+    dom.deleteSel?.addEventListener('click', deleteSelection);
+    dom.copy?.addEventListener('click', copySelection);
+    dom.cut?.addEventListener('click', cutSelection);
+    dom.paste?.addEventListener('click', pasteClipboard);
+    dom.stack?.addEventListener('click', stackSelection);
+    dom.rotate?.addEventListener('click', () => transformSelection({ rotateY: 90 }));
+    dom.flipX?.addEventListener('click', () => transformSelection({ flipX: true }));
+    dom.flipZ?.addEventListener('click', () => transformSelection({ flipZ: true }));
+  }
+
+  function refreshFromHistory() {
+    if (!state.active) return;
+    const v = volume();
+    if (!v) {
+      exit();
+      return;
+    }
+    if (state.selection?.kind === 'box') {
+      const d = v.dimensions;
+      state.selection.min = [
+        Math.max(0, Math.min(d[0] - 1, state.selection.min[0])),
+        Math.max(0, Math.min(d[1] - 1, state.selection.min[1])),
+        Math.max(0, Math.min(d[2] - 1, state.selection.min[2])),
+      ];
+      state.selection.max = [
+        Math.max(0, Math.min(d[0] - 1, state.selection.max[0])),
+        Math.max(0, Math.min(d[1] - 1, state.selection.max[1])),
+        Math.max(0, Math.min(d[2] - 1, state.selection.max[2])),
+      ];
+    }
+    if (!v.palette?.some((entry) => String(entry).toLowerCase() === colorHex())) {
+      state.colorHex = normalizeVoxelHex(v.palette?.[0] || '#ffffff');
+    }
+    state.anchor = null;
+    state.pastePending = false;
+    state.stroke = null;
+    renderPalette();
+    updateStats();
+    syncControls();
+    refreshPreview();
+  }
+
+  function enter(objectId) {
+    if (!objectId) return false;
+    const obj = host.getObject(objectId);
+    if (!obj || obj.kind !== 'voxel' || !obj.voxel) return false;
+    bindEvents();
+    state.active = true;
+    state.objectId = objectId;
+    state.tool = 'brush';
+    state.hover = null;
+    state.previewCells = [];
+    state.anchor = null;
+    state.selection = null;
+    state.clipboard = null;
+    state.clipboardOrigin = null;
+    state.pastePending = false;
+    state.stroke = null;
+    state.mirror = { x: false, y: false, z: false };
+    state.blockKind = 'cube';
+    state.slopeHeight = 2;
+    state.slopeDir = '+x';
+    state.brushMode = 'place';
+    state.brushShape = 'single';
+    state.brushRadius = 1;
+    state.brushAxis = 'y';
+    state.shapeKind = 'box';
+    state.shapeBoxMode = 'fill';
+    state.shapeRadius = 2;
+    state.shapeHeight = 3;
+    state.shapeAxis = 'y';
+    state.paintMode = 'paint';
+    state.paintRadius = 1;
+    state.sculptMode = 'raise';
+    state.sculptRadius = 1;
+    state.selectionMode = 'box';
+    state.colorHex = normalizeVoxelHex(obj.voxel.palette?.[0] || '#ffffff');
+    state.swatchIndex = 0;
+    host.onEnter?.(objectId);
+    if (dom.root) dom.root.hidden = false;
+    renderPalette();
+    syncControls();
+    updateStats();
+    return true;
+  }
+
+  function exit() {
+    if (!state.active) return false;
+    if (state.stroke) {
+      const stroke = state.stroke;
+      state.stroke = null;
+      if (stroke.changed) host.pushHistory(stroke.before);
+    }
+    state.active = false;
+    state.objectId = null;
+    state.hover = null;
+    state.previewCells = [];
+    state.stroke = null;
+    if (dom.root) dom.root.hidden = true;
+    host.onExit?.();
+    return true;
+  }
+
+  function handleKeyDown(event) {
+    if (!state.active) return false;
+    const target = event.target;
+    if (target && (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+      if (event.key === 'Escape') target.blur();
+      return false;
+    }
+    const mod = event.ctrlKey || event.metaKey;
+    if (mod && event.key.toLowerCase() === 'z') {
+      event.preventDefault();
+      if (event.shiftKey) host.redo(); else host.undo();
+      refreshFromHistory();
+      return true;
+    }
+    if (mod && event.key.toLowerCase() === 'y') {
+      event.preventDefault();
+      host.redo();
+      refreshFromHistory();
+      return true;
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      if (state.pastePending) state.pastePending = false;
+      else if (state.anchor) state.anchor = null;
+      else if (state.stroke) cancelStroke();
+      else { exit(); return true; }
+      syncControls();
+      refreshPreview();
+      host.requestRender(1);
+      return true;
+    }
+    if (event.key === 'Delete' || event.key === 'Backspace') {
+      if (state.selection) {
+        event.preventDefault();
+        deleteSelection();
+        return true;
+      }
+      return false;
+    }
+    if (event.key === '[' || event.key === ']') {
+      event.preventDefault();
+      const delta = event.key === ']' ? 1 : -1;
+      if (state.tool === 'paint') state.paintRadius = Math.max(0, Math.min(32, state.paintRadius + delta));
+      else if (state.tool === 'sculpt') state.sculptRadius = Math.max(1, Math.min(32, state.sculptRadius + delta));
+      else if (state.tool === 'shape') state.shapeRadius = Math.max(1, Math.min(32, state.shapeRadius + delta));
+      else state.brushRadius = Math.max(0, Math.min(32, state.brushRadius + delta));
+      syncControls();
+      refreshPreview();
+      host.requestRender(1);
+      return true;
+    }
+    if (event.key.toLowerCase() === 'x' || event.key.toLowerCase() === 'y' || event.key.toLowerCase() === 'z') {
+      if (mod) return false;
+      const axis = event.key.toLowerCase();
+      state.mirror[axis] = !state.mirror[axis];
+      syncControls();
+      refreshPreview();
+      host.requestRender(1);
+      return true;
+    }
+    return false;
+  }
+
+  // --- Overlay drawing -----------------------------------------------------
+
+  function projectBox(ctx, camera, points, style) {
+    if (!points || points.some((point) => !point)) return;
+    const [a, b, c, d, e, f, g, h] = points;
+    const edges = [
+      [a, b], [b, c], [c, d], [d, a],
+      [e, f], [f, g], [g, h], [h, e],
+      [a, e], [b, f], [c, g], [d, h],
+    ];
+    ctx.beginPath();
+    for (const [p, q] of edges) {
+      ctx.moveTo(p[0], p[1]);
+      ctx.lineTo(q[0], q[1]);
+    }
+    ctx.strokeStyle = style.stroke;
+    ctx.lineWidth = style.lineWidth || 1;
+    ctx.globalAlpha = style.alpha ?? 1;
+    if (style.dash) ctx.setLineDash(style.dash);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.globalAlpha = 1;
+  }
+
+  function localCellPoints(object, cell) {
+    const v = object.voxel;
+    const d = v.dimensions || [0, 0, 0];
+    const cs = Math.max(1e-6, Number(v.cellSize) || 1);
+    const x0 = (cell.x - d[0] / 2) * cs;
+    const y0 = (cell.y - d[1] / 2) * cs;
+    const z0 = (cell.z - d[2] / 2) * cs;
+    const x1 = x0 + cs;
+    const y1 = y0 + cs;
+    const z1 = z0 + cs;
+    return [
+      [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+      [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+    ];
+  }
+
+  function drawOverlay(ctx, camera, region) {
+    if (!state.active) return;
+    const obj = object();
+    const v = volume();
+    if (!obj || !v) return;
+    const project = (points) => host.projectLocalBatch(obj, points);
+    const d = v.dimensions || [0, 0, 0];
+    const cs = Math.max(1e-6, Number(v.cellSize) || 1);
+    // Volume bounds.
+    const boundsPoints = [
+      [-d[0] / 2 * cs, -d[1] / 2 * cs, -d[2] / 2 * cs],
+      [d[0] / 2 * cs, -d[1] / 2 * cs, -d[2] / 2 * cs],
+      [d[0] / 2 * cs, d[1] / 2 * cs, -d[2] / 2 * cs],
+      [-d[0] / 2 * cs, d[1] / 2 * cs, -d[2] / 2 * cs],
+      [-d[0] / 2 * cs, -d[1] / 2 * cs, d[2] / 2 * cs],
+      [d[0] / 2 * cs, -d[1] / 2 * cs, d[2] / 2 * cs],
+      [d[0] / 2 * cs, d[1] / 2 * cs, d[2] / 2 * cs],
+      [-d[0] / 2 * cs, d[1] / 2 * cs, d[2] / 2 * cs],
+    ];
+    projectBox(ctx, camera, project(boundsPoints), { stroke: 'rgba(140,156,188,0.45)', lineWidth: 1, alpha: 0.85 });
+    // Mirror planes.
+    for (const axis of ['x', 'y', 'z']) {
+      if (!state.mirror[axis]) continue;
+      const half = [d[0] / 2 * cs, d[1] / 2 * cs, d[2] / 2 * cs];
+      const e = 0.004;
+      let corners;
+      if (axis === 'x') corners = [[0, -half[1], -half[2]], [0, half[1], -half[2]], [0, half[1], half[2]], [0, -half[1], half[2]]];
+      else if (axis === 'y') corners = [[-half[0], 0, -half[2]], [half[0], 0, -half[2]], [half[0], 0, half[2]], [-half[0], 0, half[2]]];
+      else corners = [[-half[0], -half[1], 0], [half[0], -half[1], 0], [half[0], half[1], 0], [-half[0], half[1], 0]];
+      const projected = project(corners);
+      if (projected.every(Boolean)) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(projected[0][0], projected[0][1]);
+        for (let i = 1; i < projected.length; i++) ctx.lineTo(projected[i][0], projected[i][1]);
+        ctx.closePath();
+        ctx.fillStyle = axis === 'x' ? 'rgba(255,100,100,0.07)' : axis === 'y' ? 'rgba(110,226,122,0.07)' : 'rgba(106,168,255,0.07)';
+        ctx.fill();
+        ctx.strokeStyle = axis === 'x' ? 'rgba(255,100,100,0.45)' : axis === 'y' ? 'rgba(110,226,122,0.45)' : 'rgba(106,168,255,0.45)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+    // Selection.
+    if (state.selection) {
+      const sel = state.selection;
+      const bounds = sel.kind === 'box'
+        ? { min: sel.min, max: sel.max }
+        : selectionBounds(sel.cells || []);
+      if (bounds) {
+        const min = bounds.min;
+        const max = bounds.max;
+        const x0 = (min[0] - d[0] / 2) * cs;
+        const y0 = (min[1] - d[1] / 2) * cs;
+        const z0 = (min[2] - d[2] / 2) * cs;
+        const x1 = (max[0] + 1 - d[0] / 2) * cs;
+        const y1 = (max[1] + 1 - d[1] / 2) * cs;
+        const z1 = (max[2] + 1 - d[2] / 2) * cs;
+        projectBox(ctx, camera, project([
+          [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+          [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+        ]), { stroke: '#ffb347', lineWidth: 1.4, alpha: 0.95 });
+      }
+    }
+    // Hovered cell.
+    if (state.hover?.cell) {
+      projectBox(ctx, camera, project(localCellPoints(obj, {
+        x: state.hover.cell[0], y: state.hover.cell[1], z: state.hover.cell[2],
+      })), { stroke: 'rgba(255,255,255,0.88)', lineWidth: 1.3, alpha: 0.95 });
+    }
+    // Preview cells.
+    if (state.previewCells?.length) {
+      const colors = {
+        erase: '#ff6464',
+        paint: '#6ee27a',
+        selection: '#ffb347',
+        paste: '#c084fc',
+        face: '#c084fc',
+        sample: '#ffffff',
+        place: '#5b8cff',
+      };
+      const stroke = colors[state.previewKind] || '#5b8cff';
+      const cells = state.previewCells.slice(0, 160);
+      if (cells.length === 1) {
+        projectBox(ctx, camera, project(localCellPoints(obj, cells[0])), { stroke, lineWidth: 1.6, alpha: 0.95 });
+      } else {
+        ctx.save();
+        ctx.strokeStyle = stroke;
+        ctx.globalAlpha = 0.38;
+        ctx.lineWidth = 1;
+        const points = [];
+        for (const cell of cells) points.push(...localCellPoints(obj, cell));
+        const projected = project(points);
+        for (let i = 0; i + 7 < projected.length; i += 8) {
+          const p = projected.slice(i, i + 8);
+          if (p.some((point) => !point)) continue;
+          const [a, b, c, d0, e, f, g, h] = p;
+          const edges = [[a, b], [b, c], [c, d0], [d0, a], [e, f], [f, g], [g, h], [h, e], [a, e], [b, f], [c, g], [d0, h]];
+          ctx.beginPath();
+          for (const [p1, p2] of edges) { ctx.moveTo(p1[0], p1[1]); ctx.lineTo(p2[0], p2[1]); }
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+      if (state.previewCells.length > 160) {
+        // Also draw the union bounding box for large brush/shape previews.
+        const bounds = selectionBounds(state.previewCells);
+        if (bounds) {
+          const min = bounds.min;
+          const max = bounds.max;
+          const x0 = (min[0] - d[0] / 2) * cs;
+          const y0 = (min[1] - d[1] / 2) * cs;
+          const z0 = (min[2] - d[2] / 2) * cs;
+          const x1 = (max[0] + 1 - d[0] / 2) * cs;
+          const y1 = (max[1] + 1 - d[1] / 2) * cs;
+          const z1 = (max[2] + 1 - d[2] / 2) * cs;
+          projectBox(ctx, camera, project([
+            [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+            [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+          ]), { stroke, lineWidth: 1.2, alpha: 0.75, dash: [4, 3] });
+        }
+      }
+    }
+    // Shape anchor marker.
+    if (state.anchor) {
+      const point = [(state.anchor[0] + 0.5 - d[0] / 2) * cs, (state.anchor[1] + 0.5 - d[1] / 2) * cs, (state.anchor[2] + 0.5 - d[2] / 2) * cs];
+      const [projected] = project([point]);
+      if (projected) {
+        ctx.save();
+        ctx.strokeStyle = '#ffb347';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(projected[0], projected[1], 5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+    if (dom.hud) dom.hud.textContent = dom.hud.textContent; // keep HUD text updated via updateHud
+  }
+
+  return {
+    active: () => state.active,
+    objectId: () => state.objectId,
+    enter,
+    exit,
+    handlePointerDown,
+    handlePointerMove,
+    handlePointerUp,
+    handleContextMenu,
+    handleKeyDown,
+    drawOverlay,
+    refreshFromHistory,
+    refresh: refreshFromHistory,
+    api() {
+      return {
+        active: state.active,
+        objectId: state.objectId,
+        tool: state.tool,
+        blockShape: blockShapeCode(),
+        brush: {
+          shape: state.brushShape,
+          mode: state.brushMode,
+          radius: state.brushRadius,
+          axis: state.brushAxis,
+        },
+        shape: {
+          kind: state.shapeKind,
+          boxMode: state.shapeBoxMode,
+          radius: state.shapeRadius,
+          height: state.shapeHeight,
+          axis: state.shapeAxis,
+        },
+        paint: { mode: state.paintMode, radius: state.paintRadius },
+        sculpt: { mode: state.sculptMode, radius: state.sculptRadius },
+        mirror: { ...state.mirror },
+        color: colorHex(),
+        selection: state.selection
+          ? {
+            kind: state.selection.kind,
+            min: state.selection.min?.slice(),
+            max: state.selection.max?.slice(),
+            cells: state.selection.cells?.length || 0,
+          }
+          : null,
+        clipboard: state.clipboard ? { size: state.clipboard.size.slice(), cells: state.clipboard.cells.length } : null,
+        pastePending: state.pastePending,
+        hover: state.hover ? { cell: state.hover.cell.slice(), normal: state.hover.normal.slice(), shape: state.hover.shape } : null,
+        previewCells: state.previewCells.length,
+      };
+    },
+    setTool,
+    setBlockShape(shape) {
+      const code = normalizeVoxelShape(shape);
+      if (code === 'cube') state.blockKind = 'cube';
+      else if (code === 'slab') state.blockKind = 'slab';
+      else if (code === 'slab_top') state.blockKind = 'slab_top';
+      else {
+        state.blockKind = 'slope';
+        const match = /^slope:(\+x|-x|\+z|-z):([1-4])$/.exec(code);
+        if (match) { state.slopeDir = match[1]; state.slopeHeight = Number(match[2]); }
+      }
+      syncControls();
+      refreshPreview();
+      host.requestRender(1);
+    },
+    setColor(hex) {
+      state.colorHex = normalizeVoxelHex(hex);
+      syncPaletteSelection();
+      renderPalette();
+      refreshPreview();
+      host.requestRender(1);
+    },
+    setToolOption(patch = {}) {
+      if (patch.tool) {
+        setTool(patch.tool);
+      }
+      if (patch.brushMode) state.brushMode = patch.brushMode;
+      if (patch.brushShape) state.brushShape = patch.brushShape;
+      if (patch.brushRadius != null) state.brushRadius = Math.max(0, Math.min(32, Math.trunc(patch.brushRadius)));
+      if (patch.brushAxis) state.brushAxis = patch.brushAxis;
+      if (patch.paintMode) state.paintMode = patch.paintMode;
+      if (patch.paintRadius != null) state.paintRadius = Math.max(0, Math.min(32, Math.trunc(patch.paintRadius)));
+      if (patch.shapeKind) state.shapeKind = patch.shapeKind;
+      if (patch.shapeBoxMode) state.shapeBoxMode = patch.shapeBoxMode;
+      if (patch.shapeRadius != null) state.shapeRadius = Math.max(1, Math.min(32, Math.trunc(patch.shapeRadius)));
+      if (patch.shapeHeight != null) state.shapeHeight = Math.max(1, Math.min(512, Math.trunc(patch.shapeHeight)));
+      if (patch.shapeAxis) state.shapeAxis = patch.shapeAxis;
+      if (patch.sculptMode) state.sculptMode = patch.sculptMode;
+      if (patch.sculptRadius != null) state.sculptRadius = Math.max(1, Math.min(32, Math.trunc(patch.sculptRadius)));
+      if (patch.mirror) {
+        for (const axis of ['x', 'y', 'z']) if (patch.mirror[axis] != null) state.mirror[axis] = Boolean(patch.mirror[axis]);
+      }
+      syncControls();
+      refreshPreview();
+      host.requestRender(1);
+    },
+    setSelection(mode) {
+      state.selectionMode = mode === 'wand' ? 'wand' : 'box';
+      state.anchor = null;
+      syncControls();
+      refreshPreview();
+      host.requestRender(1);
+    },
+    actions: {
+      selectAll: selectAllVoxels,
+      clearSelection() { state.selection = null; syncControls(); refreshPreview(); host.requestRender(1); },
+      fill: fillSelection,
+      replace: replaceSelectionColor,
+      deleteSelection,
+      copy: copySelection,
+      cut: cutSelection,
+      paste: pasteClipboard,
+      stack: stackSelection,
+      rotate: () => transformSelection({ rotateY: 90 }),
+      flipX: () => transformSelection({ flipX: true }),
+      flipZ: () => transformSelection({ flipZ: true }),
+      trim: trimVolume,
+      addColor,
+      recolorSwatch,
+    },
+  };
+}
