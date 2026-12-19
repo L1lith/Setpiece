@@ -1805,6 +1805,17 @@
   .timeline-field { display: grid; grid-template-columns: 48px 1fr; gap: 6px; align-items: center; color: var(--muted); font-size: 10.5px; }
   .timeline-field input[type="range"] { width: 100%; accent-color: var(--accent); }
   .timeline-value { display: flex; gap: 4px; }
+  .timeline-event-gutter {
+    display: flex; align-items: center; padding: 0 6px; color: var(--faint);
+    font-size: 9px; text-transform: uppercase; letter-spacing: .06em;
+    border-bottom: 1px solid rgba(255,255,255,.055);
+  }
+  .timeline-event-controls { display: grid; gap: 4px; padding-top: 4px; border-top: 1px solid rgba(255,255,255,.06); }
+  .timeline-event-controls input[type="text"] {
+    width: 100%; min-width: 0; background: #1b1d21; color: var(--text);
+    border: 1px solid var(--line); border-radius: 5px; padding: 3px 5px;
+    font: inherit; font-size: 10px;
+  }
   .timeline-easing-params { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 3px; }
   .timeline-easing-params input, .timeline-easing-params select {
     width: 100%; min-width: 0; background: #1b1d21; color: var(--text);
@@ -2631,6 +2642,32 @@
               <button id="timeline-preview-toggle" type="button" aria-pressed="false" title="Play or pause the animation preview">Play</button>
               <button id="timeline-delete-key" type="button" title="Delete the selected keyframe">Delete key</button>
               <button id="timeline-clear-preview" type="button" title="Clear the timeline preview">Clear</button>
+            </div>
+            <div class="timeline-event-controls" id="timeline-event-controls">
+              <div class="timeline-side-actions">
+                <button id="timeline-event-add" type="button" title="Add a timeline event at the playhead">Add event</button>
+                <button id="timeline-event-delete" type="button" title="Delete the selected event">Delete event</button>
+              </div>
+              <label class="timeline-field"><span>Name</span><input id="timeline-event-name" type="text" placeholder="event name" spellcheck="false"></label>
+              <div class="timeline-easing-params">
+                <input id="timeline-event-time" type="number" min="0" step="0.01" placeholder="time" title="Event start time">
+                <input id="timeline-event-duration" type="number" min="0" step="0.01" placeholder="dur" title="Event duration (0 = instant)">
+              </div>
+              <label class="timeline-field"><span>Action</span>
+                <select id="timeline-event-action-type" title="Action fired when the event starts">
+                  <option value="emit">Emit event</option>
+                  <option value="playCameraShot">Play camera shot</option>
+                  <option value="stopCameraShot">Stop camera shot</option>
+                  <option value="playCameraAnimation">Play camera animation</option>
+                  <option value="stopCameraAnimation">Stop camera animation</option>
+                  <option value="setCamera">Set camera</option>
+                  <option value="loadLevel">Load level</option>
+                  <option value="triggerAnimation">Trigger animation</option>
+                  <option value="setAnimationParameter">Set animation parameter</option>
+                </select>
+              </label>
+              <input id="timeline-event-action-target" type="text" placeholder="event / shot / clip / level" spellcheck="false" title="Primary action target">
+              <input id="timeline-event-action-param" type="text" placeholder="name=value (optional)" spellcheck="false" title="Optional action parameter">
             </div>
           </div>
         </div>

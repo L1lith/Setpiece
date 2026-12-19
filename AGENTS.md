@@ -42,6 +42,11 @@ engine/src/            shared core, plain ESM, zero dependencies
   camera.js            ortho / perspective / fisheye as project + ray pairs
   camera-animation.js  pure camera clip sampler (pose/look-at/lens tracks)
   attachments.js       parent-space attachments + deterministic follow-lag solver
+  camera-rig.js        deterministic locked-direction camera rig + 90° turn state
+  camera-shot.js       deterministic reveal-shot enter/play/exit camera controller
+  easing.js            shared legacy/CSS/easing presets, cubic-bezier and steps
+  input.js             action snapshots, movement frames, camera-turn config
+  timeline-events.js   clip event crossings, loop wrap, deterministic trackers
   resolution.js        DPR, raster and texture pixel budgets for view/export
   project.js           object -> screen: chord refinement, near clip, lines
   frame.js             browser-safe per-frame loop (parts -> compile -> raster)
@@ -69,6 +74,8 @@ backends/webgpu/       retained-geometry WebGPU backend
   geometry.js          display list -> banded PathRecord/Segment buffers
   bake.js              device, pipelines, bake dispatch, texture readback
   backend.js           prepare/render/flush/measure + CPU fallback
+app/input/lux-pad-input.js  vendored Lux-Pad 0.2.0 controller adapter (actions, profiles)
+app/vendor/lux-pad.js       vendored Lux-Pad 0.2.0 ESM bundle + MIT/SDL notices
 app/                   2D viewer (index.html + viewer.js), part editor
                        (3d.html + viewer3d.js), scene editor
                        (scene.html + scene3d.js + scene-gpu.js + scene-gl2.js), project storage
@@ -151,7 +158,11 @@ node tools/parts.mjs corpus/user/X.svg --check <part> --at 10,-5 --rotate 20
 node tools/3d.mjs --self-test                  # 3D invariants (see below)
 node tools/camera-check.mjs                    # bounded FOV/fit/alignment assertion suite
 node tools/camera-animation-check.mjs           # multi-camera, camera clips, Play/Lili parity
-node tools/attachment-check.mjs                 # attachments, third-person follow lag, demo Play/Lili
+node tools/attachment-check.mjs                 # attachments, follow lag, demo Play/Lili
+node tools/input-check.mjs                      # Lux-Pad actions, movement frames, locked camera rig
+node tools/easing-check.mjs                     # timing functions + timeline easing visualization
+node tools/camera-shot-check.mjs                # reveal camera shots, preview, Play/Lili transitions
+node tools/timeline-event-check.mjs             # timeline events, loop firing, stacked instant lane
 node tools/clip-check.mjs                      # crossing planes must flip per pixel
 node tools/pick-check.mjs                      # rendered-pixel picking, groups, scene names
 node tools/extrude-check.mjs                   # vector/face extrusion, history, project round-trip
@@ -2408,8 +2419,8 @@ Each of these was a real bug. Do not reintroduce them.
      MAE 2.311 / still MAE 0.
 
 193. **Attachments are scene document data resolved by one shared deterministic
-     solver.** The schema gained the optional `attachments` section (11 optional
-     sections total): `{ id, name, enabled, child:{kind,id,anchor},
+     solver.** The schema gained the optional `attachments` section (13 optional
+     sections total with `input` and `cameraShots`): `{ id, name, enabled, child:{kind,id,anchor},
      parent:{kind,id,anchor}, local:{position,rotation,scale},
      follow:{positionLag,rotationLag,lookAt:{localPoint}} }`, where child and
      parent each reference an object or camera id. `engine/src/attachments.js`
@@ -2453,20 +2464,20 @@ Each of these was a real bug. Do not reintroduce them.
      eye to the new side while the aim still pointed away and threw the player
      off-screen. First state snaps to the authored pose (`dt = 0`) so Play does
      not fly in; smoothing state lives only in runtime/Play, never scene.json.
-     The slice demo authors `positionLag: 0.03`, `rotationLag: 0.22`; measured
-     in `attachment-check` after a 100-unit/90° parent jump: 0.1 s position
-     residual 3.567 units (~96 % caught) while rotation residual is 57.13°
-     (~36 % turned); after ~1.1 s residuals are 0.106 units / 0.61°. Runtime
-     camera aim dot stays 0.9999 during the lag and early eye z stays 176.37 on
-     the old side before settling; the demo boom stays 221.71 units from the
-     moved player. The slice demo's camera attachment (`player-camera` child
-     camera → parent actor, local `[0,70,210]`, look-at `[0,4,0]`) drives `/play`
-     with a face-camera billboard actor; editor Play and the Lili exported
-     project produce identical attached camera matrices (clamped <1e-3) and
-     Lili frame parity SSIM 0.9991 / MAE 0.1281. Explicit camera animation
-     still overrides an attached camera while running; attachment state resumes
-     when the clip stops. Destroying Play restores the authored camera/view and
-     leaves attachment data intact.
+     The parent-follow mode is measured in `attachment-check` on a custom
+     runtime scene after a 100-unit/90° parent jump: 0.1 s position residual
+     3.567 units (~96 % caught) while rotation residual is 57.13° (~36 %
+     turned); after ~1.1 s residuals are 0.106 units / 0.61°. Runtime camera aim
+     dot stays 0.9999 during the lag and early eye z stays 176.37 on the old
+     side before settling. The slice demo now uses the locked-direction camera
+     rig instead (invariant 196) so movement stays camera-relative under a
+     fixed view; its attached boom still keeps the player framed (aim dot 0.9999,
+     boom 220.15 units). Editor Play and the Lili exported project produce
+     identical attached camera matrices (clamped <1e-3) and Lili frame parity
+     SSIM 0.9991 / MAE 0.1281. Explicit camera animation still overrides an
+     attached camera while running; attachment state resumes when the clip
+     stops. Destroying Play restores the authored camera/view and leaves
+     attachment data intact.
 195. **Large meshes need real homogeneous near clipping, and face-camera
      billboards must not gate the retained path.** Two bugs surfaced when the
      demo camera moved inside the floor cube footprint. (a) The retained
@@ -2486,6 +2497,110 @@ Each of these was a real bug. Do not reintroduce them.
      on priority/depth painter order. `demo-check` stays on retained WebGL2 at
      60 FPS with the attached camera, `gpu-raster`/`gpu-parity`/`runtime-check`
      remain green, and `world-check`'s unlit artwork patch stays 0 px diff.
+
+196. **Input actions are one plain snapshot; movement is resolved in an authored
+     frame; Lux-Pad lives behind a browser adapter and a locked camera turns only
+     on an explicit action.** `engine/src/input.js` normalizes the optional
+     `input` section (`movementFrame: world|camera|character`, actions and
+     keyboard/controller bindings) and merges keyboard held state with
+     controller actions into semantic `{x right, y forward}`/boolean values; Lux
+     y-down is inverted. `movementFromActions` resolves world axes, camera ground
+     basis or character facing; diagonals clamp to length 1. `input-check` has 51
+     assertions: W+D normalizes to `(0.707,0.707)`, camera-frame up/back maps to
+     forward/opposite, character-facing follows entity yaw, and a synthetic
+     standard Xbox gamepad through the vendored Lux-Pad 0.2.0 bundle reads left
+     stick `(0.8,-0.6 -> x 0.8, y -0.6)`, A -> jump, RB -> rotateCamera, applies
+     the 0.12 radial deadzone (0.03/0.02 noise -> 0), saves/resets a profile,
+     and merges with keyboard. `app/input/lux-pad-input.js` is the only editor
+     code touching Gamepads; it samples once per rAF and passes only
+     `input.padActions`; `runtime/game.js` never sees a Gamepad. Exported Lili
+     projects vendor the adapter + Lux-Pad bundle + notices, declare
+     `lux-pad@0.2.0`, and sample it in a priority-20 input plugin.
+     Attachments gain `follow.rotationMode: 'parent'|'locked'`; in locked mode
+     the solver smooths only parent translation (positionLag) and uses a runtime
+     locked yaw for offset/look-at, so player turning does not spin the camera.
+     `engine/src/camera-rig.js` holds the deterministic toggle/cycle state:
+     right turn is `baseYaw - stepDegrees` (looking -Z turns to +X), logical
+     movement switches immediately while the visual yaw eases with smoothstep
+     over `transition` seconds (0.16 s demo: -20.87° after 3 steps, exactly -90°
+     settled). Input lock, Play and Lili share the same action snapshot and rig
+     state. `Demo` authors `movementFrame:'camera'`, move=leftStick+WASD/arrows,
+     jump=A+Space, rotateCamera=RB+E, 90° toggle; `E` toggles +X view and back
+     without moving the player, `W` then moves +X, `S` moves toward the camera.
+     The camera never follows player facing; rotationLag applies only to parent
+     follow mode (default).
+197. **One easing registry drives every keyed animation and transition; timeline
+     segments show their timing glyph and duplicate-time keys stack as an instant
+     change.** `engine/src/easing.js` preserves legacy `linear/step/easeIn/
+     easeOut/easeInOut` bit-identically while adding 34 standard presets
+     (sine/quad/cubic/quart/quint/expo/circ/back/elastic/bounce in/out/inOut),
+     deterministic `cubic-bezier(x1,y1,x2,y2)` and `steps(count,start|end)`.
+     Object/part tracks, camera tracks, camera shots and state-machine blends all
+     call `evaluateEasing`; legacy strings, new presets and object specs
+     round-trip through scene.json. Reference `cubic-bezier(.4,0,.2,1)` at 0.5 =
+     0.775561; steps/specs/curves/clamps are covered by `easing-check` (29
+     assertions). Timeline graph lines sample the actual easing and draw a
+     per-segment mini timing glyph (color-coded by kind) at segment midpoints so
+     timing is visible even for constant or stepped values. Selecting a key
+     opens Easing + curve preview in the side panel: preset select, editable
+     cubic-bezier handles, steps count/start-end; edits are one undo step.
+     Duplicate-time keys draw a vertical instant connector and stack their
+     diamonds ±6 px vertically; `timelineGraphLayout()` reports
+     `easingSegments` and `instantKeys`. Runtime and Lili state-machine blends
+     consume the transition's easing (exposed as `stateMachineBlendWeight`);
+     camera shot enter/exit use the same registry.
+198. **Reveal camera shots are a deterministic enter -> play -> exit controller
+     that returns to the default camera's live pose, and the editor previews them
+     through the same path.** `cameraShots` is the optional scene section
+     (`cameraId`, `animationId`, `enter/exit {duration,easing}`, `play
+     {start,speed,loop,duration}`, optional `returnTo`, `lockInput`).
+     `engine/src/camera-shot.js` blends camera poses with quaternion slerp (no
+     Euler flips), samples the reveal camera's clip, captures its exact ending
+     pose, then glides to `defaultPose` evaluated every fixed step (so an
+     attached/moving default camera is met where it is); starting another shot
+     or calling stop begins from the currently presented pose. Camera-shot
+     input lock freezes actions in `runtime/game.js` and the Lili physics plugin
+     while still advancing camera state. Stage triggers, timeline events and
+     public APIs expose `playCameraShot`/`stopCameraShot`; renderer/game API
+     events report start/phase/end (cameraShotStart, Phase, End). Editor camera
+     inspector's Reveal shot block creates/edits shots (animation, enter/exit
+     duration+easing, return target, lock input) and Preview runs a deterministic
+     non-destructive viewport preview (`previewCameraShot(...,{auto:false})` +
+     `advanceCameraShotPreview`). `camera-shot-check` (35 assertions) verifies
+     schema fallbacks, enter midpoint easing, clip sampling (mid-play eye
+     [1.96,116.26,191.87]), live default return, interruption/stop, lock input,
+     deterministic snapshots, inspector authoring/undo/scene.json, preview
+     phases/restored view mode and Play trigger execution. Lili exports vendor
+     `camera-shot.js`; an exported Lili renderer plays the same reveal shot in
+     fixed steps and matches editor Play camera matrices (<1e-2) while
+     preserving frame parity SSIM 0.9991 / MAE 0.1281.
+199. **Timeline events fire on fixed-step clip crossings, survive loop wraps
+     deterministically, and sequential zero-gap events stack with an instant
+     connector.** Animation and camera clips carry optional `events`:
+     `{id,name,time,duration,action,endAction?}`. `engine/src/timeline-events.js`
+     fires point/start crossings in `(previous, next]` (t=0 included on clip
+     start/restart), splits loop wraps into `[prev,duration]` then `[0,next]`,
+     emits endAction when an interval end is crossed, and sorts candidates by
+     (time, list order, start-before-end). Trackers are keyed by clip
+     playback session or machine state epoch so restarts/loops fire again while
+     equal-input runs stay bit-identical; runtime snapshots retain the last 64
+     fired events. Actions reuse the trigger executor (emit, camera shots,
+     camera animations, level/spawn, animation parameter/trigger) in editor
+     Play, Lili renderer + game API, and runtime. Timeline shows an Events lane
+     above value tracks: blocks are assigned greedy rows, so overlapping or
+     touching events stack vertically (an event ending exactly when the next
+     starts is placed in the next row) and an orange diamond connector marks the
+     instant handoff; dragging an event near another's end/start snaps to an
+     exact handoff. Duplicate-time keys use the same instant-marker rule.
+     Side-panel controls add/delete/edit name/time/duration/action, are
+     undoable and serialize to scene.json; layout reports `eventBlocks` and
+     `instantEventPairs`. `timeline-event-check` (29 assertions) covers
+     normalization/clamping/round-trip, point/interval/end/loop-wrap ordering,
+     once-per-loop firing, runtime action dispatch (camera shot, animation
+     parameter, emit), restart sessions, event lane stacking (rows 0/1, y 28/48,
+     instant pair A->B at x 114), drag-snap to 0.8 forming B->D, UI edit/undo,
+     add/delete and scene.json round-trip. `lilis-check` verifies a walk-clip
+     event fires in both editor Play and the exported Lili game.
 
 ## Retained textured-plane runtime
 
@@ -3316,13 +3431,64 @@ topological order.
   `createGame` for runtime changes.
 - **Slice demo:** `demos/slice/scene.json` carries `player-camera`:
   camera child attached to `actor`, local position `[0,70,210]`, look-at local
-  point `[0,4,0]`, `positionLag: 0.03`, `rotationLag: 0.22`. Pip is a
-  camera-facing billboard, so `/play` is a Paper Mario-style third-person view:
-  position tracks almost immediately while yaw swings around smoothly. Measured
-  after a 90° turn: 0.1 s rotation residual 57.13°, position residual 3.567
-  units, aim dot 0.9999; settled after ~1.1 s at 0.61° and 0.106 units. The
-  editor shows the attached camera frustum; Lili parity for the attached scene
-  is SSIM 0.9991 / MAE 0.1281.
+  point `[0,4,0]`, `positionLag: 0.03`, `follow.rotationMode: 'locked'`.
+  `play.cameraTurn` maps the `rotateCamera` action (keyboard `E`, controller
+  `rb`) to a 90° toggle with a 0.16 s visual swing; movement is camera-relative
+  through left stick / WASD. Pip is a camera-facing billboard, so `/play` is a
+  Paper Mario-style locked-direction third-person view: position follows
+  near-instantly while the camera yaw stays fixed until the rotate action.
+  The editor shows the attached camera frustum; Lili parity for the attached
+  scene is SSIM 0.9991 / MAE 0.1281.
+
+### Input, movement frames, locked cameras, timing functions and timeline events
+
+- **Input:** the optional `input` section stores `movementFrame` (`world`,
+  `camera`, `character`) and named actions. Defaults are move = left stick +
+  WASD/arrows, jump = controller `a` + Space, rotateCamera = controller `rb` +
+  key `E`. The editor's **Controls** panel edits the frame and action
+  keyboard/controller bindings (undoable, saved in scene.json) and shows
+  Lux-Pad connection state; **Save/Reset profile** stores hardware remap
+  profiles in localStorage via Lux-Pad's `createProfileStore`. The vendored
+  Lux-Pad 0.2.0 bundle (`app/vendor/lux-pad.js`, MIT + SDL notices) is used only
+  by `app/input/lux-pad-input.js` and the exported Lili input plugin; the
+  simulation consumes plain action snapshots. `window.__scene3d`
+  exposes `inputConfig()`, `setInputConfig()`, `updateActionBinding()`,
+  `setPlayActions()`, `controllerState()`, `saveControllerProfile()` and
+  `resetControllerProfile()`.
+- **Locked camera:** attachment follow has `rotationMode: 'parent'` (default
+  follow rotation) or `'locked'`. Locked cameras track position with
+  `positionLag` but hold a world yaw; right is a decrease of R_y yaw by
+  `stepDegrees` (looking -Z turns to +X). `play.cameraTurn` selects
+  action, step, `toggle|cycleRight|cycleLeft` and transition seconds; editor
+  camera inspector shows Orientation, Turn action, Step, Time and Turn mode
+  when a locked attachment is selected. Logical forward switches immediately,
+  the visual yaw eases deterministic smoothstep, and the camera orbits the
+  player. Runtime snapshots include `cameraTurn`.
+- **Timing functions:** timeline side panel has Easing presets plus custom
+  cubic-bezier and steps controls, with a live curve preview. Segment glyphs
+  appear directly on track lines in `drawTimelineGraph`, and duplicate-time
+  keys draw an instant connector with vertically stacked diamonds. Camera shot
+  enter/exit and state-machine transitions use the same easing specs.
+- **Reveal cameras / camera shots:** any scene camera can own a reveal shot
+  (Animation clip, Enter/Exit duration + easing, Return camera, Lock input,
+  Preview/Stop). Trigger action select gains Play camera shot and Stop camera
+  shot; events/API can launch the same shot. Preview uses the viewport camera
+  view non-destructively and restores the saved Orbit/Camera mode when done.
+  `window.__scene3d` exposes `cameraShots()`, `addCameraShot()`,
+  `updateCameraShot()`, `deleteCameraShot()`, `previewCameraShot()`,
+  `stopCameraShotPreview()`, `advanceCameraShotPreview()`,
+  `cameraShotPreviewState()`, plus Play hooks `playCameraShot()`,
+  `stopPlayCameraShot()`, `playCameraShotState()`.
+- **Timeline events:** each animation/camera clip may carry `events`. The
+  timeline Events lane draws point/interval blocks, stacks overlapping/touching
+  events vertically and draws an instant connector when one event ends exactly
+  where the next begins. Click selects; drag moves and snaps to adjacent
+  event boundaries; side controls edit name, time, duration, action type and
+  target/parameter. APIs: `timelineEvents()`, `addTimelineEvent()`,
+  `updateTimelineEvent()`, `deleteTimelineEvent()`, `selectTimelineEvent()`,
+  and `timelineGraphLayout()` includes `eventLane`, `eventBlocks` and
+  `instantEventPairs`. Events fire deterministically in editor Play, runtime,
+  Lili renderer + game API and snapshot logs.
 
 ## Multiple cameras and camera animation
 
@@ -4109,6 +4275,37 @@ interpretable.
   project dirty while selecting an object does not. A raster fixture in
   `corpus/probe/` proves original image bytes survive the round-trip.
 
+- Input / locked-camera checks: `node tools/input-check.mjs` (51 assertions)
+  covers schema defaults and custom bindings, keyboard diagonal normalization,
+  world/camera/character movement frames, rotated basis signs, the vendored
+  Lux-Pad 0.2.0 adapter against a synthetic standard Xbox gamepad (deadzone,
+  left stick y inversion, A/RB actions, profiles), locked camera rig toggle and
+  transition (logical immediate, visual -20.87° at 0.1 s settling to -90°),
+  camera-relative right/forward/back movement, toggle-back, determinism and
+  runtime snapshots, editor Controls bindings/undo, camera inspector locked
+  fields, editor Play synthetic stick/turn/stop, and the slice demo E toggle
+  and movement. Screenshot: `out/input-check/demo-locked-camera.png`.
+- Timing / timeline easing checks: `node tools/easing-check.mjs` (29 assertions)
+  covers legacy curve bit-identity, 35+ presets, cubic-bezier reference
+  0.775561, steps start/end, schema round-trip, object/camera/state-machine
+  sampling, timeline preset/custom bezier/steps editing and undo, segment
+  easing glyphs and stacked duplicate-time keys. Screenshot:
+  `out/easing-check/timeline-easing.png`.
+- Reveal camera shot checks: `node tools/camera-shot-check.mjs` (35 assertions)
+  covers schema fallbacks, enter/play/exit controller, live default return,
+  interruption/stop, trigger + API execution, input lock, deterministic
+  snapshots, inspector authoring/preview/undo, scene.json and Play trigger flows.
+  Lili check also compares export reveal-shot camera pose with editor Play and
+  confirms shot phase parity. Screenshot: `out/camera-shot-check/play-reveal.png`.
+- Timeline event checks: `node tools/timeline-event-check.mjs` (29 assertions)
+  covers normalization, point/interval/end/loop-wrap crossing order,
+  once-per-loop fixed-step firing, camera clip restart sessions, runtime event
+  actions (emit, animation parameter, camera shot), deterministic snapshots,
+  event lane stacking with instant connector, drag snap, side-panel editing,
+  add/delete/undo and scene.json round-trip. Lili check verifies a walk-clip
+  event fires in both editor Play and the exported game. Screenshot:
+  `out/timeline-event-check/timeline-events.png`.
+
 - Attachment and follow-camera checks: `node tools/attachment-check.mjs` (59
   assertions) covers schema migration/normalization, rigid parent*local
   composition, topological chains, cycle skipping, lookAt orientation,
@@ -4538,7 +4735,12 @@ version that exercises the real contract; polish belongs to Milestone B.
   side colours are acceptable. Paint/carve tools are Milestone B.
 
 **A9. Shared input layer with Lux-Pad.**
-- Add a deterministic input adapter shared by editor Play, the runtime and the Lili
+- **Implemented:** vendored Lux-Pad 0.2.0 adapter, pure action/movement
+  snapshot, left stick + keyboard bindings, locked camera 90° turn, editor
+  Controls panel, profile save/reset, exported Lili input plugin and
+  `tools/input-check.mjs`. Remaining: full action capture/rebinding UI and
+  contexts, hardware remap wizard UI, right-stick camera look, touch/mouse.
+- Original target: Add a deterministic input adapter shared by editor Play, the runtime and the Lili
   renderer: keyboard + [Lux-Pad](https://github.com/L1lith/Lux-Pad) (0.2.x)
   gamepad state sampled once per animation frame into a plain action snapshot
   (`moveX`, `moveZ`, `jump`, `interact`, `confirm`, `cancel`, `menu`, …) with
@@ -4591,13 +4793,13 @@ version that exercises the real contract; polish belongs to Milestone B.
   records; Stop restores the authored view exactly. Exports use the active
   camera or the sampled clip pose. The Lili renderer plugin and game API expose
   the same camera actions.
-- **Gameplay camera foundation:** generalized object/camera attachments are in
-  (`attachments` optional section + `engine/src/attachments.js`) with rigid
-  local offsets, optional parent-space look-at, deterministic fixed-step
-  position/rotation follow lag, editor authoring and the slice demo's
-  third-person camera. Remaining camera work: look-ahead/dead zones,
-  camera zones/volumes and blended transitions, camera-relative character
-  movement, occlusion/collision avoidance, and triggerable shakes.
+- **Gameplay camera foundation:** generalized object/camera attachments
+  (`attachments`), locked-direction camera rig + 90° turn action
+  (`input`, `camera-rig.js`), camera-relative movement frames, and triggerable
+  reveal camera shots with enter/play/exit glide (`cameraShots`,
+  `camera-shot.js`) are in. Remaining camera work: look-ahead/dead zones,
+  camera zones/volumes and blended transitions, occlusion/collision
+  avoidance, triggerable shakes and cross-fades between camera clips.
 - Exit: two cameras switch in editor Play and the exported Lili project with
   identical camera matrices; a keyed camera flythrough scrubs and plays back
   deterministically; an attached follow camera lags rotation while tracking
@@ -4894,16 +5096,18 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
     WGSL shaders.
 
 
-29. Camera foundation limits: multiple cameras, keyframed camera clips and
-    generalized attached follow cameras (position/rotation lag + parent-space
-    look-at) are implemented, but look-ahead/dead zones, camera zones/volumes
-    with blended transitions, occlusion avoidance, camera shake and
-    camera-relative character movement are still missing, and there is no
-    automatic cross-fade between camera clips. Camera clips animate a clip's
-    bound camera on the fixed clock and override an attached camera while
-    running. The Lili renderer resolves the active camera, clips and
-    attachments but, like the retained runtime, only implements
-    perspective/orthographic projection; fisheye remains an editor/export path.
+29. Camera foundation limits: multiple cameras, keyframed camera clips,
+    generalized attached follow cameras, locked-direction cameras with
+    action-driven 90° turns, camera-relative movement and triggerable reveal
+    camera shots (enter/play/exit back to the live default pose) are
+    implemented. Still missing: look-ahead/dead zones, camera zones/volumes
+    with blended transitions, automatic cross-fades between camera clips,
+    occlusion avoidance, camera shakes and shot-to-shot queues (a new shot
+    interrupts the current one). Camera clips animate a clip's bound camera on
+    the fixed clock and override an attached camera while running. The Lili
+    renderer resolves the active camera, clips, attachments and shots but, like
+    the retained runtime, only implements perspective/orthographic projection;
+    fisheye remains an editor/export path.
 30. Attachment limits: one effective parent attachment per child (first in
     list order); anchors are object/camera roots only—named SVG part attach
     points are reserved by `anchor` but not resolved yet. Attachment transforms
@@ -4913,6 +5117,25 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
     Setpiece scene. A camera attachment is authored/edited in the inspector,
     not via a dedicated transform gizmo, and parent-space look-at overrides
     local rotation while present.
+31. Input limits: action bindings and movement frames are data-driven, but the
+    Controls panel only edits the built-in/default actions (extra actions can
+    be authored in scene JSON; capture-next-button/key UI, contexts, action
+    remapping wizard and gamepad deadzone UI are future work). Hardware remap
+    profiles use Lux-Pad's localStorage ProfileStore and Save/Reset buttons;
+    there is no full remap wizard panel yet. The editor vendors the full
+    Lux-Pad bundle (438 KB) for out-of-box controller recognition; the exported
+    Lili project also vendors that bundle while declaring `lux-pad@0.2.0`.
+    Mouse/touch input and right-stick camera look are not implemented.
+32. Camera-shot / timeline-event limits: reveal camera shots assume matching
+    lens types across the transition (lens switches at the target end rather
+    than interpolating focal families); reveal-clip timeline events are not
+    fired inside the shot controller (use events on world/global camera play or
+    state-machine clips). Event blocks edit start time/duration/action through
+    the side panel and drag changes start time only; interval end handles are
+    not drag-resizable. Event actions reuse the trigger-action executor and do
+    not run arbitrary custom code directly (custom Lili plugins can listen to
+    emitted timelineEvent/trigger events). Timeline event playback in the editor
+    is scrub-only; firing happens in editor Play, runtime, Lili and exports.
 
 ## Conventions
 

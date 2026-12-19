@@ -147,10 +147,28 @@ function openDatabase() {
 async function idbSet(store, key, value) {
   const database = await openDatabase();
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { database.close(); } catch {}
+      if (error) reject(error);
+      else resolve();
+    };
     const transaction = database.transaction(store, 'readwrite');
-    transaction.objectStore(store).put(value, key);
-    transaction.oncomplete = () => { database.close(); resolve(); };
-    transaction.onerror = () => { database.close(); reject(transaction.error); };
+    // A stalled I/O transaction (or a non-cloneable directory handle) must not
+    // block startup restore forever; rememberProject catches a rejected write.
+    const timer = setTimeout(() => finish(new Error('IndexedDB write timed out')), 8000);
+    transaction.oncomplete = () => finish();
+    transaction.onerror = () => finish(transaction.error || new Error('IndexedDB transaction failed'));
+    transaction.onabort = () => finish(transaction.error || new Error('IndexedDB transaction aborted'));
+    try {
+      transaction.objectStore(store).put(value, key);
+    } catch (error) {
+      try { transaction.abort(); } catch {}
+      finish(error);
+    }
   });
 }
 
@@ -158,9 +176,12 @@ async function idbGet(store, key) {
   const database = await openDatabase();
   return new Promise((resolve, reject) => {
     const transaction = database.transaction(store, 'readonly');
+    let value = null;
     const request = transaction.objectStore(store).get(key);
-    request.onsuccess = () => { database.close(); resolve(request.result ?? null); };
-    request.onerror = () => { database.close(); reject(request.error); };
+    request.onsuccess = () => { value = request.result ?? null; };
+    transaction.oncomplete = () => { database.close(); resolve(value); };
+    transaction.onerror = () => { database.close(); reject(transaction.error); };
+    transaction.onabort = () => { database.close(); reject(transaction.error || new Error('IndexedDB read aborted')); };
   });
 }
 
