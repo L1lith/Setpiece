@@ -80,6 +80,13 @@ import {
   defaultPlaySection,
 } from '../engine/src/scene-schema.js';
 import {
+  evaluateEasing,
+  normalizeEasing,
+  sampleEasingCurve,
+  easingKind,
+  EASING_PRESETS,
+} from '../engine/src/easing.js';
+import {
   defaultInputSection,
   normalizeInputSection,
   normalizeCameraTurnConfig,
@@ -415,6 +422,18 @@ const timelinePartSelect = document.getElementById('timeline-part');
 const timelinePropertySelect = document.getElementById('timeline-property');
 const timelineValueInputs = ['timeline-value-x', 'timeline-value-y', 'timeline-value-z']
   .map((id) => document.getElementById(id));
+const timelineEasingSelect = document.getElementById('timeline-easing');
+const timelineEasingBezier = document.getElementById('timeline-easing-bezier');
+const timelineEasingSteps = document.getElementById('timeline-easing-steps');
+const timelineEaseInputs = {
+  x1: document.getElementById('timeline-ease-x1'),
+  y1: document.getElementById('timeline-ease-y1'),
+  x2: document.getElementById('timeline-ease-x2'),
+  y2: document.getElementById('timeline-ease-y2'),
+  count: document.getElementById('timeline-ease-count'),
+  position: document.getElementById('timeline-ease-position'),
+};
+const timelineEasingPreview = document.getElementById('timeline-easing-preview');
 const timelineScrub = document.getElementById('timeline-scrub');
 const timelineTimeEl = document.getElementById('timeline-time');
 const timelineClearPreview = document.getElementById('timeline-clear-preview');
@@ -4264,6 +4283,145 @@ function selectedTimelineKey() {
   return { clip, track, key, keyIndex: track.keys.indexOf(key) };
 }
 
+const TIMELINE_EASING_CHOICES = [
+  ...EASING_PRESETS,
+  'cubicBezier',
+  'steps',
+];
+
+function ensureTimelineEasingOptions() {
+  if (!timelineEasingSelect || timelineEasingSelect.options.length) return;
+  for (const name of TIMELINE_EASING_CHOICES) {
+    const option = document.createElement('option');
+    option.value = name;
+    option.textContent = name === 'cubicBezier' ? 'Custom bezier'
+      : name === 'steps' ? 'Custom steps'
+        : name.charAt(0).toUpperCase() + name.slice(1);
+    timelineEasingSelect.appendChild(option);
+  }
+}
+
+function drawTimelineEasingPreview(easing) {
+  if (!timelineEasingPreview) return;
+  const ctx = timelineEasingPreview.getContext('2d');
+  const width = timelineEasingPreview.width;
+  const height = timelineEasingPreview.height;
+  ctx.clearRect(0, 0, width, height);
+  ctx.fillStyle = '#111317';
+  ctx.fillRect(0, 0, width, height);
+  const left = 8;
+  const right = width - 8;
+  const top = 6;
+  const bottom = height - 6;
+  ctx.strokeStyle = 'rgba(255,255,255,0.07)';
+  ctx.lineWidth = 1;
+  for (const t of [0, 0.5, 1]) {
+    const x = Math.round(left + (right - left) * t) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(x, top);
+    ctx.lineTo(x, bottom);
+    ctx.stroke();
+    const y = Math.round(bottom - (bottom - top) * t) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(left, y);
+    ctx.lineTo(right, y);
+    ctx.stroke();
+  }
+  ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+  ctx.beginPath();
+  ctx.moveTo(left, bottom);
+  ctx.lineTo(right, top);
+  ctx.stroke();
+  const points = sampleEasingCurve(easing, 48);
+  ctx.strokeStyle = '#5b8cff';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  points.forEach((point, index) => {
+    const x = left + point.x * (right - left);
+    const y = bottom - Math.max(-0.15, Math.min(1.15, point.y)) * (bottom - top);
+    if (index === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+}
+
+function readTimelineEasingControls(baseType = 'cubicBezier') {
+  if (baseType === 'steps') {
+    return normalizeEasing({
+      type: 'steps',
+      count: Number(timelineEaseInputs.count?.value) || 4,
+      position: timelineEaseInputs.position?.value === 'start' ? 'start' : 'end',
+    });
+  }
+  return normalizeEasing({
+    type: 'cubicBezier',
+    x1: Number(timelineEaseInputs.x1?.value ?? 0.42),
+    y1: Number(timelineEaseInputs.y1?.value ?? 0),
+    x2: Number(timelineEaseInputs.x2?.value ?? 0.58),
+    y2: Number(timelineEaseInputs.y2?.value ?? 1),
+  });
+}
+
+function syncTimelineEasingUI(selection) {
+  ensureTimelineEasingOptions();
+  if (!timelineEasingSelect) return;
+  const enabled = Boolean(selection);
+  timelineEasingSelect.disabled = !enabled;
+  if (!selection) {
+    timelineEasingSelect.value = 'linear';
+    if (timelineEasingBezier) timelineEasingBezier.hidden = true;
+    if (timelineEasingSteps) timelineEasingSteps.hidden = true;
+    drawTimelineEasingPreview('linear');
+    return;
+  }
+  const easing = normalizeEasing(selection.key.easing);
+  const isObject = easing && typeof easing === 'object';
+  const type = easing?.type || null;
+  timelineEasingSelect.value = type === 'cubicBezier' ? 'cubicBezier'
+    : type === 'steps' ? 'steps'
+      : easing;
+  if (timelineEasingBezier) timelineEasingBezier.hidden = type !== 'cubicBezier';
+  if (timelineEasingSteps) timelineEasingSteps.hidden = type !== 'steps';
+  if (type === 'cubicBezier') {
+    for (const key of ['x1', 'y1', 'x2', 'y2']) {
+      if (timelineEaseInputs[key]) timelineEaseInputs[key].value = String(easing[key]);
+    }
+  } else if (type === 'steps') {
+    if (timelineEaseInputs.count) timelineEaseInputs.count.value = String(easing.count);
+    if (timelineEaseInputs.position) timelineEaseInputs.position.value = easing.position;
+  } else if (isObject) {
+    // no other object forms today
+  }
+  drawTimelineEasingPreview(easing);
+}
+
+function applyTimelineKeyEasing(easing) {
+  const selection = selectedTimelineKey();
+  if (!selection) return null;
+  const historyBefore = captureHistorySnapshot();
+  selection.key.easing = normalizeEasing(easing);
+  pushHistory(historyBefore);
+  markProjectDirty();
+  syncTimelineUI();
+  if (state.animationPreview) applyTimelinePreview();
+  requestFullRender();
+  return selection.key.easing;
+}
+
+timelineEasingSelect?.addEventListener('change', () => {
+  const value = timelineEasingSelect.value;
+  if (value === 'cubicBezier') applyTimelineKeyEasing(readTimelineEasingControls('cubicBezier'));
+  else if (value === 'steps') applyTimelineKeyEasing(readTimelineEasingControls('steps'));
+  else applyTimelineKeyEasing(value);
+});
+for (const input of Object.values(timelineEaseInputs)) {
+  input?.addEventListener('change', () => {
+    const value = timelineEasingSelect?.value;
+    if (value === 'cubicBezier') applyTimelineKeyEasing(readTimelineEasingControls('cubicBezier'));
+    else if (value === 'steps') applyTimelineKeyEasing(readTimelineEasingControls('steps'));
+  });
+}
+
 function ensureTimelineEditable() {
   if (!state.playback?.active) return false;
   if (!state.playback.paused) {
@@ -5089,11 +5247,15 @@ function previewTimelineState(name, { time = null } = {}) {
       const blend = !sameState && hadPreview && fromClip && fromClip.id !== clip.id
         ? timelineTransitionBlend(machine, previousStateName, stateEntry.name)
         : 0;
+      const transitionDef = (machine?.transitions || []).find((entry) => (
+        entry.from === previousStateName && entry.to === stateEntry.name
+      ));
       state.timelineTransition = blend > 1e-4 ? {
         fromClipId: fromClip.id,
         fromTime: previousTime,
         elapsed: 0,
         duration: blend,
+        easing: normalizeEasing(transitionDef?.easing ?? machine?.defaultBlendEasing ?? 'linear'),
         toClipId: clip.id,
         fromState: previousStateName,
         toState: stateEntry.name,
@@ -5232,6 +5394,7 @@ function syncTimelineUI() {
     setTimelineValueInputs(timelinePropertySelect.value || 'position',
       authoredCameraTimelineValue(timelinePropertySelect.value || 'position'));
   }
+  syncTimelineEasingUI(selection);
   if (state.timelineStateName) {
     const machine = selectedObject()
       ? state.stateMachines.find((entry) => entry.objectId === selectedObject().id) || null
@@ -5436,7 +5599,7 @@ function applyTimelinePreview() {
     const toClip = state.animations.find((entry) => entry.id === transition.toClipId);
     if (fromClip && toClip) {
       const raw = Math.max(0, Math.min(1, transition.elapsed / transition.duration));
-      const weight = raw * raw * (3 - 2 * raw);
+      const weight = evaluateEasing(transition.easing ?? 'linear', raw);
       const fromDuration = Math.max(0.05, Number(fromClip.duration) || 1);
       const fromTime = fromClip.loop === false
         ? Math.min(Math.max(0, transition.fromTime), fromDuration - 1e-6)
@@ -5687,6 +5850,8 @@ function drawTimelineGraph() {
     ruler: TIMELINE_GRAPH_RULER,
     rowHeight: TIMELINE_GRAPH_ROW,
     rows: [],
+    easingSegments: [],
+    instantKeys: [],
   };
   if (!clip) {
     ctx.fillStyle = '#5f626b';
@@ -5808,10 +5973,112 @@ function drawTimelineGraph() {
       if (started) ctx.stroke();
       ctx.globalAlpha = 1;
     }
+    // Duplicate-time key groups represent an instant change. Draw a vertical
+    // instant connector and stack their diamonds vertically so both sides are
+    // readable instead of one hiding the other.
+    const duplicateGroups = new Map();
     track.keys.forEach((key, keyIndex) => {
+      const groupKey = (Math.round((Number(key.time) || 0) * 10000) / 10000).toFixed(4);
+      if (!duplicateGroups.has(groupKey)) duplicateGroups.set(groupKey, []);
+      duplicateGroups.get(groupKey).push({ key, keyIndex });
+    });
+    for (const [groupKey, group] of duplicateGroups) {
+      if (group.length < 2) continue;
+      const time = Number(groupKey);
+      const x = timeToX(time);
+      ctx.save();
+      ctx.strokeStyle = 'rgba(255,179,71,0.72)';
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(x, top - 2);
+      ctx.lineTo(x, bottom + 2);
+      ctx.stroke();
+      ctx.restore();
+      layout.instantKeys.push({
+        trackIndex,
+        time,
+        x,
+        count: group.length,
+        keys: group.map((entry) => Number(entry.key.time) || 0),
+      });
+    }
+    // Easing glyphs sit directly on each segment between adjacent keys, so a
+    // timing function is visible even when channel values are constant or when
+    // two channels overlap.
+    for (let index = 0; index < track.keys.length - 1; index++) {
+      const from = track.keys[index];
+      const to = track.keys[index + 1];
+      const span = (Number(to.time) || 0) - (Number(from.time) || 0);
+      if (span <= 1e-5) continue;
+      const x0 = timeToX(from.time);
+      const x1 = timeToX(to.time);
+      if (x1 - x0 < 14) continue;
+      const easing = normalizeEasing(from.easing);
+      const kind = easingKind(easing);
+      const colour = kind === 'in' ? '#ffb347'
+        : kind === 'out' ? '#5b8cff'
+          : kind === 'inOut' ? '#38d39f'
+            : kind === 'step' || kind === 'steps' ? '#a78bfa'
+              : kind === 'cubicBezier' ? '#e879f9'
+                : kind === 'custom' ? '#f472b6'
+                  : '#8a919e';
+      const glyphWidth = Math.min(22, x1 - x0 - 6);
+      const glyphHeight = 13;
+      const gx = (x0 + x1) / 2 - glyphWidth / 2;
+      const gy = y0 + (TIMELINE_GRAPH_ROW - glyphHeight) / 2;
+      const selectedSegment = Boolean(selection && selection.track === track && selection.key === from);
+      ctx.save();
+      ctx.fillStyle = 'rgba(15,17,22,0.84)';
+      ctx.strokeStyle = selectedSegment ? '#ffffff' : 'rgba(255,255,255,0.13)';
+      ctx.lineWidth = selectedSegment ? 1.4 : 1;
+      ctx.beginPath();
+      const radius = 3;
+      ctx.moveTo(gx + radius, gy);
+      ctx.lineTo(gx + glyphWidth - radius, gy);
+      ctx.quadraticCurveTo(gx + glyphWidth, gy, gx + glyphWidth, gy + radius);
+      ctx.lineTo(gx + glyphWidth, gy + glyphHeight - radius);
+      ctx.quadraticCurveTo(gx + glyphWidth, gy + glyphHeight, gx + glyphWidth - radius, gy + glyphHeight);
+      ctx.lineTo(gx + radius, gy + glyphHeight);
+      ctx.quadraticCurveTo(gx, gy + glyphHeight, gx, gy + glyphHeight - radius);
+      ctx.lineTo(gx, gy + radius);
+      ctx.quadraticCurveTo(gx, gy, gx + radius, gy);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      const points = sampleEasingCurve(easing, 16);
+      ctx.strokeStyle = colour;
+      ctx.lineWidth = 1.35;
+      ctx.beginPath();
+      points.forEach((point, pointIndex) => {
+        const px = gx + 2 + point.x * (glyphWidth - 4);
+        const clamped = Math.max(-0.25, Math.min(1.25, point.y));
+        const py = gy + glyphHeight - 2 - clamped * (glyphHeight - 4);
+        if (pointIndex === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+      ctx.restore();
+      layout.easingSegments.push({
+        trackIndex,
+        time: Number(from.time) || 0,
+        endTime: Number(to.time) || 0,
+        x: (x0 + x1) / 2,
+        width: glyphWidth,
+        easing,
+        kind,
+      });
+    }
+    track.keys.forEach((key, keyIndex) => {
+      const groupKey = (Math.round((Number(key.time) || 0) * 10000) / 10000).toFixed(4);
+      const group = duplicateGroups.get(groupKey) || [];
+      const stackIndex = group.findIndex((entry) => entry.key === key);
+      const stackOffset = group.length > 1
+        ? (stackIndex - (group.length - 1) / 2) * 6
+        : 0;
       for (let channel = 0; channel < domain.channels; channel++) {
         const x = timeToX(key.time);
-        const y = valueToY(timelineChannelValue(track, key.value, channel));
+        const y = valueToY(timelineChannelValue(track, key.value, channel)) + stackOffset;
         const colour = timelineChannelColors(track, channel);
         const selected = Boolean(selection && selection.track === track && selection.key === key);
         drawTimelineDiamond(ctx, x, y, selected ? 5.6 : 4.2);
@@ -20768,7 +21035,22 @@ window.__scene3d = {
           channel: point.channel,
         })),
       } : null)),
+      easingSegments: (timelineGraphLayout.easingSegments || []).map((entry) => ({
+        ...entry,
+        easing: typeof entry.easing === 'object' ? JSON.parse(JSON.stringify(entry.easing)) : entry.easing,
+      })),
+      instantKeys: (timelineGraphLayout.instantKeys || []).map((entry) => ({
+        ...entry,
+        keys: entry.keys.slice(),
+      })),
     };
+  },
+  timelineSelectedEasing() {
+    const selection = selectedTimelineKey();
+    return selection ? normalizeEasing(selection.key.easing) : null;
+  },
+  setTimelineKeyEasing(easing) {
+    return applyTimelineKeyEasing(easing);
   },
   setCollider(objectId, spec = {}) {
     const historyBefore = captureHistorySnapshot();

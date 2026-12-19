@@ -8,6 +8,7 @@
 // the editor writes.
 
 import * as M4 from './mat4.js';
+import { normalizeEasing } from './easing.js';
 import {
   defaultInputSection,
   normalizeInputSection,
@@ -601,9 +602,7 @@ function normalizeAnimation(entry, index) {
         .map((key) => ({
           time: Math.max(0, Number(key.time)),
           value: clone(key.value),
-          easing: ['linear', 'step', 'easeIn', 'easeOut', 'easeInOut'].includes(key.easing)
-            ? key.easing
-            : 'linear',
+          easing: normalizeEasing(key.easing),
         }))
         .sort((a, b) => a.time - b.time),
       ...(Array.isArray(track.pivot) && track.pivot.length >= 2
@@ -617,12 +616,14 @@ function normalizeAnimation(entry, index) {
 
 function normalizeStateMachine(entry, index) {
   const defaultBlend = Math.max(0, finiteNumber(entry?.defaultBlend ?? entry?.blend, 0.2));
+  const defaultBlendEasing = normalizeEasing(entry?.defaultBlendEasing ?? entry?.blendEasing ?? 'linear');
   const machine = {
     id: String(entry?.id || `stateMachine${index + 1}`),
     name: String(entry?.name || entry?.id || `State Machine ${index + 1}`),
     objectId: String(entry?.objectId || ''),
     defaultState: String(entry?.defaultState || ''),
     defaultBlend,
+    defaultBlendEasing,
     parameters: (Array.isArray(entry?.parameters) ? entry.parameters : [])
       .filter((parameter) => parameter && typeof parameter.name === 'string')
       .map((parameter) => ({
@@ -657,6 +658,7 @@ function normalizeStateMachine(entry, index) {
         blend: transition.blend == null
           ? defaultBlend
           : Math.max(0, finiteNumber(transition.blend, 0)),
+        easing: normalizeEasing(transition.easing ?? defaultBlendEasing),
       })),
   };
   return machine;
@@ -696,9 +698,7 @@ function normalizeCameraAnimation(entry, index, cameraIds, fallbackCameraId) {
         return {
           time: Math.max(0, Number(key.time)),
           value,
-          easing: ['linear', 'step', 'easeIn', 'easeOut', 'easeInOut'].includes(key.easing)
-            ? key.easing
-            : 'linear',
+          easing: normalizeEasing(key.easing),
         };
       })
       .filter(Boolean)
