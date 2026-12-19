@@ -77,7 +77,13 @@ import {
   normalizeAttachment,
   defaultWorldLight,
   defaultWorldSection,
+  defaultPlaySection,
 } from '../engine/src/scene-schema.js';
+import {
+  defaultInputSection,
+  normalizeInputSection,
+  normalizeCameraTurnConfig,
+} from '../engine/src/input.js';
 import {
   createEditorState,
   captureHistorySnapshot as captureSnapshot,
@@ -356,6 +362,18 @@ const attachmentRotationLagInput = document.getElementById('att-rot-lag');
 const attachmentLookEnabled = document.getElementById('att-look-enabled');
 const attachmentLookInputs = ['att-look-x', 'att-look-y', 'att-look-z'].map((id) => document.getElementById(id));
 const attachmentDetachButton = document.getElementById('attachment-detach');
+const attachmentRotationModeSelect = document.getElementById('att-rotation-mode');
+const attachmentLockedControls = document.getElementById('att-locked-controls');
+const attachmentTurnActionSelect = document.getElementById('att-turn-action');
+const attachmentTurnStepInput = document.getElementById('att-turn-step');
+const attachmentTurnTimeInput = document.getElementById('att-turn-time');
+const attachmentTurnModeSelect = document.getElementById('att-turn-mode');
+const inputMovementFrameSelect = document.getElementById('input-movement-frame');
+const inputActionListEl = document.getElementById('input-action-list');
+const controllerStatusEl = document.getElementById('controller-status');
+const controllerSaveProfileButton = document.getElementById('controller-save-profile');
+const controllerResetProfileButton = document.getElementById('controller-reset-profile');
+const playHintEl = document.getElementById('play-hint');
 const priorityRow = document.getElementById('priority-row');
 const priorityInput = document.getElementById('render-priority');
 const sideColorRow = document.getElementById('side-color-row');
@@ -1211,6 +1229,7 @@ function restoreHistorySnapshot(snapshot) {
     state.attachments = JSON.parse(JSON.stringify(snapshot.attachments));
   }
   state.attachmentSeq = snapshot.attachmentSeq || state.attachments?.length || 0;
+  if (snapshot.input) state.input = JSON.parse(JSON.stringify(snapshot.input));
   state.cameraClipId = state.cameraAnimations?.[0]?.id || null;
   state.cameraAnimTime = 0;
   stopCameraAnimationPlayback();
@@ -1265,6 +1284,7 @@ function restoreHistorySnapshot(snapshot) {
   state.selectedPart = state.selectedParts.length ? { ...state.selectedParts[state.selectedParts.length - 1] } : null;
   syncToolbar();
   syncLensControls();
+  syncInputUI();
   updateObjectList();
   updateSceneMeta();
   updateInspector();
@@ -1852,6 +1872,7 @@ function attachmentFollowSnapshot(attachment) {
   return {
     positionLag: Math.max(0, Number(follow.positionLag) || 0),
     rotationLag: Math.max(0, Number(follow.rotationLag) || 0),
+    rotationMode: follow.rotationMode === 'locked' ? 'locked' : 'parent',
     lookAt: Array.isArray(look) ? { localPoint: look.slice(0, 3).map((value) => Number(value) || 0) } : null,
   };
 }
@@ -1883,7 +1904,7 @@ function attachTarget(childInput, parentInput, options = {}) {
   if (!local) local = { position: [0, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] };
   const follow = options.follow
     ? attachmentFollowSnapshot({ follow: options.follow })
-    : (existing ? attachmentFollowSnapshot(existing) : { positionLag: 0, rotationLag: 0, lookAt: null });
+    : (existing ? attachmentFollowSnapshot(existing) : { positionLag: 0, rotationLag: 0, rotationMode: 'parent', lookAt: null });
   const index = existing ? state.attachments.indexOf(existing) : state.attachments.length;
   const raw = {
     id: existing?.id || nextAttachmentId(),
@@ -1964,6 +1985,7 @@ function updateAttachmentTarget(childInput, patch = {}) {
     const next = attachmentFollowSnapshot({ follow: { ...follow, ...patch.follow } });
     follow.positionLag = next.positionLag;
     follow.rotationLag = next.rotationLag;
+    follow.rotationMode = next.rotationMode;
     follow.lookAt = next.lookAt;
   }
   const raw = {
@@ -2045,6 +2067,34 @@ function syncAttachmentInspector(object, camera) {
     input.value = roundText(look[index]);
     input.disabled = !follow.lookAt;
   });
+  if (attachmentRotationModeSelect) {
+    attachmentRotationModeSelect.value = follow.rotationMode === 'locked' ? 'locked' : 'parent';
+  }
+  if (attachmentLockedControls) {
+    const lockedCamera = Boolean(camera && follow.rotationMode === 'locked');
+    attachmentLockedControls.hidden = !lockedCamera;
+    if (lockedCamera) {
+      const turn = normalizeCameraTurnConfig(state.play?.cameraTurn);
+      if (attachmentTurnActionSelect) {
+        const actionNames = Object.keys(normalizeInputSection(state.input).actions);
+        if (![...attachmentTurnActionSelect.options].some((option) => option.value === turn.action)) {
+          const option = document.createElement('option');
+          option.value = turn.action;
+          option.textContent = turn.action;
+          attachmentTurnActionSelect.appendChild(option);
+        }
+        for (const option of attachmentTurnActionSelect.options) {
+          if (!actionNames.includes(option.value) && option.value !== turn.action) {
+            option.remove();
+          }
+        }
+        attachmentTurnActionSelect.value = turn.action;
+      }
+      if (attachmentTurnStepInput) attachmentTurnStepInput.value = String(turn.stepDegrees);
+      if (attachmentTurnTimeInput) attachmentTurnTimeInput.value = String(Number(turn.transition.toFixed(3)));
+      if (attachmentTurnModeSelect) attachmentTurnModeSelect.value = turn.mode;
+    }
+  }
 }
 
 function readAttachmentOffsetInputs() {
@@ -2114,6 +2164,213 @@ attachmentDetachButton?.addEventListener('click', () => {
   const child = selectedAttachmentChildRef();
   if (child) detachTarget(child, { keepWorld: true });
 });
+
+function parseKeyCodes(value) {
+  return String(value || '')
+    .split(/[\s,]+/)
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((entry) => (entry === 'Spacebar' ? 'Space' : entry));
+}
+
+function syncInputControllerStatus() {
+  if (!controllerStatusEl) return;
+  const live = playController.controllerState?.() || state.controllerStatus || {};
+  const controller = live.connected ? live.controller : null;
+  controllerStatusEl.textContent = controller
+    ? `Controller: ${controller.name || controller.type || 'Connected'}${controller.mappingSource && controller.mappingSource !== 'standard' ? ` (${controller.mappingSource})` : ''}`
+    : 'Controller: connected during Play (Lux-Pad)';
+}
+
+function syncInputUI() {
+  if (!inputMovementFrameSelect || !inputActionListEl) return;
+  if (!state.input) state.input = defaultInputSection();
+  const normalized = normalizeInputSection(state.input);
+  state.input = normalized;
+  inputMovementFrameSelect.value = normalized.movementFrame;
+  inputActionListEl.replaceChildren();
+  for (const [name, action] of Object.entries(normalized.actions)) {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'input-action';
+    wrapper.dataset.action = name;
+    const title = document.createElement('div');
+    title.className = 'input-action-title';
+    const strong = document.createElement('span');
+    strong.textContent = name;
+    const kind = document.createElement('span');
+    kind.textContent = action.type === 'vector2' ? '2D stick' : 'button';
+    title.append(strong, kind);
+    wrapper.appendChild(title);
+    if (action.type === 'vector2') {
+      const controllerSelect = document.createElement('select');
+      controllerSelect.dataset.role = 'controller';
+      for (const [value, label] of [['leftStick', 'Left stick'], ['dPad', 'D-pad']]) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = label;
+        controllerSelect.appendChild(option);
+      }
+      controllerSelect.value = action.controller;
+      controllerSelect.addEventListener('change', () => {
+        updateActionConfig(name, { controller: controllerSelect.value });
+      });
+      wrapper.appendChild(controllerSelect);
+      const grid = document.createElement('div');
+      grid.className = 'input-move-keys';
+      for (const direction of ['up', 'down', 'left', 'right']) {
+        const label = document.createElement('label');
+        const caption = document.createElement('span');
+        caption.textContent = direction;
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.dataset.direction = direction;
+        input.value = action.keys[direction].join(', ');
+        input.title = `${direction} movement keys (comma-separated KeyboardEvent.code values)`;
+        input.addEventListener('change', () => {
+          updateActionConfig(name, {
+            keys: { ...action.keys, [direction]: parseKeyCodes(input.value) },
+          });
+        });
+        label.append(caption, input);
+        grid.appendChild(label);
+      }
+      wrapper.appendChild(grid);
+    } else {
+      const keyboard = document.createElement('input');
+      keyboard.type = 'text';
+      keyboard.dataset.role = 'keys';
+      keyboard.value = action.keys.join(', ');
+      keyboard.placeholder = 'KeyE, Space';
+      keyboard.title = 'KeyboardEvent.code values (comma-separated)';
+      keyboard.addEventListener('change', () => {
+        updateActionConfig(name, { keys: parseKeyCodes(keyboard.value) });
+      });
+      const pad = document.createElement('input');
+      pad.type = 'text';
+      pad.dataset.role = 'controller';
+      pad.value = action.controller.join(', ');
+      pad.placeholder = 'a, rb';
+      pad.title = 'Lux-Pad canonical inputs (comma-separated buttons/triggers)';
+      pad.addEventListener('change', () => {
+        updateActionConfig(name, {
+          controller: parseKeyCodes(pad.value),
+        });
+      });
+      wrapper.append(keyboard, pad);
+    }
+    inputActionListEl.appendChild(wrapper);
+  }
+  if (playHintEl) {
+    const jumpKeys = normalized.actions.jump?.keys?.[0] || 'Space';
+    const turnKeys = normalized.actions.rotateCamera?.keys?.[0] || 'KeyE';
+    const turnLabel = normalized.movementFrame === 'camera' ? ` · ${turnKeys} turn camera` : '';
+    playHintEl.textContent = `WASD / left stick move · ${jumpKeys} jump${turnLabel}`;
+  }
+  syncInputControllerStatus();
+}
+
+function updateActionConfig(name, patch = {}) {
+  if (!name || !state.input?.actions?.[name]) return null;
+  const before = captureHistorySnapshot();
+  const current = normalizeInputSection(state.input).actions[name];
+  const currentKeys = current.keys && typeof current.keys === 'object' && !Array.isArray(current.keys)
+    ? { ...current.keys }
+    : [...(current.keys || [])];
+  const nextRaw = {
+    ...current,
+    ...patch,
+    keys: patch.keys !== undefined
+      ? (current.type === 'vector2' ? { ...currentKeys, ...patch.keys } : patch.keys)
+      : currentKeys,
+    controller: patch.controller !== undefined ? patch.controller : current.controller,
+  };
+  state.input = normalizeInputSection({
+    ...state.input,
+    actions: { ...state.input.actions, [name]: nextRaw },
+  });
+  pushHistory(before);
+  markProjectDirty();
+  playController.refreshInputConfig?.();
+  syncInputUI();
+  requestRender(1);
+  return state.input.actions[name];
+}
+
+function setInputConfig(patch = {}, options = {}) {
+  const before = options.history === false ? null : captureHistorySnapshot();
+  const next = {
+    ...normalizeInputSection(state.input),
+    ...patch,
+  };
+  if (patch.actions) next.actions = { ...state.input.actions, ...patch.actions };
+  state.input = normalizeInputSection(next);
+  if (before) pushHistory(before);
+  markProjectDirty();
+  playController.refreshInputConfig?.();
+  syncInputUI();
+  return JSON.parse(JSON.stringify(state.input));
+}
+
+function updateCameraTurnConfig(patch = {}, options = {}) {
+  const before = options.history === false ? null : captureHistorySnapshot();
+  state.play = {
+    ...state.play,
+    cameraTurn: normalizeCameraTurnConfig({ ...(state.play.cameraTurn || {}), ...patch }),
+  };
+  if (before) pushHistory(before);
+  markProjectDirty();
+  playController.refreshInputConfig?.();
+  syncAttachmentInspector(selectedObject(), cameraSelected() ? state.camera : null);
+  requestRender(1);
+  return JSON.parse(JSON.stringify(state.play.cameraTurn));
+}
+
+inputMovementFrameSelect?.addEventListener('change', () => {
+  setInputConfig({ movementFrame: inputMovementFrameSelect.value });
+});
+controllerSaveProfileButton?.addEventListener('click', () => {
+  const profile = playController.saveControllerProfile();
+  badgeEl.textContent = profile ? 'controller profile saved' : 'no controller profile';
+  syncInputControllerStatus();
+});
+controllerResetProfileButton?.addEventListener('click', () => {
+  const removed = playController.resetControllerProfile();
+  badgeEl.textContent = removed ? 'controller profile reset' : 'no saved controller profile';
+  syncInputControllerStatus();
+});
+attachmentRotationModeSelect?.addEventListener('change', () => {
+  const child = selectedAttachmentChildRef();
+  if (!child || !attachmentForTarget(child.kind, child.id)) return;
+  const mode = attachmentRotationModeSelect.value === 'locked' ? 'locked' : 'parent';
+  updateAttachmentTarget(child, { follow: { rotationMode: mode } });
+  if (mode === 'locked' && child.kind === 'camera' && !state.play?.cameraTurn?.enabled) {
+    updateCameraTurnConfig({ enabled: true });
+  } else {
+    syncAttachmentInspector(selectedObject(), cameraSelected() ? state.camera : null);
+  }
+});
+for (const input of [attachmentTurnStepInput, attachmentTurnTimeInput]) {
+  input?.addEventListener('change', () => {
+    updateCameraTurnConfig({
+      enabled: true,
+      action: attachmentTurnActionSelect?.value || 'rotateCamera',
+      stepDegrees: Math.max(1, Math.min(180, Number(attachmentTurnStepInput?.value) || 90)),
+      transition: Math.max(0, Number(attachmentTurnTimeInput?.value) || 0),
+      mode: attachmentTurnModeSelect?.value || 'toggle',
+    });
+  });
+}
+for (const select of [attachmentTurnActionSelect, attachmentTurnModeSelect]) {
+  select?.addEventListener('change', () => {
+    updateCameraTurnConfig({
+      enabled: true,
+      action: attachmentTurnActionSelect?.value || 'rotateCamera',
+      stepDegrees: Math.max(1, Math.min(180, Number(attachmentTurnStepInput?.value) || 90)),
+      transition: Math.max(0, Number(attachmentTurnTimeInput?.value) || 0),
+      mode: attachmentTurnModeSelect?.value || 'toggle',
+    });
+  });
+}
 
 function objectDisplayMatrix(object, camera = null, baseOverride = null) {
   // Play overrides the authored matrix with the interpolated simulation pose;
@@ -3812,6 +4069,10 @@ const playController = createPlayController({
     render(1);
   },
   onStateChange: (info) => syncPlayUI(info || playInfoFromState()),
+  onControllerStatus: (status) => {
+    state.controllerStatus = status;
+    syncInputUI?.();
+  },
 });
 
 // --- animation timeline ----------------------------------------------------
@@ -18776,6 +19037,7 @@ async function applySceneDocument(input, sources = {}) {
   state.cameraAnimations = sections.cameraAnimations || [];
   state.attachments = sections.attachments || [];
   state.attachmentSeq = state.attachments.length;
+  state.input = sections.input;
   state.cameraClipId = state.cameraAnimations[0]?.id || null;
   state.cameraAnimTime = 0;
   stopCameraAnimationPlayback();
@@ -18852,6 +19114,7 @@ async function applySceneDocument(input, sources = {}) {
   }
   syncToolbar();
   syncWorldUI();
+  syncInputUI();
   updateObjectList();
   updateInspector();
   updateSceneMeta();
@@ -19246,6 +19509,8 @@ function newProject() {
   state.cameraAnimations = [];
   state.attachments = [];
   state.attachmentSeq = 0;
+  state.play = defaultPlaySection();
+  state.input = defaultInputSection();
   state.cameraClipId = null;
   state.cameraAnimTime = 0;
   stopCameraAnimationPlayback();
@@ -19258,6 +19523,7 @@ function newProject() {
   state.worldEnvironment = null;
   invalidateWorldCaches();
   syncWorldUI();
+  syncInputUI();
   state.history.undo = [];
   state.history.redo = [];
   state.waterRenderActive = false;
@@ -19330,8 +19596,26 @@ async function collectLiliProjectEntries() {
     if (!response.ok) throw new Error(`vendor file missing: ${relative} (${response.status})`);
     entries[`vendor/setpiece/${relative}`] = new Uint8Array(await response.arrayBuffer());
   }
-  const notice = entries['vendor/setpiece/integrations/lilis/LILIS-ENGINE-LICENSE.md'];
-  if (notice) entries['THIRD_PARTY_NOTICES.md'] = notice;
+  const noticeParts = [];
+  const liliNotice = entries['vendor/setpiece/integrations/lilis/LILIS-ENGINE-LICENSE.md'];
+  if (liliNotice) noticeParts.push(liliNotice);
+  const luxLicense = entries['vendor/setpiece/app/vendor/lux-pad-LICENSE.txt'];
+  const luxDbNotice = entries['vendor/setpiece/app/vendor/lux-pad-THIRD_PARTY_NOTICES.md'];
+  for (const part of [luxLicense, luxDbNotice]) {
+    if (!part) continue;
+    noticeParts.push(new Uint8Array([10, 10]));
+    noticeParts.push(part);
+  }
+  if (noticeParts.length) {
+    const total = noticeParts.reduce((sum, part) => sum + part.length, 0);
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const part of noticeParts) {
+      merged.set(part, offset);
+      offset += part.length;
+    }
+    entries['THIRD_PARTY_NOTICES.md'] = merged;
+  }
   return entries;
 }
 
@@ -20281,6 +20565,36 @@ window.__scene3d = {
   setPlayInput(codes) {
     playController.setInput(codes);
   },
+  setPlayActions(actions) {
+    playController.setActions(actions);
+  },
+  controllerState() {
+    return playController.controllerState();
+  },
+  saveControllerProfile() {
+    return playController.saveControllerProfile();
+  },
+  resetControllerProfile() {
+    return playController.resetControllerProfile();
+  },
+  captureControllerInput() {
+    return playController.captureControllerInput();
+  },
+  inputConfig() {
+    return JSON.parse(JSON.stringify(normalizeInputSection(state.input)));
+  },
+  setInputConfig(patch = {}) {
+    return setInputConfig(patch);
+  },
+  updateActionBinding(name, patch = {}) {
+    return updateActionConfig(name, patch);
+  },
+  cameraTurnConfig() {
+    return JSON.parse(JSON.stringify(normalizeCameraTurnConfig(state.play?.cameraTurn)));
+  },
+  setCameraTurn(patch = {}) {
+    return updateCameraTurnConfig(patch);
+  },
   playAdvance(steps = 1) {
     return playController.advance(steps);
   },
@@ -20676,6 +20990,7 @@ window.__scene3d = {
       playback: state.playback?.renderState ? {
         cameraAttached: Boolean(state.playback.renderState.cameraAttached),
         cameraAttachment: state.playback.renderState.cameraAttachment || null,
+        cameraTurn: state.playback.renderState.cameraTurn || null,
         camera: state.playback.renderState.camera?.matrix?.slice() || null,
       } : null,
     };
@@ -21186,9 +21501,15 @@ window.__scene3d = {
           cameraAnimation: info.cameraAnimation || null,
           cameraAttached: info.cameraAttached === true,
           cameraAttachment: info.cameraAttachment || null,
+          cameraTurn: info.cameraTurn || null,
+          actions: info.actions || null,
+          controller: info.controller || null,
           camera: info.camera || null,
         };
       })(),
+      input: JSON.parse(JSON.stringify(normalizeInputSection(state.input))),
+      cameraTurn: JSON.parse(JSON.stringify(normalizeCameraTurnConfig(state.play?.cameraTurn))),
+      controller: playController.controllerState(),
       pickThroughTransparent: state.pickThroughTransparent,
       renderer: {
         mode: state.rendererMode,
@@ -21786,6 +22107,7 @@ worldLightAdd?.addEventListener('click', () => {
   });
 });
 syncWorldUI();
+syncInputUI();
 
 
 function updateProjectMenu() {

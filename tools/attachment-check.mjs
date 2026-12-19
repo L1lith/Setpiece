@@ -750,7 +750,7 @@ try {
     && demoAttachment.child?.kind === 'camera' && demoAttachment.child?.id === 'camera'
     && demoAttachment.parent?.kind === 'object' && demoAttachment.parent?.id === 'actor'
     && JSON.stringify(demoAttachment.local.position) === JSON.stringify([0, 70, 210])
-    && demoAttachment.follow.positionLag < demoAttachment.follow.rotationLag
+    && demoAttachment.follow.rotationMode === 'locked'
     && demoAttachment.follow.lookAt?.localPoint,
   `slice demo authors an attached third-person camera rig (${JSON.stringify(demoAttachment)})`);
   assert(demo.faceCamera?.x && demo.faceCamera?.y && demo.faceCamera?.z,
@@ -783,22 +783,29 @@ try {
   metrics.demoEarlyEye = eyeOf(demo.early.camera).map((value) => Number(value.toFixed(2)));
   metrics.demoBoomDistance = Number(demoBoomDistance.toFixed(2));
   assert(demoAimDot > 0.98,
-    `slice demo camera keeps the player framed during the turn (aim dot ${demoAimDot.toFixed(4)})`);
+    `slice demo locked camera keeps the player framed while moving sideways (aim dot ${demoAimDot.toFixed(4)})`);
   assert(demoBoomDistance > 190 && demoBoomDistance < 245,
     `slice demo camera boom stays anchored to the moved player (${demoBoomDistance.toFixed(1)} units)`);
-  assert(demoEarlyRotationError > 25 && demoEarlyEye[2] > 60,
-    `slice demo rotation follow lags behind the turn (${demoEarlyRotationError.toFixed(1)}°, eye z ${demoEarlyEye[2].toFixed(1)})`);
-  const demoSettledDesired = M4.invert(M4.lookAt(
-    [demoSettled.player.x - 210, 92, 0],
-    [demoSettled.player.x, 26, 0],
-    [0, 1, 0],
-  ));
-  metrics.demoSettledRotationResidualDeg = Number(horizontalAngleBetween(demoSettled.camera, demoSettledDesired).toFixed(2));
+  // The demo camera is a locked-direction rig: moving +X turns the player
+  // toward +X but leaves camera yaw at the base -Z view until the rotate action.
+  assert(demoEarlyRotationError > 80 && demoEarlyEye[2] > 150,
+    `slice demo locked camera keeps its base yaw while the player runs sideways (${demoEarlyRotationError.toFixed(1)}°, eye z ${demoEarlyEye[2].toFixed(1)})`);
+  const demoTargetToPlayer = [
+    demoSettled.player.x - eyeOf(demoSettled.camera)[0],
+    (demoSettled.player.y + 4) - eyeOf(demoSettled.camera)[1],
+    -eyeOf(demoSettled.camera)[2],
+  ];
+  const demoSettledAimDot = (demoSettled.camera[8] * demoTargetToPlayer[0]
+    + demoSettled.camera[9] * demoTargetToPlayer[1]
+    + demoSettled.camera[10] * demoTargetToPlayer[2])
+    / (Math.hypot(...demoTargetToPlayer) || 1);
+  metrics.demoSettledAimDot = Number(demoSettledAimDot.toFixed(4));
   assert(demoSettled.player.x > demo.start.player.x + 20,
-    `slice demo player moved during the third-person turn (${demo.start.player.x} -> ${demoSettled.player.x})`);
-  assert(horizontalAngleBetween(demoSettled.camera, demoSettledDesired) < 8
-    && Math.hypot(...eyeOf(demoSettled.camera).map((value, index) => value - eyeOf(demoSettledDesired)[index])) < 4,
-  `slice demo camera settles behind the turned player (${horizontalAngleBetween(demoSettled.camera, demoSettledDesired).toFixed(2)}°, ${Math.hypot(...eyeOf(demoSettled.camera).map((value, index) => value - eyeOf(demoSettledDesired)[index])).toFixed(2)} units)`);
+    `slice demo player moved while the locked camera followed (${demo.start.player.x} -> ${demoSettled.player.x})`);
+  assert(demoSettledAimDot > 0.98
+    && horizontalAngleBetween(demoSettled.camera, demo.start.camera) < 3
+    && Math.abs(eyeOf(demoSettled.camera)[2] - 210) < 5,
+  `slice demo camera follows position at its locked base yaw (aim ${demoSettledAimDot.toFixed(4)}, eye z ${eyeOf(demoSettled.camera)[2].toFixed(1)})`);
 
   if (errors.length) failures.push(...errors.map((error) => `page error: ${error}`));
 } finally {

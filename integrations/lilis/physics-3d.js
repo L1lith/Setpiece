@@ -13,6 +13,11 @@ import {
   entitySize,
   writePosition,
 } from './coordinates.js';
+import {
+  resolveActionState,
+  movementFromActions,
+  normalizeInputSection,
+} from '../../engine/src/input.js';
 
 function isSignalLike(value) {
   return value != null && typeof value === 'object'
@@ -102,23 +107,6 @@ function toPhysicsEntity(entity) {
   };
 }
 
-function readInput(entity) {
-  const input = entity.input && typeof entity.input === 'object' ? entity.input : entity;
-  const down = (code) => Boolean(input.keys?.has?.(code) || input.keys?.[code]);
-  let x = 0;
-  let z = 0;
-  if (down('KeyA') || down('ArrowLeft')) x -= 1;
-  if (down('KeyD') || down('ArrowRight')) x += 1;
-  if (down('KeyW') || down('ArrowUp')) z -= 1;
-  if (down('KeyS') || down('ArrowDown')) z += 1;
-  const length = Math.hypot(x, z);
-  if (length > 1) {
-    x /= length;
-    z /= length;
-  }
-  return { x, z, jump: down('Space') };
-}
-
 export function createSetpiecePhysicsPlugin(entities, options = {}) {
   let gameCore = null;
   let world = null;
@@ -126,7 +114,10 @@ export function createSetpiecePhysicsPlugin(entities, options = {}) {
   let accumulator = 0;
   let stepCount = 0;
   let jumpHeld = new Map();
+  let previousActions = {};
   let isDoingPhysicsUpdate = false;
+  const inputConfig = normalizeInputSection(options.inputConfig || options.scene?.input);
+  const cameraRig = options.cameraRig || null;
   const eventQueue = [];
   const fixedStep = Math.max(1 / 240, Number(options.fixedStep) || 1 / 60);
   const gravity = Array.isArray(options.gravity) ? options.gravity.slice(0, 3) : [0, -1800, 0];
@@ -204,11 +195,47 @@ export function createSetpiecePhysicsPlugin(entities, options = {}) {
       const source = listEntities();
       const physicsEntities = source.map(toPhysicsEntity);
       const byId = new Map(source.map((entity) => [String(entity.id || entity.name || 'entity'), entity]));
+      const controlOf = (entity) => {
+        if (!entity) return { keys: null, padActions: {} };
+        const control = entity.input && typeof entity.input === 'object' ? entity.input : entity;
+        return {
+          keys: control.keys,
+          padActions: control.padActions && typeof control.padActions === 'object'
+            ? control.padActions
+            : (control.actions && typeof control.actions === 'object'
+              ? control.actions
+              : (options.getPadActions?.() || {})),
+        };
+      };
+      const playerSource = source.find((entity) => (
+        entity.controller === 'character' || entity.isPlayer === true || entity.setpiece?.player === true
+      )) || source[0] || null;
+      const actions = resolveActionState(controlOf(playerSource), inputConfig);
+      const activeCameraId = options.getActiveCameraId?.() || 'camera';
+      let cameraYaw = null;
+      if (cameraRig) {
+        for (const event of cameraRig.update(actions, previousActions, fixedStep, activeCameraId)) {
+          gameCore?.events?.emit?.('setpiece-cameraTurn', event);
+        }
+        cameraYaw = cameraRig.movementYaw?.(activeCameraId) ?? null;
+      }
+      previousActions = actions;
+      const cameraMatrix = options.getCameraMatrix?.() || null;
       for (const entity of physicsEntities) {
-        const input = readInput(byId.get(entity.id) || {});
-        const jumpPressed = input.jump && !jumpHeld.get(entity.id);
-        jumpHeld.set(entity.id, input.jump);
-        entity.inputMove = { x: input.x, z: input.z, jump: jumpPressed };
+        const sourceEntity = byId.get(entity.id) || {};
+        const entityActions = sourceEntity === playerSource
+          ? actions
+          : resolveActionState(controlOf(sourceEntity), inputConfig);
+        const move = movementFromActions(entityActions, {
+          frame: inputConfig.movementFrame,
+          cameraYaw,
+          cameraMatrix: cameraYaw == null ? cameraMatrix : null,
+          entityYawDegrees: entityRotation(sourceEntity)[1],
+        });
+        const jump = Boolean(entityActions.jump);
+        const jumpPressed = jump && !jumpHeld.get(entity.id);
+        jumpHeld.set(entity.id, jump);
+        entity.inputMove = { x: move.x, z: move.z, jump: jumpPressed };
       }
       const events = world.step(physicsEntities, {}, fixedStep);
       for (const entity of physicsEntities) {

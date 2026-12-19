@@ -365,6 +365,22 @@
   .play-actions button:hover:not(:disabled) { background: #23262b; }
   .play-actions button:disabled { opacity: .35; cursor: default; }
   .play-panel .hint { margin: 0; color: var(--faint); font-size: 10px; }
+  .controls-panel { padding: 2px 12px 10px; display: grid; gap: 7px; }
+  .input-action { display: grid; gap: 4px; padding: 5px 0; border-top: 1px solid rgba(255,255,255,.05); }
+  .input-action-title { display: flex; justify-content: space-between; color: var(--text); font-size: 10.5px; }
+  .input-action-title span:last-child { color: var(--faint); font-size: 9px; text-transform: uppercase; letter-spacing: .05em; }
+  .input-action input, .input-action select {
+    width: 100%; min-width: 0; background: #1b1d21; color: var(--text);
+    border: 1px solid var(--line); border-radius: 5px; padding: 3px 5px;
+    font: inherit; font-size: 10px;
+  }
+  .input-move-keys { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
+  .input-move-keys label { display: grid; gap: 2px; color: var(--faint); font-size: 9px; }
+  .controls-row { display: flex; align-items: center; gap: 5px; }
+  .controls-row button { flex: 1 1 0; padding: 3px 5px; font-size: 9.5px; }
+  .controls-controller-status { color: var(--muted); font-size: 10px; }
+  .field-row.attachment-mode-row { grid-template-columns: 74px 1fr; align-items: center; }
+  .field-row.attachment-turn-row { grid-template-columns: 58px 1fr 58px 1fr; align-items: center; }
   .play-field input[type="number"],
   .play-field input[type="text"] {
     min-width: 0;
@@ -2006,7 +2022,27 @@
         <span>Event</span>
         <input id="play-trigger-event" type="text" placeholder="door" spellcheck="false">
       </label>
-      <p class="hint" id="play-hint">WASD move · Space jump</p>
+      <p class="hint" id="play-hint">WASD / left stick move · Space jump</p>
+    </div>
+  </details>
+
+  <details class="collapse-section" id="controls-section">
+    <summary class="section-head"><span>Controls</span><span id="controls-status">Auto</span></summary>
+    <div class="controls-panel">
+      <label class="play-field">
+        <span>Move frame</span>
+        <select id="input-movement-frame" title="Frame used to turn the movement stick into world directions">
+          <option value="world">World axes</option>
+          <option value="camera">Camera direction</option>
+          <option value="character">Character facing</option>
+        </select>
+      </label>
+      <div id="input-action-list"></div>
+      <div class="controls-controller-status" id="controller-status">Controller: start Play to detect</div>
+      <div class="controls-row">
+        <button id="controller-save-profile" type="button" title="Save a Lux-Pad remap profile for the active controller">Save profile</button>
+        <button id="controller-reset-profile" type="button" title="Remove the saved remap profile for the active controller">Reset profile</button>
+      </div>
     </div>
   </details>
 
@@ -2356,6 +2392,33 @@
         <input id="att-look-x" type="number" step="1" title="Look-at local X">
         <input id="att-look-y" type="number" step="1" title="Look-at local Y">
         <input id="att-look-z" type="number" step="1" title="Look-at local Z">
+      </div>
+      <div class="field-row attachment-mode-row">
+        <span>Orientation</span>
+        <select id="att-rotation-mode" title="Follow the parent's rotation or keep a locked direction">
+          <option value="parent">Follow player</option>
+          <option value="locked">Locked direction</option>
+        </select>
+      </div>
+      <div id="att-locked-controls" hidden>
+        <div class="field-row attachment-mode-row">
+          <span>Turn action</span>
+          <select id="att-turn-action" title="Input action that rotates the locked camera"></select>
+        </div>
+        <div class="field-row attachment-turn-row">
+          <span>Step</span>
+          <input id="att-turn-step" type="number" min="1" max="180" step="1" title="Degrees per turn">
+          <span>Time</span>
+          <input id="att-turn-time" type="number" min="0" step="0.01" title="Turn transition seconds">
+        </div>
+        <div class="field-row attachment-mode-row">
+          <span>Turn mode</span>
+          <select id="att-turn-mode" title="Toggle between base and right, or cycle">
+            <option value="toggle">Toggle</option>
+            <option value="cycleRight">Cycle right</option>
+            <option value="cycleLeft">Cycle left</option>
+          </select>
+        </div>
       </div>
       <div class="attachment-actions">
         <button id="attachment-detach" type="button" title="Detach and keep the current world pose">Detach</button>

@@ -8,6 +8,12 @@
 // the editor writes.
 
 import * as M4 from './mat4.js';
+import {
+  defaultInputSection,
+  normalizeInputSection,
+  defaultCameraTurnConfig,
+  normalizeCameraTurnConfig,
+} from './input.js';
 
 export const SCENE_FORMAT = 'setpiece.scene';
 export const SCENE_VERSION = 2;
@@ -26,6 +32,7 @@ export const OPTIONAL_SECTIONS = [
   'world',
   'cameraAnimations',
   'attachments',
+  'input',
 ];
 
 // inverse(lookAt([-205.1, 125.8, -460.9], [0, 0, 0], [0, 1, 0])) — the editor's
@@ -63,6 +70,7 @@ export function defaultPlaySection() {
     levels: ['main'],
     playerObjectId: null,
     actors: [],
+    cameraTurn: defaultCameraTurnConfig(),
   };
 }
 
@@ -182,6 +190,7 @@ export function emptyOptionalSections() {
     world: defaultWorldSection(),
     cameraAnimations: [],
     attachments: [],
+    input: defaultInputSection(),
   };
 }
 
@@ -742,6 +751,7 @@ export function normalizeAttachment(entry, index = 0) {
     follow: {
       positionLag: Math.max(0, finiteNumber(follow.positionLag ?? follow.position?.lag, 0)),
       rotationLag: Math.max(0, finiteNumber(follow.rotationLag ?? follow.rotation?.lag, 0)),
+      rotationMode: follow.rotationMode === 'locked' ? 'locked' : 'parent',
       lookAt,
     },
   };
@@ -795,6 +805,7 @@ export function normalizeOptionalSections(doc = {}) {
     attachments: (Array.isArray(doc.attachments) ? doc.attachments : [])
       .map((entry, index) => normalizeAttachment(entry, index))
       .filter(Boolean),
+    input: normalizeInputSection(doc.input),
     play: {
       ...defaultPlaySection(),
       startLevel: typeof play.startLevel === 'string' && play.startLevel ? play.startLevel : 'main',
@@ -822,6 +833,7 @@ export function normalizeOptionalSections(doc = {}) {
           jumpSpeed: finiteNumber(actor.jumpSpeed, 560),
           level: typeof actor.level === 'string' && actor.level ? actor.level : null,
         })),
+      cameraTurn: normalizeCameraTurnConfig(play.cameraTurn),
     },
   };
 }
