@@ -164,6 +164,7 @@ node tools/easing-check.mjs                     # timing functions + timeline ea
 node tools/camera-shot-check.mjs                # reveal camera shots, preview, Play/Lili transitions
 node tools/timeline-event-check.mjs             # timeline events, loop firing, stacked instant lane
 node tools/clip-check.mjs                      # crossing planes must flip per pixel
+node tools/depth-check.mjs                     # priority-0 depth occlusion, floor/railing/player
 node tools/pick-check.mjs                      # rendered-pixel picking, groups, scene names
 node tools/extrude-check.mjs                   # vector/face extrusion, history, project round-trip
 node tools/project-check.mjs                   # scene save/load/bundle/HTTP round-trip
@@ -2607,6 +2608,25 @@ Each of these was a real bug. Do not reintroduce them.
      add/delete and scene.json round-trip. `lilis-check` verifies a walk-clip
      event fires in both editor Play and the exported Lili game.
 
+200. **Render priority 0 lets geometry depth decide visibility; retained WebGL2
+     depth-tests across objects within a priority group.** The slice demo's
+     actor and door priorities (1 and 2) made the player always paint over the
+     railing/floor regardless of distance; every demo object now authors
+     `renderPriority: 0`. `runtime/backend-webgl2.js` accepts an opt-in
+     `depthTest` used by `app/scene-gl2.js`: objects are drawn in priority
+     groups (depth buffer cleared at each group boundary so higher priority
+     still overrides depth), textured quads alpha-clip transparent texels so an
+     SVG's empty corner cannot write depth, and solid meshes share the same
+     buffer. The legacy CPU compositor treats cube/voxel entries as ray/box
+     intersections and includes face-camera billboards in its per-pixel depth
+     rects. `tools/depth-check.mjs` measures actor leg pixels: in front 2219
+     (CPU) / 2384 (WebGL2); behind the railing 60 / 91; from below the floor
+     0 orange, 61 brown and 75 antialias-fringe blue on both backends, with
+     WebGL2 retained and no fallback. Editor overlays have a persisted
+     **Outlines through geometry** setting (`setpiece-xray-outlines`); off it
+     hides page/selection outlines, triggers and camera wireframes whose
+     screen-centre ray is occluded by a nearer or higher-priority entry.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
@@ -4281,6 +4301,13 @@ interpretable.
   missing asset leaves the open scene intact, and asserts a graph edit marks the
   project dirty while selecting an object does not. A raster fixture in
   `corpus/probe/` proves original image bytes survive the round-trip.
+
+- Depth / priority checks: `node tools/depth-check.mjs` asserts every slice
+  demo priority is 0, then renders the player in front of, behind and underneath
+  the railing/floor in both CPU and retained WebGL2. It checks leg/railing pixel
+  counts (front legs visible, behind legs occluded by the voxel railing, below
+  floor sees only the floor), that WebGL2 stays retained with no fallback, and
+  that the **Outlines through geometry** setting toggles.
 
 - Input / locked-camera checks: `node tools/input-check.mjs` (52 assertions)
   covers schema defaults and custom bindings, keyboard diagonal normalization,

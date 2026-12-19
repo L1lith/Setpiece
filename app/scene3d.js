@@ -330,6 +330,7 @@ const projectModeTip = document.querySelector('.project-mode-tip');
 const projectImportInput = document.getElementById('project-import-input');
 const fpsToggle = document.getElementById('fps-toggle');
 const continuousRenderToggle = document.getElementById('continuous-render-toggle');
+const xrayOutlinesToggle = document.getElementById('xray-outlines-toggle');
 const pickTransparentToggle = document.getElementById('pick-transparent-toggle');
 const rendererModeSelect = document.getElementById('renderer-mode');
 const renderStyleModeSelect = document.getElementById('render-style-mode');
@@ -7171,6 +7172,7 @@ const STYLE_PREF_KEY = 'setpiece-render-style-mode';
 const AUTO_RENDERER_KEY = 'setpiece-renderer-auto';
 const AUTO_STYLE_KEY = 'setpiece-render-style-auto';
 const CONTINUOUS_PREF_KEY = 'setpiece-continuous-render';
+const XRAY_OUTLINES_PREF_KEY = 'setpiece-xray-outlines';
 const AUTO_CHOICE_MAX_AGE = 7 * 24 * 60 * 60 * 1000;
 
 function persistPreference(key, value) {
@@ -7661,6 +7663,7 @@ function loadRendererPreferences() {
     state.autoRendererDefault = readAutoChoice(AUTO_RENDERER_KEY, ['cpu', 'webgl2', 'webgpu']);
     state.autoStyleDefault = readAutoChoice(AUTO_STYLE_KEY, ['editor', 'rendered']);
     state.continuousRender = localStorage.getItem(CONTINUOUS_PREF_KEY) === 'on';
+    state.xrayOutlines = localStorage.getItem(XRAY_OUTLINES_PREF_KEY) !== 'off';
   } catch {}
   // Screenshot and regression harnesses run headless and read pixels from the
   // 2D canvas. Keep their reference deterministic; the interactive app still
@@ -7672,6 +7675,7 @@ function loadRendererPreferences() {
   if (rendererModeSelect) rendererModeSelect.value = state.rendererMode;
   if (renderStyleModeSelect) renderStyleModeSelect.value = state.renderStyleMode;
   if (continuousRenderToggle) continuousRenderToggle.checked = state.continuousRender;
+  if (xrayOutlinesToggle) xrayOutlinesToggle.checked = state.xrayOutlines !== false;
 }
 
 function applyRenderMode(mode, { request = true } = {}) {
@@ -12932,6 +12936,15 @@ function stopContinuousFrameLoop() {
   state.continuousLoop = 0;
 }
 
+function setXrayOutlines(enabled) {
+  state.xrayOutlines = Boolean(enabled);
+  if (xrayOutlinesToggle) xrayOutlinesToggle.checked = state.xrayOutlines;
+  persistPreference(XRAY_OUTLINES_PREF_KEY, state.xrayOutlines ? 'on' : 'off');
+  state.overlayKey = null;
+  state.underlayKey = null;
+  requestRender(1);
+}
+
 function setContinuousRendering(enabled) {
   state.continuousRender = Boolean(enabled);
   if (continuousRenderToggle) continuousRenderToggle.checked = state.continuousRender;
@@ -13209,6 +13222,58 @@ function planeRayT(plane, origin, direction) {
   return t > 1e-6 ? t : null;
 }
 
+/** Entry metadata for ray/box depth tests of cube/voxel mesh entries. */
+function entryBoxDepth(entry, camera) {
+  if (!entry.meshMaterial && !entry.voxelMesh) return null;
+  const size = Array.isArray(entry.object?.size) && entry.object.size.length >= 3
+    ? entry.object.size
+    : (entry.object?.kind === 'cube' ? [100, 100, 100] : [100, 100, 0]);
+  const inverse = M4.invert(M4.multiply(camera.view, entry.root));
+  if (!inverse) return null;
+  return {
+    inverse,
+    hx: Math.max(1e-4, Math.abs(Number(size[0]) || 100)) / 2,
+    hy: Math.max(1e-4, Math.abs(Number(size[1]) || 100)) / 2,
+    hz: Math.max(1e-4, Math.abs(Number(size[2]) || (entry.object?.kind === 'cube' ? 100 : 1))) / 2,
+  };
+}
+
+function boxEntryRayT(box, ray) {
+  if (!box) return null;
+  const ip = ray.origin;
+  const id = ray.direction;
+  const m = box.inverse;
+  const ox = m[0] * ip[0] + m[4] * ip[1] + m[8] * ip[2] + m[12];
+  const oy = m[1] * ip[0] + m[5] * ip[1] + m[9] * ip[2] + m[13];
+  const oz = m[2] * ip[0] + m[6] * ip[1] + m[10] * ip[2] + m[14];
+  const dx = m[0] * id[0] + m[4] * id[1] + m[8] * id[2];
+  const dy = m[1] * id[0] + m[5] * id[1] + m[9] * id[2];
+  const dz = m[2] * id[0] + m[6] * id[1] + m[10] * id[2];
+  const origin = [ox, oy, oz];
+  const direction = [dx, dy, dz];
+  const half = [box.hx, box.hy, box.hz];
+  let tmin = -Infinity;
+  let tmax = Infinity;
+  for (let axis = 0; axis < 3; axis++) {
+    const o = origin[axis];
+    const d = direction[axis];
+    const h = half[axis];
+    if (Math.abs(d) < 1e-9) {
+      if (o < -h || o > h) return null;
+      continue;
+    }
+    let t1 = (-h - o) / d;
+    let t2 = (h - o) / d;
+    if (t1 > t2) { const swap = t1; t1 = t2; t2 = swap; }
+    tmin = Math.max(tmin, t1);
+    tmax = Math.min(tmax, t2);
+    if (tmin > tmax) return null;
+  }
+  if (tmin > 1e-6) return tmin;
+  if (tmax > 1e-6) return tmax;
+  return null;
+}
+
 /**
  * Composite entry rasters with a depth test per pixel.
  *
@@ -13303,8 +13368,9 @@ function drawEntriesDirectly(images, width, height) {
   return out;
 }
 
-function compositeProblemRects(images, width, height, camera) {
+function compositeProblemRects(images, width, height, camera, options = {}) {
   if (images.length <= 1) return [];
+  const forRetained = options.forRetained === true;
   const objectRects = new Map();
   for (const image of images) {
     if (!objectRects.has(image.object.id)) {
@@ -13320,17 +13386,26 @@ function compositeProblemRects(images, width, height, camera) {
       if (a.object.id === b.object.id) continue;
       const rb = objectRects.get(b.object.id);
       if (!ra || !rb || !rectsOverlap(ra, rb)) continue;
-      // A face-camera card is a render-time billboard, not a world plane that
-      // can cross another object; painter priority/depth already places it.
+      // Retained WebGPU has no cross-object depth pass, so billboard cards stay
+      // on the painter path there (the WebGL2 retained path handles them with
+      // the shared depth buffer). The CPU compositor includes billboards and
+      // box meshes in its per-pixel ray depth test.
       const billboard = (entry) => {
         const face = entry.object.faceCamera;
         return Boolean(face && (face.x || face.y || face.z));
       };
-      if (billboard(a) || billboard(b)) continue;
-      const pa = entryViewPlane(a.root, camera);
-      const pb = entryViewPlane(b.root, camera);
-      const dot = pa.nx * pb.nx + pa.ny * pb.ny + pa.nz * pb.nz;
-      if (Math.abs(dot) >= 0.999) continue;
+      const boxA = Boolean(a.meshMaterial || a.voxelMesh);
+      const boxB = Boolean(b.meshMaterial || b.voxelMesh);
+      // Retained WebGL2 runs the shared depth buffer, so billboards and box
+      // meshes occlude correctly there; only non-parallel flat planes still
+      // need the per-pixel CPU fallback. Retained WebGPU keeps the old gate.
+      if (forRetained && (billboard(a) || billboard(b) || boxA || boxB)) continue;
+      if (!boxA && !boxB) {
+        const pa = entryViewPlane(a.root, camera);
+        const pb = entryViewPlane(b.root, camera);
+        const dot = pa.nx * pb.nx + pa.ny * pb.ny + pa.nz * pb.nz;
+        if (Math.abs(dot) >= 0.999) continue;
+      }
       const x0 = Math.max(0, Math.floor(Math.max(ra.minX, rb.minX)));
       const y0 = Math.max(0, Math.floor(Math.max(ra.minY, rb.minY)));
       const x1 = Math.min(width, Math.ceil(Math.min(ra.maxX, rb.maxX)));
@@ -13369,6 +13444,7 @@ function compositeEntryCanvases(images, width, height, camera) {
       data: image.off.getContext('2d', { willReadFrequently: true })
         .getImageData(rect.x, rect.y, rect.width, rect.height).data,
       plane: entryViewPlane(image.root, camera),
+      box: entryBoxDepth(image, camera),
       priority: Number(image.priority) || 0,
       opacity: clamp(Number(image.opacity ?? image.object.opacity ?? 1), 0, 1),
     }));
@@ -13387,7 +13463,9 @@ function compositeEntryCanvases(images, width, height, camera) {
         for (let e = 0; e < entries.length; e++) {
           const entry = entries[e];
           if (entry.data[pixel + 3] === 0) continue;
-          const t = planeRayT(entry.plane, ray.origin, ray.direction);
+          const t = entry.box
+            ? boxEntryRayT(entry.box, ray)
+            : planeRayT(entry.plane, ray.origin, ray.direction);
           if (t == null) continue;
           let k = count++;
           while (
@@ -13686,6 +13764,8 @@ function renderLegacy(quality) {
         priority: entry.priority,
         side: entry.side,
         sideFaces: entry.sideFaces,
+        meshMaterial: entry.meshMaterial === true,
+        voxelMesh: entry.voxelMesh === true,
         opacity: objectRenderOpacity(entry.object),
         rect: entryCropRect(entry, camera, width, height),
       });
@@ -13928,6 +14008,8 @@ function renderLegacy(quality) {
       priority: entry.priority,
       side: entry.side,
       sideFaces: entry.sideFaces,
+      meshMaterial: entry.meshMaterial === true,
+      voxelMesh: entry.voxelMesh === true,
       opacity: objectRenderOpacity(entry.object),
       rect: entryCropRect(entry, camera, width, height),
     });
@@ -13993,7 +14075,7 @@ function renderWebGPU(quality) {
   // Whole-object painter order is wrong where two non-parallel planes overlap:
   // one is nearer on each side of their intersection. Keep the per-pixel
   // compositor for those frames instead of silently changing the result.
-  if (sorted.length > 1 && compositeProblemRects(sorted, width, height, camera).length) {
+  if (sorted.length > 1 && compositeProblemRects(sorted, width, height, camera, { forRetained: true }).length) {
     state.gpuReason = 'intersect';
     return false;
   }
@@ -14137,7 +14219,7 @@ function renderWebGL2Retained(quality) {
   const width = region.w;
   const height = region.h;
   const sorted = sceneEntriesForCamera(camera);
-  if (sorted.length > 1 && compositeProblemRects(sorted, width, height, camera).length) {
+  if (sorted.length > 1 && compositeProblemRects(sorted, width, height, camera, { forRetained: true }).length) {
     state.glReason = 'intersect';
     return false;
   }
@@ -14381,7 +14463,7 @@ function underlayCacheKey(w, h, gpu, camera, region, playing) {
     state.renderMode, state.world?.hdri?.asset || '', state.world?.hdri?.background ? 1 : 0,
     state.world?.hdri?.rotation || 0, state.world?.hdri?.intensity ?? 1,
     state.world?.lighting?.exposure ?? 1, state.worldCaches?.key || '',
-    playing ? 1 : 0, selected, objects,
+    playing ? 1 : 0, selected, objects, state.xrayOutlines !== false ? 1 : 0,
   ].join('|');
 }
 
@@ -14433,7 +14515,7 @@ function retainedOverlayCacheKey(w, h, gpu, camera, region, playing, waterVisibl
     state.camera.matrix.join(','), state.camera.fov, state.camera.resolution.join(','),
     state.sceneRadius, state.gridFloor ? 1 : 0, state.gridBackdrop ? 1 : 0, state.gridSide ? 1 : 0,
     state.editRevision, state.history.undo.length, waterVisible ? 1 : 0, objects,
-    state.renderMode, selectedAnimationOverlaySignature(),
+    state.renderMode, selectedAnimationOverlaySignature(), state.xrayOutlines !== false ? 1 : 0,
   ].join('|');
 }
 
@@ -14554,6 +14636,7 @@ function paint() {
     axisGizmo: true,
     pageOutlines: !rendered,
     selectionOutlines: !rendered,
+    outlinesXray: state.xrayOutlines !== false,
     cameraObjects: !rendered,
     collisionOverlays: !rendered && !playing,
     animationPaths: Boolean(state.keyframeOverlayDebug),
@@ -14755,7 +14838,7 @@ async function createGpuExportSession({ style = 'editor', width, height, camera 
     },
     renderFrame(frameCamera, background = 'transparent') {
       const sorted = sceneEntriesForCamera(frameCamera);
-      if (sorted.length > 1 && compositeProblemRects(sorted, width, height, frameCamera).length) {
+      if (sorted.length > 1 && compositeProblemRects(sorted, width, height, frameCamera, { forRetained: true }).length) {
         return { ok: false, reason: 'intersect' };
       }
       const entries = retainedRenderEntries(sorted, {
@@ -14957,6 +15040,8 @@ function renderExportCanvas({
       priority: entry.priority,
       side: entry.side,
       sideFaces: entry.sideFaces,
+      meshMaterial: entry.meshMaterial === true,
+      voxelMesh: entry.voxelMesh === true,
       opacity: objectRenderOpacity(entry.object),
     });
     compileMs += entryCompile;
@@ -16719,16 +16804,84 @@ function drawPlayVolume(entry, color, label, camera, region) {
 
 function drawCollisionOverlays(camera, region) {
   if (state.playback?.active) return;
+  const occlusionEntries = state.xrayOutlines === false ? sceneEntriesForCamera(camera) : null;
+  const hidden = (entry) => {
+    if (!occlusionEntries) return false;
+    return worldPointOccluded(playVolumeWorld(entry).center, camera, occlusionEntries);
+  };
   for (const collider of state.colliders) {
-    drawPlayVolume(collider, '#63e0c0', '', camera, region);
+    if (!hidden(collider)) drawPlayVolume(collider, '#63e0c0', '', camera, region);
   }
   for (const trigger of state.triggers) {
-    drawPlayVolume(trigger, '#ffb347', trigger.name || 'Trigger', camera, region);
+    if (!hidden(trigger)) drawPlayVolume(trigger, '#ffb347', trigger.name || 'Trigger', camera, region);
   }
 }
 
+/**
+ * Whether an editor object outline should be hidden behind walls. Only used
+ * when the X-ray outlines setting is off: the object's screen-centre ray is
+ * tested against every opaque entry in the same or a higher priority group.
+ */
+function outlineOccluded(object, camera, entries) {
+  if (!entries) return false;
+  const target = entries.find((entry) => entry.object.id === object.id);
+  if (!target) return false;
+  const center = objectCenter(object);
+  const point = projectWorld(center, M4.identity(), camera);
+  if (!point) return false;
+  const screen = toScreen(point, { x: 0, y: 0, w: canvas.width, h: canvas.height }, camera);
+  const ray = camera.rayFromScreen(screen[0], screen[1]);
+  const targetBox = entryBoxDepth(target, camera);
+  const targetT = targetBox
+    ? boxEntryRayT(targetBox, ray)
+    : planeRayT(entryViewPlane(target.root, camera), ray.origin, ray.direction);
+  if (targetT == null) return false;
+  const priority = Number(target.priority) || 0;
+  for (const entry of entries) {
+    if (entry.object.id === object.id) continue;
+    const entryPriority = Number(entry.priority) || 0;
+    if (entryPriority < priority) continue;
+    const box = entryBoxDepth(entry, camera);
+    let t = null;
+    if (box) {
+      t = boxEntryRayT(box, ray);
+    } else {
+      t = planeRayT(entryViewPlane(entry.root, camera), ray.origin, ray.direction);
+      if (t != null) {
+        const rect = projectedObjectRect(entry.object, camera, canvas.width, canvas.height, entry.object.animationPadding);
+        if (!rect || screen[0] < rect.minX || screen[0] > rect.maxX || screen[1] < rect.minY || screen[1] > rect.maxY) t = null;
+      }
+    }
+    if (t == null) continue;
+    if (entryPriority > priority) return true;
+    if (entryPriority === priority && t < targetT - 0.01) return true;
+  }
+  return false;
+}
+
+function worldPointOccluded(point, camera, entries) {
+  const projected = projectWorld(point, M4.identity(), camera);
+  if (!projected) return false;
+  const screen = toScreen(projected, { x: 0, y: 0, w: canvas.width, h: canvas.height }, camera);
+  const ray = camera.rayFromScreen(screen[0], screen[1]);
+  for (const entry of entries) {
+    const box = entryBoxDepth(entry, camera);
+    if (box) {
+      if (boxEntryRayT(box, ray) != null) return true;
+      continue;
+    }
+    const t = planeRayT(entryViewPlane(entry.root, camera), ray.origin, ray.direction);
+    if (t == null) continue;
+    const rect = projectedObjectRect(entry.object, camera, canvas.width, canvas.height, entry.object.animationPadding);
+    if (rect && screen[0] >= rect.minX && screen[0] <= rect.maxX && screen[1] >= rect.minY && screen[1] <= rect.maxY) return true;
+  }
+  return false;
+}
+
 function drawPageOutlines(camera, region) {
+  const occlusionEntries = state.xrayOutlines === false ? sceneEntriesForCamera(camera) : null;
   for (const object of visibleObjects()) {
+    if (occlusionEntries && outlineOccluded(object, camera, occlusionEntries)) continue;
     const corners = objectCorners(object, camera)
       .map((point) => projectWorld(point, M4.identity(), camera))
       .filter(Boolean)
@@ -16845,6 +16998,7 @@ function drawCameraFrustum(camera, region, matrix, fov, resolution, style) {
 
 function drawCameraObjects(camera, region) {
   const records = cameraRecords();
+  const occlusionEntries = state.xrayOutlines === false ? sceneEntriesForCamera(camera) : null;
   const inCameraView = state.view.mode === 'camera';
   const selectedId = cameraSelected() ? (state.selected?.id || state.activeCameraId) : null;
   const debug = [];
@@ -16860,6 +17014,10 @@ function drawCameraObjects(camera, region) {
     const lens = cameraDisplayLens(record);
     const ghost = Boolean(selected && state.cameraAnimationPreviewActive
       && matricesDiffer(matrix, record.matrix));
+    if (occlusionEntries && worldPointOccluded(positionOf(matrix), camera, occlusionEntries)) {
+      debug.push({ id: record.id, active, selected, screen: null, matrix: matrix.slice(), authoredMatrix: record.matrix.slice(), ghost, occluded: true });
+      continue;
+    }
     let screen = null;
     const shouldDrawPrimary = !(inCameraView && selected);
     if (shouldDrawPrimary) {
@@ -17464,7 +17622,9 @@ function drawKeyframeOverlay(camera, region) {
 }
 
 function drawSelection(camera, region) {
-  const objects = selectedObjects().filter(objectVisible);
+  const occlusionEntries = state.xrayOutlines === false ? sceneEntriesForCamera(camera) : null;
+  const objects = selectedObjects().filter(objectVisible)
+    .filter((object) => !outlineOccluded(object, camera, occlusionEntries));
   const primary = selectedObject();
   const partEntries = partSelectionEntries();
   const primaryPart = partEntries.some((entry) => samePartEntry(entry, state.selectedPart))
@@ -23212,6 +23372,7 @@ settingsOpenButton?.addEventListener('click', (event) => {
 });
 fpsToggle?.addEventListener('change', () => setFpsMeterVisible(fpsToggle.checked));
 continuousRenderToggle?.addEventListener('change', () => setContinuousRendering(continuousRenderToggle.checked));
+xrayOutlinesToggle?.addEventListener('change', () => setXrayOutlines(xrayOutlinesToggle.checked));
 document.addEventListener('pointerdown', (event) => {
   if (!settingsPopover || settingsPopover.hidden) return;
   if (settingsPopover.contains(event.target) || settingsOpenButton?.contains(event.target)) return;

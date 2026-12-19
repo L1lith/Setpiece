@@ -103,10 +103,12 @@ const FRAGMENT_SOURCE = `#version 300 es
   precision highp float;
   uniform sampler2D u_texture;
   uniform float u_opacity;
+  uniform float u_alpha_clip;
   in vec2 v_uv;
   out vec4 outColor;
   void main() {
     vec4 color = texture(u_texture, v_uv);
+    if (color.a < u_alpha_clip) discard;
     outColor = vec4(color.rgb, color.a * u_opacity);
   }`;
 
@@ -114,6 +116,7 @@ const FRAGMENT_LIT_SOURCE = `#version 300 es
   precision highp float;
   uniform sampler2D u_texture;
   uniform float u_opacity;
+  uniform float u_alpha_clip;
   uniform vec3 u_emission;
   in vec2 v_uv;
   in vec3 v_light;
@@ -123,6 +126,7 @@ const FRAGMENT_LIT_SOURCE = `#version 300 es
   }
   void main() {
     vec4 color = texture(u_texture, v_uv);
+    if (color.a < u_alpha_clip) discard;
     vec3 base = color.rgb * color.rgb;
     vec3 emission = u_emission * u_emission;
     outColor = vec4(outputEncode(base * v_light + emission), color.a * u_opacity);
@@ -410,6 +414,7 @@ export function createWebGL2Backend(canvas, options = {}) {
       flipY: gl.getUniformLocation(program, 'u_flip_y'),
       texture: gl.getUniformLocation(program, 'u_texture'),
       opacity: gl.getUniformLocation(program, 'u_opacity'),
+      alphaClip: gl.getUniformLocation(program, 'u_alpha_clip'),
       materialMode: gl.getUniformLocation(program, 'u_material_mode'),
       materialPreset: gl.getUniformLocation(program, 'u_preset'),
       materialTileSize: gl.getUniformLocation(program, 'u_tile_size'),
@@ -659,7 +664,7 @@ export function createWebGL2Backend(canvas, options = {}) {
     return null;
   }
 
-  function render({ objects, view, camera, width, height, viewport = null, flipY = false, clearColor = null, lighting = null, cameraPos = null }) {
+  function render({ objects, view, camera, width, height, viewport = null, flipY = false, clearColor = null, lighting = null, cameraPos = null, depthTest = false }) {
     const started = performance.now();
     if (Array.isArray(clearColor) && clearColor.length >= 4) {
       gl.clearColor(Number(clearColor[0]) || 0, Number(clearColor[1]) || 0, Number(clearColor[2]) || 0, Number(clearColor[3]) || 0);
@@ -720,20 +725,40 @@ export function createWebGL2Backend(canvas, options = {}) {
         // order (the CPU path stable-sorts quads far to near every frame, which
         // a retained mesh cannot do without a per-camera rebuild).
         gl.enable(gl.DEPTH_TEST);
-        gl.depthFunc(gl.LESS);
+        gl.depthFunc(depthTest ? gl.LEQUAL : gl.LESS);
         gl.depthMask(true);
         // Color meshes do not set material uniforms; give the shared vertex
         // shader benign defaults so v_matuv stays finite and cheap.
         gl.uniform1f(targetUniforms.materialTileSize, 100);
         gl.uniform1f(targetUniforms.rotCos, 1);
         gl.uniform1f(targetUniforms.rotSin, 0);
+      } else if (depthTest) {
+        // Scene-editor depth mode: textured planes participate in the same
+        // buffer as solid meshes so a floor seen from below or a railing in
+        // front of the player occludes correctly. Fragment shader discards
+        // transparent texels (u_alpha_clip) so an SVG quad's empty corners do
+        // not write depth.
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthFunc(gl.LEQUAL);
+        gl.depthMask(true);
       } else {
         gl.disable(gl.DEPTH_TEST);
         gl.depthMask(false);
       }
     }
     state.drawCalls = 0;
+    let lastPriority = null;
     for (const object of objects) {
+      if (depthTest) {
+        const priority = Number(object.priority) || 0;
+        if (lastPriority === null || priority !== lastPriority) {
+          // renderPriority stays a whole-object override: each priority group
+          // starts with a fresh depth buffer so a higher-priority object still
+          // paints over nearer lower-priority geometry.
+          gl.clear(gl.DEPTH_BUFFER_BIT);
+          lastPriority = priority;
+        }
+      }
       if (object.mesh) {
         const preset = object.material
           ? (object.material.preset === 'grid'
@@ -742,13 +767,10 @@ export function createWebGL2Backend(canvas, options = {}) {
           : 'color';
         useKind(`mesh-${preset}`);
         const meshUniforms = (useLit ? meshLitPrograms : meshPrograms)[preset].uniforms;
-        // Each band is depth-sorted against itself only. `renderPriority` is
-        // the whole-object compositor override, so a farther object with a
-        // higher priority must still paint over a nearer one; letting the depth
-        // buffer compare across objects would invert that ordering. Clearing
-        // depth per band keeps the walls correct inside one solid without
-        // turning priority into a depth test.
-        gl.clear(gl.DEPTH_BUFFER_BIT);
+        // Without cross-object depth mode each band is depth-sorted against
+        // itself only. In scene-editor depthTest mode objects in the same
+        // priority group share the depth buffer (cleared per priority group).
+        if (!depthTest) gl.clear(gl.DEPTH_BUFFER_BIT);
         gl.bindVertexArray(object.mesh.vao);
         // Opaque meshes write alpha 1; skipping the blend unit saves a per-pixel
         // read-modify-write on large material floors (software GL measured ~1.5x
@@ -774,10 +796,16 @@ export function createWebGL2Backend(canvas, options = {}) {
       } else {
         useKind('textured');
         const quadUniforms = useLit ? litUniforms : uniforms;
+        if (depthTest) {
+          gl.enable(gl.DEPTH_TEST);
+          gl.depthFunc(gl.LEQUAL);
+          gl.depthMask(true);
+        }
         gl.enable(gl.BLEND);
         gl.bindVertexArray(vao);
         gl.uniformMatrix4fv(quadUniforms.model, false, new Float32Array(object.model));
         gl.uniform1f(quadUniforms.opacity, object.opacity);
+        gl.uniform1f(quadUniforms.alphaClip, depthTest ? 0.004 : 0);
         if (quadUniforms.roughness != null) gl.uniform1f(quadUniforms.roughness, object.lighting?.roughness ?? 0.55);
         if (quadUniforms.metallic != null) gl.uniform1f(quadUniforms.metallic, object.lighting?.metallic ?? 0);
         if (quadUniforms.emission != null) gl.uniform3fv(quadUniforms.emission, object.lighting?.emission || [0, 0, 0]);
