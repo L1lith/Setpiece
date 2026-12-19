@@ -192,24 +192,39 @@ export function movementBasisFromYaw(yawRadians = 0) {
   const yaw = Number(yawRadians) || 0;
   const fx = -Math.sin(yaw);
   const fz = -Math.cos(yaw);
-  // right = forward × worldUp: (-fz, 0, fx). For -Z forward this is +X.
+  // This engine's camera matrix uses local +X as screen right and +Z as the
+  // look direction (lookAt x = up × forward). For a -Z-facing camera screen
+  // right is world -X, so right = worldUp × forward = (fz, 0, -fx), NOT
+  // forward × worldUp. The wrong cross order mirrored A/D.
   return {
     forward: [fx, 0, fz],
-    right: [-fz, 0, fx],
+    right: [fz, 0, -fx],
   };
 }
 
 export function cameraGroundBasisFromMatrix(matrix) {
   if (!Array.isArray(matrix) || matrix.length < 16) return movementBasisFromYaw(0);
-  let fx = -Number(matrix[8]) || 0;
-  let fz = -Number(matrix[10]) || 0;
-  const length = Math.hypot(fx, fz);
-  if (length < 1e-6) return movementBasisFromYaw(0);
-  fx /= length;
-  fz /= length;
+  // Camera matrix columns: col0 = screen right, col2 = forward (look direction).
+  let rx = Number(matrix[0]) || 0;
+  let rz = Number(matrix[2]) || 0;
+  let fx = Number(matrix[8]) || 0;
+  let fz = Number(matrix[10]) || 0;
+  const rLength = Math.hypot(rx, rz);
+  const fLength = Math.hypot(fx, fz);
+  if (rLength < 1e-6 && fLength < 1e-6) return movementBasisFromYaw(0);
+  if (rLength >= 1e-6) { rx /= rLength; rz /= rLength; }
+  if (fLength >= 1e-6) { fx /= fLength; fz /= fLength; }
+  else {
+    fx = rz;
+    fz = -rx;
+  }
+  if (rLength < 1e-6) {
+    rx = fz;
+    rz = -fx;
+  }
   return {
     forward: [fx, 0, fz],
-    right: [-fz, 0, fx],
+    right: [rx, 0, rz],
   };
 }
 

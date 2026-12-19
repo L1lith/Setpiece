@@ -2505,7 +2505,7 @@ Each of these was a real bug. Do not reintroduce them.
      keyboard/controller bindings) and merges keyboard held state with
      controller actions into semantic `{x right, y forward}`/boolean values; Lux
      y-down is inverted. `movementFromActions` resolves world axes, camera ground
-     basis or character facing; diagonals clamp to length 1. `input-check` has 51
+     basis or character facing; diagonals clamp to length 1. `input-check` has 52
      assertions: W+D normalizes to `(0.707,0.707)`, camera-frame up/back maps to
      forward/opposite, character-facing follows entity yaw, and a synthetic
      standard Xbox gamepad through the vendored Lux-Pad 0.2.0 bundle reads left
@@ -2520,13 +2520,18 @@ Each of these was a real bug. Do not reintroduce them.
      the solver smooths only parent translation (positionLag) and uses a runtime
      locked yaw for offset/look-at, so player turning does not spin the camera.
      `engine/src/camera-rig.js` holds the deterministic toggle/cycle state:
-     right turn is `baseYaw - stepDegrees` (looking -Z turns to +X), logical
-     movement switches immediately while the visual yaw eases with smoothstep
-     over `transition` seconds (0.16 s demo: -20.87° after 3 steps, exactly -90°
-     settled). Input lock, Play and Lili share the same action snapshot and rig
-     state. `Demo` authors `movementFrame:'camera'`, move=leftStick+WASD/arrows,
-     jump=A+Space, rotateCamera=RB+E, 90° toggle; `E` toggles +X view and back
-     without moving the player, `W` then moves +X, `S` moves toward the camera.
+     this engine's camera matrix has local +X = screen right and +Z = look
+     direction (`lookAt x = up × forward`), so for a -Z-facing camera screen
+     right is world -X. `movementBasisFromYaw(0).right = [-1,0,0]`; the earlier
+     `forward × up` order mirrored A/D and was corrected. A visual right turn
+     is `baseYaw + stepDegrees` (looking -Z turns to world -X, the old screen
+     right); logical movement switches immediately while visual yaw eases with
+     smoothstep over `transition` seconds (0.16 s demo: +20.87° after 3 steps,
+     exactly +90° settled). Input lock, Play and Lili share the same action
+     snapshot and rig state. `Demo` authors `movementFrame:'camera'`,
+     move=leftStick+WASD/arrows, jump=A+Space, rotateCamera=RB+E, 90° toggle;
+     `E` turns to the world -X view and back without moving the player, `W`
+     then moves -X (the new forward), `S` moves toward the camera (+X side).
      The camera never follows player facing; rotationLag applies only to parent
      follow mode (default).
 197. **One easing registry drives every keyed animation and transition; timeline
@@ -3457,8 +3462,10 @@ topological order.
   `resetControllerProfile()`.
 - **Locked camera:** attachment follow has `rotationMode: 'parent'` (default
   follow rotation) or `'locked'`. Locked cameras track position with
-  `positionLag` but hold a world yaw; right is a decrease of R_y yaw by
-  `stepDegrees` (looking -Z turns to +X). `play.cameraTurn` selects
+  `positionLag` but hold a world yaw. This engine's camera X axis is screen
+  right (`lookAt` uses `up × forward`), so screen right for a -Z camera is world
+  -X; a visual right turn increases R_y yaw by `stepDegrees` (looking -Z turns
+  to world -X). `play.cameraTurn` selects
   action, step, `toggle|cycleRight|cycleLeft` and transition seconds; editor
   camera inspector shows Orientation, Turn action, Step, Time and Turn mode
   when a locked attachment is selected. Logical forward switches immediately,
@@ -4275,12 +4282,12 @@ interpretable.
   project dirty while selecting an object does not. A raster fixture in
   `corpus/probe/` proves original image bytes survive the round-trip.
 
-- Input / locked-camera checks: `node tools/input-check.mjs` (51 assertions)
+- Input / locked-camera checks: `node tools/input-check.mjs` (52 assertions)
   covers schema defaults and custom bindings, keyboard diagonal normalization,
   world/camera/character movement frames, rotated basis signs, the vendored
   Lux-Pad 0.2.0 adapter against a synthetic standard Xbox gamepad (deadzone,
   left stick y inversion, A/RB actions, profiles), locked camera rig toggle and
-  transition (logical immediate, visual -20.87° at 0.1 s settling to -90°),
+  transition (logical immediate, visual +20.87° at 0.1 s settling to +90°),
   camera-relative right/forward/back movement, toggle-back, determinism and
   runtime snapshots, editor Controls bindings/undo, camera inspector locked
   fields, editor Play synthetic stick/turn/stop, and the slice demo E toggle

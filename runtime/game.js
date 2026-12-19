@@ -374,8 +374,9 @@ export function createGame(options = {}) {
         } else {
           rig.index = rig.index ? 0 : 1;
         }
-        // Right turn decreases R_y yaw: looking -Z (yaw 0) turns to +X (yaw -90°).
-        rig.targetYaw = rig.baseYaw - rig.index * step * Math.PI / 180;
+        // Right turn increases R_y yaw in the engine camera convention:
+        // looking -Z turns toward world -X (screen right).
+        rig.targetYaw = rig.baseYaw + rig.index * step * Math.PI / 180;
         rig.tweenFrom = rig.visualYaw;
         rig.tweenTo = rig.targetYaw;
         rig.tweenTime = 0;

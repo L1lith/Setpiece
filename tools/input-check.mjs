@@ -97,16 +97,20 @@ const worldMove = movementFromActions(keyboardActions, { frame: 'world' });
 assert(near(worldMove.x, Math.SQRT1_2, 1e-6) && near(worldMove.z, -Math.SQRT1_2, 1e-6),
   'world movement keeps legacy +X right and -Z forward');
 
-const basis = movementBasisFromYaw(-Math.PI / 2);
-assert(nearVec(basis.forward, [1, 0, 0], 1e-6) && nearVec(basis.right, [0, 0, 1], 1e-6),
-  'right-rotated yaw faces +X with screen-right +Z');
+const baseBasis = movementBasisFromYaw(0);
+assert(nearVec(baseBasis.forward, [0, 0, -1], 1e-6)
+  && nearVec(baseBasis.right, [-1, 0, 0], 1e-6),
+'screen-right basis for a -Z camera is world -X (engine lookAt x = up x forward)');
+const basis = movementBasisFromYaw(Math.PI / 2);
+assert(nearVec(basis.forward, [-1, 0, 0], 1e-6) && nearVec(basis.right, [0, 0, 1], 1e-6),
+  'right-rotated camera faces world -X with screen-right +Z');
 const cameraConfig = normalizeInputSection({ movementFrame: 'camera' });
 const camMove = movementFromActions(
   { move: { x: 0, y: 1 }, jump: false },
-  { frame: cameraConfig.movementFrame, cameraYaw: -Math.PI / 2 },
+  { frame: cameraConfig.movementFrame, cameraYaw: Math.PI / 2 },
 );
-assert(near(camMove.x, 1, 1e-6) && near(camMove.z, 0, 1e-6),
-  'camera-frame up maps to the locked camera forward (+X after right turn)');
+assert(near(camMove.x, -1, 1e-6) && near(camMove.z, 0, 1e-6),
+  'camera-frame up maps to the locked camera forward (-X after right turn)');
 const camBack = movementFromActions(
   { move: { x: 0, y: -1 }, jump: false },
   { frame: 'camera', cameraYaw: 0 },
@@ -218,9 +222,9 @@ const rigEvents = rigSeed.update(
 );
 previousRigActions = { rotateCamera: true };
 assert(rigEvents[0]?.type === 'cameraTurn'
-  && near(rigSeed.movementYaw('camera'), -Math.PI / 2, 1e-6)
-  && near(rigSeed.lockedYaws().get('camera:camera'), -Math.PI / 2, 1e-6),
-'shared camera rig toggles right immediately at transition 0');
+  && near(rigSeed.movementYaw('camera'), Math.PI / 2, 1e-6)
+  && near(rigSeed.lockedYaws().get('camera:camera'), Math.PI / 2, 1e-6),
+'shared camera rig toggles screen-right immediately at transition 0');
 
 function runLocked(keysSequence) {
   const game = createGame({ scene: lockedScene, input: { keys: new Set() } });
@@ -238,10 +242,10 @@ assert(nearVec(eyeOf(idle.game.cameraState().camera.matrix), [0, 92, 210], 0.2)
 'locked camera starts behind the actor looking -Z');
 const rightRun = runLocked(Array.from({ length: 10 }, () => ['KeyD']));
 const rightGame = rightRun.game;
-assert(rightGame.player.x > 20 && near(rightGame.player.z, 0, 0.2) && near(rightGame.player.rotation.y, -90, 1e-6),
-'camera-frame D moves right (+X) and faces the movement direction');
+assert(rightGame.player.x < -20 && near(rightGame.player.z, 0, 0.2) && near(rightGame.player.rotation.y, 90, 1e-6),
+'camera-frame D moves screen-right (world -X) and faces the movement direction');
 assert(horizontalAngleDeg(forwardOf(rightGame.cameraState().camera.matrix)[0], forwardOf(rightGame.cameraState().camera.matrix)[2], 0, -1) < 2,
-'actor turning to +X does not rotate a locked camera');
+'actor turning toward -X does not rotate a locked camera');
 assert(near(eyeOf(rightGame.cameraState().camera.matrix)[2], 210, 0.2),
 'locked camera keeps its old orbit direction while following position');
 const rotatedRun = runLocked([
@@ -251,24 +255,24 @@ const rotatedRun = runLocked([
 ]);
 const rotatedGame = rotatedRun.game;
 assert(rotatedGame.cameraState().cameraTurn.active?.index === 1
-  && near(rotatedGame.cameraState().cameraTurn.active.targetYaw, -Math.PI / 2, 1e-6),
-'rotate action toggles the locked rig to -90°');
+  && near(rotatedGame.cameraState().cameraTurn.active.targetYaw, Math.PI / 2, 1e-6),
+'rotate action toggles the locked rig +90° to look screen-right');
 assert(Math.abs(eyeOf(rotatedGame.cameraState().camera.matrix)[2]) < 0.5
-  && eyeOf(rotatedGame.cameraState().camera.matrix)[0] < rotatedGame.player.x - 200,
-'camera orbits to the left side and keeps the moved actor centered');
+  && eyeOf(rotatedGame.cameraState().camera.matrix)[0] > rotatedGame.player.x + 200,
+'camera orbits to the +X side and keeps the moved actor centered');
 assert(horizontalAngleDeg(
   forwardOf(rotatedGame.cameraState().camera.matrix)[0],
   forwardOf(rotatedGame.cameraState().camera.matrix)[2],
-  1, 0) < 3,
-'rotated camera looks along +X (the old ground right)');
-assert(rotatedGame.player.x > rightGame.player.x + 20 && near(rotatedGame.player.z, 0, 0.2),
-'forward on the stick after toggle moves along the new camera direction (+X)');
+  -1, 0) < 3,
+'rotated camera looks along world -X (screen right of the base view)');
+assert(rotatedGame.player.x < rightGame.player.x - 20 && near(rotatedGame.player.z, 0, 0.2),
+'forward on the stick after toggle moves along the new camera direction (-X)');
 const backRun = runLocked([
   ['KeyE'], [],
   ...Array.from({ length: 8 }, () => ['KeyS']),
 ]);
-assert(backRun.game.player.x < -10 && near(backRun.game.player.z, 0, 0.2),
-'back on the stick after a right toggle moves toward the camera on the left (-X)');
+assert(backRun.game.player.x > 10 && near(backRun.game.player.z, 0, 0.2),
+'back on the stick after a right toggle moves toward the +X camera side (+X)');
 const toggleBackRun = runLocked([
   ['KeyE'], [], ['KeyE'], [],
   ...Array.from({ length: 8 }, () => ['KeyW']),
@@ -296,11 +300,11 @@ tweenGame.setInput({ keys: new Set() });
 tweenGame.stepFixed();
 tweenGame.stepFixed();
 const earlyVisual = tweenGame.cameraState().cameraTurn.active.visualYaw;
-assert(earlyVisual < 0 && earlyVisual > -Math.PI / 2 + 0.1,
+assert(earlyVisual > 0 && earlyVisual < Math.PI / 2 - 0.1,
   `turn transition eases the visual yaw (${(earlyVisual * 180 / Math.PI).toFixed(1)}° after 3 steps)`);
 for (let i = 0; i < 12; i++) tweenGame.stepFixed();
 const settledVisual = tweenGame.cameraState().cameraTurn.active.visualYaw;
-assert(near(settledVisual, -Math.PI / 2, 1e-4),
+assert(near(settledVisual, Math.PI / 2, 1e-4),
   'turn transition settles exactly on the target yaw');
 metrics.turnEarlyVisualDeg = Number((earlyVisual * 180 / Math.PI).toFixed(2));
 metrics.turnSettledVisualDeg = Number((settledVisual * 180 / Math.PI).toFixed(2));
@@ -460,12 +464,12 @@ try {
     && playScene.beforeRotate.camera[10] < -0.9,
   'editor Play synthetic stick forward moves away from the locked camera and camera follows position only');
   assert(playScene.afterRotate.turn.active?.index === 1
-    && playScene.afterRotate.camera[8] > 0.9
-    && playScene.afterRotate.camera[12] < playScene.afterRotate.player.x - 200,
-  'editor Play rotate action swings the camera 90° right around the player');
-  assert(playScene.afterForward.player.x > playScene.afterRotate.player.x + 5
+    && playScene.afterRotate.camera[8] < -0.9
+    && playScene.afterRotate.camera[12] > playScene.afterRotate.player.x + 200,
+  'editor Play rotate action swings the camera 90° screen-right around the player');
+  assert(playScene.afterForward.player.x < playScene.afterRotate.player.x - 5
     && near(playScene.afterForward.player.z, playScene.afterRotate.player.z, 0.3),
-  'after the camera turn, forward moves along the new view direction');
+  'after the camera turn, forward moves along the new view direction (-X)');
   assert(JSON.stringify(playScene.afterCamera) === JSON.stringify(playScene.authoredCamera),
     'stopping Play restores the authored camera unchanged');
 
@@ -529,15 +533,15 @@ try {
   'slice demo camera is locked with a 90° toggle action');
   assert(demo.start.turn.active?.index === 0 && demo.turned.turn.active?.index === 1,
     'E toggles the demo camera to the right state and back');
-  assert(horizontalAngleDeg(demo.turned.camera[8], demo.turned.camera[10], 1, 0) < 3
+  assert(horizontalAngleDeg(demo.turned.camera[8], demo.turned.camera[10], -1, 0) < 3
     && horizontalAngleDeg(demo.start.camera[8], demo.start.camera[10], 0, -1) < 3,
-  'demo camera looks +X after the right turn and returns to -Z');
+  'demo camera looks world -X (screen right) after the right turn and returns to -Z');
   assert(Math.abs(demo.turned.player.x - demo.start.player.x) < 0.5
     && Math.abs(demo.turned.player.z - demo.start.player.z) < 0.5,
   'turning the camera does not move the stationary player');
-  assert(demo.forward.player.x > demo.turned.player.x + 4
+  assert(demo.forward.player.x < demo.turned.player.x - 4
     && Math.abs(demo.forward.player.z - demo.turned.player.z) < 0.5,
-  'after the right turn, up/W moves along +X (the new forward)');
+  'after the right turn, up/W moves along -X (the new forward)');
   assert(demo.back.turn.active?.index === 0
     && horizontalAngleDeg(demo.back.camera[8], demo.back.camera[10], 0, -1) < 3,
   'pressing E again toggles the demo camera back to -Z');

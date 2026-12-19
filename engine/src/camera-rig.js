@@ -78,8 +78,10 @@ export function createCameraRigState(options = {}) {
         } else {
           rig.index = rig.index ? 0 : 1;
         }
-        // Right turn decreases R_y yaw: looking -Z (0) turns to +X (-90°).
-        rig.targetYaw = rig.baseYaw - rig.index * step * Math.PI / 180;
+        // Engine camera look direction is -Z forward, screen right = worldUp x
+        // forward. A visual right turn moves -Z to world -X, which is +90° in
+        // this yaw convention (R_y(+90) maps local -Z to -X).
+        rig.targetYaw = rig.baseYaw + rig.index * step * Math.PI / 180;
         rig.tweenFrom = rig.visualYaw;
         rig.tweenTo = rig.targetYaw;
         rig.tweenTime = 0;
