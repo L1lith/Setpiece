@@ -6,18 +6,12 @@
 // lean while physics keeps moving the body; part keys are transforms inserted
 // in that part's parent space, exactly like parts.js.
 import * as M4 from './mat4.js';
+import { evaluateEasing, normalizeEasing } from './easing.js';
 
-export function easeValue(easing, t) {
-  const value = Math.max(0, Math.min(1, t));
-  switch (easing) {
-    case 'step': return 0;
-    case 'easeIn': return value * value * value;
-    case 'easeOut': return 1 - Math.pow(1 - value, 3);
-    case 'easeInOut': return value < 0.5
-      ? 4 * value * value * value
-      : 1 - Math.pow(-2 * value + 2, 3) / 2;
-    default: return value;
-  }
+export { evaluateEasing as easeValue, normalizeEasing };
+
+export function easeValueAt(easing, t) {
+  return evaluateEasing(easing, t);
 }
 
 function lerpValue(a, b, t, easing = 'linear') {
@@ -33,7 +27,7 @@ function lerpValue(a, b, t, easing = 'linear') {
   }
   if (typeof a === 'boolean' || typeof b === 'boolean') return t < 0.5 ? a : b;
   if (typeof a === 'number' && typeof b === 'number') {
-    return a + (b - a) * easeValue(easing, t);
+    return a + (b - a) * evaluateEasing(easing, t);
   }
   return t < 0.5 ? a : b;
 }

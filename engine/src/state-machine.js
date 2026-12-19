@@ -4,6 +4,7 @@
 // transition's blend time cross-fades the previous clip into the new one. The
 // evaluator is plain data so the editor, editor Play and the Lili game can all
 // run the same object graph.
+import { evaluateEasing, normalizeEasing } from './easing.js';
 
 function conditionPasses(condition, parameters) {
   const value = parameters[condition.parameter];
@@ -39,6 +40,7 @@ export function createStateMachine(machine, options = {}) {
   let previousTime = 0;
   let blendRemaining = 0;
   let blendDuration = 0;
+  let blendEasing = normalizeEasing(machine?.defaultBlendEasing ?? 'linear');
   const defaultBlend = Math.max(0, Number(machine?.defaultBlend) || 0);
   const firedTriggers = new Set();
 
@@ -58,6 +60,7 @@ export function createStateMachine(machine, options = {}) {
     // a duration on every edge). A transition without either snaps.
     blendDuration = Math.max(0, Number(transition?.blend ?? defaultBlend) || 0);
     blendRemaining = blendDuration;
+    blendEasing = normalizeEasing(transition?.easing ?? machine?.defaultBlendEasing ?? 'linear');
     return true;
   };
 
@@ -114,6 +117,7 @@ export function createStateMachine(machine, options = {}) {
       previousTime,
       blend: blendDuration,
       blendRemaining,
+      blendEasing,
     };
   };
 
@@ -137,6 +141,7 @@ export function createStateMachine(machine, options = {}) {
         stateTime,
         parameters: { ...parameters },
         blendRemaining,
+        blendEasing,
         previousState,
         previousTime,
       };
@@ -146,4 +151,10 @@ export function createStateMachine(machine, options = {}) {
 
 export function machineForObject(machines, objectId) {
   return (machines || []).find((machine) => machine.objectId === objectId) || null;
+}
+
+export function stateMachineBlendWeight(mapping) {
+  if (!mapping || !(mapping.blend > 0) || !(mapping.blendRemaining > 0)) return 0;
+  const raw = 1 - mapping.blendRemaining / Math.max(1e-9, mapping.blend);
+  return evaluateEasing(mapping.blendEasing ?? 'linear', raw);
 }

@@ -19,7 +19,7 @@ import {
   objectOpacity as animatedOpacity,
   objectVisible as animatedVisible,
 } from '../engine/src/animation.js';
-import { createStateMachine } from '../engine/src/state-machine.js';
+import { createStateMachine, stateMachineBlendWeight } from '../engine/src/state-machine.js';
 import { sampleCameraAnimation, cameraAnimationDuration } from '../engine/src/camera-animation.js';
 import {
   attachmentKey,
@@ -696,7 +696,7 @@ export function createGame(options = {}) {
           let sample = mapping.clip ? sampleClip(mapping.clip, mapping.time * speed) : null;
           if (mapping.previousClip && mapping.blend > 0 && mapping.blendRemaining > 0) {
             const previousSample = sampleClip(mapping.previousClip, mapping.previousTime * speed);
-            const weight = 1 - mapping.blendRemaining / Math.max(1e-9, mapping.blend);
+            const weight = stateMachineBlendWeight(mapping);
             sample = blendSamples(previousSample, sample, weight);
           }
           if (sample) {
