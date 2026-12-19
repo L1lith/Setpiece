@@ -808,6 +808,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
           mesh: mesh.resource,
           record: mesh,
           lighting: objectLighting(entry.object),
+          priority: Number(entry.priority) || 0,
           entry,
         });
         continue;
@@ -822,6 +823,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
           material: entry.material || null,
           record: mesh,
           lighting: objectLighting(entry.object),
+          priority: Number(entry.priority) || 0,
           entry,
         });
         continue;
@@ -837,6 +839,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
           material: entry.material || null,
           record: mesh,
           lighting: objectLighting(entry.object),
+          priority: Number(entry.priority) || 0,
           entry,
         });
         continue;
@@ -876,6 +879,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
             opacity,
             resource: item.resource,
             lighting: objectLighting(entry.object),
+            priority: Number(entry.priority) || 0,
             entry,
           });
         }
@@ -896,6 +900,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
         opacity: clamp(Number(entry.displayOpacity ?? entry.object.opacity ?? 1), 0, 1),
         resource: prepared.resource,
         lighting: objectLighting(entry.object),
+        priority: Number(entry.priority) || 0,
         entry,
       });
     }
@@ -933,6 +938,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       clearColor,
       lighting,
       cameraPos,
+      depthTest: true,
     });
     return { ok: true, drawCalls: result.drawCalls, frameMs: result.frameMs, objects: built.objects.length };
   }

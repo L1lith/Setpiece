@@ -63,7 +63,7 @@
         1
       ],
       "opacity": 1,
-      "renderPriority": 1,
+      "renderPriority": 0,
       "faceCamera": {
         "x": true,
         "y": true,
@@ -3459,7 +3459,7 @@
         1
       ],
       "opacity": 1,
-      "renderPriority": 2,
+      "renderPriority": 0,
       "faceCamera": {
         "x": false,
         "y": false,
@@ -3543,7 +3543,7 @@
         1
       ],
       "opacity": 1,
-      "renderPriority": 2,
+      "renderPriority": 0,
       "faceCamera": {
         "x": false,
         "y": false,
