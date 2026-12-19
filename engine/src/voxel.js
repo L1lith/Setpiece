@@ -6,6 +6,13 @@
 // matrix places the volume's centre directly and the voxel-grid collider's
 // centred AABB agrees with the mesh.
 
+import {
+  shapeBoxes,
+  shapeFaces,
+  voxelShapeCode,
+  shapeIsCube,
+} from './voxel-shapes.js';
+
 function clampByte(value) {
   return Math.max(0, Math.min(255, Math.round(value)));
 }
@@ -151,14 +158,30 @@ function faceColour(volume, cell, face, paletteRgb) {
   return paletteRgb[cell.c] || [255, 255, 255];
 }
 
+/** Offset to the neighbouring cell when a face lies flat on a cell boundary. */
+function boundaryNeighbor(face) {
+  for (let axis = 0; axis < 3; axis++) {
+    const normal = face.normal[axis];
+    if (Math.abs(normal) < 0.5) continue;
+    const value = normal > 0 ? 1 : 0;
+    if (!face.vertices.every((vertex) => Math.abs(vertex[axis] - value) < 1e-6)) return null;
+    const offset = [0, 0, 0];
+    offset[axis] = normal > 0 ? 1 : -1;
+    return offset;
+  }
+  return null;
+}
+
 /** Build a triangle-list mesh of only exposed voxel faces ("face culling"). */
 export function voxelMesh(volume) {
   const dims = volume?.dimensions || [0, 0, 0];
   const cellSize = Math.max(1e-6, Number(volume?.cellSize) || 1);
   const offsets = [dims[0] / 2, dims[1] / 2, dims[2] / 2];
   const occupancy = new Map();
+  let allCubes = true;
   for (const cell of volume?.cells || []) {
     occupancy.set(`${cell.x},${cell.y},${cell.z}`, cell);
+    if (!shapeIsCube(voxelShapeCode(cell))) allCubes = false;
   }
   const paletteRgb = (volume?.palette || []).map(hexRgb);
   const positions = [];
@@ -175,15 +198,48 @@ export function voxelMesh(volume) {
     colors.push(colour[0] / 255, colour[1] / 255, colour[2] / 255, 1);
   };
   for (const cell of volume?.cells || []) {
-    for (const face of FACES) {
-      const nx = cell.x + face.normal[0];
-      const ny = cell.y + face.normal[1];
-      const nz = cell.z + face.normal[2];
-      if (occupancy.has(`${nx},${ny},${nz}`)) continue;
+    if (allCubes) {
+      for (const face of FACES) {
+        const nx = cell.x + face.normal[0];
+        const ny = cell.y + face.normal[1];
+        const nz = cell.z + face.normal[2];
+        if (occupancy.has(`${nx},${ny},${nz}`)) continue;
+        const colour = faceColour(volume, cell, face, paletteRgb);
+        faces += 1;
+        for (const index of [0, 1, 2, 0, 2, 3]) {
+          pushVertex(face.corners[index], cell, face, colour);
+        }
+      }
+      continue;
+    }
+    const shape = voxelShapeCode(cell);
+    if (shape === 'cube') {
+      for (const face of FACES) {
+        const neighbor = occupancy.get(`${cell.x + face.normal[0]},${cell.y + face.normal[1]},${cell.z + face.normal[2]}`);
+        // A partial neighbour no longer fills the whole shared boundary; keep
+        // the cube face (the depth buffer hides any overlapping interior part).
+        if (neighbor && shapeIsCube(voxelShapeCode(neighbor))) continue;
+        const colour = faceColour(volume, cell, face, paletteRgb);
+        faces += 1;
+        for (const index of [0, 1, 2, 0, 2, 3]) {
+          pushVertex(face.corners[index], cell, face, colour);
+        }
+      }
+      continue;
+    }
+    for (const face of shapeFaces(shape)) {
+      const offset = boundaryNeighbor(face);
+      if (offset) {
+        const neighbor = occupancy.get(`${cell.x + offset[0]},${cell.y + offset[1]},${cell.z + offset[2]}`);
+        if (neighbor && shapeIsCube(voxelShapeCode(neighbor))) continue;
+      }
       const colour = faceColour(volume, cell, face, paletteRgb);
       faces += 1;
-      for (const index of [0, 1, 2, 0, 2, 3]) {
-        pushVertex(face.corners[index], cell, face, colour);
+      const vertices = face.vertices;
+      for (let index = 1; index < vertices.length - 1; index++) {
+        pushVertex(vertices[0], cell, face, colour);
+        pushVertex(vertices[index], cell, face, colour);
+        pushVertex(vertices[index + 1], cell, face, colour);
       }
     }
   }
@@ -196,6 +252,43 @@ export function voxelMesh(volume) {
     faces,
     voxels: volume?.cells?.length || 0,
   };
+}
+
+/** Ray against a convex partial block in cell-local [0,1]^3 coordinates. */
+function rayPartialShape(shape, cell, indexOrigin, indexDirection) {
+  const faces = shapeFaces(shape);
+  const localOrigin = [
+    indexOrigin[0] - cell[0],
+    indexOrigin[1] - cell[1],
+    indexOrigin[2] - cell[2],
+  ];
+  let best = null;
+  for (const face of faces) {
+    const n = face.normal;
+    const denom = n[0] * indexDirection[0] + n[1] * indexDirection[1] + n[2] * indexDirection[2];
+    if (denom >= -1e-10) continue;
+    const v0 = face.vertices[0];
+    const t = (
+      n[0] * (v0[0] - localOrigin[0])
+      + n[1] * (v0[1] - localOrigin[1])
+      + n[2] * (v0[2] - localOrigin[2])
+    ) / denom;
+    if (!(t > 1e-6) || (best && t >= best.t)) continue;
+    const point = [
+      localOrigin[0] + indexDirection[0] * t,
+      localOrigin[1] + indexDirection[1] * t,
+      localOrigin[2] + indexDirection[2] * t,
+    ];
+    let inside = true;
+    for (const test of faces) {
+      const tn = test.normal;
+      const tv = test.vertices[0];
+      const distance = tn[0] * (point[0] - tv[0]) + tn[1] * (point[1] - tv[1]) + tn[2] * (point[2] - tv[2]);
+      if (distance > 1e-5) { inside = false; break; }
+    }
+    if (inside) best = { t, normal: face.normal.slice(), face: face.name };
+  }
+  return best;
 }
 
 /** DDA raycast against the sparse grid in the volume's local centred space. */
@@ -242,6 +335,10 @@ export function voxelRaycast(volume, origin, direction) {
   }
   const occupancy = new Map();
   for (const cell of volume.cells) occupancy.set(`${cell.x},${cell.y},${cell.z}`, cell);
+  let onlyCubes = true;
+  for (const cell of volume.cells) {
+    if (!shapeIsCube(voxelShapeCode(cell))) { onlyCubes = false; break; }
+  }
   const startT = Math.max(0, tMin);
   const start = [
     p[0] + d[0] * startT,
@@ -262,20 +359,43 @@ export function voxelRaycast(volume, origin, direction) {
       || cell[0] >= dims[0] || cell[1] >= dims[1] || cell[2] >= dims[2]) break;
     const hit = occupancy.get(`${cell[0]},${cell[1]},${cell[2]}`);
     if (hit) {
-      const distance = guard === 0 ? startT : Math.min(tNext[0], tNext[1], tNext[2]);
-      const point = [
-        origin[0] + dir[0] * distance,
-        origin[1] + dir[1] * distance,
-        origin[2] + dir[2] * distance,
-      ];
-      return {
-        hit: true,
-        cell: [cell[0], cell[1], cell[2]],
-        colour: volume.palette[hit.c] || '#ffffff',
-        normal,
-        point,
-        distance,
-      };
+      const shape = voxelShapeCode(hit);
+      if (onlyCubes || shape === 'cube') {
+        const distance = guard === 0 ? startT : Math.min(tNext[0], tNext[1], tNext[2]);
+        const point = [
+          origin[0] + dir[0] * distance,
+          origin[1] + dir[1] * distance,
+          origin[2] + dir[2] * distance,
+        ];
+        return {
+          hit: true,
+          cell: [cell[0], cell[1], cell[2]],
+          colour: volume.palette[hit.c] || '#ffffff',
+          normal,
+          point,
+          distance,
+          shape: 'cube',
+        };
+      }
+      const partial = rayPartialShape(shape, cell, p, d);
+      if (partial) {
+        const distance = partial.t;
+        const point = [
+          origin[0] + dir[0] * distance,
+          origin[1] + dir[1] * distance,
+          origin[2] + dir[2] * distance,
+        ];
+        return {
+          hit: true,
+          cell: [cell[0], cell[1], cell[2]],
+          colour: volume.palette[hit.c] || '#ffffff',
+          normal: partial.normal,
+          face: partial.face,
+          point,
+          distance,
+          shape,
+        };
+      }
     }
     let axis = 0;
     if (tNext[1] < tNext[axis]) axis = 1;
@@ -287,4 +407,9 @@ export function voxelRaycast(volume, origin, direction) {
     tNext[axis] += tDelta[axis];
   }
   return null;
+}
+
+/** Unit-cell collision boxes for a sparse voxel cell's shape. */
+export function voxelCellShapeBoxes(cell) {
+  return shapeBoxes(voxelShapeCode(cell));
 }

@@ -15,6 +15,7 @@ import {
   defaultCameraTurnConfig,
   normalizeCameraTurnConfig,
 } from './input.js';
+import { storeVoxelShape } from './voxel-shapes.js';
 
 export const SCENE_FORMAT = 'setpiece.scene';
 export const SCENE_VERSION = 2;
@@ -477,20 +478,18 @@ export function normalizeVoxelVolume(volume) {
   const rawCells = Array.isArray(source.cells) ? source.cells : [];
   const cells = rawCells
     .map((cell) => {
-      if (Array.isArray(cell)) {
-        return {
-          x: Math.trunc(finiteNumber(cell[0], 0)),
-          y: Math.trunc(finiteNumber(cell[1], 0)),
-          z: Math.trunc(finiteNumber(cell[2], 0)),
-          c: Math.max(0, Math.trunc(finiteNumber(cell[3], 0))),
-        };
-      }
-      return {
-        x: Math.trunc(finiteNumber(cell?.x, 0)),
-        y: Math.trunc(finiteNumber(cell?.y, 0)),
-        z: Math.trunc(finiteNumber(cell?.z, 0)),
-        c: Math.max(0, Math.trunc(finiteNumber(cell?.c, 0))),
+      const source = Array.isArray(cell)
+        ? { x: cell[0], y: cell[1], z: cell[2], c: cell[3], s: cell[4] }
+        : cell;
+      const out = {
+        x: Math.trunc(finiteNumber(source?.x, 0)),
+        y: Math.trunc(finiteNumber(source?.y, 0)),
+        z: Math.trunc(finiteNumber(source?.z, 0)),
+        c: Math.max(0, Math.trunc(finiteNumber(source?.c, 0))),
       };
+      const shape = storeVoxelShape(source?.s);
+      if (shape) out.s = shape;
+      return out;
     })
     .filter((cell) => cell.x >= 0 && cell.y >= 0 && cell.z >= 0
       && cell.x < dimensions[0] && cell.y < dimensions[1] && cell.z < dimensions[2])

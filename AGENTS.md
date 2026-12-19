@@ -62,7 +62,9 @@ engine/src/            shared core, plain ESM, zero dependencies
   state-machine.js     parameters, transitions, blend, triggers
   collision.js         deterministic box/capsule/plane/voxel-grid physics
   material.js          world-space checker/grid/triplanar + box/plane meshes
-  voxel.js             palette voxels: image import, face-culled mesh, DDA raycast
+  voxel.js             palette voxels: image import, face-culled mesh, shape raycast
+  voxel-shapes.js      cube/slab/slope block shapes, faces, heights and collision boxes
+  voxel-edit.js        immutable voxel edits, brushes, shapes, selections, clipboard, digest
   webm.js              EBML/WebM muxer for WebCodecs chunks
   mp4.js               ISO BMFF/MP4 muxer for WebCodecs H.264 chunks
   png.js / png-decode.js
@@ -85,7 +87,8 @@ app/                   2D viewer (index.html + viewer.js), part editor
                        (graph/editor.jsx + built graph-editor.bundle.js), with the
                        generalized node catalogue (graph/nodes.js), built-in
                        composites (graph/composites.js), templates, CPU
-                       evaluator and GLSL compiler
+                       evaluator and GLSL compiler; `editor/voxel-studio.js` owns
+                       the scene-editor Voxel Studio toolbox and gestures
 runtime/               retained textured-plane game runtime: shared boot,
                        camera and input in runtime.js; fixed-step shared
                        simulation in game.js; playable WebGL2 default in
@@ -186,6 +189,7 @@ node tools/lilis-check.mjs                     # Lili plugin stack + exported pr
 node tools/video-check.mjs                     # deterministic PNG-ZIP, Play parity, WebM/MP4
 node tools/world-check.mjs                     # HDRI, world lights, emitters, graph composites
 node tools/voxel-check.mjs                     # voxel import, mesh, pick, collision, parity
+node tools/voxel-edit-check.mjs               # Voxel Studio: shapes, slabs, slopes, brushes, undo
 node tools/demo-check.mjs                      # /demo and /play startup paths, slice gameplay
 node tools/video-encode.mjs clip.zip out.webm --fps=30  # external ffmpeg encode fallback
 npm run build:graph                           # rebuild the committed Rete bundle
@@ -2635,6 +2639,38 @@ Each of these was a real bug. Do not reintroduce them.
      and camera wireframes whose screen-centre ray is occluded by a nearer or
      higher-priority entry.
 
+
+201. **Voxel Studio edits sparse palette volumes immutably and supports cubes,
+     slabs and slopes of four heights.** `engine/src/voxel-shapes.js` defines
+     canonical +X wedge geometry rotated into +X/-X/+Z/-Z, bottom/top slabs
+     and heights 1/4..1 in compact `s` cell codes; `normalizeVoxelVolume`
+     preserves them through scene migration/save/load. `engine/src/voxel.js`
+     keeps the exact cube-only face-culling path (672-face railing unchanged)
+     and adds partial-shape meshing, convex face-raycast hits (including
+     misses through a slab's empty upper half), and `collision.js` half-box /
+     stair-strip colliders (slab landing measured at half height). The pure
+     editor module `engine/src/voxel-edit.js` supplies brushes, box/sphere/
+     cylinder/line shapes, wand/box selections, fill/replace/delete/copy/cut/
+     paste/stack/rotate/flip transforms, palette add/recolour, face overrides
+     and `voxelVolumeDigest`. Volumes are always replaced, never mutated, so
+     the scene-gl2 identity cache, CPU WeakMap voxel cache and CPU render key
+     invalidate together; history keys include the full digest so recolour
+     edits with identical cell counts undo correctly. Placing outside the grid
+     auto-grows and post-multiplies the object matrix by `localOffset` from
+     `growVoxelVolume`, preserving every existing voxel's world position (and
+     Trim preserves it while shrinking). The scene editor's Edit mouse tool
+     enters `app/editor/voxel-studio.js` on a voxel hit: isolation hides all
+     other objects and scene guides, five toolbox tabs own brush/shape/select/
+     paint/sculpt gestures, right-drag orbits, overlays draw bounds/cells/
+     selection/mirror planes, and Done/Esc restores the prior camera/selection.
+     `tools/voxel-edit-check.mjs` has 121 assertions including the world-AABB
+     compensation, one-step brush-drag undo, slab/slope placement, mirror,
+     shapes, sculpt, eyedropper, clipboard/stack, retained WebGL2 isolation and
+     scene snapshot round-trip; a 4,368-cell mixed volume meshes in ~30 ms.
+     Limitation: mesh rebuild is full-volume (no dirty chunks yet), cells hold
+     one block shape each, and text commands are intentionally replaced by
+     toolbar/tool gestures.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
@@ -4116,6 +4152,102 @@ Limitation: export regenerates only the active graph target's material texture;
 other material-bearing objects keep their viewport texture, which is at least
 768 px. A headless graph renderer would remove that caveat.
 
+
+## Voxel Studio
+
+Clicking a `kind: 'voxel'` object with the **Edit** mouse tool enters a focused
+voxel editing mode inside the scene editor. It uses the same scene document,
+history, project save and renderer; SVG part editing on Edit is unchanged.
+While active, every other object, scene grid/axes, page/selection outlines,
+triggers, colliders and camera wireframes are hidden (only the edited volume
+and its studio overlays render), the normal sidebar/toolbar/mouse-mode strip
+and workbench are hidden, and the studio top bar + panel + palette replace
+them. Right-drag orbits, middle-drag/Shift-right-drag pans, wheel zooms and
+`Esc`/Done exits, restoring
+the saved camera view, selection, selected parts and editor layout. Play must
+be stopped before entering.
+
+The toolbox uses tool approximations rather than text commands:
+
+- **Brush:** single / cube / sphere / cylinder / diamond shapes, radius 0..16,
+  modes Place / Erase / Paint / Apply block. Shift temporarily swaps Place and
+  Erase, drag strokes interpolate cells with no gaps, and one stroke is one
+  undo entry. Right-drag orbits; Alt/middle/Shift navigation matches the editor.
+- **Shapes:** box (solid / hollow / walls), sphere/ellipsoid, cylinder (radius,
+  height, X/Y/Z axis; one click from the hit surface) and 3D voxelised line
+  (two clicks).
+- **Select:** two-click box selection or Magic wand (connected same-colour
+  cells), Select all / Clear, Fill (current block shape + colour), Replace
+  colour, Delete, Copy / Cut / Paste (click a surface to place the clipboard),
+  Stack clipboard along X/Y/Z with a count, Rotate 90° around Y, Flip X/Z.
+  Selection bounds and the active shape anchor are drawn on the overlay.
+- **Paint:** voxel paint (sphere brush, keeps block shape), face paint (writes
+  a per-cell face colour override) and eyedropper.
+- **Sculpt:** Raise/Lower sphere terrain brush.
+- **Block shape:** Cube, Slab (bottom), Slab (top), and Slope with height
+  1/4, 1/2, 3/4 or 1 and rise direction +X / −X / +Z / −Z. Slopes are wedge
+  prisms; slabs are bottom/top half blocks. `voxel-shapes.js` defines canonical
+  +X wedge geometry and rotates it for every direction. The schema stores a
+  compact `s` code on non-cube cells (`slab`, `slab_top`, `slope:+x:2`), while
+  cube-only volumes remain byte-compatible with previous files.
+- **Palette:** palette swatches select the active colour; color picker changes
+  it; Add appends a palette slot; Recolour edits the selected slot in place.
+  Painting with a new hex adds it to the palette automatically.
+- **Mirror X/Y/Z:** mirrors brush/shape cells across the current volume box;
+  mirror planes are drawn on the overlay. **Trim** removes empty border while
+  compensating the object matrix so voxels stay fixed in world space.
+- **Undo/Redo:** toolbar buttons, Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z (or +Y).
+  A brush drag computes cells from its start snapshot and commits once on
+  release; edits never touch the authored scene during pointer movement.
+
+### Voxel data, auto-grow and rendering
+
+- `engine/src/voxel-edit.js` is pure and zero-dependency. Volumes are edited
+  immutably: every operation returns a new volume object and optional
+  `localOffset`. The WebGL2 retained cache keys on volume identity
+  (`cached.volume === object.voxel`), the CPU cache is a WeakMap keyed by the
+  same object, and the CPU per-object render cache key includes
+  `voxelVolumeDigest(volume)`; replacing the volume therefore rebuilds both
+  paths without stale textures. `historySnapshotKey` uses the same content
+  digest (dims, cellSize, palette, every cell + shape, face overrides), so a
+  recolour that keeps the same cell count still registers and undoes.
+- Placing outside the current grid auto-grows to fit. Existing cells are
+  shifted into the new local origin and the object matrix is post-multiplied
+  by the compensating translation from `growVoxelVolume`, keeping every old
+  voxel's world-space position fixed. `Trim` applies the inverse shrink. The
+  pure check verifies world positions across a rotated/scaled object matrix;
+  the browser check verifies the allocated world AABB grows only on the
+  placement side.
+- `voxelMesh` preserves the exact previous cube-only path and face counts
+  (railing 672 faces unchanged). Mixed volumes cull cube faces against cube
+  neighbours and partial boundary faces against full cube neighbours; partial
+  shapes emit their own convex faces. Slabs emit half-height boxes; slopes
+  emit a canonical right-triangle prism with rotated normals/vertices.
+- `voxelRaycast` tests partial shapes with a convex face-plane intersection
+  after the DDA enters a cell, so a ray through the empty half of a slab cell
+  misses and a ray hits a slope's wedge surface at the correct height/normal;
+  cube-only raycasts use the original fast DDA path.
+- `collision.js` expands each voxel cell through `shapeBoxes`: slabs collide
+  as half-height boxes and slopes as four stair strips for the existing box
+  character controller. The pure check lands an actor on a slab at half height
+  (y=5 for a 100-unit cell).
+- The retained WebGL2 backend stays active for voxel objects (one mesh draw),
+  and `engine/src/voxel-shapes.js` is in the Lili vendor manifest so exported
+  projects and the runtime resolve the new module.
+
+Measured by `tools/voxel-edit-check.mjs` (121 assertions): cube mesh
+6 faces/12 triangles/36 vertices; slab 6/12; wedge 5/8/24; mixed cube+slab
+culling gives 11 faces; a 4,368-cell mixed volume (4,697 faces, 9,364
+triangles) builds its full mesh in ~30 ms; browser studio entry isolates the
+railing (render entries `['railing']`), stays on retained WebGL2, places a
+slab with auto-grow, undoes/redoes it, paints a same-cell-count colour edit and
+undoes by digest, places a `slope:-x:2` cell, runs cylinder/box shapes, mirror,
+face paint, box selection/copy/paste/rotate, sculpt raise/lower, eyedropper,
+magic wand, stack, palette add/recolour, one-step drag-stroke undo, right-drag
+orbit without edits, restores the camera/6 entries on Done, and round-trips
+slab/slope shapes through scene snapshots. Full mesh rebuilds are O(volume
+cells); chunked dirty-region remesh is the next step for very large volumes.
+
 ## Testing protocol
 
 Probes first, corpus second, artwork last. A tiny file that isolates one
@@ -4296,6 +4428,18 @@ interpretable.
   It also checks the mouse-mode strip's 32 x 32 icons, 6 px gaps, 12 px sidebar
   distance, default Select mode, the Extrude label, placeholder selection and
   the sliding highlight's mid-transition position.
+
+- Voxel Studio checks: `node tools/voxel-edit-check.mjs` (121 assertions) covers
+  block shape geometry (cubes, bottom/top slabs, all 16 slope direction/height
+  combinations), mixed-shape face culling, partial-shape raycasts and slab
+  collision height, auto-grow world-position compensation and Trim, brushes and
+  stroke interpolation, box/sphere/cylinder/line shapes, wand/box selection,
+  clipboard copy/rotate/flip/paste/stack, palette add/recolour, face overrides,
+  history digest and migration round-trip; browser: Edit-tool entry isolation,
+  retained WebGL2, slab/slope placement, drag undo, paint undo, shape/cylinder/
+  box tools, mirror, face paint, sculpt, eyedropper, wand, stack, right-drag
+  orbit, Done restoration, final 6-object scene and studio screenshot
+  `out/voxel-edit-check/studio.png`.
 
 - Project checks: `node tools/project-check.mjs` serializes the live scene,
   saves/reopens it through OPFS, exports/imports a bundle, loads the same
@@ -4895,6 +5039,10 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
   mode; exact closure around cylinders; parity and performance numbers recorded.
 
 **B4. Voxel studio.**
+- Initial Voxel Studio is in (`app/editor/voxel-studio.js`): isolated entry
+  from the Edit tool, brushes, shapes, selections/clipboard, palette, sculpt,
+  slabs/slopes, undo/redo, auto-grow. Remaining: full-screen paint/carve/slice
+  workspace, greedy/chunked meshing and detailed voxel props.
 - Full painting workspace as a full-screen mode of the existing app (same document, undo and
   project; not a new page): 2D slice editor, palette editor, per-face paint, carve, fill,
   mirror/symmetry, selection, copy/paste and undo/redo; conversion preview with depth and
@@ -5092,14 +5240,19 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
     end cap is the same baked quad and the side band is one coloured mesh, while
     WebGPU still rejects every `faces` object and falls back to the legacy CPU
     compositor (item 131).
-25. Voxel editing is import-only in Milestone A: `kind: 'voxel'` stores a
-    palette-indexed sparse volume and optional global/per-cell face colour
-    overrides, but there is no paint/carve/fill workspace yet (B4). Faces are
-    flat palette colours with no material graph, lighting or ambient occlusion;
-    the derived face-culled mesh is never serialized. Retained WebGPU rejects
-    voxel objects (no document texture), so Auto uses retained WebGL2 and
-    explicit WebGPU falls back to the CPU compositor. Image import caps the
-    palette at 256 colours and quantises larger images to 6 levels per channel.
+25. Voxel editing now has a Voxel Studio toolbox inside the scene editor
+    (brushes, box/sphere/cylinder/line shapes, selection/clipboard, paint/face
+    paint/eyedropper, sculpt, mirror, palette, slabs and slopes at 1/4..1
+    heights) with immutable volumes and auto-grow compensation. Limits: the
+    derived face-culled mesh is rebuilt over the whole volume per edit (~30 ms
+    for 4.4k cells; chunked dirty remesh not implemented yet), one block shape
+    per cell, slopes are cardinal wedges, there are no text commands, no
+    material graphs/lighting/AO on voxels, and B4's 2D slice editor, greedy
+    meshing and per-voxel paint/carve shortcuts beyond the current tools remain
+    future work. Retained WebGPU rejects voxel objects (no document texture),
+    so Auto uses retained WebGL2 and explicit WebGPU falls back to CPU. Image
+    import still caps the palette at 256 colours and quantises larger images to
+    6 levels per channel.
 26. Timeline authoring covers clips, duration/loop, per-track keys (add/delete,
     select, graph drag retime/value, scrub preview), world/inspector keyframe
     edits and state preview. B1 still owns richer curve/easing controls,

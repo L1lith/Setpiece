@@ -108,6 +108,7 @@ import {
   historySnapshotKey,
   cloneCameraStateFrom,
 } from './editor/store.js';
+import { createVoxelStudio } from './editor/voxel-studio.js';
 import {
   attachmentKey,
   attachmentRefKey,
@@ -198,6 +199,7 @@ import {
   cameraAnimationDuration,
 } from '../engine/src/camera-animation.js';
 import { voxelFromImageData, voxelMesh, voxelRaycast, volumeSize } from '../engine/src/voxel.js';
+import { voxelVolumeDigest } from '../engine/src/voxel-edit.js';
 import {
   decodeHdrEnvironment,
   createEnvironmentFromRgba,
@@ -560,6 +562,8 @@ const faceModeButtons = ['active', 'camera'].map((mode) =>
 const PROJECT_MODE_KEY = 'setpiece-project-mode';
 
 const state = createEditorState({ initialProjectMode });
+let voxelStudio = null;
+let voxelStudioReturnState = null;
 state.playback = null;
 state.animationPreview = null;
 state.animationClipId = null;
@@ -3524,6 +3528,271 @@ function voxelMeshForObject(object) {
     voxelMeshCache.set(object.voxel, mesh);
   }
   return mesh;
+}
+
+
+function voxelStudioStatsForObject(object) {
+  if (object?.kind !== 'voxel' || !object.voxel) return null;
+  const mesh = voxelMeshForObject(object);
+  return mesh
+    ? { faces: mesh.faces, triangles: mesh.triangleCount, vertices: mesh.vertexCount, cells: mesh.voxels }
+    : null;
+}
+
+/** View ray from a pointer event mapped into the voxel object's mesh space. */
+function voxelLocalRayAtEvent(event, object) {
+  if (!state.lastCamera || !state.last || !object?.voxel) return null;
+  const camera = state.lastCamera;
+  const region = state.lastRegion;
+  const rect = canvas.getBoundingClientRect();
+  const scale = canvasCssScale();
+  const cssX = (event.clientX - rect.left) * scale.x;
+  const cssY = (event.clientY - rect.top) * scale.y;
+  if (state.view.mode === 'camera'
+    && (cssX < region.x || cssX > region.x + region.w || cssY < region.y || cssY > region.y + region.h)) {
+    return null;
+  }
+  const renderX = ((cssX - region.x) * state.last.width) / Math.max(1, region.w);
+  const renderY = ((cssY - region.y) * state.last.height) / Math.max(1, region.h);
+  const ray = camera.rayFromScreen ? camera.rayFromScreen(renderX, renderY) : null;
+  if (!ray?.origin || !ray?.direction) return null;
+  const root = objectDisplayMatrix(object, camera);
+  const inverse = M4.invert(M4.multiply(camera.view, root));
+  if (!inverse) return null;
+  const o = ray.origin;
+  const d = ray.direction;
+  return {
+    origin: [
+      inverse[0] * o[0] + inverse[4] * o[1] + inverse[8] * o[2] + inverse[12],
+      inverse[1] * o[0] + inverse[5] * o[1] + inverse[9] * o[2] + inverse[13],
+      inverse[2] * o[0] + inverse[6] * o[1] + inverse[10] * o[2] + inverse[14],
+    ],
+    direction: [
+      inverse[0] * d[0] + inverse[4] * d[1] + inverse[8] * d[2],
+      inverse[1] * d[0] + inverse[5] * d[1] + inverse[9] * d[2],
+      inverse[2] * d[0] + inverse[6] * d[1] + inverse[10] * d[2],
+    ],
+  };
+}
+
+function voxelHitAtEvent(event, object) {
+  const ray = voxelLocalRayAtEvent(event, object);
+  if (!ray) return null;
+  const hit = voxelRaycast(object.voxel, ray.origin, ray.direction);
+  if (!hit) return null;
+  hit.shift = Boolean(event.shiftKey);
+  return hit;
+}
+
+/** Project mesh-local points of an object to backing-canvas overlay pixels. */
+function voxelProjectLocalBatch(object, points) {
+  const camera = state.lastCamera;
+  const region = state.lastRegion;
+  if (!camera || !region) return points.map(() => null);
+  const root = objectDisplayMatrix(object, camera);
+  const m = M4.multiply(camera.view, root);
+  return points.map((point) => {
+    const vx = m[0] * point[0] + m[4] * point[1] + m[8] * point[2] + m[12];
+    const vy = m[1] * point[0] + m[5] * point[1] + m[9] * point[2] + m[13];
+    const vz = m[2] * point[0] + m[6] * point[1] + m[10] * point[2] + m[14];
+    if (camera.nearClip !== false && !(vz > camera.near)) return null;
+    const projected = camera.projectView(vx, vy, vz);
+    if (!projected || !Number.isFinite(projected[0]) || !Number.isFinite(projected[1])) return null;
+    return toScreen(projected, region, camera);
+  });
+}
+
+function frameVoxelStudioObject(object) {
+  const v = object.voxel;
+  if (!v) return;
+  const d = v.dimensions || [0, 0, 0];
+  const cell = Math.max(1e-6, Number(v.cellSize) || 1);
+  const matrix = objectDisplayMatrix(object, null);
+  const corners = [];
+  for (const x of [-d[0] / 2 * cell, d[0] / 2 * cell]) {
+    for (const y of [-d[1] / 2 * cell, d[1] / 2 * cell]) {
+      for (const z of [-d[2] / 2 * cell, d[2] / 2 * cell]) {
+        corners.push(M4.transformPoint(matrix, x, y, z));
+      }
+    }
+  }
+  const min = [Infinity, Infinity, Infinity];
+  const max = [-Infinity, -Infinity, -Infinity];
+  for (const point of corners) {
+    for (let i = 0; i < 3; i++) {
+      if (point[i] < min[i]) min[i] = point[i];
+      if (point[i] > max[i]) max[i] = point[i];
+    }
+  }
+  const center = [0, 1, 2].map((i) => (min[i] + max[i]) / 2);
+  let radius = 0;
+  for (const point of corners) {
+    radius = Math.max(radius, Math.hypot(point[0] - center[0], point[1] - center[1], point[2] - center[2]));
+  }
+  radius = Math.max(radius, 4);
+  const yaw = -30;
+  const pitch = 20;
+  const yawR = yaw * Math.PI / 180;
+  const pitchR = pitch * Math.PI / 180;
+  const offsetDir = [
+    Math.sin(yawR) * Math.cos(pitchR),
+    Math.sin(pitchR),
+    -Math.cos(yawR) * Math.cos(pitchR),
+  ];
+  const forward = [-offsetDir[0], -offsetDir[1], -offsetDir[2]];
+  const rightLen = Math.hypot(forward[2], forward[0]);
+  const right = [forward[2] / Math.max(rightLen, 1e-6), 0, -forward[0] / Math.max(rightLen, 1e-6)];
+  const upVec = [
+    forward[1] * right[2] - forward[2] * right[1],
+    forward[2] * right[0] - forward[0] * right[2],
+    forward[0] * right[1] - forward[1] * right[0],
+  ];
+  const aspect = canvas.width / Math.max(1, canvas.height);
+  const halfV = (42 * Math.PI / 180) / 2;
+  const tanV = Math.tan(halfV);
+  const tanH = tanV * aspect;
+  let fitDistance = 12;
+  for (const point of corners) {
+    const d = [point[0] - center[0], point[1] - center[1], point[2] - center[2]];
+    const r = d[0] * right[0] + d[1] * right[1] + d[2] * right[2];
+    const u = d[0] * upVec[0] + d[1] * upVec[1] + d[2] * upVec[2];
+    const f = d[0] * forward[0] + d[1] * forward[1] + d[2] * forward[2];
+    fitDistance = Math.max(fitDistance, f + Math.max(Math.abs(r) / tanH, Math.abs(u) / tanV));
+  }
+  state.view.mode = 'orbit';
+  state.view.yaw = yaw;
+  state.view.pitch = pitch;
+  state.view.target = center;
+  state.view.lens = 'perspective';
+  state.view.fov = 42;
+  state.view.warp = 0;
+  state.view.zoom = 1;
+  state.view.distance = Math.max(fitDistance * 1.24, 12);
+  state.view.orthoHeight = radius * 2.4;
+}
+
+function applyVoxelVolumeResult(objectId, result, { history = false, before = null } = {}) {
+  const object = state.objects.find((entry) => entry.id === objectId);
+  if (!object || object.kind !== 'voxel' || !result?.volume) return false;
+  const historyBefore = history ? captureHistorySnapshot() : before;
+  let changed = false;
+  if (object.voxel !== result.volume) {
+    object.voxel = result.volume;
+    object.size = volumeSize(result.volume);
+    changed = true;
+  }
+  if (Array.isArray(result.localOffset) && result.localOffset.some((value) => Math.abs(Number(value) || 0) > 1e-9)) {
+    object.matrix = M4.multiply(
+      object.matrix,
+      M4.translate(
+        Number(result.localOffset[0]) || 0,
+        Number(result.localOffset[1]) || 0,
+        Number(result.localOffset[2]) || 0,
+      ),
+    );
+    changed = true;
+  }
+  if (!changed) return false;
+  if (object.renderCacheMap) object.renderCacheMap.clear();
+  if (history) pushHistory(historyBefore);
+  markProjectDirty();
+  if (state.selected?.id === objectId && !voxelStudio?.active()) updateInspector();
+  requestRender(1);
+  return true;
+}
+
+function enterVoxelStudio(objectId) {
+  if (!voxelStudio) initVoxelStudio();
+  if (voxelStudio?.active()) return state.voxelStudioObjectId === objectId;
+  const object = state.objects.find((entry) => entry.id === objectId);
+  if (!object || object.kind !== 'voxel' || !object.voxel) return false;
+  if (state.playback?.active) {
+    badgeEl.textContent = 'stop Play before editing voxels';
+    return false;
+  }
+  return Boolean(voxelStudio?.enter(objectId));
+}
+
+function exitVoxelStudio() {
+  if (!voxelStudio?.active()) return false;
+  return voxelStudio.exit();
+}
+
+function initVoxelStudio() {
+  if (voxelStudio) return voxelStudio;
+  voxelStudio = createVoxelStudio({
+    getObject(id) {
+      return state.objects.find((entry) => entry.id === id) || null;
+    },
+    captureHistory() {
+      return captureHistorySnapshot();
+    },
+    pushHistory(before) {
+      pushHistory(before);
+    },
+    undo() {
+      undoHistory();
+    },
+    redo() {
+      redoHistory();
+    },
+    applyVolumeResult(objectId, result, options = {}) {
+      return applyVoxelVolumeResult(objectId, result, options);
+    },
+    voxelHitAt(event, object) {
+      return voxelHitAtEvent(event, object);
+    },
+    voxelStats(object) {
+      return voxelStudioStatsForObject(object);
+    },
+    projectLocalBatch(object, points) {
+      return voxelProjectLocalBatch(object, points);
+    },
+    requestRender(quality = 1) {
+      requestRender(quality);
+    },
+    notify(message) {
+      if (badgeEl) badgeEl.textContent = message;
+    },
+    onEnter(objectId) {
+      const object = state.objects.find((entry) => entry.id === objectId);
+      if (!object) return;
+      voxelStudioReturnState = {
+        view: JSON.parse(JSON.stringify(state.view)),
+        selected: state.selected ? { ...state.selected } : null,
+        selectedIds: state.selectedIds.slice(),
+        selectedParts: (state.selectedParts || []).map((entry) => ({ ...entry })),
+        selectedPart: state.selectedPart ? { ...state.selectedPart } : null,
+      };
+      state.voxelStudioObjectId = objectId;
+      state.selected = { kind: 'object', id: objectId };
+      state.selectedIds = [objectId];
+      clearSelectedParts();
+      document.body.classList.add('voxel-studio-active');
+      frameVoxelStudioObject(object);
+      resizeBacking();
+      updateObjectList();
+      requestRender(1);
+    },
+    onExit() {
+      state.voxelStudioObjectId = null;
+      document.body.classList.remove('voxel-studio-active');
+      const restore = voxelStudioReturnState;
+      voxelStudioReturnState = null;
+      if (restore) {
+        state.view = { ...restore.view, target: restore.view.target.slice() };
+        state.selected = restore.selected;
+        state.selectedIds = restore.selectedIds;
+        state.selectedParts = restore.selectedParts;
+        state.selectedPart = restore.selectedPart;
+      }
+      resizeBacking();
+      updateObjectList();
+      updateInspector();
+      requestRender(1);
+    },
+  });
+  return voxelStudio;
 }
 
 function addVoxelObjectFromImageData(image, options = {}) {
@@ -9764,6 +10033,10 @@ function handleMouseModeWheel(event) {
     mouseModeWheelAccum = 0;
     return false;
   }
+  if (voxelStudio?.active()) {
+    event.preventDefault();
+    return true;
+  }
   event.preventDefault();
   const unit = event.deltaMode === 1 ? 16 : (event.deltaMode === 2 ? 400 : 1);
   mouseModeWheelAccum += (Number(event.deltaY) || 0) * unit;
@@ -13039,8 +13312,10 @@ function requestRender(quality = 1) {
 }
 
 function sceneEntriesForCamera(camera) {
+  const studioId = state.voxelStudioObjectId;
   return state.objects
     .filter(objectVisible)
+    .filter((object) => !studioId || object.id === studioId)
     .flatMap((object) => {
       if (object.kind === 'svg' && object.doc) {
         // The retained part-layer plan draws each part quad directly and never
@@ -13748,8 +14023,11 @@ function renderLegacy(quality) {
       ? JSON.stringify(entry.object.partTransforms)
       : '';
     const partStyleKey = JSON.stringify([authoredPartVisibility(entry.object), authoredPartOpacity(entry.object)]);
+    const voxelKey = entry.object.kind === 'voxel' && entry.object.voxel
+      ? `|vox:${voxelVolumeDigest(entry.object.voxel)}`
+      : '';
     const cacheKey = cacheable
-      ? `${state.renderMode}|${width}x${height}|${lensKey}|${camera.view.join(',')}|${entry.object.matrix.join(',')}|${entry.root.join(',')}|${entry.side || ''}|${entry.object.sideColorMode || 'exact'}|${entry.object.sideSolidColor || ''}|${entry.object.materialSideVersion || 0}|parts:${authoredKey}|partstyle:${partStyleKey}${materialKey}|light:${lightingKey}`
+      ? `${state.renderMode}|${width}x${height}|${lensKey}|${camera.view.join(',')}|${entry.object.matrix.join(',')}|${entry.root.join(',')}|${entry.side || ''}|${entry.object.sideColorMode || 'exact'}|${entry.object.sideSolidColor || ''}|${entry.object.materialSideVersion || 0}|parts:${authoredKey}|partstyle:${partStyleKey}${materialKey}|light:${lightingKey}${voxelKey}`
       : '';
     const cacheStore = cacheable
       ? (entry.object.renderCacheMap || (entry.object.renderCacheMap = new Map()))
@@ -14464,6 +14742,7 @@ function underlayCacheKey(w, h, gpu, camera, region, playing) {
     state.world?.hdri?.rotation || 0, state.world?.hdri?.intensity ?? 1,
     state.world?.lighting?.exposure ?? 1, state.worldCaches?.key || '',
     playing ? 1 : 0, selected, objects, state.xrayOutlines !== false ? 1 : 0,
+    state.voxelStudioObjectId || '',
   ].join('|');
 }
 
@@ -14544,7 +14823,10 @@ function paint() {
   const key = gpu ? underlayCacheKey(w, h, gpu, camera, region, playing) : null;
   if (!gpu || state.underlayKey !== key) {
     drawBackground(w, h, camera);
-    if (state.view.mode === 'orbit') {
+    if (state.voxelStudioObjectId) {
+      // Voxel Studio isolates the volume: no scene grid, page outlines,
+      // triggers, cameras or axes. The studio overlay draws its own bounds.
+    } else if (state.view.mode === 'orbit') {
       // Grid, axes and page/object outlines are editor navigation overlays.
       // Rendered mode removes them so the viewport shows artwork alone.
       if (!rendered) {
@@ -14590,6 +14872,28 @@ function paint() {
     state.last.height,
     region,
   );
+  if (voxelStudio?.active()) {
+    if (overlayCanvas) overlayCanvas.hidden = false;
+    ctx2d = overlayCtx;
+    overlayCtx.setTransform(1, 0, 0, 1, 0, 0);
+    overlayCtx.clearRect(0, 0, w, h);
+    voxelStudio.drawOverlay(ctx2d, camera, region);
+    ctx2d = underlayCtx;
+    state.overlayKey = null;
+    state.overlayDebug = {
+      renderMode: state.renderMode,
+      grid: false,
+      axes: false,
+      axisGizmo: false,
+      pageOutlines: false,
+      selectionOutlines: false,
+      cameraObjects: false,
+      collisionOverlays: false,
+      animationPaths: false,
+      studio: true,
+    };
+    return;
+  }
   // In GPU mode or when a water overlay is present selection lives above the
   // scene canvases. Otherwise the overlay layer stays hidden. Play keeps the
   // same selection overlay so clicking an entity (or a scene-list row) still
@@ -18156,10 +18460,14 @@ function selectPickedObject(objectId, {
   // Part-level viewport picking lives in the Edit mouse tool. Other mouse
   // modes always select the overall object; outliner part rows still select
   // and edit individual parts in any mode. Shift adds parts, Ctrl/Cmd toggles.
-  if (state.mouseMode === 'edit'
-    && camera && Number.isFinite(renderX) && Number.isFinite(renderY)) {
+  if (state.mouseMode === 'edit') {
     const object = state.objects.find((entry) => entry.id === objectId);
-    if (object && object.kind === 'svg') {
+    if (object && object.kind === 'voxel') {
+      enterVoxelStudio(objectId);
+      return;
+    }
+    if (object && object.kind === 'svg' && camera
+      && Number.isFinite(renderX) && Number.isFinite(renderY)) {
       const part = vectorPartAtScreenPoint(object, camera, renderX, renderY);
       if (part) {
         selectVectorPart(objectId, part, { additive, toggle });
@@ -21175,6 +21483,25 @@ canvas.addEventListener('dblclick', (event) => {
 canvas.addEventListener('pointerdown', (event) => {
   const playing = Boolean(state.playback?.active);
   cancelViewSnap();
+  if (voxelStudio?.active()) {
+    if (event.button === 0) {
+      voxelStudio.handlePointerDown(event);
+      try { canvas.setPointerCapture(event.pointerId); } catch {}
+      return;
+    }
+    if (event.button === 2) {
+      try { canvas.setPointerCapture(event.pointerId); } catch {}
+      state.dragging = { x: event.clientX, y: event.clientY };
+      state.panning = event.shiftKey;
+      state.orbit = !state.panning;
+      state.moved = 0;
+      state.cameraDragHistory = null;
+      canvas.classList.add('dragging');
+      setCameraInteracting(true);
+      startCameraDragLoop();
+      return;
+    }
+  }
   if (!playing && state.modal) {
     if (event.button === 2) cancelModal();
     else confirmModal();
@@ -21228,6 +21555,10 @@ canvas.addEventListener('pointermove', (event) => {
     updateExtrudeDrag(event);
     return;
   }
+  if (voxelStudio?.active() && !state.dragging) {
+    voxelStudio.handlePointerMove(event);
+    return;
+  }
   if (!state.dragging) return;
   const dx = event.clientX - state.dragging.x;
   const dy = event.clientY - state.dragging.y;
@@ -21274,6 +21605,11 @@ function endDrag(event) {
     finishExtrudeDrag(event);
     return;
   }
+  if (voxelStudio?.active() && !state.dragging) {
+    voxelStudio.handlePointerUp(event);
+    if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+    return;
+  }
   if (!state.dragging) return;
   stopCameraDragLoop();
   state.waterQuadFallback = false;
@@ -21297,7 +21633,8 @@ function endDrag(event) {
   canvas.classList.remove('dragging');
   if (!wasClick && cameraDragHistory) pushHistory(cameraDragHistory);
   if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
-  if (wasClick) pickAt(event);
+  if (voxelStudio?.active()) requestFullRender();
+  else if (wasClick) pickAt(event);
   else requestFullRender();
 }
 canvas.addEventListener('pointerup', endDrag);
@@ -21306,10 +21643,19 @@ canvas.addEventListener('pointercancel', (event) => {
     cancelExtrudeDrag();
     return;
   }
+  if (voxelStudio?.active() && !state.dragging) {
+    voxelStudio.handlePointerUp(event);
+    if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+    return;
+  }
   endDrag(event);
 });
 
 canvas.addEventListener('contextmenu', (event) => {
+  if (voxelStudio?.active()) {
+    voxelStudio.handleContextMenu(event);
+    return;
+  }
   if (state.extrude) {
     event.preventDefault();
     cancelExtrudeDrag();
@@ -21435,6 +21781,7 @@ canvas.addEventListener('wheel', (event) => {
 }, { passive: false });
 
 window.addEventListener('keydown', (event) => {
+  if (voxelStudio?.active() && voxelStudio.handleKeyDown(event)) return;
   if (state.playback?.active) return;
   if (!exportBackdrop.hidden) return;
   if (state.extrude && (event.key === 'Escape' || event.key === 'Enter')) {
@@ -21674,6 +22021,8 @@ for (const button of mouseModeButtons) {
 window.addEventListener('resize', resize);
 
 // --- automation surface ----------------------------------------------------
+
+initVoxelStudio();
 
 window.__scene3d = {
   newProject() {
@@ -22143,6 +22492,43 @@ window.__scene3d = {
   },
   setMouseMode(mode) {
     setMouseMode(mode);
+  },
+  enterVoxelStudio(id) {
+    return enterVoxelStudio(id);
+  },
+  exitVoxelStudio() {
+    return exitVoxelStudio();
+  },
+  voxelStudioState() {
+    return voxelStudio?.api() || { active: false };
+  },
+  voxelStudioSetTool(tool) {
+    voxelStudio?.setTool(tool);
+    return voxelStudio?.api() || null;
+  },
+  voxelStudioSetOptions(patch = {}) {
+    voxelStudio?.setToolOption(patch);
+    return voxelStudio?.api() || null;
+  },
+  voxelStudioSetShape(shape) {
+    voxelStudio?.setBlockShape(shape);
+    return voxelStudio?.api() || null;
+  },
+  voxelStudioSetColor(hex) {
+    voxelStudio?.setColor(hex);
+    return voxelStudio?.api() || null;
+  },
+  voxelStudioSetSelection(mode) {
+    voxelStudio?.setSelection(mode);
+    return voxelStudio?.api() || null;
+  },
+  voxelStudioAction(name, ...args) {
+    if (!voxelStudio) return null;
+    if (voxelStudio.actions && typeof voxelStudio.actions[name] === 'function') {
+      return voxelStudio.actions[name](...args);
+    }
+    if (typeof voxelStudio[name] === 'function') return voxelStudio[name](...args);
+    return null;
   },
   extrudeProbe(clientX, clientY) {
     const target = extrudeTargetAt({ clientX, clientY });
@@ -23075,6 +23461,7 @@ window.__scene3d = {
         }
         : null,
       modal: state.modal ? { action: state.modal.action, axis: state.modal.axis } : null,
+      voxelStudio: voxelStudio?.api() || { active: false },
     };
   },
   // World point -> camera pixel, in the last render's resolution. Used by the

@@ -1,0 +1,763 @@
+#!/usr/bin/env node
+// Voxel Studio checks: pure engine operations for slabs/slopes, brushes,
+// shapes, auto-grow world compensation, selections and clipboard transforms,
+// plus a browser pass that enters the studio through the Edit tool, exercises
+// the toolbox, undo/redo, mirror, orbit navigation and persistence.
+
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import * as M4 from '../engine/src/mat4.js';
+import { voxelMesh, voxelRaycast, voxelCellShapeBoxes } from '../engine/src/voxel.js';
+import {
+  addVoxelPaletteColor,
+  brushCells,
+  boxShapeCells,
+  copyVoxelSelection,
+  cylinderShapeCells,
+  eraseVoxelCells,
+  growVoxelVolume,
+  lineCells,
+  paintVoxelCells,
+  pasteVoxelClipboard,
+  placeVoxelCells,
+  replaceVoxelColor,
+  selectionBounds,
+  sphereShapeCells,
+  stackVoxelClipboard,
+  transformVoxelClipboard,
+  trimVoxelVolume,
+  voxelVolumeDigest,
+  wandSelectionCells,
+} from '../engine/src/voxel-edit.js';
+import {
+  normalizeVoxelShape,
+  shapeBoxes,
+  shapeFaces,
+  shapeHeight,
+  voxelShapeCode,
+} from '../engine/src/voxel-shapes.js';
+import { migrateSceneDocument, normalizeVoxelVolume } from '../engine/src/scene-schema.js';
+import { createPhysicsWorld } from '../engine/src/collision.js';
+import { startWorkspaceServer, launchWebGLBrowser } from './gpu-harness.mjs';
+
+const OUT = 'out/voxel-edit-check';
+mkdirSync(OUT, { recursive: true });
+const failures = [];
+const errors = [];
+const metrics = {};
+let checkCount = 0;
+const check = (condition, message) => {
+  checkCount += 1;
+  if (!condition) failures.push(message);
+};
+const near = (a, b, epsilon = 1e-4) => Math.abs(Number(a) - Number(b)) <= epsilon;
+const nearVec = (a, b, epsilon = 1e-4) => a.length === b.length && a.every((value, i) => near(value, b[i], epsilon));
+
+// --- Pure engine: shapes, meshing, raycast and collision --------------------
+
+check(normalizeVoxelShape(undefined) === 'cube', 'missing shape normalizes to cube');
+check(normalizeVoxelShape('slab_bottom') === 'slab', 'slab alias normalizes');
+check(normalizeVoxelShape('slope:e:3') === 'slope:+x:3', 'slope friendly direction alias normalizes');
+check(normalizeVoxelShape('slope:+y:2') === 'cube', 'unsupported slope axis falls back to cube');
+check(near(shapeHeight('slab'), 0.5) && near(shapeHeight('slab_top'), 0.5), 'slabs are half height');
+check(near(shapeHeight('slope:+x:1'), 0.25) && near(shapeHeight('slope:+x:4'), 1), 'slope heights span quarters to full');
+
+const unit = (cell, dimensions = [1, 1, 1], palette = ['#ff0000', '#00ff00']) => ({
+  dimensions,
+  palette,
+  cellSize: 1,
+  cells: [cell],
+});
+const cubeVolume = unit({ x: 0, y: 0, z: 0, c: 0 }, [1, 1, 1]);
+const cubeMesh = voxelMesh(cubeVolume);
+check(cubeMesh.faces === 6 && cubeMesh.triangleCount === 12 && cubeMesh.vertexCount === 36,
+  `cube mesh counts ${cubeMesh.faces}/${cubeMesh.triangleCount}/${cubeMesh.vertexCount}`);
+
+const slabVolume = unit({ x: 0, y: 0, z: 0, c: 0, s: 'slab' });
+const slabMesh = voxelMesh(slabVolume);
+check(slabMesh.faces === 6 && slabMesh.triangleCount === 12, `slab mesh counts ${slabMesh.faces}/${slabMesh.triangleCount}`);
+check(voxelCellShapeBoxes(slabVolume.cells[0]).length === 1
+  && near(voxelCellShapeBoxes(slabVolume.cells[0])[0][4], 0.5), 'slab collision box is half height');
+
+const slopeVolume = unit({ x: 0, y: 0, z: 0, c: 1, s: 'slope:+x:2' });
+const slopeMesh = voxelMesh(slopeVolume);
+check(slopeMesh.faces === 5 && slopeMesh.triangleCount === 8 && slopeMesh.vertexCount === 24,
+  `slope mesh counts ${slopeMesh.faces}/${slopeMesh.triangleCount}/${slopeMesh.vertexCount}`);
+check(shapeBoxes('slope:+x:2').length === 4, 'slope collision uses four stair strips');
+const slopeFaces = shapeFaces('slope:+x:2');
+const sloped = slopeFaces.find((face) => face.name === 'slope');
+check(sloped && sloped.normal[1] > 0.5 && sloped.normal[0] < -0.4, 'slope top face normal tilts away from rise');
+const slopeZ = shapeFaces('slope:+z:4');
+check(slopeZ.some((face) => face.vertices.some((vertex) => vertex[2] === 1 && vertex[1] === 1)),
+  'rotated slope reaches full height at +Z');
+
+// Cube + partial neighbour: cube face stays, slab boundary face is culled.
+const mixed = { dimensions: [2, 1, 1], palette: ['#ff0000'], cellSize: 1, cells: [
+  { x: 0, y: 0, z: 0, c: 0 },
+  { x: 1, y: 0, z: 0, c: 0, s: 'slab' },
+] };
+const mixedMesh = voxelMesh(mixed);
+check(mixedMesh.faces === 11, `mixed cube/slab culling (${mixedMesh.faces})`);
+
+// Raycasts land on the actual shape surface, not a full cell box.
+const slabTop = voxelRaycast(slabVolume, [0, 10, 0], [0, -1, 0]);
+check(slabTop?.hit && slabTop.shape === 'slab' && near(slabTop.distance, 10) && nearVec(slabTop.normal, [0, 1, 0]),
+  `slab ray hits half-height top (${JSON.stringify(slabTop)})`);
+const slabAir = voxelRaycast(slabVolume, [0, 0.25, 10], [0, 0, -1]);
+check(slabAir === null, 'ray through empty upper half of a slab cell misses');
+const slopeRay = voxelRaycast(slopeVolume, [0.25, 10, 0], [0, -1, 0]);
+check(slopeRay?.hit && slopeRay.shape === 'slope:+x:2'
+  && near(slopeRay.point[1], -0.125, 1e-3) && slopeRay.normal[1] > 0.8,
+`slope ray hits the wedge surface (${JSON.stringify(slopeRay)})`);
+
+// Slab collider stops an actor at half height, not the full cell top.
+const slabWorld = createPhysicsWorld({
+  gravity: [0, -100, 0],
+  groundY: null,
+  colliders: [{
+    id: 'c1', shape: 'voxel-grid', position: [0, 0, 0], size: [100, 100, 100],
+    voxelObjectId: 'v1', static: true, layer: 1, mask: 0xffffffff,
+  }],
+  voxels: new Map([['v1', { ...slabVolume, dimensions: [1, 1, 1], cellSize: 100 }]]),
+});
+const slabEntity = {
+  id: 'e1', controller: 'character', visible: true, x: 0, y: 100, z: 0,
+  width: 10, height: 10, depth: 10, gravityScale: 1, speed: 0,
+  velocity: { x: 0, y: 0, z: 0 },
+};
+const slabInput = { move: { x: 0, y: 0 }, jump: false };
+for (let i = 0; i < 120; i++) slabWorld.step([slabEntity], slabInput, 1 / 60);
+check(near(slabEntity.y, 5, 0.1), `actor lands on slab top at y=${slabEntity.y}`);
+
+// --- Pure engine: grow compensation, edits, selections, transforms ----------
+const baseVolume = {
+  dimensions: [4, 4, 4],
+  palette: ['#ff0000', '#00ff00', '#0000ff'],
+  cellSize: 2,
+  cells: [{ x: 1, y: 1, z: 1, c: 0 }],
+};
+const matrix = M4.multiply(M4.translate(10, 20, 30), M4.rotateY(35));
+const oldCell = baseVolume.cells[0];
+const oldCenter = [
+  (oldCell.x + 0.5 - baseVolume.dimensions[0] / 2) * baseVolume.cellSize,
+  (oldCell.y + 0.5 - baseVolume.dimensions[1] / 2) * baseVolume.cellSize,
+  (oldCell.z + 0.5 - baseVolume.dimensions[2] / 2) * baseVolume.cellSize,
+];
+const worldBefore = M4.transformPoint(matrix, oldCenter[0], oldCenter[1], oldCenter[2]);
+const grown = placeVoxelCells(baseVolume, [[-1, 2, 4]], { color: '#00ff00', shape: 'slope:+x:2' });
+check(grown.changed && grown.volume.dimensions[0] === 5 && grown.volume.dimensions[2] === 5
+  && Math.abs(grown.localOffset[0]) > 0.5 && Math.abs(grown.localOffset[2]) > 0.5,
+`grow dimensions and compensation ${JSON.stringify({ dims: grown.volume.dimensions, off: grown.localOffset })}`);
+const matrixAfterGrow = M4.multiply(matrix, M4.translate(...grown.localOffset));
+const grownOldCell = grown.volume.cells.find((cell) => cell.c === 0);
+const grownOldCenter = [
+  (grownOldCell.x + 0.5 - grown.volume.dimensions[0] / 2) * grown.volume.cellSize,
+  (grownOldCell.y + 0.5 - grown.volume.dimensions[1] / 2) * grown.volume.cellSize,
+  (grownOldCell.z + 0.5 - grown.volume.dimensions[2] / 2) * grown.volume.cellSize,
+];
+const worldAfter = M4.transformPoint(matrixAfterGrow, grownOldCenter[0], grownOldCenter[1], grownOldCenter[2]);
+check(nearVec(worldBefore, worldAfter, 1e-4), `auto-grow keeps existing voxel world position (${worldBefore} vs ${worldAfter})`);
+const newCell = grown.volume.cells.find((cell) => cell.c === 1);
+check(newCell?.s === 'slope:+x:2' && newCell.c === 1, 'placed slope keeps shape and palette index');
+const trimmed = trimVoxelVolume(grown.volume);
+check(trimmed.resized && trimmed.volume.dimensions.join('x') === '3x2x4'
+  && nearVec(M4.transformPoint(M4.multiply(matrixAfterGrow, M4.translate(...trimmed.localOffset)),
+    (trimmed.volume.cells.find((cell) => cell.c === 0).x + 0.5 - trimmed.volume.dimensions[0] / 2) * 2,
+    (trimmed.volume.cells.find((cell) => cell.c === 0).y + 0.5 - trimmed.volume.dimensions[1] / 2) * 2,
+    (trimmed.volume.cells.find((cell) => cell.c === 0).z + 0.5 - trimmed.volume.dimensions[2] / 2) * 2), worldBefore, 1e-3),
+'Trim preserves world position and removes empty border');
+
+// Paint preserves shape; shape change preserves colour; digest catches same-count edits.
+const paintColor = paintVoxelCells(slabVolume, [{ x: 0, y: 0, z: 0 }], { color: '#00ff00' });
+check(paintColor.volume.cells[0].s === 'slab' && paintColor.volume.cells[0].c === 1, 'paint keeps block shape');
+const reshape = paintVoxelCells(paintColor.volume, [{ x: 0, y: 0, z: 0 }], { shape: 'cube' });
+check(reshape.volume.cells[0].c === 1 && !reshape.volume.cells[0].s, 'shape change keeps colour');
+check(voxelVolumeDigest(paintColor.volume) !== voxelVolumeDigest(slabVolume), 'digest changes on recolour');
+check(voxelVolumeDigest(reshape.volume) !== voxelVolumeDigest(paintColor.volume), 'digest changes on same-count shape edit');
+const facePainted = paintVoxelCells(cubeVolume, [{ x: 0, y: 0, z: 0 }], { face: 'top', faceColor: '#123456' });
+check(facePainted.volume.faces?.['0,0,0']?.top === '#123456', 'face paint stores a per-cell face override');
+const erased = eraseVoxelCells(cubeVolume, [{ x: 0, y: 0, z: 0 }]);
+check(erased.changed && erased.volume.cells.length === 0, 'erase removes the cell');
+
+// Brushes, shapes, line, wand, clipboard transforms and stack.
+check(brushCells([0, 0, 0], { shape: 'single', radius: 3 }).length === 1, 'single brush ignores radius');
+check(brushCells([0, 0, 0], { shape: 'cube', radius: 1 }).length === 27, 'cube brush radius 1 = 27');
+check(brushCells([0, 0, 0], { shape: 'sphere', radius: 1 }).length === 19, 'sphere brush radius 1 = 19');
+check(brushCells([0, 0, 0], { shape: 'diamond', radius: 1 }).length === 7, 'diamond brush radius 1 = 7');
+check(brushCells([0, 0, 0], { shape: 'cylinder', radius: 1, axis: 'y' }).length === 27, 'cylinder brush radius 1 = 27');
+check(boxShapeCells([0, 0, 0], [1, 1, 1], 'fill').length === 8
+  && boxShapeCells([0, 0, 0], [1, 1, 1], 'hollow').length === 8
+  && boxShapeCells([0, 0, 0], [2, 2, 2], 'walls').length === 24, 'box shape modes');
+check(sphereShapeCells([0, 0, 0], 1).length === 19, 'sphere shape radius 1');
+check(cylinderShapeCells([0, 0, 0], 1, 3, 'y').length === 27, 'cylinder shape radius 1 height 3');
+const line = lineCells([0, 0, 0], [4, 0, 0]);
+check(line.length === 5 && line[0].x === 0 && line[4].x === 4, 'line shape cells');
+
+const twoColour = {
+  dimensions: [3, 1, 1],
+  palette: ['#ff0000', '#00ff00'],
+  cellSize: 1,
+  cells: [
+    { x: 0, y: 0, z: 0, c: 0 },
+    { x: 1, y: 0, z: 0, c: 0 },
+    { x: 2, y: 0, z: 0, c: 1 },
+  ],
+};
+const wand = wandSelectionCells(twoColour, [0, 0, 0]);
+check(wand.length === 2 && wand.every((cell) => cell.x <= 1), 'magic wand selects contiguous same colour');
+const clip = copyVoxelSelection(twoColour, wand);
+const rotatedClip = transformVoxelClipboard(clip, { rotateY: 90 });
+check(rotatedClip.size.join('x') === '1x1x2', 'clipboard rotate swaps X/Z extents');
+const slopeClip = copyVoxelSelection(slopeVolume, [{ x: 0, y: 0, z: 0 }]);
+const turnedSlope = transformVoxelClipboard(slopeClip, { rotateY: 90 });
+check(turnedSlope.cells[0].shape === 'slope:-z:2', `rotated slope direction ${turnedSlope.cells[0].shape}`);
+const flippedSlope = transformVoxelClipboard(slopeClip, { flipX: true });
+check(flippedSlope.cells[0].shape === 'slope:-x:2', `flipped slope direction ${flippedSlope.cells[0].shape}`);
+const pasted = pasteVoxelClipboard(twoColour, rotatedClip, [0, 1, 0]);
+check(pasted.changed && pasted.volume.cells.length === 5, 'clipboard paste adds cells and grows Y');
+const stacked = stackVoxelClipboard(twoColour, clip, { axis: 'y', count: 2, offset: [0, 0, 0] });
+check(stacked.changed && stacked.volume.cells.length === 5 && stacked.volume.dimensions[1] === 2, 'stack repeats clipboard and grows');
+const replaced = replaceVoxelColor(twoColour, wand, '#00ff00');
+check(replaced.volume.cells.filter((cell) => cell.c === 1).length === 3, 'replace colour updates selected cells');
+const roundTrip = normalizeVoxelVolume({
+  dimensions: [2, 2, 2],
+  palette: ['#123456'],
+  cellSize: 1,
+  cells: [{ x: 0, y: 0, z: 0, c: 0, s: 'slope:-z:3' }, { x: 1, y: 0, z: 0, c: 0, s: 'cube' }],
+});
+check(roundTrip.cells[0].s === 'slope:-z:3' && !roundTrip.cells[1].s, 'scene schema round-trips slope shapes');
+check(voxelShapeCode({ s: 'slab_top' }) === 'slab_top', 'shape code helper');
+for (const dir of ['+x', '-x', '+z', '-z']) {
+  for (const quarters of [1, 2, 3, 4]) {
+    const code = `slope:${dir}:${quarters}`;
+    const faces = shapeFaces(code);
+    check(faces.length === 5 && faces.every((face) => Number.isFinite(face.normal[0]) && Number.isFinite(face.normal[1]) && Number.isFinite(face.normal[2])),
+      `all slope directions/heights produce 5 faces (${code})`);
+    check(shapeBoxes(code).length === 4 && near(shapeHeight(code), quarters / 4), `slope boxes/height (${code})`);
+  }
+}
+const addedColour = addVoxelPaletteColor(baseVolume, '#abcdef');
+check(addedColour.added && addedColour.index === 3 && addedColour.volume.palette[3] === '#abcdef', 'palette colour add');
+check(addVoxelPaletteColor(addedColour.volume, '#ABCDEF').added === false, 'palette colour add deduplicates');
+const migrated = migrateSceneDocument({
+  format: 'setpiece.scene',
+  version: 2,
+  name: 'Shape migration',
+  objects: [{
+    id: 'v', name: 'Voxel', kind: 'voxel',
+    matrix: M4.identity(),
+    voxel: {
+      dimensions: [2, 1, 1], palette: ['#ff9f43'], cellSize: 2,
+      cells: [{ x: 0, y: 0, z: 0, c: 0, s: 'slope:+z:3' }, { x: 1, y: 0, z: 0, c: 0, s: 'slab_top' }],
+    },
+  }],
+});
+const migratedVoxel = migrated.objects[0].voxel;
+check(migratedVoxel.cells[0].s === 'slab_top' || migratedVoxel.cells[1].s === 'slab_top',
+  'scene migration keeps slab shapes');
+check(migratedVoxel.cells.some((cell) => cell.s === 'slope:+z:3'), 'scene migration keeps slope shapes');
+
+// --- Browser: Edit tool entry, isolation, toolbox, undo/redo, exit ----------
+const worldVolumeAabb = (object) => {
+  const volume = object.voxel;
+  const d = volume.dimensions;
+  const cell = volume.cellSize || 1;
+  const min = [Infinity, Infinity, Infinity];
+  const max = [-Infinity, -Infinity, -Infinity];
+  for (const sx of [-1, 1]) for (const sy of [-1, 1]) for (const sz of [-1, 1]) {
+    const point = M4.transformPoint(object.matrix, sx * d[0] * cell / 2, sy * d[1] * cell / 2, sz * d[2] * cell / 2);
+    for (let i = 0; i < 3; i++) {
+      min[i] = Math.min(min[i], point[i]);
+      max[i] = Math.max(max[i], point[i]);
+    }
+  }
+  return { min, max };
+};
+
+const server = await startWorkspaceServer();
+const browser = await launchWebGLBrowser();
+try {
+  const page = await browser.newPage();
+  await page.setViewport({ width: 1280, height: 800 });
+  page.on('dialog', (dialog) => dialog.accept());
+  page.on('pageerror', (error) => errors.push(String(error?.stack || error)));
+  page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
+  await page.evaluateOnNewDocument(() => {
+    Object.defineProperty(navigator, 'webdriver', { get: () => false });
+    window.__SETPIECE_HEADLESS__ = true;
+  });
+  await page.goto(`${server.url}/app/scene.html?demo=slice`, { waitUntil: 'load', timeout: 30_000 });
+  await page.waitForFunction('window.__demoSceneReady === true || window.__demoSceneError', { timeout: 30_000 });
+  await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    ed.setRendererMode('webgl2');
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    ed.setMouseMode('edit');
+  });
+
+  const projectPoint = async () => page.evaluate(() => {
+    const ed = window.__scene3d;
+    const rect = document.getElementById('view').getBoundingClientRect();
+    const m = ed.measure();
+    const p = ed.project(56, 12, 0);
+    return {
+      x: rect.left + p[0] * rect.width / m.render.width,
+      y: rect.top + p[1] * rect.height / m.render.height,
+    };
+  });
+  const initialView = await page.evaluate(() => JSON.parse(JSON.stringify(window.__scene3d.measure().view)));
+  const entryPoint = await projectPoint();
+  await page.mouse.move(entryPoint.x, entryPoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  await page.mouse.click(entryPoint.x, entryPoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 450));
+
+  let studio = await page.evaluate(() => ({
+    state: window.__scene3d.voxelStudioState(),
+    bodyClass: document.body.classList.contains('voxel-studio-active'),
+    rootHidden: document.getElementById('voxel-studio').hidden,
+    tabs: document.querySelectorAll('[data-voxel-tool]').length,
+    swatches: document.querySelectorAll('.voxel-swatch').length,
+    entries: window.__scene3d.measure().render?.entries || [],
+    renderer: window.__scene3d.measure().renderer?.effective,
+    retained: Boolean(window.__scene3d.measure().render?.retained),
+    blockOptions: [...document.querySelectorAll('#voxel-block-kind option')].map((option) => option.value),
+  }));
+  check(studio.state.active && studio.state.objectId === 'railing', 'Edit tool click enters Voxel Studio on the railing');
+  check(studio.bodyClass && !studio.rootHidden, 'Voxel Studio shell is visible');
+  check(studio.entries.length === 1 && studio.entries[0] === 'railing',
+    `Voxel Studio hides every other object (${JSON.stringify(studio.entries)})`);
+  check(studio.tabs === 5 && studio.swatches >= 2, 'toolbox tabs and palette render');
+  check(studio.blockOptions.includes('slab') && studio.blockOptions.includes('slab_top') && studio.blockOptions.includes('slope'),
+    `block shape selector offers slabs and slopes (${JSON.stringify(studio.blockOptions)})`);
+  check(studio.retained && studio.renderer === 'webgl2', `studio stays on retained WebGL2 (${JSON.stringify(studio)})`);
+
+  const getDocObject = async () => page.evaluate(async () => {
+    const snap = await window.__scene3d.sceneSnapshot();
+    const doc = snap.doc || snap.scene || snap;
+    return JSON.parse(JSON.stringify(doc.objects.find((object) => object.id === 'railing')));
+  });
+  const getMeasureObject = async () => page.evaluate(() => {
+    const m = window.__scene3d.measure();
+    const object = m.objects.find((entry) => entry.id === 'railing');
+    return { voxel: object.voxel, transform: object.transform, render: m.render };
+  });
+
+  // Brush drag interpolates cells continuously and commits as one undo step.
+  await page.evaluate(() => {
+    const ed = window.__scene3d;
+    ed.voxelStudioSetTool('brush');
+    ed.voxelStudioSetShape('cube');
+    ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'single', brushRadius: 0 });
+  });
+  const beforeStroke = await getDocObject();
+  const strokePoint = await projectPoint();
+  await page.mouse.move(strokePoint.x - 55, strokePoint.y);
+  await page.mouse.down();
+  await page.mouse.move(strokePoint.x + 55, strokePoint.y, { steps: 10 });
+  await page.mouse.up();
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const afterStroke = await getDocObject();
+  check(afterStroke.voxel.cells.length >= beforeStroke.voxel.cells.length + 3,
+    `brush drag interpolates a stroke (${beforeStroke.voxel.cells.length} -> ${afterStroke.voxel.cells.length})`);
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const strokeUndone = await getDocObject();
+  check(strokeUndone.voxel.cells.length === beforeStroke.voxel.cells.length
+    && strokeUndone.voxel.dimensions.join('x') === beforeStroke.voxel.dimensions.join('x'),
+  'one undo restores an entire brush drag stroke');
+
+  // Slab place via UI controls: grows the volume at the clicked face and keeps
+  // the old world AABB on every untouched side.
+  const beforeDoc = await getDocObject();
+  const beforeAabb = worldVolumeAabb(beforeDoc);
+  const beforeCells = beforeDoc.voxel.cells.length;
+  await page.select('#voxel-block-kind', 'slab');
+  await page.select('#voxel-brush-mode', 'place');
+  await page.select('#voxel-brush-shape', 'single');
+  const center = await projectPoint();
+  await page.mouse.move(center.x, center.y);
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const t0 = Date.now();
+  await page.mouse.click(center.x, center.y);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const afterSlabDoc = await getDocObject();
+  const afterSlabAabb = worldVolumeAabb(afterSlabDoc);
+  check(afterSlabDoc.voxel.cells.length === beforeCells + 1, 'slab brush places one cell');
+  check(afterSlabDoc.voxel.cells.some((cell) => cell.s === 'slab'), 'placed cell carries the slab shape');
+  check(afterSlabDoc.voxel.dimensions.join('x') !== beforeDoc.voxel.dimensions.join('x'),
+    `placing outside the box auto-grows (${beforeDoc.voxel.dimensions} -> ${afterSlabDoc.voxel.dimensions})`);
+  const changedAxes = [0, 1, 2].filter((axis) => Math.abs(afterSlabAabb.min[axis] - beforeAabb.min[axis]) > 1e-4
+    || Math.abs(afterSlabAabb.max[axis] - beforeAabb.max[axis]) > 1e-4);
+  check(changedAxes.length === 1, `auto-grow expands only the placement side (${JSON.stringify({ beforeAabb, afterSlabAabb })})`);
+  metrics.slabPlaceMs = Date.now() - t0;
+
+  // Undo/redo restores the exact pre-edit dimensions, cells and transform.
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const undoneDoc = await getDocObject();
+  check(undoneDoc.voxel.dimensions.join('x') === beforeDoc.voxel.dimensions.join('x')
+    && undoneDoc.voxel.cells.length === beforeCells, 'undo restores the pre-slab volume');
+  await page.keyboard.down('Control');
+  await page.keyboard.down('Shift');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Shift');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const redoneDoc = await getDocObject();
+  check(redoneDoc.voxel.cells.length === beforeCells + 1, 'redo reapplies the slab placement');
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+
+  // Same-cell-count paint undo is tracked by the voxel content digest.
+  const beforePaintDoc = await getDocObject();
+  await page.evaluate(() => {
+    const ed = window.__scene3d;
+    ed.voxelStudioSetTool('paint');
+    ed.voxelStudioSetOptions({ paintMode: 'paint', paintRadius: 0 });
+    ed.voxelStudioSetColor('#00ff00');
+  });
+  const paintPoint = await projectPoint();
+  await page.mouse.move(paintPoint.x, paintPoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await page.mouse.click(paintPoint.x, paintPoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const paintedDoc = await getDocObject();
+  check(paintedDoc.voxel.palette.includes('#00ff00')
+    && paintedDoc.voxel.cells.length === beforePaintDoc.voxel.cells.length,
+  'paint adds a palette colour without changing cell count');
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const paintUndoneDoc = await getDocObject();
+  check(paintUndoneDoc.voxel.palette.length === beforePaintDoc.voxel.palette.length
+    && voxelVolumeDigest(normalizeVoxelVolume(paintUndoneDoc.voxel)) === voxelVolumeDigest(normalizeVoxelVolume(beforePaintDoc.voxel)),
+  'undo restores a same-cell-count paint edit');
+
+  // Slope placement via UI: height 1/2, rises -X.
+  await page.evaluate(() => {
+    const ed = window.__scene3d;
+    ed.voxelStudioSetTool('brush');
+    ed.voxelStudioSetShape('slope:-x:2');
+    ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'single' });
+  });
+  const slopePoint = await projectPoint();
+  await page.mouse.move(slopePoint.x, slopePoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await page.mouse.click(slopePoint.x, slopePoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const slopeDoc = await getDocObject();
+  const slopeCells = slopeDoc.voxel.cells.filter((cell) => cell.s === 'slope:-x:2');
+  check(slopeCells.length === 1, `slope brush places a slope:-x:2 cell (${JSON.stringify(slopeDoc.voxel.cells.filter((cell) => cell.s))})`);
+  const studioSlope = await getMeasureObject();
+  check(studioSlope.voxel?.faces > studioSlope.voxel?.cells, 'slope mesh rebuilds with faces');
+
+  // Shapes tool: cylinder one-click, then box two-click.
+  await page.click('[data-voxel-tool="shape"]');
+  await page.select('#voxel-shape-kind', 'cylinder');
+  await page.select('#voxel-shape-axis', 'y');
+  await page.$eval('#voxel-shape-radius', (el) => { el.value = '1'; el.dispatchEvent(new Event('input', { bubbles: true })); });
+  await page.$eval('#voxel-shape-height', (el) => { el.value = '2'; el.dispatchEvent(new Event('input', { bubbles: true })); });
+  const beforeCylinder = await getDocObject();
+  const cylinderPoint = await projectPoint();
+  await page.mouse.move(cylinderPoint.x, cylinderPoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await page.mouse.click(cylinderPoint.x, cylinderPoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const cylinderDoc = await getDocObject();
+  check(cylinderDoc.voxel.cells.length > beforeCylinder.voxel.cells.length + 3, 'cylinder shape places a volume of cells');
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+
+  await page.select('#voxel-shape-kind', 'box');
+  await page.select('#voxel-box-mode', 'fill');
+  const beforeBox = await getDocObject();
+  const boxPoint = await projectPoint();
+  const p1 = { x: boxPoint.x - 24, y: boxPoint.y - 20 };
+  const p2 = { x: boxPoint.x + 24, y: boxPoint.y + 20 };
+  await page.mouse.move(p1.x, p1.y);
+  await page.mouse.click(p1.x, p1.y);
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  await page.mouse.move(p2.x, p2.y);
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  await page.mouse.click(p2.x, p2.y);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const boxDoc = await getDocObject();
+  check(boxDoc.voxel.cells.length > beforeBox.voxel.cells.length, 'box shape fills between two clicks');
+
+  // Mirror: single brush with X mirror adds two mirrored cells.
+  await page.evaluate(() => {
+    const ed = window.__scene3d;
+    ed.voxelStudioSetTool('brush');
+    ed.voxelStudioSetShape('cube');
+    ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'single', brushRadius: 0, mirror: { x: true, y: false, z: false } });
+  });
+  const beforeMirror = await getDocObject();
+  const mirrorPoint = await projectPoint();
+  await page.mouse.move(mirrorPoint.x + 150, mirrorPoint.y + 20);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  await page.mouse.click(mirrorPoint.x + 150, mirrorPoint.y + 20);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const mirroredDoc = await getDocObject();
+  check(mirroredDoc.voxel.cells.length >= beforeMirror.voxel.cells.length + 2,
+    `mirror X places paired cells (${beforeMirror.voxel.cells.length} -> ${mirroredDoc.voxel.cells.length})`);
+  await page.evaluate(() => window.__scene3d.voxelStudioSetOptions({ mirror: { x: false } }));
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+
+  // Face paint writes a per-cell override without altering counter.
+  await page.evaluate(() => {
+    const ed = window.__scene3d;
+    ed.voxelStudioSetTool('paint');
+    ed.voxelStudioSetOptions({ paintMode: 'face' });
+    ed.voxelStudioSetColor('#ff00ff');
+  });
+  const facePoint = await projectPoint();
+  await page.mouse.move(facePoint.x, facePoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await page.mouse.click(facePoint.x, facePoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const faceDoc = await getDocObject();
+  check(faceDoc.voxel.faces && Object.keys(faceDoc.voxel.faces).some((key) => key.includes(',')),
+    'face paint stores a per-cell face override');
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+
+  // Selection + clipboard copy/paste/rotate and undo.
+  await page.evaluate(() => window.__scene3d.voxelStudioSetTool('select'));
+  await page.click('#voxel-select-box');
+  const selPoint = await projectPoint();
+  const s1 = { x: selPoint.x - 18, y: selPoint.y - 18 };
+  const s2 = { x: selPoint.x + 18, y: selPoint.y + 18 };
+  await page.mouse.move(s1.x, s1.y);
+  await page.mouse.click(s1.x, s1.y);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await page.mouse.move(s2.x, s2.y);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await page.mouse.click(s2.x, s2.y);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const selectionState = await page.evaluate(() => window.__scene3d.voxelStudioState().selection);
+  check(selectionState && selectionState.kind === 'box', 'box select records a selection');
+  const beforeCopy = await getDocObject();
+  await page.click('#voxel-copy');
+  await page.click('#voxel-paste');
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  check((await page.evaluate(() => window.__scene3d.voxelStudioState().pastePending)) === true, 'Paste arms placement preview');
+  const pastePoint = await projectPoint();
+  await page.mouse.move(pastePoint.x + 30, pastePoint.y + 30);
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  await page.mouse.click(pastePoint.x + 30, pastePoint.y + 30);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const pastedDoc = await getDocObject();
+  check(pastedDoc.voxel.cells.length > beforeCopy.voxel.cells.length, 'Paste places the copied selection');
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await page.click('#voxel-select-all');
+  await page.click('#voxel-rotate');
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const rotatedDoc = await getDocObject();
+  check(rotatedDoc.voxel.dimensions.join('x') !== beforeCopy.voxel.dimensions.join('x')
+    || JSON.stringify(rotatedDoc.voxel.cells) !== JSON.stringify(beforeCopy.voxel.cells), 'Rotate 90° transforms the selection');
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 250));
+
+  // Right-drag orbits without editing voxels.
+  const beforeOrbitDoc = await getDocObject();
+  const beforeOrbitView = await page.evaluate(() => JSON.parse(JSON.stringify(window.__scene3d.measure().view)));
+  await page.mouse.move(640, 330);
+  await page.mouse.down({ button: 'right' });
+  await page.mouse.move(710, 365, { steps: 5 });
+  await page.mouse.up({ button: 'right' });
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const afterOrbitView = await page.evaluate(() => JSON.parse(JSON.stringify(window.__scene3d.measure().view)));
+  const afterOrbitDoc = await getDocObject();
+  check(Math.abs(afterOrbitView.yaw - beforeOrbitView.yaw) > 2, 'right-drag orbits the studio camera');
+  check(JSON.stringify(afterOrbitDoc.voxel.cells) === JSON.stringify(beforeOrbitDoc.voxel.cells), 'orbit does not edit voxels');
+
+  // Sculpt raise/lower, eyedropper, magic wand and stack commands.
+  await page.evaluate(() => {
+    const ed = window.__scene3d;
+    ed.voxelStudioSetTool('sculpt');
+    ed.voxelStudioSetOptions({ sculptMode: 'raise', sculptRadius: 1 });
+  });
+  const beforeSculpt = await getDocObject();
+  const sculptPoint = await projectPoint();
+  await page.mouse.move(sculptPoint.x, sculptPoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  await page.mouse.click(sculptPoint.x, sculptPoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const sculptedDoc = await getDocObject();
+  check(sculptedDoc.voxel.cells.length > beforeSculpt.voxel.cells.length, 'Sculpt raise adds cells');
+  await page.evaluate(() => window.__scene3d.voxelStudioSetOptions({ sculptMode: 'lower', sculptRadius: 1 }));
+  const lowerPoint = await projectPoint();
+  await page.mouse.move(lowerPoint.x, lowerPoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  await page.mouse.click(lowerPoint.x, lowerPoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const loweredDoc = await getDocObject();
+  check(loweredDoc.voxel.cells.length < sculptedDoc.voxel.cells.length, 'Sculpt lower removes cells');
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 250));
+
+  await page.evaluate(() => {
+    const ed = window.__scene3d;
+    ed.voxelStudioSetTool('paint');
+    ed.voxelStudioSetOptions({ paintMode: 'eyedropper' });
+    ed.voxelStudioSetColor('#123456');
+  });
+  const eyePoint = await projectPoint();
+  await page.mouse.move(eyePoint.x, eyePoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await page.mouse.click(eyePoint.x, eyePoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const sampled = await page.evaluate(() => window.__scene3d.voxelStudioState().color);
+  check(sampled !== '#123456' && /^#[0-9a-f]{6}$/.test(sampled), `eyedropper samples palette colour (${sampled})`);
+
+  await page.evaluate(() => window.__scene3d.voxelStudioSetTool('select'));
+  await page.click('#voxel-select-wand');
+  const wandPoint = await projectPoint();
+  await page.mouse.move(wandPoint.x, wandPoint.y);
+  await page.mouse.click(wandPoint.x, wandPoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const wandState = await page.evaluate(() => window.__scene3d.voxelStudioState().selection);
+  check(wandState?.kind === 'cells' && wandState.cells > 0, 'Magic wand selects connected cells');
+  await page.click('#voxel-select-clear');
+  await new Promise((resolve) => setTimeout(resolve, 100));
+
+  // Stack a small copied selection, then undo.
+  await page.click('#voxel-select-box');
+  const stPoint = await projectPoint();
+  await page.mouse.move(stPoint.x - 18, stPoint.y - 18);
+  await page.mouse.click(stPoint.x - 18, stPoint.y - 18);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await page.mouse.move(stPoint.x + 18, stPoint.y + 18);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await page.mouse.click(stPoint.x + 18, stPoint.y + 18);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  await page.click('#voxel-copy');
+  const beforeStack = await getDocObject();
+  await page.$eval('#voxel-stack-axis', (el) => { el.value = 'y'; el.dispatchEvent(new Event('change', { bubbles: true })); });
+  await page.$eval('#voxel-stack-count', (el) => { el.value = '2'; el.dispatchEvent(new Event('input', { bubbles: true })); });
+  await page.click('#voxel-stack');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const stackedDoc = await getDocObject();
+  check(stackedDoc.voxel.cells.length > beforeStack.voxel.cells.length, 'Stack clipboard repeats the selection');
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 250));
+
+  // Palette add and recolour UI commands.
+  await page.evaluate(() => window.__scene3d.voxelStudioSetColor('#12ab34'));
+  await page.click('#voxel-color-add');
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const paletteAdded = await getDocObject();
+  check(paletteAdded.voxel.palette.includes('#12ab34'), 'palette Add stores a new swatch');
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await page.click('.voxel-swatch');
+  await page.evaluate(() => window.__scene3d.voxelStudioSetColor('#abcdef'));
+  await page.click('#voxel-color-recolor');
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const recoloured = await getDocObject();
+  check(recoloured.voxel.palette[0] === '#abcdef', 'palette Recolour edits the selected slot');
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+
+  // Add a slab so both slab and slope cells are visible and serialized.
+  await page.evaluate(() => {
+    const ed = window.__scene3d;
+    ed.voxelStudioSetTool('brush');
+    ed.voxelStudioSetShape('slab');
+    ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'single', brushRadius: 0 });
+  });
+  const slabFinalPoint = await projectPoint();
+  await page.mouse.move(slabFinalPoint.x - 80, slabFinalPoint.y + 10);
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  await page.mouse.click(slabFinalPoint.x - 80, slabFinalPoint.y + 10);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+
+  // Screenshot before exit.
+  await page.screenshot({ path: join(OUT, 'studio.png'), timeout: 20_000 });
+
+  // Exit restores the scene view and shows all objects again.
+  await page.click('#voxel-done');
+  await new Promise((resolve) => setTimeout(resolve, 450));
+  const exited = await page.evaluate(() => ({
+    state: window.__scene3d.voxelStudioState(),
+    body: document.body.classList.contains('voxel-studio-active'),
+    hidden: document.getElementById('voxel-studio').hidden,
+    entries: (window.__scene3d.measure().render?.entries || []).length,
+    view: JSON.parse(JSON.stringify(window.__scene3d.measure().view)),
+  }));
+  check(!exited.state.active && !exited.body && exited.hidden, 'Done exits the studio shell');
+  check(exited.entries === 6, `exit shows all scene objects again (${exited.entries})`);
+  check(near(exited.view.target[0], initialView.target[0], 0.01)
+    && near(exited.view.yaw, initialView.yaw, 0.01)
+    && exited.view.lens === initialView.lens, 'exit restores the previous camera view');
+
+  // Persistence in scene.json retains the authored slab/slope cells.
+  const finalDoc = await getDocObject();
+  check(finalDoc.voxel.cells.some((cell) => cell.s === 'slab')
+    && finalDoc.voxel.cells.some((cell) => cell.s === 'slope:-x:2'),
+  'slab and slope shapes survive scene snapshot serialization');
+  metrics.browser = {
+    finalCells: finalDoc.voxel.cells.length,
+    finalDimensions: finalDoc.voxel.dimensions,
+  };
+  await page.close();
+} finally {
+  await browser.close();
+  await server.close();
+}
+
+// Mesh rebuild timing for a representative editable volume (pure Node).
+{
+  const cells = [];
+  for (let z = 0; z < 24; z++) for (let y = 0; y < 16; y++) for (let x = 0; x < 12; x++) {
+    if (x === 5 && y > 2 && y < 13) continue;
+    cells.push({ x, y, z, c: (x + y + z) % 3, s: (x + y) % 17 === 0 ? 'slab' : ((x + z) % 23 === 0 ? 'slope:+x:2' : undefined) });
+  }
+  const volume = { dimensions: [12, 16, 24], palette: ['#6b3d22', '#b06a3b', '#00ff00'], cellSize: 1, cells };
+  const started = performance.now();
+  const mesh = voxelMesh(volume);
+  metrics.mesh = {
+    cells: cells.length,
+    faces: mesh.faces,
+    triangles: mesh.triangleCount,
+    meshMs: Math.round((performance.now() - started) * 100) / 100,
+  };
+}
+
+metrics.checks = checkCount;
+writeFileSync(join(OUT, 'report.json'), JSON.stringify({ ok: failures.length === 0 && errors.length === 0, checks: checkCount, metrics, failures, errors }, null, 2));
+if (errors.length) console.error(errors.join('\n'));
+if (failures.length) {
+  console.error(`voxel-edit-check failed:\n  - ${failures.join('\n  - ')}`);
+  process.exit(1);
+}
+console.log(JSON.stringify({ ok: true, checks: checkCount, metrics }, null, 2));

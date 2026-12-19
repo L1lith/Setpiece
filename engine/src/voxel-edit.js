@@ -1,0 +1,787 @@
+// Pure voxel editing operations: immutable sparse edits, block shape changes,
+// auto-growing volumes with object-origin compensation, brushes, shape
+// generators, selections and clipboard transforms. No DOM or renderer state
+// lives here; the scene editor and checks share these functions.
+
+import {
+  normalizeVoxelShape,
+  shapeSlopeInfo,
+  storeVoxelShape,
+  voxelShapeCode,
+} from './voxel-shapes.js';
+
+export const MAX_EDIT_DIMENSION = 512;
+export const MAX_BRUSH_RADIUS = 32;
+
+const SHAPE_DIR_ROTATE_90 = { '+x': '-z', '-z': '-x', '-x': '+z', '+z': '+x' };
+const SHAPE_DIR_FLIP_X = { '+x': '-x', '-x': '+x', '+z': '+z', '-z': '-z' };
+const SHAPE_DIR_FLIP_Z = { '+x': '+x', '-x': '-x', '+z': '-z', '-z': '+z' };
+
+function cellKey(x, y, z) {
+  return `${x},${y},${z}`;
+}
+
+function sortedCells(cells) {
+  return cells.slice().sort((a, b) => (a.z - b.z) || (a.y - b.y) || (a.x - b.x));
+}
+
+function cloneCell(cell) {
+  const out = { x: cell.x, y: cell.y, z: cell.z, c: cell.c };
+  const shape = storeVoxelShape(cell.s);
+  if (shape) out.s = shape;
+  return out;
+}
+
+export function normalizeVoxelHex(value, fallback = '#ffffff') {
+  const text = String(value || '').trim().toLowerCase();
+  if (/^#[0-9a-f]{6}$/.test(text)) return text;
+  if (/^#[0-9a-f]{3}$/.test(text)) {
+    return `#${text.slice(1).split('').map((digit) => digit + digit).join('')}`;
+  }
+  return fallback;
+}
+
+export function addVoxelPaletteColor(volume, value) {
+  const hex = normalizeVoxelHex(value);
+  const palette = (volume.palette || []).slice();
+  const existing = palette.findIndex((entry) => String(entry).toLowerCase() === hex);
+  if (existing >= 0) return { volume, index: existing, added: false };
+  palette.push(hex);
+  return { volume: { ...volume, palette }, index: palette.length - 1, added: true };
+}
+
+export function resolveVoxelColor(volume, value) {
+  if (Number.isInteger(value) && value >= 0 && value < (volume.palette || []).length) {
+    return { volume, index: value };
+  }
+  return addVoxelPaletteColor(volume, value);
+}
+
+function volumeBoundsOfCells(cells) {
+  if (!cells.length) return null;
+  const min = [Infinity, Infinity, Infinity];
+  const max = [-Infinity, -Infinity, -Infinity];
+  for (const cell of cells) {
+    if (cell.x < min[0]) min[0] = cell.x;
+    if (cell.y < min[1]) min[1] = cell.y;
+    if (cell.z < min[2]) min[2] = cell.z;
+    if (cell.x > max[0]) max[0] = cell.x;
+    if (cell.y > max[1]) max[1] = cell.y;
+    if (cell.z > max[2]) max[2] = cell.z;
+  }
+  return { min, max };
+}
+
+/**
+ * Grow (or keep) the volume so every supplied cell coordinate fits.
+ * Existing cells are re-indexed into the new grid; `localOffset` is the
+ * translation to post-multiply onto the object matrix so world-space voxel
+ * positions stay fixed. Returns the unchanged volume with zero offset when no
+ * growth is needed.
+ */
+export function growVoxelVolume(volume, coordinates = []) {
+  const oldDims = (volume.dimensions || [0, 0, 0]).slice();
+  const oldMin = [0, 0, 0];
+  const oldMax = [oldDims[0] - 1, oldDims[1] - 1, oldDims[2] - 1];
+  const min = oldMin.slice();
+  const max = oldMax.slice();
+  for (const coordinate of coordinates || []) {
+    for (let axis = 0; axis < 3; axis++) {
+      const value = Math.trunc(Number(coordinate?.[axis]) || 0);
+      if (value < min[axis]) min[axis] = value;
+      if (value > max[axis]) max[axis] = value;
+    }
+  }
+  const newDims = [max[0] - min[0] + 1, max[1] - min[1] + 1, max[2] - min[2] + 1];
+  if (newDims[0] > MAX_EDIT_DIMENSION || newDims[1] > MAX_EDIT_DIMENSION || newDims[2] > MAX_EDIT_DIMENSION) {
+    throw new Error(`voxel volume exceeds ${MAX_EDIT_DIMENSION}^3 edit bounds`);
+  }
+  if (newDims.every((value, axis) => value === oldDims[axis])) {
+    return { volume, localOffset: [0, 0, 0], resized: false, shift: [0, 0, 0] };
+  }
+  const shift = [-min[0], -min[1], -min[2]];
+  const cells = (volume.cells || []).map((cell) => {
+    const next = cloneCell(cell);
+    next.x += shift[0];
+    next.y += shift[1];
+    next.z += shift[2];
+    return next;
+  });
+  const cellSize = Math.max(1e-6, Number(volume.cellSize) || 1);
+  const localOffset = [0, 1, 2].map((axis) => (
+    -(shift[axis] + (oldDims[axis] - newDims[axis]) / 2) * cellSize
+  ));
+  const nextFaces = volume.faces && typeof volume.faces === 'object'
+    ? JSON.parse(JSON.stringify(volume.faces))
+    : volume.faces;
+  // Per-cell face overrides are keyed by old coordinates; re-key them when the
+  // volume grows so painted faces stay attached to their cells.
+  if (nextFaces && (shift[0] || shift[1] || shift[2])) {
+    for (const key of Object.keys(nextFaces)) {
+      if (!key.includes(',')) continue;
+      const [x, y, z] = key.split(',').map(Number);
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+      const value = nextFaces[key];
+      delete nextFaces[key];
+      nextFaces[cellKey(x + shift[0], y + shift[1], z + shift[2])] = value;
+    }
+  }
+  const out = {
+    ...volume,
+    dimensions: newDims,
+    cells: sortedCells(cells),
+  };
+  if (nextFaces) out.faces = nextFaces;
+  return { volume: out, localOffset, resized: true, shift };
+}
+
+/** Shrink empty border cells while keeping every voxel fixed in world space. */
+export function trimVoxelVolume(volume) {
+  const bounds = volumeBoundsOfCells(volume.cells || []);
+  if (!bounds) return { volume, localOffset: [0, 0, 0], resized: false };
+  const oldDims = (volume.dimensions || [0, 0, 0]).slice();
+  const newDims = [
+    bounds.max[0] - bounds.min[0] + 1,
+    bounds.max[1] - bounds.min[1] + 1,
+    bounds.max[2] - bounds.min[2] + 1,
+  ];
+  if (newDims.every((value, axis) => value === oldDims[axis])) {
+    return { volume, localOffset: [0, 0, 0], resized: false };
+  }
+  const shift = [-bounds.min[0], -bounds.min[1], -bounds.min[2]];
+  const cells = (volume.cells || []).map((cell) => {
+    const next = cloneCell(cell);
+    next.x += shift[0];
+    next.y += shift[1];
+    next.z += shift[2];
+    return next;
+  });
+  const cellSize = Math.max(1e-6, Number(volume.cellSize) || 1);
+  const localOffset = [0, 1, 2].map((axis) => (
+    -(shift[axis] + (oldDims[axis] - newDims[axis]) / 2) * cellSize
+  ));
+  const nextFaces = volume.faces && typeof volume.faces === 'object'
+    ? JSON.parse(JSON.stringify(volume.faces))
+    : volume.faces;
+  if (nextFaces) {
+    for (const key of Object.keys(nextFaces)) {
+      if (!key.includes(',')) continue;
+      const [x, y, z] = key.split(',').map(Number);
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+      const value = nextFaces[key];
+      delete nextFaces[key];
+      nextFaces[cellKey(x + shift[0], y + shift[1], z + shift[2])] = value;
+    }
+  }
+  const out = { ...volume, dimensions: newDims, cells: sortedCells(cells) };
+  if (nextFaces) out.faces = nextFaces;
+  return { volume: out, localOffset, resized: true };
+}
+
+function finalizeFromMap(base, map, operations = []) {
+  const cells = [];
+  for (const cell of map.values()) cells.push(cloneCell(cell));
+  let next = { ...base, cells: sortedCells(cells) };
+  let faces = base.faces && typeof base.faces === 'object' ? JSON.parse(JSON.stringify(base.faces)) : base.faces;
+  for (const operation of operations) {
+    if (operation.removeFaceCell) {
+      if (faces && faces[operation.removeFaceCell]) delete faces[operation.removeFaceCell];
+    } else if (operation.faceKey && operation.faceName) {
+      if (!faces) faces = {};
+      const entry = faces[operation.faceKey] && typeof faces[operation.faceKey] === 'object'
+        ? { ...faces[operation.faceKey] }
+        : {};
+      entry[operation.faceName] = operation.faceColor;
+      faces[operation.faceKey] = entry;
+    } else if (operation.faceKey && operation.facesValue) {
+      if (!faces) faces = {};
+      faces[operation.faceKey] = { ...(faces[operation.faceKey] || {}), ...operation.facesValue };
+    }
+  }
+  if (faces) next.faces = faces;
+  return next;
+}
+
+/** Place one shape/color on every target cell, growing the volume as needed. */
+export function placeVoxelCells(volume, cells, {
+  color = null,
+  shape = 'cube',
+  replace = true,
+  onlyEmpty = false,
+} = {}) {
+  if (!cells || !cells.length) return { volume, localOffset: [0, 0, 0], shift: [0, 0, 0], changed: false };
+  const normalizedCoordinates = cells.map((cell) => [
+    Math.trunc(Number(Array.isArray(cell) ? cell[0] : cell.x) || 0),
+    Math.trunc(Number(Array.isArray(cell) ? cell[1] : cell.y) || 0),
+    Math.trunc(Number(Array.isArray(cell) ? cell[2] : cell.z) || 0),
+  ]);
+  const grown = growVoxelVolume(volume, normalizedCoordinates);
+  const base = grown.volume;
+  const shift = grown.shift;
+  let working = base;
+  let colorIndex = color;
+  if (typeof color === 'string') colorIndex = resolveVoxelColor(base, color).index;
+  if (!Number.isInteger(colorIndex)) colorIndex = 0;
+  const shapeCode = normalizeVoxelShape(shape);
+  const storedShape = storeVoxelShape(shapeCode);
+  const map = new Map((base.cells || []).map((cell) => [cellKey(cell.x, cell.y, cell.z), cloneCell(cell)]));
+  let changed = grown.resized;
+  for (let i = 0; i < normalizedCoordinates.length; i++) {
+    const coordinate = normalizedCoordinates[i];
+    const x = coordinate[0] + shift[0];
+    const y = coordinate[1] + shift[1];
+    const z = coordinate[2] + shift[2];
+    const key = cellKey(x, y, z);
+    const existing = map.get(key);
+    if (onlyEmpty && existing) continue;
+    if (!replace && existing) continue;
+    const palette = working.palette || [];
+    const safeColor = colorIndex >= 0 && colorIndex < palette.length ? colorIndex : Math.max(0, palette.length - 1);
+    const next = { x, y, z, c: safeColor };
+    if (storedShape) next.s = storedShape;
+    if (existing
+      && existing.c === next.c
+      && (existing.s || 'cube') === (next.s || 'cube')) continue;
+    map.set(key, next);
+    changed = true;
+  }
+  if (!changed) return { volume: grown.resized ? base : volume, localOffset: grown.localOffset, shift: grown.shift, changed: grown.resized };
+  return { volume: finalizeFromMap(working, map), localOffset: grown.localOffset, shift: grown.shift, changed: true };
+}
+
+/** Remove cells; never grows the volume. */
+export function eraseVoxelCells(volume, cells) {
+  const map = new Map((volume.cells || []).map((cell) => [cellKey(cell.x, cell.y, cell.z), cloneCell(cell)]));
+  const removedFaces = [];
+  let changed = false;
+  for (const cell of cells || []) {
+    const x = Math.trunc(Number(Array.isArray(cell) ? cell[0] : cell.x) || 0);
+    const y = Math.trunc(Number(Array.isArray(cell) ? cell[1] : cell.y) || 0);
+    const z = Math.trunc(Number(Array.isArray(cell) ? cell[2] : cell.z) || 0);
+    const key = cellKey(x, y, z);
+    if (!map.delete(key)) continue;
+    removedFaces.push({ removeFaceCell: key });
+    changed = true;
+  }
+  if (!changed) return { volume, localOffset: [0, 0, 0], changed: false };
+  return { volume: finalizeFromMap(volume, map, removedFaces), localOffset: [0, 0, 0], changed: true };
+}
+
+/**
+ * Paint existing cells: recolor (index or hex), change block shape (preserving
+ * color), or override one face with a hex colour.
+ */
+export function paintVoxelCells(volume, cells, {
+  color = null,
+  shape = null,
+  face = null,
+  faceColor = null,
+} = {}) {
+  if (!cells || !cells.length) return { volume, localOffset: [0, 0, 0], changed: false };
+  let working = volume;
+  let colorIndex = null;
+  if (color != null) {
+    if (typeof color === 'string') {
+      const added = addVoxelPaletteColor(working, color);
+      working = added.volume;
+      colorIndex = added.index;
+    } else if (Number.isInteger(color)) {
+      colorIndex = color;
+    }
+  }
+  const shapeCode = shape != null ? normalizeVoxelShape(shape) : null;
+  const faceHex = faceColor != null ? normalizeVoxelHex(faceColor) : null;
+  const map = new Map((working.cells || []).map((cell) => [cellKey(cell.x, cell.y, cell.z), cloneCell(cell)]));
+  const operations = [];
+  let changed = working !== volume;
+  for (const cell of cells) {
+    const x = Math.trunc(Number(Array.isArray(cell) ? cell[0] : cell.x) || 0);
+    const y = Math.trunc(Number(Array.isArray(cell) ? cell[1] : cell.y) || 0);
+    const z = Math.trunc(Number(Array.isArray(cell) ? cell[2] : cell.z) || 0);
+    const key = cellKey(x, y, z);
+    const existing = map.get(key);
+    if (!existing) continue;
+    if (colorIndex != null && existing.c !== colorIndex) {
+      existing.c = colorIndex;
+      map.set(key, existing);
+      changed = true;
+    }
+    if (shapeCode != null) {
+      const stored = storeVoxelShape(shapeCode);
+      const previous = existing.s || 'cube';
+      const nextShape = stored || 'cube';
+      if (previous !== nextShape) {
+        if (stored) existing.s = stored;
+        else delete existing.s;
+        map.set(key, existing);
+        changed = true;
+      }
+    }
+    if (face && faceHex) {
+      operations.push({ faceKey: key, faceName: face, faceColor: faceHex });
+      changed = true;
+    }
+  }
+  if (!changed) return { volume, localOffset: [0, 0, 0], changed: false };
+  return { volume: finalizeFromMap(working, map, operations), localOffset: [0, 0, 0], changed: true };
+}
+
+/** Clone a volume without retaining shared cell/palette/face references. */
+export function cloneVoxelVolume(volume) {
+  if (!volume) return volume;
+  return {
+    ...volume,
+    dimensions: (volume.dimensions || [0, 0, 0]).slice(),
+    palette: (volume.palette || []).slice(),
+    cells: sortedCells((volume.cells || []).map(cloneCell)),
+    faces: volume.faces && typeof volume.faces === 'object' ? JSON.parse(JSON.stringify(volume.faces)) : volume.faces,
+  };
+}
+
+// --- Brush, shape and stroke generators ------------------------------------
+
+function sortStrokeCells(cells) {
+  const seen = new Set();
+  const out = [];
+  for (const cell of cells) {
+    const key = cellKey(cell[0], cell[1], cell[2]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ x: cell[0], y: cell[1], z: cell[2] });
+  }
+  return out;
+}
+
+/** Cells covered by a brush placed at an integer cell coordinate. */
+export function brushCells(center, {
+  shape = 'single',
+  radius = 0,
+  axis = 'y',
+} = {}) {
+  const cx = Math.trunc(Number(center?.[0]) || 0);
+  const cy = Math.trunc(Number(center?.[1]) || 0);
+  const cz = Math.trunc(Number(center?.[2]) || 0);
+  const r = Math.max(0, Math.min(MAX_BRUSH_RADIUS, Math.trunc(Number(radius) || 0)));
+  if (shape === 'single' || r === 0) return [{ x: cx, y: cy, z: cz }];
+  const cells = [];
+  if (shape === 'sphere' || shape === 'cylinder') {
+    const radiusLimit = (r + 0.5) * (r + 0.5) + 1e-9;
+    for (let dy = -r; dy <= r; dy++) {
+      for (let dz = -r; dz <= r; dz++) {
+        for (let dx = -r; dx <= r; dx++) {
+          if (shape === 'sphere') {
+            if (dx * dx + dy * dy + dz * dz > radiusLimit) continue;
+          } else if (axis === 'x') {
+            if (dy * dy + dz * dz > radiusLimit) continue;
+            if (Math.abs(dx) > r) continue;
+          } else if (axis === 'z') {
+            if (dx * dx + dy * dy > radiusLimit) continue;
+            if (Math.abs(dz) > r) continue;
+          } else {
+            if (dx * dx + dz * dz > radiusLimit) continue;
+            if (Math.abs(dy) > r) continue;
+          }
+          cells.push([cx + dx, cy + dy, cz + dz]);
+        }
+      }
+    }
+    return sortStrokeCells(cells);
+  }
+  if (shape === 'diamond') {
+    for (let dy = -r; dy <= r; dy++) {
+      for (let dz = -r; dz <= r; dz++) {
+        for (let dx = -r; dx <= r; dx++) {
+          if (Math.abs(dx) + Math.abs(dy) + Math.abs(dz) > r) continue;
+          cells.push([cx + dx, cy + dy, cz + dz]);
+        }
+      }
+    }
+    return sortStrokeCells(cells);
+  }
+  // Cube brush (also the fallback).
+  for (let dy = -r; dy <= r; dy++) {
+    for (let dz = -r; dz <= r; dz++) {
+      for (let dx = -r; dx <= r; dx++) cells.push([cx + dx, cy + dy, cz + dz]);
+    }
+  }
+  return sortStrokeCells(cells);
+}
+
+/** All cells in an inclusive axis-aligned box. */
+export function boxRegionCells(a, b) {
+  const x0 = Math.min(Math.trunc(a[0]), Math.trunc(b[0]));
+  const y0 = Math.min(Math.trunc(a[1]), Math.trunc(b[1]));
+  const z0 = Math.min(Math.trunc(a[2]), Math.trunc(b[2]));
+  const x1 = Math.max(Math.trunc(a[0]), Math.trunc(b[0]));
+  const y1 = Math.max(Math.trunc(a[1]), Math.trunc(b[1]));
+  const z1 = Math.max(Math.trunc(a[2]), Math.trunc(b[2]));
+  const count = (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1);
+  if (count > 65536) throw new Error('shape region is larger than 65k cells');
+  const cells = [];
+  for (let z = z0; z <= z1; z++) {
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) cells.push([x, y, z]);
+    }
+  }
+  return cells;
+}
+
+/** Box shape modes: fill, hollow (shell), walls (no floor/ceiling). */
+export function boxShapeCells(a, b, mode = 'fill') {
+  const all = boxRegionCells(a, b);
+  if (mode === 'fill') return all.map((cell) => ({ x: cell[0], y: cell[1], z: cell[2] }));
+  const min = [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.min(a[2], b[2])];
+  const max = [Math.max(a[0], b[0]), Math.max(a[1], b[1]), Math.max(a[2], b[2])];
+  return all.filter(([x, y, z]) => {
+    const onX = x === min[0] || x === max[0];
+    const onY = y === min[1] || y === max[1];
+    const onZ = z === min[2] || z === max[2];
+    if (mode === 'walls') return onX || onZ;
+    return onX || onY || onZ;
+  }).map((cell) => ({ x: cell[0], y: cell[1], z: cell[2] }));
+}
+
+/** Sphere/ellipsoid cells around an integer centre. */
+export function sphereShapeCells(center, radius) {
+  const r = Math.max(0, Math.min(MAX_BRUSH_RADIUS, Math.ceil(Number(radius) || 0)));
+  return brushCells(center, { shape: 'sphere', radius: r });
+}
+
+/** Cylinder cells; base is the minimum cell along `axis`. */
+export function cylinderShapeCells(base, radius, height, axis = 'y') {
+  const r = Math.max(0, Math.min(MAX_BRUSH_RADIUS, Math.trunc(Number(radius) || 0)));
+  const h = Math.max(1, Math.min(MAX_EDIT_DIMENSION, Math.trunc(Number(height) || 1)));
+  const origin = [Math.trunc(base[0]), Math.trunc(base[1]), Math.trunc(base[2])];
+  const limit = (r + 0.5) * (r + 0.5) + 1e-9;
+  const cells = [];
+  for (let a = 0; a < h; a++) {
+    for (let db = -r; db <= r; db++) {
+      for (let dc = -r; dc <= r; dc++) {
+        if (db * db + dc * dc > limit) continue;
+        if (axis === 'x') cells.push([origin[0] + a, origin[1] + db, origin[2] + dc]);
+        else if (axis === 'z') cells.push([origin[0] + db, origin[1] + dc, origin[2] + a]);
+        else cells.push([origin[0] + db, origin[1] + a, origin[2] + dc]);
+      }
+    }
+  }
+  return sortStrokeCells(cells);
+}
+
+/** Voxelised line between two cells (inclusive). */
+export function lineCells(a, b) {
+  const p0 = [Math.trunc(a[0]), Math.trunc(a[1]), Math.trunc(a[2])];
+  const p1 = [Math.trunc(b[0]), Math.trunc(b[1]), Math.trunc(b[2])];
+  const delta = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+  const steps = Math.max(1, Math.abs(delta[0]), Math.abs(delta[1]), Math.abs(delta[2]));
+  const cells = [];
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    cells.push([
+      Math.round(p0[0] + delta[0] * t),
+      Math.round(p0[1] + delta[1] * t),
+      Math.round(p0[2] + delta[2] * t),
+    ]);
+  }
+  return sortStrokeCells(cells);
+}
+
+/** Interpolate brush centre cells between two pointer hits, avoiding gaps. */
+export function interpolateStrokeCells(from, to) {
+  return lineCells(from, to);
+}
+
+// --- Selection and clipboard -------------------------------------------------
+
+export function selectionBounds(cells) {
+  return volumeBoundsOfCells((cells || []).map((cell) => ({
+    x: Math.trunc(Array.isArray(cell) ? cell[0] : cell.x),
+    y: Math.trunc(Array.isArray(cell) ? cell[1] : cell.y),
+    z: Math.trunc(Array.isArray(cell) ? cell[2] : cell.z),
+  })));
+}
+
+export function wandSelectionCells(volume, start) {
+  if (!volume?.cells?.length) return [];
+  const map = new Map(volume.cells.map((cell) => [cellKey(cell.x, cell.y, cell.z), cell]));
+  const origin = map.get(cellKey(start[0], start[1], start[2]));
+  if (!origin) return [];
+  const colour = origin.c;
+  const seen = new Set();
+  const queue = [[origin.x, origin.y, origin.z]];
+  seen.add(cellKey(origin.x, origin.y, origin.z));
+  const out = [];
+  for (let cursor = 0; cursor < queue.length; cursor++) {
+    const [x, y, z] = queue[cursor];
+    const cell = map.get(cellKey(x, y, z));
+    if (cell) out.push({ x, y, z });
+    for (const [dx, dy, dz] of [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]) {
+      const key = cellKey(x + dx, y + dy, z + dz);
+      if (seen.has(key)) continue;
+      const next = map.get(key);
+      if (!next || next.c !== colour) continue;
+      seen.add(key);
+      queue.push([next.x, next.y, next.z]);
+    }
+  }
+  return sortedCells(out);
+}
+
+/** Snapshot selected cells with palette colours and face overrides. */
+export function copyVoxelSelection(volume, cells) {
+  const bounds = selectionBounds(cells);
+  if (!bounds) return null;
+  const wanted = new Set(cells.map((cell) => cellKey(
+    Math.trunc(Array.isArray(cell) ? cell[0] : cell.x),
+    Math.trunc(Array.isArray(cell) ? cell[1] : cell.y),
+    Math.trunc(Array.isArray(cell) ? cell[2] : cell.z),
+  )));
+  const map = new Map((volume.cells || []).map((cell) => [cellKey(cell.x, cell.y, cell.z), cell]));
+  const entries = [];
+  const faces = volume.faces && typeof volume.faces === 'object' ? volume.faces : null;
+  for (const key of wanted) {
+    const cell = map.get(key);
+    if (!cell) continue;
+    const entry = {
+      dx: cell.x - bounds.min[0],
+      dy: cell.y - bounds.min[1],
+      dz: cell.z - bounds.min[2],
+      color: normalizeVoxelHex(volume.palette?.[cell.c] || '#ffffff'),
+    };
+    const shape = storeVoxelShape(voxelShapeCode(cell));
+    if (shape) entry.shape = shape;
+    if (faces && faces[key] && typeof faces[key] === 'object') entry.faces = { ...faces[key] };
+    entries.push(entry);
+  }
+  if (!entries.length) return null;
+  return {
+    size: [
+      bounds.max[0] - bounds.min[0] + 1,
+      bounds.max[1] - bounds.min[1] + 1,
+      bounds.max[2] - bounds.min[2] + 1,
+    ],
+    cells: entries,
+  };
+}
+
+/** Paste clipboard entries at a target origin, preserving colours/shapes. */
+export function pasteVoxelClipboard(volume, clipboard, target = [0, 0, 0], {
+  onlyEmpty = false,
+  replace = true,
+} = {}) {
+  if (!clipboard?.cells?.length) return { volume, localOffset: [0, 0, 0], shift: [0, 0, 0], changed: false };
+  let working = volume;
+  const paletteCache = new Map();
+  const coordinates = clipboard.cells.map((entry) => [
+    Math.trunc(target[0]) + entry.dx,
+    Math.trunc(target[1]) + entry.dy,
+    Math.trunc(target[2]) + entry.dz,
+  ]);
+  const grown = growVoxelVolume(working, coordinates);
+  working = grown.volume;
+  const shift = grown.shift;
+  const map = new Map(working.cells.map((cell) => [cellKey(cell.x, cell.y, cell.z), cloneCell(cell)]));
+  const operations = [];
+  let changed = grown.resized;
+  for (let i = 0; i < clipboard.cells.length; i++) {
+    const entry = clipboard.cells[i];
+    const coordinate = coordinates[i];
+    const x = coordinate[0] + shift[0];
+    const y = coordinate[1] + shift[1];
+    const z = coordinate[2] + shift[2];
+    const key = cellKey(x, y, z);
+    if (onlyEmpty && map.has(key)) continue;
+    if (!replace && map.has(key)) continue;
+    let colorIndex = paletteCache.get(entry.color);
+    if (colorIndex == null) {
+      const added = addVoxelPaletteColor(working, entry.color || '#ffffff');
+      working = added.volume;
+      colorIndex = added.index;
+      paletteCache.set(entry.color, colorIndex);
+    }
+    const next = { x, y, z, c: colorIndex };
+    const shape = storeVoxelShape(entry.shape);
+    if (shape) next.s = shape;
+    map.set(key, next);
+    if (entry.faces) operations.push({ faceKey: key, faceName: null, facesValue: entry.faces });
+    changed = true;
+  }
+  if (!changed) return { volume: grown.resized ? working : volume, localOffset: grown.localOffset, shift: grown.shift, changed: grown.resized };
+  let result = finalizeFromMap(working, map);
+  const faceInserts = operations.filter((operation) => operation.facesValue);
+  if (faceInserts.length) {
+    const faces = result.faces && typeof result.faces === 'object' ? { ...result.faces } : {};
+    for (const operation of faceInserts) faces[operation.faceKey] = { ...operation.facesValue };
+    result = { ...result, faces };
+  }
+  return { volume: result, localOffset: grown.localOffset, shift: grown.shift, changed: true };
+}
+
+function mapClipboardShape(shape, dirMap) {
+  const code = normalizeVoxelShape(shape);
+  const slope = shapeSlopeInfo(code);
+  if (!slope) return code;
+  return `slope:${dirMap[slope.dir] || slope.dir}:${slope.quarters}`;
+}
+
+/** Transform a clipboard: rotateY quarter turns, flip X or Z, preserving slopes. */
+export function transformVoxelClipboard(clipboard, {
+  rotateY = 0,
+  flipX = false,
+  flipZ = false,
+} = {}) {
+  if (!clipboard?.cells?.length) return clipboard;
+  let cells = clipboard.cells.map((entry) => ({ ...entry, faces: entry.faces ? { ...entry.faces } : undefined }));
+  let size = clipboard.size.slice();
+  const turns = ((Math.trunc(rotateY / 90) % 4) + 4) % 4;
+  for (let turn = 0; turn < turns; turn++) {
+    cells = cells.map((entry) => ({
+      ...entry,
+      dx: size[2] - 1 - entry.dz,
+      dz: entry.dx,
+      shape: entry.shape ? mapClipboardShape(entry.shape, SHAPE_DIR_ROTATE_90) : entry.shape,
+    }));
+    size = [size[2], size[1], size[0]];
+  }
+  if (flipX) {
+    cells = cells.map((entry) => ({
+      ...entry,
+      dx: size[0] - 1 - entry.dx,
+      shape: entry.shape ? mapClipboardShape(entry.shape, SHAPE_DIR_FLIP_X) : entry.shape,
+    }));
+  }
+  if (flipZ) {
+    cells = cells.map((entry) => ({
+      ...entry,
+      dz: size[2] - 1 - entry.dz,
+      shape: entry.shape ? mapClipboardShape(entry.shape, SHAPE_DIR_FLIP_Z) : entry.shape,
+    }));
+  }
+  return { size, cells };
+}
+
+/** Repeat a clipboard along an axis `count` times (including the original). */
+export function stackVoxelClipboard(volume, clipboard, {
+  axis = 'x',
+  count = 1,
+  step = null,
+  gap = 0,
+  offset = [0, 0, 0],
+} = {}) {
+  if (!clipboard?.cells?.length) return { volume, localOffset: [0, 0, 0], changed: false };
+  const times = Math.max(1, Math.min(64, Math.trunc(Number(count) || 1)));
+  const axisIndex = axis === 'x' ? 0 : (axis === 'y' ? 1 : 2);
+  const sizeAxis = clipboard.size[axisIndex] + Math.max(0, Math.trunc(Number(gap) || 0));
+  const stride = step == null ? sizeAxis : Math.trunc(Number(step) || 0);
+  const placements = [];
+  for (let index = 0; index < times; index++) {
+    const shift = [offset[0] || 0, offset[1] || 0, offset[2] || 0];
+    shift[axisIndex] += stride * index;
+    for (const entry of clipboard.cells) {
+      placements.push({
+        entry,
+        coordinate: [
+          Math.trunc(offset[0] || 0) + entry.dx + (axisIndex === 0 ? stride * index : 0),
+          Math.trunc(offset[1] || 0) + entry.dy + (axisIndex === 1 ? stride * index : 0),
+          Math.trunc(offset[2] || 0) + entry.dz + (axisIndex === 2 ? stride * index : 0),
+        ],
+      });
+    }
+  }
+  let working = volume;
+  const grown = growVoxelVolume(working, placements.map((placement) => placement.coordinate));
+  working = grown.volume;
+  const cellShift = grown.shift;
+  const map = new Map(working.cells.map((cell) => [cellKey(cell.x, cell.y, cell.z), cloneCell(cell)]));
+  const paletteCache = new Map();
+  let changed = grown.resized;
+  for (const placement of placements) {
+    const x = placement.coordinate[0] + cellShift[0];
+    const y = placement.coordinate[1] + cellShift[1];
+    const z = placement.coordinate[2] + cellShift[2];
+    let colorIndex = paletteCache.get(placement.entry.color);
+    if (colorIndex == null) {
+      const added = addVoxelPaletteColor(working, placement.entry.color || '#ffffff');
+      working = added.volume;
+      colorIndex = added.index;
+      paletteCache.set(placement.entry.color, colorIndex);
+    }
+    const next = { x, y, z, c: colorIndex };
+    const shape = storeVoxelShape(placement.entry.shape);
+    if (shape) next.s = shape;
+    map.set(cellKey(x, y, z), next);
+    changed = true;
+  }
+  return {
+    volume: finalizeFromMap(working, map, placements.map((placement) => ({
+      faceKey: cellKey(placement.coordinate[0] + cellShift[0], placement.coordinate[1] + cellShift[1], placement.coordinate[2] + cellShift[2]),
+      faceName: null,
+      facesValue: placement.entry.faces || null,
+    }))),
+    localOffset: grown.localOffset,
+    shift: grown.shift,
+    changed,
+  };
+}
+
+/** Replace every selected cell's palette index with another existing colour. */
+export function replaceVoxelColor(volume, cells, toColor) {
+  if (!cells?.length) return { volume, localOffset: [0, 0, 0], changed: false };
+  let working = volume;
+  let colorIndex;
+  if (typeof toColor === 'string') {
+    const added = addVoxelPaletteColor(working, toColor);
+    working = added.volume;
+    colorIndex = added.index;
+  } else {
+    colorIndex = Math.trunc(Number(toColor) || 0);
+  }
+  const map = new Map(working.cells.map((cell) => [cellKey(cell.x, cell.y, cell.z), cloneCell(cell)]));
+  let changed = working !== volume;
+  for (const cell of cells) {
+    const key = cellKey(
+      Math.trunc(Array.isArray(cell) ? cell[0] : cell.x),
+      Math.trunc(Array.isArray(cell) ? cell[1] : cell.y),
+      Math.trunc(Array.isArray(cell) ? cell[2] : cell.z),
+    );
+    const existing = map.get(key);
+    if (!existing || existing.c === colorIndex) continue;
+    existing.c = colorIndex;
+    changed = true;
+  }
+  if (!changed) return { volume, localOffset: [0, 0, 0], changed: false };
+  return { volume: finalizeFromMap(working, map), localOffset: [0, 0, 0], changed: true };
+}
+
+// --- Stable content digest for editor history -------------------------------
+
+const digestCache = new WeakMap();
+
+/** Canonical content digest cached per immutable volume object identity. */
+export function voxelVolumeDigest(volume) {
+  if (!volume || typeof volume !== 'object') return '';
+  const cached = digestCache.get(volume);
+  if (cached != null) return cached;
+  const parts = [
+    (volume.dimensions || []).join('x'),
+    String(volume.cellSize ?? 1),
+    (volume.palette || []).join(','),
+    (volume.cells || []).map((cell) => {
+      const shape = storeVoxelShape(cell.s);
+      return `${cell.x},${cell.y},${cell.z},${cell.c}${shape ? `:${shape}` : ''}`;
+    }).join(';'),
+    volume.faces ? JSON.stringify(volume.faces) : '',
+  ];
+  const digest = parts.join('|');
+  digestCache.set(volume, digest);
+  return digest;
+}
+
+/** Bounds of a volume in world/local mesh space, used for studio framing. */
+export function voxelLocalBounds(volume) {
+  const dims = volume?.dimensions || [0, 0, 0];
+  const cell = Math.max(1e-6, Number(volume?.cellSize) || 1);
+  return [
+    [-dims[0] / 2 * cell, -dims[1] / 2 * cell, -dims[2] / 2 * cell],
+    [dims[0] / 2 * cell, dims[1] / 2 * cell, dims[2] / 2 * cell],
+  ];
+}

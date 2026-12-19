@@ -7,6 +7,8 @@
 // test cannot tunnel through a corner, and events are queued then flushed
 // after the step to avoid mutating during iteration.
 
+import { voxelCellShapeBoxes } from './voxel.js';
+
 const EPSILON = 1e-6;
 
 function aabbOverlap(a, b) {
@@ -128,16 +130,27 @@ function voxelCellsInAabb(volume, collider, aabb) {
     Math.ceil((aabb.max[1] - origin[1]) / cell),
     Math.ceil((aabb.max[2] - origin[2]) / cell),
   ];
-  const occupied = new Set((volume.cells || []).map((entry) => `${entry.x},${entry.y},${entry.z}`));
+  const occupied = new Map((volume.cells || []).map((entry) => [`${entry.x},${entry.y},${entry.z}`, entry]));
   const cells = [];
   for (let z = Math.max(0, min[2]); z < Math.min(volume.dimensions[2], max[2]); z++) {
     for (let y = Math.max(0, min[1]); y < Math.min(volume.dimensions[1], max[1]); y++) {
       for (let x = Math.max(0, min[0]); x < Math.min(volume.dimensions[0], max[0]); x++) {
-        if (!occupied.has(`${x},${y},${z}`)) continue;
-        cells.push({
-          min: [origin[0] + x * cell, origin[1] + y * cell, origin[2] + z * cell],
-          max: [origin[0] + (x + 1) * cell, origin[1] + (y + 1) * cell, origin[2] + (z + 1) * cell],
-        });
+        const entry = occupied.get(`${x},${y},${z}`);
+        if (!entry) continue;
+        for (const box of voxelCellShapeBoxes(entry)) {
+          cells.push({
+            min: [
+              origin[0] + (x + box[0]) * cell,
+              origin[1] + (y + box[1]) * cell,
+              origin[2] + (z + box[2]) * cell,
+            ],
+            max: [
+              origin[0] + (x + box[3]) * cell,
+              origin[1] + (y + box[4]) * cell,
+              origin[2] + (z + box[5]) * cell,
+            ],
+          });
+        }
       }
     }
   }
