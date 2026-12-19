@@ -13,6 +13,7 @@ export const SETPIECE_VENDOR_FILES = [
   'engine/src/animation-bounds.js',
   'engine/src/attachments.js',
   'engine/src/camera.js',
+  'engine/src/camera-rig.js',
   'engine/src/collision.js',
   'engine/src/colors.js',
   'engine/src/compile.js',
@@ -20,6 +21,7 @@ export const SETPIECE_VENDOR_FILES = [
   'engine/src/document.js',
   'engine/src/frame.js',
   'engine/src/hdr.js',
+  'engine/src/input.js',
   'engine/src/lighting.js',
   'engine/src/mat4.js',
   'engine/src/material.js',
@@ -48,6 +50,10 @@ export const SETPIECE_VENDOR_FILES = [
   'runtime/backend-webgl2.js',
   'runtime/game.js',
   'app/svg-images.js',
+  'app/input/lux-pad-input.js',
+  'app/vendor/lux-pad.js',
+  'app/vendor/lux-pad-LICENSE.txt',
+  'app/vendor/lux-pad-THIRD_PARTY_NOTICES.md',
   'integrations/lilis/index.js',
   'integrations/lilis/coordinates.js',
   'integrations/lilis/physics-3d.js',
@@ -82,6 +88,8 @@ import {
   createSetpieceLevels,
 } from './vendor/setpiece/integrations/lilis/index.js';
 import { createUserPlugin } from './user-plugin.js';
+import { createCameraRigState, cameraRigBaseMatricesFromScene } from './vendor/setpiece/engine/src/camera-rig.js';
+import { createLuxPadInput } from './vendor/setpiece/app/input/lux-pad-input.js';
 
 const sceneUrl = new URL('./scene.json', import.meta.url).href;
 const response = await fetch(sceneUrl);
@@ -97,18 +105,31 @@ const levelLoader = createLevelLoader(entities, levels, {
 const game = createGameCore({ plugins: [] });
 const width = Number(globalThis.__SETPIECE_WIDTH__) || undefined;
 const height = Number(globalThis.__SETPIECE_HEIGHT__) || undefined;
+const shared = { padActions: {} };
+const cameraRig = createCameraRigState({
+  attachments: scene.attachments || [],
+  cameraTurnConfig: scene.play?.cameraTurn,
+  baseMatrices: cameraRigBaseMatricesFromScene(scene),
+});
 const renderer = createSetpiecePlugin(entities, {
   scene,
   sceneUrl,
   container: document.getElementById('game'),
   width,
   height,
+  cameraRig,
 });
 const physics = createSetpiecePhysicsPlugin(entities, {
+  scene,
   gravity: scene.play?.gravity,
   groundY: scene.play?.groundY ?? 0,
   fixedStep: scene.play?.fixedStep ?? 1 / 60,
+  cameraRig,
+  getPadActions: () => shared.padActions || {},
+  getActiveCameraId: () => renderer.cameraState().cameraId,
+  getCameraMatrix: () => renderer.cameraState().camera.matrix,
 });
+const luxInput = createLuxPadInput({ config: scene.input });
 const api = createSetpieceGameApi({
   scene,
   entities,
@@ -120,8 +141,13 @@ const api = createSetpieceGameApi({
 });
 const triggers = createSetpieceTriggerPlugin(api);
 const user = createUserPlugin(api);
+const inputPlugin = {
+  types: ['setpiece-input'],
+  tickPriority: 20,
+  tick() { shared.padActions = luxInput.readActions() || {}; },
+};
 const manual = globalThis.__SETPIECE_MANUAL__ === true;
-const plugins = [renderer, physics, triggers, levelLoader, user];
+const plugins = [inputPlugin, renderer, physics, triggers, levelLoader, user];
 if (!manual) plugins.push(createGameLoop());
 for (const plugin of plugins) game.addPlugin(plugin);
 await game.mount();
@@ -154,6 +180,8 @@ globalThis.setpiece = Object.assign(api, {
   levelLoader,
   step,
   render: () => renderer.render(),
+  input: luxInput,
+  cameraRig,
   manual,
 });
 globalThis.__setpieceReady = true;
@@ -216,6 +244,7 @@ export function createUserPlugin(api) {
     },
     dependencies: {
       'lilis-engine': LILIS_ENGINE_VERSION,
+      'lux-pad': '0.2.0',
       jabr: '^0.4.7',
       'tiny-emitter': '^2.1.0',
       sandhands: '^1.8.9',
@@ -281,7 +310,8 @@ Open the printed URL. \`npm run build\` bundles \`game.js\` and its imports
 - \`user-plugin.js\`: replace with game logic. Use the \`api\` object passed to
   \`createUserPlugin(api)\` (\`player()\`, \`getEntity()\`, \`setPosition()\`,
   \`setVisible()\`, \`loadLevel()\`, \`triggerAnimation()\`, \`on()\`, ...).
-- \`vendor/setpiece/\`: engine and integration modules used by the project.
+- \`vendor/setpiece/\`: engine and integration modules used by the project,
+  including the vendored Lux-Pad 0.2.0 bundle and its MIT/SDL notices.
 
 ## Manual stepping
 

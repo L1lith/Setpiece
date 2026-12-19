@@ -12,6 +12,7 @@ import {
   defaultVoxelSection,
   defaultWorldSection,
 } from '../../engine/src/scene-schema.js';
+import { defaultInputSection } from '../../engine/src/input.js';
 
 export function createEditorState({ initialProjectMode = () => 'folder', cameraMatrix = null } = {}) {
   const matrix = cameraMatrix || defaultCameraDocument().matrix;
@@ -82,6 +83,7 @@ export function createEditorState({ initialProjectMode = () => 'folder', cameraM
     cameraAnimations: [],
     attachments: [],
     attachmentSeq: 0,
+    input: defaultInputSection(),
     cameraClipId: null,
     cameraAnimTime: 0,
     cameraAnimationPlaying: false,
@@ -214,6 +216,7 @@ export function captureHistorySnapshot(state, includeView = false) {
     cameraAnimations: cloneSection(state.cameraAnimations || []),
     attachments: cloneSection(state.attachments || []),
     attachmentSeq: state.attachmentSeq || (state.attachments?.length || 0),
+    input: cloneSection(state.input || defaultInputSection()),
     groups: state.groups.map((group) => ({ ...group })),
     cameraInSelection: state.cameraInSelection,
     selected: state.selected ? { ...state.selected } : null,
@@ -295,6 +298,7 @@ export function historySnapshotKey(snapshot) {
     activeCameraId: snapshot.activeCameraId || snapshot.camera?.id || 'camera',
     cameraAnimations: snapshot.cameraAnimations || [],
     attachments: snapshot.attachments || [],
+    input: snapshot.input || defaultInputSection(),
     materials: snapshot.materials || [],
     colliders: snapshot.colliders || [],
     triggers: snapshot.triggers || [],

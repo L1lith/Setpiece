@@ -7,12 +7,27 @@
 // the game is the deterministic clock shared with the exported Lili game.
 
 import { createGame } from '../../runtime/game.js';
+import { createLuxPadInput } from '../input/lux-pad-input.js';
 
 const GAMEPLAY_KEYS = new Set([
-  'KeyW', 'KeyA', 'KeyS', 'KeyD',
+  'KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyE', 'KeyQ', 'KeyR',
   'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
   'Space',
 ]);
+
+function configuredKeys(inputConfig) {
+  const keys = new Set(GAMEPLAY_KEYS);
+  for (const action of Object.values(inputConfig?.actions || {})) {
+    if (action?.type === 'vector2') {
+      for (const group of Object.values(action.keys || {})) {
+        for (const code of group || []) keys.add(String(code));
+      }
+    } else {
+      for (const code of action?.keys || []) keys.add(String(code));
+    }
+  }
+  return keys;
+}
 
 export function createPlayController({
   getState,
@@ -21,29 +36,41 @@ export function createPlayController({
   restoreView,
   renderNow,
   onStateChange,
+  onControllerStatus,
 }) {
   const state = getState();
   const keys = new Set();
-  const input = { keys };
+  const input = { keys, padActions: {} };
   let session = null;
   let raf = 0;
   let lastTime = null;
 
   const keyDown = (event) => {
     if (!session?.active) return;
-    if (!GAMEPLAY_KEYS.has(event.code)) return;
+    if (!(session.allowedKeys || GAMEPLAY_KEYS).has(event.code)) return;
     event.preventDefault();
     event.stopPropagation();
     keys.add(event.code);
   };
   const keyUp = (event) => {
     if (!session?.active) return;
-    if (!GAMEPLAY_KEYS.has(event.code)) return;
+    if (!(session.allowedKeys || GAMEPLAY_KEYS).has(event.code)) return;
     event.preventDefault();
     event.stopPropagation();
     keys.delete(event.code);
   };
-  const blur = () => keys.clear();
+  const blur = () => {
+    keys.clear();
+    input.padActions = {};
+  };
+  const pollController = () => {
+    if (!session?.pad) return;
+    try {
+      input.padActions = session.pad.readActions() || {};
+    } catch {
+      input.padActions = {};
+    }
+  };
 
   const applyRenderMap = (alpha = 1) => {
     if (!session) return null;
@@ -63,6 +90,7 @@ export function createPlayController({
     if (lastTime == null) lastTime = now;
     const dt = Math.max(0, Math.min(0.1, (now - lastTime) / 1000));
     lastTime = now;
+    pollController();
     session.game.step(dt);
     const alpha = session.game.fixedStep > 0
       ? Math.min(0.999, session.game.accumulator / session.game.fixedStep)
@@ -89,18 +117,26 @@ export function createPlayController({
     const doc = await buildDocument();
     const savedView = JSON.parse(JSON.stringify(state.view));
     const game = createGame({ scene: doc, input });
+    const pad = createLuxPadInput({
+      config: doc.input,
+      onStatus: (status) => onControllerStatus?.(status),
+    });
     session = {
       active: true,
       paused: false,
       game,
       doc,
       savedView,
+      pad,
+      inputConfig: doc.input,
+      allowedKeys: configuredKeys(doc.input),
       renderMap: new Map(),
       renderState: null,
       startedAt: typeof performance !== 'undefined' ? performance.now() : Date.now(),
     };
     state.playback = session;
     keys.clear();
+    input.padActions = {};
     applyRenderMap(1);
     enterView(session);
     window.addEventListener('keydown', keyDown, true);
@@ -141,6 +177,8 @@ export function createPlayController({
     window.removeEventListener('keyup', keyUp, true);
     window.removeEventListener('blur', blur);
     keys.clear();
+    input.padActions = {};
+    try { session.pad?.destroy?.(); } catch { /* ignore */ }
     const savedView = session.savedView;
     state.playback = null;
     session = null;
@@ -152,6 +190,41 @@ export function createPlayController({
   function setInput(codes = []) {
     keys.clear();
     for (const code of codes) keys.add(String(code));
+  }
+
+  // Deterministic test/live hook for the controller action snapshot.
+  function setActions(actions = {}) {
+    input.padActions = actions && typeof actions === 'object'
+      ? JSON.parse(JSON.stringify(actions))
+      : {};
+  }
+
+  function controllerState() {
+    if (!session?.pad) {
+      return { connected: false, count: 0, controller: null, active: false };
+    }
+    const status = session.pad.status?.() || {};
+    return { ...status, active: session.active === true };
+  }
+
+  function refreshInputConfig() {
+    if (!session) return null;
+    session.inputConfig = session.doc?.input || session.inputConfig;
+    session.allowedKeys = configuredKeys(session.inputConfig);
+    session.pad?.setConfig?.(session.inputConfig);
+    return session.inputConfig;
+  }
+
+  function saveControllerProfile() {
+    return session?.pad?.saveProfile?.() || null;
+  }
+
+  function resetControllerProfile() {
+    return session?.pad?.resetProfile?.() || false;
+  }
+
+  function captureControllerInput() {
+    return session?.pad?.captureCanonical?.() || Promise.resolve(null);
   }
 
   // Deterministic test hook: run an exact number of fixed steps and render the
@@ -174,6 +247,9 @@ export function createPlayController({
         stepCount: 0,
         level: null,
         player: null,
+        actions: { move: { x: 0, y: 0 } },
+        cameraTurn: null,
+        controller: { connected: false, count: 0, controller: null },
       };
     }
     const player = session.game.player;
@@ -190,6 +266,9 @@ export function createPlayController({
       entities: session.game.activeEntities().length,
       cameraId: cameraState.cameraId,
       cameraAnimation: cameraState.animation,
+      actions: session.game.actions(),
+      cameraTurn: cameraState.cameraTurn || null,
+      controller: session.pad?.status?.() || { connected: false, count: 0, controller: null },
       cameraAttached: cameraState.attached === true,
       cameraAttachment: cameraState.attachment || null,
       camera: {
@@ -214,6 +293,12 @@ export function createPlayController({
     togglePause,
     stop,
     setInput,
+    setActions,
+    controllerState,
+    refreshInputConfig,
+    saveControllerProfile,
+    resetControllerProfile,
+    captureControllerInput,
     advance,
     stateInfo,
     isActive: () => Boolean(session?.active),

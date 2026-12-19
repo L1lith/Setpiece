@@ -37,7 +37,8 @@
     "check:demo": "node tools/demo-check.mjs",
     "check:world": "node tools/world-check.mjs",
     "check:camera-animation": "node tools/camera-animation-check.mjs",
-    "check:attachments": "node tools/attachment-check.mjs"
+    "check:attachments": "node tools/attachment-check.mjs",
+    "check:input": "node tools/input-check.mjs"
   },
   "engines": {
     "node": ">=22"

@@ -3850,6 +3850,7 @@
       "follow": {
         "positionLag": 0.03,
         "rotationLag": 0.22,
+        "rotationMode": "locked",
         "lookAt": {
           "localPoint": [
             0,
@@ -4775,6 +4776,58 @@
         "jumpSpeed": 560,
         "level": "main"
       }
-    ]
+    ],
+    "cameraTurn": {
+      "enabled": true,
+      "action": "rotateCamera",
+      "stepDegrees": 90,
+      "mode": "toggle",
+      "transition": 0.16
+    }
+  },
+  "input": {
+    "movementFrame": "camera",
+    "actions": {
+      "move": {
+        "type": "vector2",
+        "keys": {
+          "up": [
+            "KeyW",
+            "ArrowUp"
+          ],
+          "down": [
+            "KeyS",
+            "ArrowDown"
+          ],
+          "left": [
+            "KeyA",
+            "ArrowLeft"
+          ],
+          "right": [
+            "KeyD",
+            "ArrowRight"
+          ]
+        },
+        "controller": "leftStick"
+      },
+      "jump": {
+        "type": "button",
+        "keys": [
+          "Space"
+        ],
+        "controller": [
+          "a"
+        ]
+      },
+      "rotateCamera": {
+        "type": "button",
+        "keys": [
+          "KeyE"
+        ],
+        "controller": [
+          "rb"
+        ]
+      }
+    }
   }
 }

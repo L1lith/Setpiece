@@ -117,6 +117,17 @@ function normalizeQuaternion(q) {
   return [q[0] / length, q[1] / length, q[2] / length, q[3] / length];
 }
 
+/** Horizontal yaw (radians, R_y convention) of a node matrix. */
+export function attachmentYawFromMatrix(matrix) {
+  if (!isMatrix(matrix)) return 0;
+  return Math.atan2(Number(matrix[8]) || 0, Number(matrix[10]) || 0);
+}
+
+export function quaternionFromYaw(yaw) {
+  const angle = Number(yaw) || 0;
+  return [0, Math.sin(angle / 2), 0, Math.cos(angle / 2)];
+}
+
 function slerp(a, b, t) {
   if (t >= 1) return normalizeQuaternion(b);
   if (t <= 0) return normalizeQuaternion(a);
@@ -247,6 +258,7 @@ export function resolveAttachments({
   baseMatrices = new Map(),
   state = null,
   dt = 0,
+  lockedYaws = null,
 } = {}) {
   const matrices = new Map();
   if (baseMatrices instanceof Map) {
@@ -269,6 +281,7 @@ export function resolveAttachments({
     if (!parentMatrix) continue;
     const positionLag = Math.max(0, Number(attachment.follow?.positionLag) || 0);
     const rotationLag = Math.max(0, Number(attachment.follow?.rotationLag) || 0);
+    const rotationMode = attachment.follow?.rotationMode === 'locked' ? 'locked' : 'parent';
     const parentPose = M4.decompose(parentMatrix);
     const parentQuat = matrixToQuaternion(parentMatrix);
     const parentScale = normalizeScale(parentPose.scale);
@@ -277,20 +290,36 @@ export function resolveAttachments({
     const ra = smoothFactor(dt, rotationLag);
     let position = parentPose.position.slice(0, 3);
     let quaternion = parentQuat;
-    if (previous && (positionLag > 0 || rotationLag > 0)) {
+    let lockedYaw = null;
+    if (previous && positionLag > 0) {
       position = [
         previous.position[0] + (position[0] - previous.position[0]) * pa,
         previous.position[1] + (position[1] - previous.position[1]) * pa,
         previous.position[2] + (position[2] - previous.position[2]) * pa,
       ];
+    }
+    if (rotationMode === 'locked') {
+      // Locked direction: ignore the parent's rotation (a player turning to
+      // face movement must not spin a fixed-angle camera). The runtime supplies
+      // the visual locked yaw, including any deterministic turn tween; editor
+      // preview falls back to the parent's rest yaw.
+      const supplied = lockedYaws && typeof lockedYaws.get === 'function'
+        ? lockedYaws.get(childKey)
+        : (lockedYaws && typeof lockedYaws === 'object' && !(lockedYaws instanceof Map)
+          ? lockedYaws[childKey]
+          : undefined);
+      lockedYaw = Number.isFinite(Number(supplied))
+        ? Number(supplied)
+        : attachmentYawFromMatrix(parentMatrix);
+      quaternion = quaternionFromYaw(lockedYaw);
+    } else if (previous && rotationLag > 0) {
       quaternion = slerp(previous.quaternion, parentQuat, ra);
     }
-    // Smooth the parent's translation and rotation independently, then compose
-    // the local offset/look-at against that effective parent. A camera therefore
-    // tracks player movement almost immediately while its orbit yaw lags; the
-    // player stays framed because the aim target rotates with the same smoothed
-    // orbit instead of the eye teleporting to the new side and looking away.
-    const effectiveParent = (positionLag <= 0 && rotationLag <= 0)
+    // Smooth the parent's translation and (unless locked) rotation, then
+    // compose the local offset/look-at against that effective parent. A camera
+    // therefore tracks player movement almost immediately while its orbit yaw
+    // either lags or stays locked at the chosen angle.
+    const effectiveParent = (rotationMode !== 'locked' && positionLag <= 0 && rotationLag <= 0)
       ? parentMatrix
       : composePose(position, quaternion, parentScale);
     const desired = desiredAttachmentMatrix(attachment, effectiveParent);
@@ -311,6 +340,8 @@ export function resolveAttachments({
       quaternion,
       positionLag,
       rotationLag,
+      rotationMode,
+      lockedYaw,
     });
   }
   return {

@@ -37,6 +37,7 @@ import {
 } from '../../engine/src/animation.js';
 import { createStateMachine } from '../../engine/src/state-machine.js';
 import { sampleCameraAnimation, cameraAnimationDuration } from '../../engine/src/camera-animation.js';
+import { createCameraRigState, cameraRigBaseMatricesFromScene } from '../../engine/src/camera-rig.js';
 import {
   attachmentKey,
   createAttachmentState,
@@ -139,6 +140,7 @@ export function createSetpiecePlugin(entities, options = {}) {
   let activeCameraId = 'camera';
   let cameraAnimation = null;
   let attachments = [];
+  let cameraRig = options.cameraRig || null;
   let attachmentState = createAttachmentState();
   let attachmentResult = { matrices: new Map(), state: attachmentState, order: [], active: [] };
   let backend = null;
@@ -322,6 +324,7 @@ export function createSetpiecePlugin(entities, options = {}) {
       baseMatrices,
       state: attachmentState,
       dt,
+      lockedYaws: cameraRig?.lockedYaws?.() || null,
     });
     attachmentState = attachmentResult.state;
     return attachmentResult;
@@ -366,6 +369,13 @@ export function createSetpiecePlugin(entities, options = {}) {
         state: attachmentState,
         dt: 0,
       }).state;
+    }
+    if (!cameraRig) {
+      cameraRig = createCameraRigState({
+        attachments,
+        cameraTurnConfig: sections.play?.cameraTurn,
+        baseMatrices: cameraRigBaseMatricesFromScene(scene),
+      });
     }
     cameraAnimation = null;
     worldEnvironment = await loadWorldEnvironment(world, scene.assets, sceneUrl).catch((error) => {
@@ -583,6 +593,8 @@ export function createSetpiecePlugin(entities, options = {}) {
             parent: solved.parent,
             positionLag: solved.positionLag,
             rotationLag: solved.rotationLag,
+            rotationMode: solved.rotationMode || 'parent',
+            lockedYaw: solved.lockedYaw ?? null,
           },
         };
       }
@@ -716,6 +728,13 @@ export function createSetpiecePlugin(entities, options = {}) {
       cameraAnimation = null;
       return true;
     },
+    cameraRigState() {
+      return cameraRig?.snapshot?.(activeCameraId) || null;
+    },
+    setCameraRig(rig) {
+      cameraRig = rig || cameraRig;
+      return cameraRig;
+    },
     attachmentState() {
       const { attachment } = currentCamera();
       return {
@@ -728,6 +747,8 @@ export function createSetpiecePlugin(entities, options = {}) {
           matrix: entry.matrix.slice(),
           positionLag: entry.positionLag,
           rotationLag: entry.rotationLag,
+          rotationMode: entry.rotationMode || 'parent',
+          lockedYaw: entry.lockedYaw ?? null,
         })),
       };
     },
@@ -738,6 +759,8 @@ export function createSetpiecePlugin(entities, options = {}) {
         animation,
         attachment: attachment || null,
         attached: Boolean(attachment),
+        locked: attachment?.rotationMode === 'locked',
+        cameraTurn: cameraRig?.snapshot?.(activeCameraId) || null,
         camera: {
           ...spec,
           matrix: Array.isArray(spec.matrix) ? spec.matrix.slice() : spec.matrix,
@@ -777,7 +800,10 @@ export function createSetpiecePlugin(entities, options = {}) {
           animation: cameraAnimation ? { ...cameraAnimation } : null,
           attached: Boolean(currentCamera().attachment),
           attachmentId: currentCamera().attachment?.id || null,
+          locked: currentCamera().attachment?.rotationMode === 'locked',
+          cameraTurn: cameraRig?.snapshot?.(activeCameraId) || null,
         },
+        cameraRig: cameraRig ? cameraRig.snapshot(activeCameraId) : null,
         attachments: attachments.length,
         errors: stats.errors.slice(),
       };

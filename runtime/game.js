@@ -23,35 +23,18 @@ import { createStateMachine } from '../engine/src/state-machine.js';
 import { sampleCameraAnimation, cameraAnimationDuration } from '../engine/src/camera-animation.js';
 import {
   attachmentKey,
+  attachmentRefKey,
+  attachmentYawFromMatrix,
   createAttachmentState,
   resolveAttachments,
 } from '../engine/src/attachments.js';
-
-function readKey(input, code) {
-  if (!input) return false;
-  if (typeof input.isDown === 'function') return Boolean(input.isDown(code));
-  if (typeof input.down === 'function') return Boolean(input.down(code));
-  const keys = input.keys;
-  if (keys instanceof Set) return keys.has(code);
-  if (Array.isArray(keys)) return keys.includes(code);
-  if (keys && typeof keys === 'object') return Boolean(keys[code]);
-  return false;
-}
-
-function axis(input) {
-  let x = 0;
-  let z = 0;
-  if (readKey(input, 'KeyA') || readKey(input, 'ArrowLeft')) x -= 1;
-  if (readKey(input, 'KeyD') || readKey(input, 'ArrowRight')) x += 1;
-  if (readKey(input, 'KeyW') || readKey(input, 'ArrowUp')) z -= 1;
-  if (readKey(input, 'KeyS') || readKey(input, 'ArrowDown')) z += 1;
-  const length = Math.hypot(x, z);
-  if (length > 1) {
-    x /= length;
-    z /= length;
-  }
-  return { x, z, jump: readKey(input, 'Space') };
-}
+import {
+  resolveActionState,
+  actionPressed,
+  movementFromActions,
+  normalizeInputSection,
+  normalizeCameraTurnConfig,
+} from '../engine/src/input.js';
 
 function objectSize(object) {
   if (Array.isArray(object.size) && object.size.length >= 2) {
@@ -221,6 +204,11 @@ export function createGame(options = {}) {
   let attachments = (sections.attachments || []).map((entry) => JSON.parse(JSON.stringify(entry)));
   let attachmentState = createAttachmentState();
   let attachmentResult = { matrices: new Map(), state: attachmentState, order: [], active: [] };
+  const inputConfig = normalizeInputSection(sections.input);
+  const cameraTurnConfig = normalizeCameraTurnConfig(sections.play.cameraTurn);
+  let lastActions = {};
+  let previousActions = {};
+  const lockedRigs = new Map();
 
   const emit = (type, payload = {}) => {
     const event = { type, time: clock, ...payload };
@@ -261,7 +249,7 @@ export function createGame(options = {}) {
     return entry.child?.kind === kind && entry.child?.id === id;
   }) || null;
 
-  const updateAttachments = (dt = 0) => {
+  const attachmentBaseMatrices = () => {
     const baseMatrices = new Map();
     for (const entity of entityList()) {
       baseMatrices.set(attachmentKey('object', entity.id), matrixFromEntity(entity));
@@ -272,14 +260,149 @@ export function createGame(options = {}) {
         Array.isArray(camera.matrix) && camera.matrix.length === 16 ? camera.matrix : M4.identity(),
       );
     }
+    return baseMatrices;
+  };
+
+  const rebuildLockedRigs = () => {
+    const baseMatrices = attachmentBaseMatrices();
+    const nextKeys = new Set();
+    for (const attachment of attachments) {
+      if (!attachment || attachment.enabled === false) continue;
+      if (attachment.follow?.rotationMode !== 'locked') continue;
+      const childKey = attachmentRefKey(attachment.child);
+      const parentKey = attachmentRefKey(attachment.parent);
+      if (!childKey || !parentKey) continue;
+      nextKeys.add(childKey);
+      if (lockedRigs.has(childKey)) continue;
+      const parentMatrix = baseMatrices.get(parentKey) || M4.identity();
+      const baseYaw = attachmentYawFromMatrix(parentMatrix);
+      lockedRigs.set(childKey, {
+        attachmentId: attachment.id || null,
+        childKey,
+        parentKey,
+        baseYaw,
+        index: 0,
+        targetYaw: baseYaw,
+        visualYaw: baseYaw,
+        tweenFrom: baseYaw,
+        tweenTo: baseYaw,
+        tweenTime: 0,
+        tweenDuration: 0,
+      });
+    }
+    for (const key of [...lockedRigs.keys()]) {
+      if (!nextKeys.has(key)) lockedRigs.delete(key);
+    }
+  };
+
+  const lockedYawMap = () => {
+    const map = new Map();
+    for (const [key, rig] of lockedRigs) map.set(key, rig.visualYaw);
+    return map;
+  };
+
+  const updateAttachments = (dt = 0) => {
     attachmentResult = resolveAttachments({
       attachments,
-      baseMatrices,
+      baseMatrices: attachmentBaseMatrices(),
       state: attachmentState,
       dt,
+      lockedYaws: lockedYawMap(),
     });
     attachmentState = attachmentResult.state;
     return attachmentResult;
+  };
+
+  const activeLockedRig = () => lockedRigs.get(attachmentKey('camera', activeCameraId)) || null;
+
+  const cameraTurnSnapshot = () => ({
+    config: { ...cameraTurnConfig },
+    active: activeLockedRig()
+      ? {
+        childKey: activeLockedRig().childKey,
+        attachmentId: activeLockedRig().attachmentId,
+        baseYaw: activeLockedRig().baseYaw,
+        index: activeLockedRig().index,
+        targetYaw: activeLockedRig().targetYaw,
+        visualYaw: activeLockedRig().visualYaw,
+        tweenTime: activeLockedRig().tweenTime,
+        tweenDuration: activeLockedRig().tweenDuration,
+      }
+      : null,
+    rigs: [...lockedRigs.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([childKey, rig]) => ({
+        childKey,
+        attachmentId: rig.attachmentId,
+        baseYaw: rig.baseYaw,
+        index: rig.index,
+        targetYaw: rig.targetYaw,
+        visualYaw: rig.visualYaw,
+      })),
+  });
+
+  const updateCameraTurn = (actions, dt) => {
+    if (cameraTurnConfig.enabled
+      && actionPressed(actions, previousActions, cameraTurnConfig.action)) {
+      const rig = activeLockedRig();
+      if (rig) {
+        const step = Math.max(1, Math.min(180, Number(cameraTurnConfig.stepDegrees) || 90));
+        if (cameraTurnConfig.mode === 'cycleRight' || cameraTurnConfig.mode === 'cycleLeft') {
+          const count = Math.max(1, Math.round(360 / step));
+          const direction = cameraTurnConfig.mode === 'cycleLeft' ? -1 : 1;
+          rig.index = ((rig.index + direction) % count + count) % count;
+        } else {
+          rig.index = rig.index ? 0 : 1;
+        }
+        // Right turn decreases R_y yaw: looking -Z (yaw 0) turns to +X (yaw -90°).
+        rig.targetYaw = rig.baseYaw - rig.index * step * Math.PI / 180;
+        rig.tweenFrom = rig.visualYaw;
+        rig.tweenTo = rig.targetYaw;
+        rig.tweenTime = 0;
+        rig.tweenDuration = Math.max(0, Number(cameraTurnConfig.transition) || 0);
+        if (rig.tweenDuration <= 0) rig.visualYaw = rig.targetYaw;
+        emit('cameraTurn', {
+          attachmentId: rig.attachmentId,
+          index: rig.index,
+          targetYaw: rig.targetYaw,
+          action: cameraTurnConfig.action,
+        });
+      }
+    }
+    for (const rig of lockedRigs.values()) {
+      if (rig.tweenTime < rig.tweenDuration) {
+        rig.tweenTime = Math.min(rig.tweenDuration, rig.tweenTime + dt);
+        const raw = rig.tweenDuration > 0 ? rig.tweenTime / rig.tweenDuration : 1;
+        const eased = raw * raw * (3 - 2 * raw);
+        rig.visualYaw = rig.tweenFrom + (rig.tweenTo - rig.tweenFrom) * eased;
+        if (rig.tweenTime >= rig.tweenDuration) rig.visualYaw = rig.tweenTo;
+      }
+    }
+  };
+
+  const currentCameraMatrixForMovement = () => {
+    const base = cameraRecords.get(activeCameraId)
+      || cameraRecords.values().next().value
+      || scene.camera
+      || {};
+    if (cameraAnimation) {
+      const clip = cameraClips.get(cameraAnimation.clipId);
+      if (clip) {
+        const sampled = sampleCameraAnimation(
+          cameraAnimation.loop ? clip : { ...clip, loop: false },
+          base,
+          cameraAnimation.time,
+        );
+        if (Array.isArray(sampled.camera?.matrix) && sampled.camera.matrix.length === 16) {
+          return sampled.camera.matrix;
+        }
+      }
+    }
+    const solved = attachmentResult.active.find((entry) => (
+      entry.childKey === attachmentKey('camera', activeCameraId)
+    ));
+    if (solved?.matrix) return solved.matrix;
+    return Array.isArray(base.matrix) && base.matrix.length === 16 ? base.matrix : M4.identity();
   };
 
   const applyTriggerActions = (trigger) => {
@@ -393,9 +516,8 @@ export function createGame(options = {}) {
     const dt = fixedStep;
     clock += dt;
     stepCount += 1;
-    const move = axis(input);
-    const jumpPressed = move.jump && !jumpHeld;
-    jumpHeld = move.jump;
+    const actions = resolveActionState(input, inputConfig);
+    updateCameraTurn(actions, dt);
     // Remember the previous fixed pose for render interpolation. Only moving
     // entities need it, but copying every active entity keeps the render map
     // uniform and cheap (a handful of objects per scene).
@@ -415,6 +537,17 @@ export function createGame(options = {}) {
         }
       }
     }
+    const lockedRig = activeLockedRig();
+    const cameraYaw = lockedRig && !cameraAnimation ? lockedRig.targetYaw : null;
+    const move = movementFromActions(actions, {
+      frame: inputConfig.movementFrame,
+      cameraYaw,
+      cameraMatrix: cameraYaw == null ? currentCameraMatrixForMovement() : null,
+      entityYawDegrees: playerEntity()?.rotation?.y || 0,
+    });
+    const jump = Boolean(actions.jump);
+    const jumpPressed = jump && !jumpHeld;
+    jumpHeld = jump;
     for (const entity of activeEntities()) {
       entity.prev = { x: entity.x, y: entity.y, z: entity.z };
       entity.inputMove = {
@@ -456,6 +589,8 @@ export function createGame(options = {}) {
         jump: jumpPressed,
       });
     }
+    previousActions = actions;
+    lastActions = actions;
     updateAttachments(dt);
     return dt;
   };
@@ -523,6 +658,8 @@ export function createGame(options = {}) {
           parent: solved.parent,
           positionLag: solved.positionLag,
           rotationLag: solved.rotationLag,
+          rotationMode: solved.rotationMode || 'parent',
+          lockedYaw: solved.lockedYaw ?? null,
         };
       }
     }
@@ -536,6 +673,12 @@ export function createGame(options = {}) {
       cameraAttachment,
       cameraAttached: Boolean(cameraAttachment),
       cameraAnimation: cameraAnimationState,
+      actions: {
+        ...lastActions,
+        move: lastActions.move ? { ...lastActions.move } : { x: 0, y: 0 },
+      },
+      movementFrame: inputConfig.movementFrame,
+      cameraTurn: cameraTurnSnapshot(),
       entities: activeEntities().map((entity) => {
         const previous = entity.prev || entity;
         const x = previous.x + (entity.x - previous.x) * blend;
@@ -603,6 +746,8 @@ export function createGame(options = {}) {
             parent: attached.parent,
             positionLag: attached.positionLag,
             rotationLag: attached.rotationLag,
+            rotationMode: attached.rotationMode || 'parent',
+            lockedYaw: attached.lockedYaw ?? null,
           } : null,
           visible,
           opacity,
@@ -615,6 +760,7 @@ export function createGame(options = {}) {
 
   // Initialize follow state at the authored/parent pose so Play starts in the
   // attached camera/object pose rather than flying in from a stale state.
+  rebuildLockedRigs();
   updateAttachments(0);
 
   const render = (alpha = 1) => {
@@ -680,8 +826,22 @@ export function createGame(options = {}) {
         animation: rendered.cameraAnimation,
         attachment: rendered.cameraAttachment,
         attached: rendered.cameraAttached,
+        locked: rendered.cameraAttachment?.rotationMode === 'locked',
+        cameraTurn: rendered.cameraTurn,
         camera: rendered.camera,
       };
+    },
+    inputConfig() {
+      return JSON.parse(JSON.stringify(inputConfig));
+    },
+    actions() {
+      return {
+        ...lastActions,
+        move: lastActions.move ? { ...lastActions.move } : { x: 0, y: 0 },
+      };
+    },
+    cameraTurnState() {
+      return cameraTurnSnapshot();
     },
     get cameraId() { return activeCameraId; },
     attachments() {
@@ -692,6 +852,8 @@ export function createGame(options = {}) {
         .map((entry, index) => normalizeAttachment(entry, index))
         .filter(Boolean);
       attachmentState = createAttachmentState();
+      lockedRigs.clear();
+      rebuildLockedRigs();
       return updateAttachments(0).active.map((entry) => ({
         id: entry.id,
         child: entry.child,
@@ -710,6 +872,8 @@ export function createGame(options = {}) {
           parent: entry.parent,
           positionLag: entry.positionLag,
           rotationLag: entry.rotationLag,
+          rotationMode: entry.rotationMode || 'parent',
+          lockedYaw: entry.lockedYaw ?? null,
           matrix: entry.matrix.slice(),
         })),
       };
@@ -734,6 +898,12 @@ export function createGame(options = {}) {
         level: activeLevel,
         cameraId: activeCameraId,
         cameraAnimation: cameraAnimation ? { ...cameraAnimation } : null,
+        inputActions: {
+          ...lastActions,
+          move: lastActions.move ? { ...lastActions.move } : { x: 0, y: 0 },
+        },
+        movementFrame: inputConfig.movementFrame,
+        cameraTurn: cameraTurnSnapshot(),
         attachments: [...attachmentState]
           .sort(([a], [b]) => a.localeCompare(b))
           .map(([key, pose]) => ({
