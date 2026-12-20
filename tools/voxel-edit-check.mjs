@@ -729,6 +729,98 @@ try {
     finalCells: finalDoc.voxel.cells.length,
     finalDimensions: finalDoc.voxel.dimensions,
   };
+
+  // Sidebar Add redesign: one dropdown + one Add button, Image and a Voxel
+  // category inside it, and a blank voxel that opens an empty studio grid.
+  const addUi = await page.evaluate(() => ({
+    buttons: document.querySelectorAll('.add-row button').length,
+    addButton: document.querySelector('.add-row button')?.textContent,
+    hasImageButton: Boolean(document.getElementById('add-image')),
+    hasVoxelButton: Boolean(document.getElementById('add-voxel')),
+    hasHiddenInputs: Boolean(document.getElementById('image-file')) && Boolean(document.getElementById('voxel-file')),
+    options: [...document.querySelectorAll('#source option')].map((option) => [option.value, option.textContent]),
+    groups: [...document.querySelectorAll('#source optgroup')].map((group) => ({
+      label: group.label,
+      values: [...group.querySelectorAll('option')].map((option) => option.value),
+    })),
+  }));
+  check(addUi.buttons === 1 && addUi.addButton === 'Add', `single Add button (${JSON.stringify(addUi)})`);
+  check(!addUi.hasImageButton && !addUi.hasVoxelButton && addUi.hasHiddenInputs,
+    'removed separate Image/Voxel buttons while keeping the hidden file inputs');
+  check(addUi.options.some(([value, text]) => value === 'image:file' && /Image/.test(text)), 'Image is a dropdown option');
+  const voxelGroup = addUi.groups.find((group) => group.label === 'Voxel');
+  check(voxelGroup && voxelGroup.values.join(',') === 'voxel:file,voxel:blank',
+    `Voxel category contains From file and Blank (${JSON.stringify(addUi.groups)})`);
+  const blankUi = await page.evaluate(() => {
+    const options = [...document.querySelectorAll('#source optgroup')]
+      .find((group) => group.label === 'Voxel');
+    return [...options.querySelectorAll('option')].map((option) => option.textContent);
+  });
+  check(blankUi[0] === 'From file…' && blankUi[1] === 'Blank', `Voxel option labels (${blankUi.join(',')})`);
+
+  await page.select('#source', 'voxel:blank');
+  await page.click('#add-object');
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const blankStudio = await page.evaluate(() => {
+    const ed = window.__scene3d;
+    const state = ed.voxelStudioState();
+    const measure = ed.measure();
+    const object = measure.objects.find((entry) => entry.id === state.objectId);
+    return {
+      state,
+      object,
+      entries: measure.render?.entries || [],
+      objects: measure.objects.length,
+      rowHidden: document.getElementById('voxel-edit-row').hidden,
+    };
+  });
+  check(blankStudio.state.active && blankStudio.state.objectId !== 'railing', 'Blank adds a voxel and opens Voxel Studio');
+  check(blankStudio.object?.kind === 'voxel' && blankStudio.object.voxel.dimensions.join('x') === '8x8x8'
+    && blankStudio.object.voxel.cells === 0, `blank voxel is an empty 8x8x8 volume (${JSON.stringify(blankStudio.object?.voxel)})`);
+  check(blankStudio.entries.length === 1 && blankStudio.entries[0] === blankStudio.state.objectId,
+    `blank studio isolates the new volume (${JSON.stringify(blankStudio.entries)})`);
+
+  await page.mouse.move(640, 430);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const emptyHover = await page.evaluate(() => window.__scene3d.voxelStudioState().hover);
+  check(emptyHover?.cell && emptyHover?.empty === true, `empty grid exposes a virtual placement hit (${JSON.stringify(emptyHover)})`);
+  await page.mouse.click(640, 430);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const blankAfterPlace = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    const snap = await ed.sceneSnapshot();
+    const doc = snap.doc || snap.scene || snap;
+    const object = doc.objects.find((entry) => entry.id === ed.voxelStudioState().objectId);
+    return { cells: object.voxel.cells.length, dims: object.voxel.dimensions, palette: object.voxel.palette.length };
+  });
+  check(blankAfterPlace.cells === 1 && blankAfterPlace.palette >= 4, 'brush places the first cell into a blank voxel');
+  await page.screenshot({ path: join(OUT, 'blank-studio.png'), timeout: 20_000 });
+
+  await page.click('#voxel-done');
+  await new Promise((resolve) => setTimeout(resolve, 450));
+  const blankExit = await page.evaluate(() => {
+    const ed = window.__scene3d;
+    const row = document.getElementById('voxel-edit-row');
+    return {
+      active: ed.voxelStudioState().active,
+      selected: ed.measure().selected?.id || null,
+      rowHidden: row.hidden,
+      rowText: document.getElementById('voxel-edit-button').textContent,
+      entries: (ed.measure().render?.entries || []).length,
+      objects: ed.measure().objects.length,
+    };
+  });
+  check(!blankExit.active && blankExit.objects === 7 && blankExit.entries === 7,
+    `blank edit returns to the seven-object scene (${JSON.stringify(blankExit)})`);
+  check(!blankExit.rowHidden && blankExit.rowText.includes('Edit Voxel'),
+    'voxel inspector exposes Edit Voxel after leaving the studio');
+  await page.click('#voxel-edit-button');
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  const blankReopen = await page.evaluate(() => window.__scene3d.voxelStudioState());
+  check(blankReopen.active && blankReopen.objectId === blankExit.selected, 'Edit Voxel button reopens the studio');
+  await page.click('#voxel-done');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+
   await page.close();
 } finally {
   await browser.close();

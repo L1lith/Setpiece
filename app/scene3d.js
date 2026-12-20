@@ -505,10 +505,10 @@ const playTriggerShotRow = document.getElementById('play-trigger-shot-row');
 const playTriggerShot = document.getElementById('play-trigger-shot');
 const undoButton = document.getElementById('undo');
 const redoButton = document.getElementById('redo');
-const addImageButton = document.getElementById('add-image');
 const imageFileInput = document.getElementById('image-file');
-const addVoxelButton = document.getElementById('add-voxel');
 const voxelFileInput = document.getElementById('voxel-file');
+const voxelEditRow = document.getElementById('voxel-edit-row');
+const voxelEditButton = document.getElementById('voxel-edit-button');
 const dropOverlay = document.getElementById('drop-overlay');
 const viewportEl = canvas.parentElement;
 const alignCountEl = document.getElementById('align-count');
@@ -1380,23 +1380,37 @@ function redoHistory() {
 }
 
 
+const assetGroup = document.createElement('optgroup');
+assetGroup.label = 'Assets';
 for (const doc of DOCUMENTS) {
   const option = document.createElement('option');
   option.value = doc.path;
   option.textContent = doc.label;
-  sourceSelect.appendChild(option);
+  assetGroup.appendChild(option);
 }
+sourceSelect.appendChild(assetGroup);
 const primitiveGroup = document.createElement('optgroup');
 primitiveGroup.label = 'Primitives';
-const planeOption = document.createElement('option');
-planeOption.value = 'primitive:plane';
-planeOption.textContent = 'Plane';
-primitiveGroup.appendChild(planeOption);
-const cubeOption = document.createElement('option');
-cubeOption.value = 'primitive:cube';
-cubeOption.textContent = 'Cube';
-primitiveGroup.appendChild(cubeOption);
+for (const [value, label] of [['primitive:plane', 'Plane'], ['primitive:cube', 'Cube']]) {
+  const option = document.createElement('option');
+  option.value = value;
+  option.textContent = label;
+  primitiveGroup.appendChild(option);
+}
 sourceSelect.appendChild(primitiveGroup);
+const imageOption = document.createElement('option');
+imageOption.value = 'image:file';
+imageOption.textContent = 'Image…';
+sourceSelect.appendChild(imageOption);
+const voxelGroup = document.createElement('optgroup');
+voxelGroup.label = 'Voxel';
+for (const [value, label] of [['voxel:file', 'From file…'], ['voxel:blank', 'Blank']]) {
+  const option = document.createElement('option');
+  option.value = value;
+  option.textContent = label;
+  voxelGroup.appendChild(option);
+}
+sourceSelect.appendChild(voxelGroup);
 
 // --- objects ---------------------------------------------------------------
 
@@ -3575,10 +3589,71 @@ function voxelLocalRayAtEvent(event, object) {
   };
 }
 
+// When the DDA misses an occupied cell (a blank or trimmed volume, a window
+// hole, or empty space between objects inside the bounds), the studio still
+// needs a target. The volume's bottom grid plane and entry faces supply a
+// virtual cell; scene picking and the engine voxelRaycast path stay exact.
+function voxelGridHitAtRay(object, ray) {
+  const v = object?.voxel;
+  if (!v) return null;
+  const dims = (Array.isArray(v.dimensions) ? v.dimensions : [8, 8, 8]).slice(0, 3)
+    .map((value) => Math.max(1, Math.round(Number(value) || 1)));
+  while (dims.length < 3) dims.push(8);
+  const cs = Math.max(1e-6, Number(v.cellSize) || 1);
+  const half = [dims[0] * cs / 2, dims[1] * cs / 2, dims[2] * cs / 2];
+  const min = [-half[0], -half[1], -half[2]];
+  const max = half;
+  const o = ray.origin;
+  const d = ray.direction;
+  const colour = v.palette?.[0] || '#ff9f43';
+  // Prefer the bottom grid plane: clicking inside an empty box places on its
+  // floor, like a blank Minecraft build area.
+  if (Math.abs(d[1]) > 1e-7) {
+    const t = (min[1] - o[1]) / d[1];
+    if (t > 1e-4) {
+      const px = o[0] + d[0] * t;
+      const pz = o[2] + d[2] * t;
+      if (px >= min[0] && px <= max[0] && pz >= min[2] && pz <= max[2]) {
+        const ix = Math.max(0, Math.min(dims[0] - 1, Math.floor((px - min[0]) / cs)));
+        const iz = Math.max(0, Math.min(dims[2] - 1, Math.floor((pz - min[2]) / cs)));
+        return {
+          hit: true, cell: [ix, 0, iz], normal: [0, 1, 0], shape: 'empty', empty: true,
+          colour, point: [px, min[1], pz], distance: t,
+        };
+      }
+    }
+  }
+  let tmin = -Infinity;
+  let tmax = Infinity;
+  let axis = -1;
+  let sign = 0;
+  for (let i = 0; i < 3; i++) {
+    if (Math.abs(d[i]) < 1e-8) {
+      if (o[i] < min[i] || o[i] > max[i]) return null;
+      continue;
+    }
+    let t1 = (min[i] - o[i]) / d[i];
+    let t2 = (max[i] - o[i]) / d[i];
+    const entrySign = d[i] > 0 ? -1 : 1;
+    if (t1 > t2) { const swap = t1; t1 = t2; t2 = swap; }
+    if (t1 > tmin) { tmin = t1; axis = i; sign = entrySign; }
+    tmax = Math.min(tmax, t2);
+    if (tmin > tmax) return null;
+  }
+  if (axis < 0 || tmax < 1e-4) return null;
+  const t = Math.max(tmin, 0);
+  const point = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
+  const cell = [0, 1, 2].map((i) => Math.max(0, Math.min(dims[i] - 1, Math.floor((point[i] - min[i]) / cs))));
+  const normal = [0, 0, 0];
+  normal[axis] = sign || 1;
+  return { hit: true, cell, normal, shape: 'empty', empty: true, colour, point, distance: t };
+}
+
 function voxelHitAtEvent(event, object) {
   const ray = voxelLocalRayAtEvent(event, object);
   if (!ray) return null;
-  const hit = voxelRaycast(object.voxel, ray.origin, ray.direction);
+  const hit = voxelRaycast(object.voxel, ray.origin, ray.direction)
+    || voxelGridHitAtRay(object, ray);
   if (!hit) return null;
   hit.shift = Boolean(event.shiftKey);
   return hit;
@@ -3763,6 +3838,7 @@ function initVoxelStudio() {
         selectedIds: state.selectedIds.slice(),
         selectedParts: (state.selectedParts || []).map((entry) => ({ ...entry })),
         selectedPart: state.selectedPart ? { ...state.selectedPart } : null,
+        inspectorDismissed: Boolean(state.inspectorDismissed),
       };
       state.voxelStudioObjectId = objectId;
       state.selected = { kind: 'object', id: objectId };
@@ -3785,6 +3861,7 @@ function initVoxelStudio() {
         state.selectedIds = restore.selectedIds;
         state.selectedParts = restore.selectedParts;
         state.selectedPart = restore.selectedPart;
+        state.inspectorDismissed = Boolean(restore.inspectorDismissed);
       }
       resizeBacking();
       updateObjectList();
@@ -3795,14 +3872,9 @@ function initVoxelStudio() {
   return voxelStudio;
 }
 
-function addVoxelObjectFromImageData(image, options = {}) {
-  const volume = voxelFromImageData(image, {
-    depth: options.depth ?? 4,
-    cellSize: options.cellSize ?? 1,
-    alphaThreshold: options.alphaThreshold ?? 128,
-    maxPalette: options.maxPalette ?? 256,
-    faces: options.faces || null,
-  });
+const BLANK_VOXEL_PALETTE = ['#ff9f43', '#4dabf7', '#69db7c', '#ffd43b', '#e599f7', '#ff6b6b'];
+
+function addVoxelVolumeObject(volume, options = {}) {
   const size = volumeSize(volume);
   const position = imagePlacement(size[0]);
   position[1] = size[1] / 2;
@@ -3829,6 +3901,42 @@ function addVoxelObjectFromImageData(image, options = {}) {
   };
   insertNewObject(object, { historyBefore, select: true });
   requestRender(1);
+  return object;
+}
+
+function addVoxelObjectFromImageData(image, options = {}) {
+  const volume = voxelFromImageData(image, {
+    depth: options.depth ?? 4,
+    cellSize: options.cellSize ?? 1,
+    alphaThreshold: options.alphaThreshold ?? 128,
+    maxPalette: options.maxPalette ?? 256,
+    faces: options.faces || null,
+  });
+  return addVoxelVolumeObject(volume, options);
+}
+
+function blankVoxelVolume(options = {}) {
+  const dimensions = Array.isArray(options.dimensions)
+    ? options.dimensions.slice(0, 3).map((value) => Math.max(1, Math.min(128, Math.round(Number(value) || 1))))
+    : [8, 8, 8];
+  while (dimensions.length < 3) dimensions.push(8);
+  const palette = Array.isArray(options.palette) && options.palette.length
+    ? options.palette.map((entry) => String(entry))
+    : BLANK_VOXEL_PALETTE.slice();
+  return {
+    dimensions,
+    palette,
+    cellSize: Number(options.cellSize) > 0 ? Number(options.cellSize) : 1,
+    cells: [],
+  };
+}
+
+function addBlankVoxelObject(options = {}) {
+  const object = addVoxelVolumeObject(blankVoxelVolume(options), options);
+  // A blank volume has no mesh to click in the scene, so open the studio
+  // immediately with its bounds framed; the inspector's Edit Voxel button can
+  // reopen it later.
+  enterVoxelStudio(object.id);
   return object;
 }
 
@@ -4059,14 +4167,12 @@ window.addEventListener('dragend', () => {
   dropOverlay.hidden = true;
 });
 
-addImageButton.addEventListener('click', () => imageFileInput.click());
 imageFileInput.addEventListener('change', async () => {
   const files = [...imageFileInput.files];
   imageFileInput.value = '';
   await addImageFiles(files);
 });
 
-addVoxelButton?.addEventListener('click', () => voxelFileInput?.click());
 voxelFileInput?.addEventListener('change', async () => {
   const file = voxelFileInput.files?.[0];
   voxelFileInput.value = '';
@@ -12555,6 +12661,7 @@ function updateInspector() {
   opacityInput.value = String(opacityPercent);
   priorityRow.hidden = camera;
   priorityInput.value = String(object ? (object.renderPriority || 0) : 0);
+  if (voxelEditRow) voxelEditRow.hidden = !object || object.kind !== 'voxel';
   sideColorRow.hidden = !object || object.kind !== 'extrusion';
   sideColorButtons.forEach((button) => {
     button.setAttribute('aria-pressed', String((object?.sideColorMode || 'exact') === button.dataset.sideColor));
@@ -13003,6 +13110,7 @@ bindCardToggle(inspector);
 // Closing on outside pointerdown, rather than click, also catches drags that
 // start on the canvas. Pinned panels are siblings, so they are unaffected.
 document.addEventListener('pointerdown', (event) => {
+  if (voxelStudio?.active()) return;
   if (inspector.hidden) return;
   if (event.target instanceof Element && event.target.closest('#inspector')) return;
   dismissInspector();
@@ -21970,12 +22078,27 @@ function setViewMode(mode) {
   requestRender(1);
 }
 
+voxelEditButton?.addEventListener('click', () => {
+  const object = selectedObject();
+  if (object?.kind === 'voxel') enterVoxelStudio(object.id);
+});
+
 addButton.addEventListener('click', async () => {
+  const selection = sourceSelect.value;
+  if (selection === 'image:file') {
+    imageFileInput.click();
+    return;
+  }
+  if (selection === 'voxel:file') {
+    voxelFileInput?.click();
+    return;
+  }
   try {
     addButton.disabled = true;
-    if (sourceSelect.value === 'primitive:plane') addPlanePrimitive();
-    else if (sourceSelect.value === 'primitive:cube') addCubePrimitive();
-    else await addDocument(sourceSelect.value);
+    if (selection === 'voxel:blank') addBlankVoxelObject();
+    else if (selection === 'primitive:plane') addPlanePrimitive();
+    else if (selection === 'primitive:cube') addCubePrimitive();
+    else await addDocument(selection);
   } catch (error) {
     badgeEl.textContent = `add failed: ${error.message}`;
     console.error(error);
@@ -22157,6 +22280,20 @@ window.__scene3d = {
       palette: object.voxel.palette.length,
       cells: object.voxel.cells.length,
       faces: voxelMeshForObject(object)?.faces || 0,
+    };
+  },
+  addBlankVoxel(options = {}) {
+    const object = addBlankVoxelObject(options);
+    return {
+      id: object.id,
+      name: object.name,
+      kind: object.kind,
+      size: object.size.slice(),
+      dimensions: object.voxel.dimensions.slice(),
+      palette: object.voxel.palette.length,
+      cells: object.voxel.cells.length,
+      faces: voxelMeshForObject(object)?.faces || 0,
+      studio: state.voxelStudioObjectId,
     };
   },
   voxelInfo(id) {

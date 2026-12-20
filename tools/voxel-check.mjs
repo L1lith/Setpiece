@@ -300,7 +300,11 @@ try {
     editor.setRendererMode('cpu');
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   });
-  assert(await page.$('#add-voxel') !== null, 'sidebar exposes the Voxel button');
+  const addOptions = await page.$$eval('#source option', (options) => options.map((option) => option.value));
+  assert(addOptions.includes('image:file') && addOptions.includes('voxel:file') && addOptions.includes('voxel:blank'),
+    `sidebar add dropdown exposes image and voxel options (${addOptions.join(',')})`);
+  assert(await page.$('#add-image') === null && await page.$('#add-voxel') === null,
+    'sidebar has no redundant image/voxel buttons');
   const input = await page.$('#voxel-file');
   await input.uploadFile(join(root, OUT, 'railing.png'));
   await page.waitForFunction(

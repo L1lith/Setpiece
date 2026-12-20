@@ -265,6 +265,7 @@ export function createVoxelStudio(host) {
 
   function placementCell(hit) {
     if (!hit?.cell) return null;
+    if (hit.empty) return [hit.cell[0], hit.cell[1], hit.cell[2]];
     const offset = normalOffset(hit.normal);
     return [hit.cell[0] + offset[0], hit.cell[1] + offset[1], hit.cell[2] + offset[2]];
   }
@@ -466,6 +467,12 @@ export function createVoxelStudio(host) {
         z: target[2] + entry.dz,
       }));
     }
+    if (hit.empty) {
+      if (state.tool === 'brush' && state.brushMode !== 'place') return [];
+      if (state.tool === 'paint') return [];
+      if (state.tool === 'sculpt' && state.sculptMode === 'lower') return [];
+      if (state.tool === 'select' && state.selectionMode === 'wand') return [];
+    }
     if (state.tool === 'brush' || (state.tool === 'paint' && state.paintMode === 'paint') || state.tool === 'sculpt') {
       if (state.tool === 'brush') {
         const target = state.brushMode === 'place' ? placementCell(hit) : hit.cell;
@@ -652,6 +659,7 @@ export function createVoxelStudio(host) {
   }
 
   function beginStroke(hit, mode, event) {
+    if (hit.empty && mode !== 'place') return;
     const before = host.captureHistory();
     const settings = strokeBrushSettings();
     const strokeCell = mode === 'place' ? placementCell(hit) : [hit.cell[0], hit.cell[1], hit.cell[2]];
@@ -734,6 +742,10 @@ export function createVoxelStudio(host) {
       const mode = event.shiftKey
         ? (state.brushMode === 'place' ? 'erase' : state.brushMode === 'erase' ? 'place' : state.brushMode)
         : state.brushMode;
+      if (hit.empty && mode !== 'place') {
+        refreshPreview();
+        return true;
+      }
       beginStroke(hit, mode, event);
       return true;
     }
@@ -759,6 +771,10 @@ export function createVoxelStudio(host) {
     }
     if (state.tool === 'select') {
       if (state.selectionMode === 'wand') {
+        if (hit.empty) {
+          refreshPreview();
+          return true;
+        }
         const cells = wandSelectionCells(volume(), hit.cell);
         state.selection = cells.length ? { kind: 'cells', cells } : null;
         updateSelectionInfo();
@@ -787,6 +803,10 @@ export function createVoxelStudio(host) {
       return true;
     }
     if (state.tool === 'paint') {
+      if (hit.empty) {
+        refreshPreview();
+        return true;
+      }
       if (state.paintMode === 'eyedropper') {
         const v = volume();
         const cell = currentCells().find((entry) => entry.x === hit.cell[0] && entry.y === hit.cell[1] && entry.z === hit.cell[2]);
@@ -1319,6 +1339,36 @@ export function createVoxelStudio(host) {
       [-d[0] / 2 * cs, d[1] / 2 * cs, d[2] / 2 * cs],
     ];
     projectBox(ctx, camera, project(boundsPoints), { stroke: 'rgba(140,156,188,0.45)', lineWidth: 1, alpha: 0.85 });
+    // Empty volumes show their bottom grid so the blank build area reads as a
+    // canvas rather than an invisible box. Coarse cell counts keep this cheap.
+    if (!(v.cells?.length) && d[0] * d[2] <= 1024) {
+      const y = -d[1] / 2 * cs;
+      const hx = d[0] / 2 * cs;
+      const hz = d[2] / 2 * cs;
+      const segments = [];
+      for (let ix = 0; ix <= d[0]; ix++) {
+        const x = -hx + ix * cs;
+        segments.push([[x, y, -hz], [x, y, hz]]);
+      }
+      for (let iz = 0; iz <= d[2]; iz++) {
+        const z = -hz + iz * cs;
+        segments.push([[-hx, y, z], [hx, y, z]]);
+      }
+      const flat = project(segments.flatMap(([a, b]) => [a, b]));
+      ctx.save();
+      ctx.strokeStyle = 'rgba(120,145,190,0.24)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let i = 0; i + 1 < flat.length; i += 2) {
+        const a = flat[i];
+        const b = flat[i + 1];
+        if (!a || !b) continue;
+        ctx.moveTo(a[0], a[1]);
+        ctx.lineTo(b[0], b[1]);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
     // Mirror planes.
     for (const axis of ['x', 'y', 'z']) {
       if (!state.mirror[axis]) continue;
@@ -1486,7 +1536,7 @@ export function createVoxelStudio(host) {
           : null,
         clipboard: state.clipboard ? { size: state.clipboard.size.slice(), cells: state.clipboard.cells.length } : null,
         pastePending: state.pastePending,
-        hover: state.hover ? { cell: state.hover.cell.slice(), normal: state.hover.normal.slice(), shape: state.hover.shape } : null,
+        hover: state.hover ? { cell: state.hover.cell.slice(), normal: state.hover.normal.slice(), shape: state.hover.shape, empty: Boolean(state.hover.empty) } : null,
         previewCells: state.previewCells.length,
       };
     },

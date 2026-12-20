@@ -2659,11 +2659,20 @@ Each of these was a real bug. Do not reintroduce them.
      auto-grows and post-multiplies the object matrix by `localOffset` from
      `growVoxelVolume`, preserving every existing voxel's world position (and
      Trim preserves it while shrinking). The scene editor's Edit mouse tool
-     enters `app/editor/voxel-studio.js` on a voxel hit: isolation hides all
-     other objects and scene guides, five toolbox tabs own brush/shape/select/
-     paint/sculpt gestures, right-drag orbits, overlays draw bounds/cells/
-     selection/mirror planes, and Done/Esc restores the prior camera/selection.
-     `tools/voxel-edit-check.mjs` has 121 assertions including the world-AABB
+     enters `app/editor/voxel-studio.js` on a voxel hit (or via the inspector's
+     Edit Voxel button): isolation hides all other objects and scene guides,
+     five toolbox tabs own brush/shape/select/paint/sculpt gestures, right-drag
+     orbits, overlays draw bounds/cells/selection/mirror planes, and Done/Esc
+     restores the prior camera/selection plus inspector dismissal state. The
+     sidebar Add row is one dropdown plus one Add button: `Image…` is an option
+     and `Voxel` is a category containing `From file…` and `Blank`; Blank
+     creates an empty 8×8×8 volume and opens the studio directly. Empty/sparse
+     volumes use a virtual bottom-grid/entry-face hit in the studio so the
+     first block can be placed without a starter cube, while scene picking and
+     the engine raycast stay exact. The browser check has 134 assertions and
+     covers this Add flow, blank placement, inspector re-entry and the earlier
+     railing/shape/clipboard/undo suite.
+     `tools/voxel-edit-check.mjs` has 134 assertions including the world-AABB
      compensation, one-step brush-drag undo, slab/slope placement, mirror,
      shapes, sculpt, eyedropper, clipboard/stack, retained WebGL2 isolation and
      scene snapshot round-trip; a 4,368-cell mixed volume meshes in ~30 ms.
@@ -4156,8 +4165,21 @@ other material-bearing objects keep their viewport texture, which is at least
 ## Voxel Studio
 
 Clicking a `kind: 'voxel'` object with the **Edit** mouse tool enters a focused
-voxel editing mode inside the scene editor. It uses the same scene document,
-history, project save and renderer; SVG part editing on Edit is unchanged.
+voxel editing mode inside the scene editor. Selecting any voxel in the Scene
+list also shows an **Edit Voxel** button in the inspector; both routes use the
+same studio. Creating one is a dropdown choice: the sidebar Add row has one
+object dropdown and one Add button. Its groups are `Assets`, `Primitives`,
+a plain `Image…` option (opens the image picker), and a `Voxel` category with
+`From file…` and `Blank`. There are no separate Image/Voxel buttons.
+`Voxel > Blank` adds an empty 8×8×8 voxel (cell size 1, a six-swatch starter
+palette, zero cells) and opens Voxel Studio immediately, since an empty volume
+has no mesh to click in the scene. The studio draws a faint bottom-cell grid
+for an empty volume; a ray that misses occupied cells falls back to that grid
+plane and the volume entry faces, so the first block can be placed anywhere in
+the blank box and the same virtual targets fill holes in sparse volumes.
+Scene picking and `voxelRaycast` remain exact and never use the virtual grid.
+It uses the same scene document, history, project save and renderer; SVG part
+editing on Edit is unchanged.
 While active, every other object, scene grid/axes, page/selection outlines,
 triggers, colliders and camera wireframes are hidden (only the edited volume
 and its studio overlays render), the normal sidebar/toolbar/mouse-mode strip
@@ -4235,7 +4257,7 @@ The toolbox uses tool approximations rather than text commands:
   and `engine/src/voxel-shapes.js` is in the Lili vendor manifest so exported
   projects and the runtime resolve the new module.
 
-Measured by `tools/voxel-edit-check.mjs` (121 assertions): cube mesh
+Measured by `tools/voxel-edit-check.mjs` (134 assertions): cube mesh
 6 faces/12 triangles/36 vertices; slab 6/12; wedge 5/8/24; mixed cube+slab
 culling gives 11 faces; a 4,368-cell mixed volume (4,697 faces, 9,364
 triangles) builds its full mesh in ~30 ms; browser studio entry isolates the
@@ -4245,8 +4267,14 @@ undoes by digest, places a `slope:-x:2` cell, runs cylinder/box shapes, mirror,
 face paint, box selection/copy/paste/rotate, sculpt raise/lower, eyedropper,
 magic wand, stack, palette add/recolour, one-step drag-stroke undo, right-drag
 orbit without edits, restores the camera/6 entries on Done, and round-trips
-slab/slope shapes through scene snapshots. Full mesh rebuilds are O(volume
-cells); chunked dirty-region remesh is the next step for very large volumes.
+slab/slope shapes through scene snapshots. It also checks the redesigned Add
+row (single Add button, Image option, Voxel category with From file/Blank, no
+#add-image or #add-voxel buttons), creates a blank 8×8×8 voxel through
+`Voxel > Blank`, verifies the studio opens isolated on it with 0 cells, places
+the first cell through the virtual grid hit, exits to the seven-object scene,
+and reopens through the inspector's Edit Voxel button. Full mesh rebuilds are
+O(volume cells); chunked dirty-region remesh is the next step for very large
+volumes.
 
 ## Testing protocol
 
@@ -4429,7 +4457,7 @@ interpretable.
   distance, default Select mode, the Extrude label, placeholder selection and
   the sliding highlight's mid-transition position.
 
-- Voxel Studio checks: `node tools/voxel-edit-check.mjs` (121 assertions) covers
+- Voxel Studio checks: `node tools/voxel-edit-check.mjs` (134 assertions) covers
   block shape geometry (cubes, bottom/top slabs, all 16 slope direction/height
   combinations), mixed-shape face culling, partial-shape raycasts and slab
   collision height, auto-grow world-position compensation and Trim, brushes and
@@ -4438,8 +4466,9 @@ interpretable.
   history digest and migration round-trip; browser: Edit-tool entry isolation,
   retained WebGL2, slab/slope placement, drag undo, paint undo, shape/cylinder/
   box tools, mirror, face paint, sculpt, eyedropper, wand, stack, right-drag
-  orbit, Done restoration, final 6-object scene and studio screenshot
-  `out/voxel-edit-check/studio.png`.
+  orbit, Done restoration, final 6-object scene, the redesigned Add dropdown
+  and blank-voxel flow, inspector Edit Voxel re-entry, and screenshots
+  `out/voxel-edit-check/studio.png` and `blank-studio.png`.
 
 - Project checks: `node tools/project-check.mjs` serializes the live scene,
   saves/reopens it through OPFS, exports/imports a bundle, loads the same
