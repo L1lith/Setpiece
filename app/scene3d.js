@@ -3551,40 +3551,163 @@ function contextMenuButton(label, action, { shortcut = '', danger = false, actio
   return button;
 }
 
-function showObjectContextMenu(event, object) {
-  if (!object || !objectContextMenu) return;
+function contextMenuAddSubmenu() {
+  const submenu = document.createElement('div');
+  submenu.className = 'context-submenu';
+  submenu.setAttribute('role', 'menu');
+  submenu.hidden = true;
+  const addOption = (option) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.setAttribute('role', 'menuitem');
+    button.dataset.addSource = option.value;
+    const label = document.createElement('span');
+    label.textContent = option.textContent;
+    button.appendChild(label);
+    button.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const value = option.value;
+      closeObjectContextMenu();
+      addFromSourceValue(value);
+    });
+    return button;
+  };
+  for (const node of sourceSelect.children) {
+    if (node.tagName === 'OPTGROUP') {
+      const heading = document.createElement('div');
+      heading.className = 'menu-group-label';
+      heading.textContent = node.label;
+      submenu.appendChild(heading);
+      for (const option of node.children) submenu.appendChild(addOption(option));
+    } else if (node.tagName === 'OPTION') {
+      submenu.appendChild(addOption(node));
+    }
+  }
+  return submenu;
+}
+
+function contextMenuWithSubmenu(label, actionId, buildSubmenu) {
+  const item = document.createElement('div');
+  item.className = 'context-menu-item has-submenu';
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.setAttribute('role', 'menuitem');
+  button.setAttribute('aria-haspopup', 'menu');
+  button.setAttribute('aria-expanded', 'false');
+  button.dataset.contextAction = actionId;
+  const text = document.createElement('span');
+  text.textContent = label;
+  const arrow = document.createElement('span');
+  arrow.className = 'menu-shortcut';
+  arrow.textContent = '▸';
+  button.append(text, arrow);
+  const submenu = buildSubmenu();
+  item.append(button, submenu);
+  const place = () => {
+    // The submenu is absolute inside the position:relative menu item; compute
+    // a viewport-clamped position and convert it into the item's local space.
+    const itemRect = item.getBoundingClientRect();
+    const subRect = submenu.getBoundingClientRect();
+    let viewportLeft = itemRect.right + 4;
+    if (viewportLeft + subRect.width > window.innerWidth - 8) {
+      viewportLeft = itemRect.left - subRect.width - 4;
+    }
+    viewportLeft = Math.max(8, viewportLeft);
+    const viewportTop = Math.max(8, Math.min(window.innerHeight - subRect.height - 8, itemRect.top - 4));
+    submenu.style.left = `${viewportLeft - itemRect.left}px`;
+    submenu.style.top = `${viewportTop - itemRect.top}px`;
+  };
+  const open = () => {
+    if (!submenu.hidden) return;
+    submenu.hidden = false;
+    button.setAttribute('aria-expanded', 'true');
+    place();
+  };
+  const close = () => {
+    if (submenu.hidden) return;
+    submenu.hidden = true;
+    button.setAttribute('aria-expanded', 'false');
+  };
+  button.addEventListener('pointerenter', open);
+  button.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (submenu.hidden) open();
+    else close();
+  });
+  button.addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      open();
+      submenu.querySelector('button')?.focus();
+    } else if (event.key === 'ArrowLeft') {
+      close();
+    }
+  });
+  submenu.addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      close();
+      button.focus();
+    }
+  });
+  return { item, open, close };
+}
+
+function showObjectContextMenu(event, object, { worldView = false } = {}) {
+  if ((!object && !worldView) || !objectContextMenu) return;
   event.preventDefault();
   event.stopPropagation();
-  if (!state.selectedIds.includes(object.id)) selectObject(object.id);
+  if (object && !state.selectedIds.includes(object.id)) selectObject(object.id);
   const count = state.selectedIds.length || 1;
   objectContextMenu.replaceChildren();
-  if (object.kind === 'voxel') {
-    objectContextMenu.appendChild(contextMenuButton('Edit Voxel', () => enterVoxelStudio(object.id), { actionId: 'edit-voxel' }));
+  const submenuClosers = [];
+  if (object) {
+    if (object.kind === 'voxel') {
+      objectContextMenu.appendChild(contextMenuButton('Edit Voxel', () => enterVoxelStudio(object.id), { actionId: 'edit-voxel' }));
+      const sep = document.createElement('div');
+      sep.className = 'menu-sep';
+      sep.setAttribute('role', 'separator');
+      objectContextMenu.appendChild(sep);
+    }
+    objectContextMenu.appendChild(contextMenuButton('Rename', () => {
+      requestAnimationFrame(() => beginRowRename('object', object.id));
+    }, { shortcut: 'Double-click', actionId: 'rename' }));
+    objectContextMenu.appendChild(contextMenuButton(count > 1 ? `Duplicate ${count} objects` : 'Duplicate', () => duplicateSelectedObjects(), {
+      shortcut: 'Ctrl+D',
+      actionId: 'duplicate',
+    }));
+    objectContextMenu.appendChild(contextMenuButton(object.visible === false ? 'Show' : 'Hide', () => {
+      setObjectVisible(object.id, object.visible === false);
+    }, { actionId: 'visibility' }));
     const sep = document.createElement('div');
     sep.className = 'menu-sep';
     sep.setAttribute('role', 'separator');
     objectContextMenu.appendChild(sep);
+    objectContextMenu.appendChild(contextMenuButton(count > 1 ? `Delete ${count} objects` : 'Delete', () => deleteSelectedObject(), {
+      shortcut: 'Del',
+      danger: true,
+      actionId: 'delete',
+    }));
   }
-  objectContextMenu.appendChild(contextMenuButton('Rename', () => {
-    requestAnimationFrame(() => beginRowRename('object', object.id));
-  }, { shortcut: 'Double-click', actionId: 'rename' }));
-  objectContextMenu.appendChild(contextMenuButton(count > 1 ? `Duplicate ${count} objects` : 'Duplicate', () => duplicateSelectedObjects(), {
-    shortcut: 'Ctrl+D',
-    actionId: 'duplicate',
-  }));
-  objectContextMenu.appendChild(contextMenuButton(object.visible === false ? 'Show' : 'Hide', () => {
-    setObjectVisible(object.id, object.visible === false);
-  }, { actionId: 'visibility' }));
-  const sep = document.createElement('div');
-  sep.className = 'menu-sep';
-  sep.setAttribute('role', 'separator');
-  objectContextMenu.appendChild(sep);
-  objectContextMenu.appendChild(contextMenuButton(count > 1 ? `Delete ${count} objects` : 'Delete', () => deleteSelectedObject(), {
-    shortcut: 'Del',
-    danger: true,
-    actionId: 'delete',
-  }));
+  if (worldView) {
+    if (object) {
+      const sep = document.createElement('div');
+      sep.className = 'menu-sep';
+      sep.setAttribute('role', 'separator');
+      objectContextMenu.appendChild(sep);
+    }
+    const submenu = contextMenuWithSubmenu('Add object', 'add-object', contextMenuAddSubmenu);
+    objectContextMenu.appendChild(submenu.item);
+    submenuClosers.push(submenu.close);
+  }
   objectContextMenu.hidden = false;
+  // Close any open cascading submenu when another top-level item is hovered.
+  for (const child of objectContextMenu.children) {
+    if (child.classList.contains('has-submenu')) continue;
+    child.addEventListener('pointerenter', () => { for (const close of submenuClosers) close(); });
+  }
   const rect = objectContextMenu.getBoundingClientRect();
   const x = Math.max(8, Math.min(window.innerWidth - rect.width - 8, event.clientX));
   const y = Math.max(8, Math.min(window.innerHeight - rect.height - 8, event.clientY));
@@ -3648,16 +3771,11 @@ async function decodeRasterFile(file) {
   return { width, height, data: imageData.data };
 }
 
-const voxelMeshCache = new WeakMap();
-
 function voxelMeshForObject(object) {
   if (object?.kind !== 'voxel' || !object.voxel) return null;
-  let mesh = voxelMeshCache.get(object.voxel);
-  if (!mesh) {
-    mesh = voxelMesh(object.voxel);
-    voxelMeshCache.set(object.voxel, mesh);
-  }
-  return mesh;
+  // voxel.js keeps a bounded LRU of recent immutable volumes; a local WeakMap
+  // here would keep every history snapshot's attribute mesh alive.
+  return voxelMesh(object.voxel);
 }
 
 
@@ -18846,6 +18964,82 @@ async function pickAt(event) {
   else if (!additive) clearSelection();
 }
 
+async function objectIdAtClientPoint(clientX, clientY) {
+  if (!state.lastCamera || !state.last) return null;
+  const rect = canvas.getBoundingClientRect();
+  const scale = canvasCssScale();
+  const cssX = (clientX - rect.left) * scale.x;
+  const cssY = (clientY - rect.top) * scale.y;
+  const region = state.lastRegion;
+  if (state.view.mode === 'camera'
+    && (cssX < region.x || cssX > region.x + region.w || cssY < region.y || cssY > region.y + region.h)) {
+    return null;
+  }
+  const camera = state.lastCamera;
+  if (cameraAtClientPoint(clientX, clientY)) return null;
+  const renderX = ((cssX - region.x) * state.last.width) / region.w;
+  const renderY = ((cssY - region.y) * state.last.height) / region.h;
+  if (!state.pickThroughTransparent) {
+    const bounds = pickByBounds(camera, renderX, renderY);
+    return bounds?.object?.id || null;
+  }
+  if (state.rendererEffective === 'webgpu' && state.last?.gpu && state.sceneGPU) {
+    try {
+      const objectId = await state.sceneGPU.pick({
+        entries: state.last.entries,
+        camera,
+        width: canvas.width,
+        height: canvas.height,
+        viewport: region,
+        style: state.renderMode,
+        x: region.x + renderX,
+        y: region.y + renderY,
+      });
+      if (objectId) return objectId;
+    } catch (error) {
+      state.gpuReason = String(error?.message || error);
+      updateRendererStatus();
+    }
+  }
+  if (state.rendererEffective === 'webgl2' && state.last?.retained && state.sceneGL2) {
+    const objectId = state.sceneGL2.pick({
+      entries: state.last.entries,
+      camera,
+      width: state.last.width,
+      height: state.last.height,
+      style: state.renderMode,
+      x: renderX,
+      y: renderY,
+    });
+    if (objectId) return objectId;
+    const bounds = pickByBounds(camera, renderX, renderY);
+    return bounds?.object?.id || null;
+  }
+  const overlayHit = waterOverlayHitAt(renderX, renderY, camera);
+  if (overlayHit) return overlayHit.id;
+  const sx = clamp(Math.floor(renderX), 0, Math.max(0, state.last.width - 1));
+  const sy = clamp(Math.floor(renderY), 0, Math.max(0, state.last.height - 1));
+  const ray = camera.rayFromScreen(renderX, renderY);
+  let best = null;
+  for (const entry of state.last.entries || []) {
+    if (!objectVisible(entry.object)) continue;
+    let alpha = 0;
+    try {
+      alpha = entry.off.getContext('2d').getImageData(sx, sy, 1, 1).data[3];
+    } catch {
+      alpha = 0;
+    }
+    if (alpha <= 8) continue;
+    const t = planeRayT(entryViewPlane(entry.root, camera), ray.origin, ray.direction);
+    if (t == null || t < 0) continue;
+    const priority = Number(entry.priority) || 0;
+    if (!best || priority > best.priority || (priority === best.priority && t < best.t)) {
+      best = { object: entry.object, priority, t };
+    }
+  }
+  return best?.object?.id || null;
+}
+
 // --- modal transforms ------------------------------------------------------
 
 
@@ -21904,7 +22098,21 @@ canvas.addEventListener('contextmenu', (event) => {
   if (state.modal) {
     event.preventDefault();
     cancelModal();
+    return;
   }
+  event.preventDefault();
+  if (state.playback?.active) {
+    closeObjectContextMenu();
+    return;
+  }
+  const { clientX, clientY } = event;
+  objectIdAtClientPoint(clientX, clientY).then((objectId) => {
+    const object = objectId ? state.objects.find((entry) => entry.id === objectId) || null : null;
+    showObjectContextMenu({ preventDefault() {}, stopPropagation() {}, clientX, clientY }, object, { worldView: true });
+  }).catch((error) => {
+    console.warn('context pick failed', error);
+    showObjectContextMenu({ preventDefault() {}, stopPropagation() {}, clientX, clientY }, null, { worldView: true });
+  });
 });
 
 let wheelHistoryBefore = null;
@@ -22227,8 +22435,7 @@ voxelEditButton?.addEventListener('click', () => {
   if (object?.kind === 'voxel') enterVoxelStudio(object.id);
 });
 
-addButton.addEventListener('click', async () => {
-  const selection = sourceSelect.value;
+async function addFromSourceValue(selection) {
   if (selection === 'image:file') {
     imageFileInput.click();
     return;
@@ -22249,7 +22456,9 @@ addButton.addEventListener('click', async () => {
   } finally {
     addButton.disabled = false;
   }
-});
+}
+
+addButton.addEventListener('click', () => addFromSourceValue(sourceSelect.value));
 
 playStartButton?.addEventListener('click', async () => {
   try {
@@ -22423,7 +22632,7 @@ window.__scene3d = {
       dimensions: object.voxel.dimensions.slice(),
       palette: object.voxel.palette.length,
       cells: object.voxel.cells.length,
-      faces: voxelMeshForObject(object)?.faces || 0,
+      faces: voxelMeshStats(object.voxel)?.faces || 0,
     };
   },
   addBlankVoxel(options = {}) {
@@ -22436,21 +22645,21 @@ window.__scene3d = {
       dimensions: object.voxel.dimensions.slice(),
       palette: object.voxel.palette.length,
       cells: object.voxel.cells.length,
-      faces: voxelMeshForObject(object)?.faces || 0,
+      faces: voxelMeshStats(object.voxel)?.faces || 0,
       studio: state.voxelStudioObjectId,
     };
   },
   voxelInfo(id) {
     const object = state.objects.find((entry) => entry.id === id);
     if (!object || object.kind !== 'voxel' || !object.voxel) return null;
-    const mesh = voxelMeshForObject(object);
+    const stats = voxelMeshStats(object.voxel);
     return {
       dimensions: object.voxel.dimensions.slice(),
       palette: object.voxel.palette.length,
       cells: object.voxel.cells.length,
-      faces: mesh?.faces || 0,
-      vertices: mesh?.vertexCount || 0,
-      triangles: mesh?.triangleCount || 0,
+      faces: stats?.faces || 0,
+      vertices: stats?.vertices || 0,
+      triangles: stats?.triangles || 0,
       size: object.size.slice(),
     };
   },
@@ -23637,14 +23846,18 @@ window.__scene3d = {
             return { faces: sides.length, maxRaw: Math.round(maxRaw), maxSmooth: Math.round(maxSmooth), graded };
           })(),
         } : null,
-        voxel: object.kind === 'voxel' && object.voxel ? {
-          dimensions: object.voxel.dimensions.slice(),
-          palette: object.voxel.palette.length,
-          cells: object.voxel.cells.length,
-          faces: voxelMeshForObject(object)?.faces || 0,
-          vertices: voxelMeshForObject(object)?.vertexCount || 0,
-          triangles: voxelMeshForObject(object)?.triangleCount || 0,
-        } : null,
+        voxel: (() => {
+          if (object.kind !== 'voxel' || !object.voxel) return null;
+          const stats = voxelMeshStats(object.voxel);
+          return {
+            dimensions: object.voxel.dimensions.slice(),
+            palette: object.voxel.palette.length,
+            cells: object.voxel.cells.length,
+            faces: stats?.faces || 0,
+            vertices: stats?.vertices || 0,
+            triangles: stats?.triangles || 0,
+          };
+        })(),
         matrix: object.matrix,
         transform: decompose(object.matrix),
         renderPriority: object.renderPriority || 0,

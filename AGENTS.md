@@ -2672,7 +2672,7 @@ Each of these was a real bug. Do not reintroduce them.
      the engine raycast stay exact. The browser check has 134 assertions and
      covers this Add flow, blank placement, inspector re-entry and the earlier
      railing/shape/clipboard/undo suite.
-     `tools/voxel-edit-check.mjs` has 157 assertions including the world-AABB
+     `tools/voxel-edit-check.mjs` has 177 assertions including the world-AABB
      compensation, one-step brush-drag undo, slab/slope placement, mirror,
      shapes, sculpt, eyedropper, clipboard/stack, retained WebGL2 isolation and
      scene snapshot round-trip; a 4,368-cell mixed volume meshes in ~30 ms.
@@ -2698,9 +2698,36 @@ Each of these was a real bug. Do not reintroduce them.
      289.5 ms to 73.1 ms; shared-cell numeric sparse edits avoid the previous
      string-Map clone/sort, brush moves coalesce to one interpolated edit per
      rAF, palette DOM only rebuilds when palette content changes, and stats
-     skip per-move work. `tools/voxel-edit-check.mjs` has 157 assertions
+     skip per-move work. `tools/voxel-edit-check.mjs` has 177 assertions
      including the context menu, wall fills and 16³ edit timing; remaining
      limit is whole-volume (not yet chunked) remesh on 100k+ face volumes.
+
+
+203. **World-view right-click mirrors the object-list menu and adds a cascading
+     Add object submenu; high-block voxel levels render greedily and edit
+     incrementally.** Right-clicking a viewport object picks through the active
+     backend with the same click-through rules as a left click and shows the
+     object-list context menu (Edit Voxel, Rename, Duplicate, Hide/Show,
+     Delete); empty world right-click offers Add object only. Add object is
+     world-view only and is built from the sidebar Add dropdown's live options
+     (`Assets`, `Primitives`, `Image…`, `Voxel > From file…/Blank`), opening a
+     viewport-clamped submenu beside the item that stays open while the pointer
+     moves into it and dispatches the same add action. For voxel performance:
+     all-cube volumes ≥1024 cells are greedily merged (test level 20,268 faces
+     → 7,508 full/7,777 chunk quads), split into 32³ chunk meshes cached by
+     base-token edit metadata, concatenated into one retained GPU buffer/draw
+     call, and only dirty/adjacent chunks are rebuilt (a 73,728-cell solid
+     probe paints with 1 of 9 chunks rebuilt). Unlit meshes use a minimal
+     position+colour shader with backface culling for voxel winding; raycasts
+     binary-search sorted cells; mesh caches are bounded LRUs; history digest
+     is a compact inline hash; small edits binary-search/splice sorted cells
+     and brush drags coalesce to one edit per animation frame. Measured on the
+     67,629-cell operator test level under SwiftShader WebGL2: 60 FPS continuous
+     and 59.5 FPS orbit (was 30.7 FPS), studio edit frame ~35 ms (was ~129 ms).
+     `tools/voxel-edit-check.mjs` has 177 assertions covering the world menu,
+     chunk signatures/metadata, 9-chunk single-draw rendering and incremental
+     rebuild count; limits are mixed-shape full rebuilds, combined-buffer
+     re-upload on edit, and auto-grow/paste full invalidation.
 
 ## Retained textured-plane runtime
 
@@ -4270,6 +4297,17 @@ of the active mouse tool. It offers:
 - Escape or a pointer press outside the menu closes it. The list is not closed
   by a scroll event from revealing a clicked row, which otherwise ate the menu
   immediately when right-clicking an off-screen item.
+- **World-view right-click uses the same menu.** Right-clicking an object in the
+  viewport picks it through the active backend (retained WebGL2/WebGPU pick or
+  CPU per-pixel alpha, respecting click-through transparency) and opens the
+  same Edit Voxel / Rename / Duplicate / Hide / Delete actions. Right-clicking
+  empty viewport space opens a menu with only the world-view **Add object**
+  item. Hovering Add object expands a submenu beside the menu whose groups and
+  options are built directly from the sidebar Add dropdown (`Assets`,
+  `Primitives`, `Image…`, `Voxel > From file…/Blank`), including the file picker
+  and blank-voxel paths; the submenu flips left or clamps vertically near a
+  viewport edge and stays open while the mouse moves right into it. The list
+  menu never shows Add object.
 
 ### Voxel data, auto-grow and rendering
 
@@ -4308,7 +4346,7 @@ of the active mouse tool. It offers:
 
 ### Voxel editing performance
 
-Large block counts hit three separate bottlenecks; each is addressed rather
+Large block counts hit several separate bottlenecks; each is addressed rather
 than hidden behind a preview resolution drop:
 
 - **Meshing:** `voxelMesh`/`voxelMeshPacked` use padded numeric cell keys, a
@@ -4329,16 +4367,45 @@ than hidden behind a preview resolution drop:
   volume. Shared immutable cell objects cut a 32³ dense click from 27 ms to
   ~4-11 ms; `growVoxelVolume` preserves the already-sorted order instead of
   sorting again. Selection fills are bounded at 262,144 cells.
+- **Greedy meshing:** large all-cube volumes (≥1024 cells; smaller probes keep
+  their exact per-face counts, including the 672-face railing) merge coplanar
+  same-colour faces into rectangles. The operator's 67,629-cell Voxel Test
+  Project drops from 20,268 faces / 40,536 triangles to 7,508 quads / 15,016
+  triangles in the full mesh (7,777 quads when split into 32³ chunks). Chunk
+  meshes are cached per immutable volume by a bounded LRU (4), not an unbounded
+  WeakMap, so history snapshots cannot retain dozens of multi-MB meshes.
+- **Incremental chunks + fast retained path:** large all-cube volumes render
+  from 32³ chunk meshes combined into one GPU buffer and one draw call per
+  object. `voxel-edit.js` tags edited volumes with a base token and touched
+  cells (or `all` after resize/Trim/paste); the retained renderer rebuilds and
+  re-uploads only dirty chunks (plus face-adjacent chunks at a chunk border) and
+  memcpy-concatenates the cached chunk arrays, while unchanged chunks keep their
+  packed data. A 96×96×8 solid volume edits with 1 of 9 chunks rebuilt. The
+  unlit vertex-colour path uses a minimal position+colour shader with backface
+  culling for voxel solids (winding checked for all block shapes), and
+  `voxelVolumeToken`/edit metadata live in WeakMaps with numeric tokens so old
+  volumes are not retained. Voxel rays binary-search the sorted cell list
+  instead of rebuilding a string occupancy Map per hover (~25 ms to <1 ms on
+  67k cells); `voxelVolumeDigest` hashes content inline into a compact 64-bit-ish
+  string rather than serializing megabytes of cells into history.
 - **Interaction:** pointermove gestures coalesce to one interpolated edit per
   animation frame; pointerup flushes the final cell synchronously. Palette DOM
   rebuilds compare a palette signature, and face-count stats are skipped while
-  a stroke is active (updated once at commit). In the browser probe a 16³
-  (4,097-cell) solid fill took 7.7 ms, a brush place 3.5 ms on pointerdown and
-  2 ms on pointerup. Remaining limit: a whole-volume remesh still costs
-  O(cells + exposed faces), so very dense/sparse 100k+ face volumes are not
-  chunked yet; auto-grow copies the existing cell list when bounds extend.
+  a stroke is active and refreshed after the render frame has cached mesh stats.
+  Brush-sized place/erase/paint use binary search + splice on the sorted cells
+  instead of scanning a 67k-cell list. In the browser probe a 16³ (4,097-cell)
+  solid fill took 6.9 ms, a brush place 2 ms on pointerdown and 0.8 ms on
+  pointerup. On the 67,629-cell test level under software WebGL2: continuous
+  view 60 FPS (before these changes 30.7), orbit drag 59.5 FPS, and Studio
+  45–50 FPS on its wider 1280 px canvas where the empty-studio ceiling itself
+  is 58.5 FPS; a large-block edit's full frame fell from ~129 ms to ~35 ms,
+  with ~5 ms pointerdown / ~10 ms pointerup. Remaining limit: mixed-shape
+  volumes and auto-grow/paste paths still rebuild the whole mesh; combining
+  chunks re-uploads the concatenated buffer (~2 MB for the test level) rather
+  than using per-chunk `bufferSubData`; very sparse 100k+ face volumes still
+  pay exposed-face O(n) work.
 
-Measured by `tools/voxel-edit-check.mjs` (157 assertions): cube mesh
+Measured by `tools/voxel-edit-check.mjs` (177 assertions): cube mesh
 6 faces/12 triangles/36 vertices; slab 6/12; wedge 5/8/24; mixed cube+slab
 culling gives 11 faces; a 4,368-cell mixed volume (4,697 faces, 9,364
 triangles) builds its full mesh in ~30 ms; browser studio entry isolates the
@@ -4358,9 +4425,16 @@ right-click object menu (Edit Voxel on an empty voxel with Edit mouse mode
 active, Duplicate and Delete for voxel and non-voxel rows, one-step undo,
 Escape close), fills the blank volume solid (512 cells), all walls (296), one
 chosen +Y wall (64 at y=7) and two chosen walls (120 union cells), and records
-the bounded 16³ large-volume edit metrics (4,097 cells; fill 7.7 ms, brush
-down 3.5 ms, up 2 ms). Full mesh rebuilds are O(cells + exposed faces);
-chunked dirty-region remesh is the next step for very large sparse volumes.
+the bounded 16³ large-volume edit metrics (4,097 cells; fill 6.9 ms, brush
+down 2 ms, up 0.8 ms). It then reloads the slice scene, right-clicks a railing
+object in the world view and asserts the same object actions plus world-only
+Add object, hovers Add object and checks the submenu matches the sidebar
+dropdown exactly (groups, options, order, viewport clamping and side placement),
+clicks Blank and Plane through the submenu, and right-clicks empty world space
+to get Add object only. Finally it fills a 96×96×8 chunk probe (73,728 cells),
+asserts retained single-draw operation across 9 chunks, paints one cell and
+asserts only 1 chunk rebuilds (`metrics.chunkedEdit`). Full mesh rebuilds for
+mixed shapes remain O(cells + exposed faces).
 
 ## Testing protocol
 
@@ -4543,7 +4617,7 @@ interpretable.
   distance, default Select mode, the Extrude label, placeholder selection and
   the sliding highlight's mid-transition position.
 
-- Voxel Studio checks: `node tools/voxel-edit-check.mjs` (157 assertions) covers
+- Voxel Studio checks: `node tools/voxel-edit-check.mjs` (177 assertions) covers
   block shape geometry (cubes, bottom/top slabs, all 16 slope direction/height
   combinations), mixed-shape face culling, partial-shape raycasts and slab
   collision height, auto-grow world-position compensation and Trim, brushes and
@@ -4556,8 +4630,11 @@ interpretable.
   and blank-voxel flow, inspector and context-menu Edit Voxel re-entry,
   Duplicate/Delete/Rename/visibility across voxel and non-voxel rows,
   Escape closing the menu, selection fill solid/all-walls/chosen-walls counts,
-  bounded 16³ edit timing, and screenshots `out/voxel-edit-check/studio.png`
-  and `blank-studio.png`.
+  bounded 16³ edit timing, world-view right-click picking, the hover-expanded
+  Add object submenu matching the sidebar options and running Blank/Plane,
+  empty-world Add object-only menu, chunk signature/edit metadata, 96×96×8
+  chunked single-draw rendering and dirty-chunk rebuild counts, and screenshots
+  `out/voxel-edit-check/studio.png` and `blank-studio.png`.
 
 - Project checks: `node tools/project-check.mjs` serializes the live scene,
   saves/reopens it through OPFS, exports/imports a bundle, loads the same
@@ -5366,11 +5443,15 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
     supports solid, all-wall and chosen-wall modes. Performance is now numeric
     occupancy/dense-grid meshing with per-volume caches and direct packed GPU
     uploads (60k dense cells ~10 ms; 30k sparse/180k faces ~73 ms; 4k-cell
-    brush edits a few ms). Remaining limits: whole-volume remesh is not
-    chunked yet for 100k+ face volumes, auto-grow copies the full cell list,
-    one block shape per cell, slopes are cardinal wedges, no text commands, no
-    material graphs/lighting/AO on voxels, and B4's 2D slice editor, greedy
-    meshing and extra paint/carve shortcuts remain future work. Retained WebGPU rejects voxel objects (no document texture),
+    brush edits a few ms) plus greedy meshing and 32³ incremental chunks for
+    large all-cube volumes (test level 60 FPS continuous; 1-of-9 chunk rebuild
+    on a 73k-cell paint). Remaining limits: mixed-shape and auto-grow/paste
+    edits still rebuild all geometry, chunk edits re-upload the concatenated
+    buffer, per-chunk GPU edits would need fixed slots or multi-draw, high-face
+    sparse volumes still do O(faces) work, one block shape per cell, slopes are
+    cardinal wedges, no text commands, no material graphs/lighting/AO on
+    voxels, and B4's 2D slice editor and extra paint/carve shortcuts remain
+    future work. Retained WebGPU rejects voxel objects (no document texture),
     so Auto uses retained WebGL2 and explicit WebGPU falls back to CPU. Image
     import still caps the palette at 256 colours and quantises larger images to
     6 levels per channel.

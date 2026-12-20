@@ -557,13 +557,24 @@ export function createVoxelStudio(host) {
     if (!event) host.requestRender(1);
   }
 
+  let statsFrame = 0;
+  function scheduleStatsRefresh() {
+    if (statsFrame) return;
+    // Render runs first on the next frame and caches the packed mesh stats;
+    // reading them after that avoids a second greedy analysis on every edit.
+    statsFrame = requestAnimationFrame(() => {
+      statsFrame = 0;
+      if (state.active) updateStats();
+    });
+  }
+
   function afterMutation({ refreshPalette = true, stats = true } = {}) {
     const paletteSig = (volume()?.palette || []).join('|');
     if (refreshPalette && paletteSig !== state.paletteSignature) {
       state.paletteSignature = paletteSig;
       renderPalette();
     }
-    if (stats) updateStats();
+    if (stats) scheduleStatsRefresh();
     updateSelectionInfo();
     if (state.selection) {
       const v = volume();
@@ -1294,6 +1305,10 @@ export function createVoxelStudio(host) {
 
   function exit() {
     if (!state.active) return false;
+    if (statsFrame) {
+      cancelAnimationFrame(statsFrame);
+      statsFrame = 0;
+    }
     if (state.stroke) {
       if (state.stroke.frame) cancelAnimationFrame(state.stroke.frame);
       const stroke = state.stroke;

@@ -218,11 +218,60 @@ function boundaryNeighbor(face) {
 // stats panel, retained WebGL2 upload and CPU fallback from meshing the same
 // volume twice. `voxelMeshPacked` writes the backend's 12-float interleaved
 // layout directly, avoiding a second full-size copy in uploadMesh.
-const attributeMeshCache = new WeakMap();
-const packedMeshCache = new WeakMap();
+// Keep only recent immutable volumes: history snapshots retain old volume
+// objects, so a WeakMap of multi-megabyte meshes would keep every undo step's
+// geometry alive and bloat memory during long voxel editing sessions.
+function lruCache(limit) {
+  const map = new Map();
+  return {
+    get(key) {
+      if (!map.has(key)) return undefined;
+      const value = map.get(key);
+      map.delete(key);
+      map.set(key, value);
+      return value;
+    },
+    set(key, value) {
+      map.delete(key);
+      map.set(key, value);
+      while (map.size > limit) map.delete(map.keys().next().value);
+    },
+  };
+}
+const attributeMeshCache = lruCache(4);
+const packedMeshCache = lruCache(4);
 const voxelStatsCache = new WeakMap();
+const rayMetaCache = new WeakMap();
+const GREEDY_MIN_CELLS = 1024;
 
-function analyzeVoxelVolume(volume) {
+const GREEDY_DIRECTIONS = [
+  { face: 0, axis: 2, sign: 1, uAxis: 0, vAxis: 1 }, // +Z front
+  { face: 1, axis: 2, sign: -1, uAxis: 0, vAxis: 1 }, // -Z back
+  { face: 2, axis: 0, sign: 1, uAxis: 1, vAxis: 2 }, // +X right
+  { face: 3, axis: 0, sign: -1, uAxis: 1, vAxis: 2 }, // -X left
+  { face: 4, axis: 1, sign: 1, uAxis: 0, vAxis: 2 }, // +Y top
+  { face: 5, axis: 1, sign: -1, uAxis: 0, vAxis: 2 }, // -Y bottom
+];
+
+function colourKeyOf(colour) {
+  return ((Math.round(colour[0] * 255) << 16) | (Math.round(colour[1] * 255) << 8) | Math.round(colour[2] * 255)) >>> 0;
+}
+
+// Four outward-wound corners for a merged cube face rectangle in cell-index
+// coordinates. `plane` is the boundary coordinate along the normal axis; u0/v0
+// are cell start coordinates and w/h are merged extents along uAxis/vAxis.
+function greedyQuadCorners(faceIndex, plane, u0, v0, w, h) {
+  const u1 = u0 + w;
+  const v1 = v0 + h;
+  if (faceIndex === 0) return [u0, v0, plane, u1, v0, plane, u1, v1, plane, u0, v1, plane];
+  if (faceIndex === 1) return [u1, v0, plane, u0, v0, plane, u0, v1, plane, u1, v1, plane];
+  if (faceIndex === 2) return [plane, u0, v1, plane, u0, v0, plane, u1, v0, plane, u1, v1];
+  if (faceIndex === 3) return [plane, u0, v0, plane, u0, v1, plane, u1, v1, plane, u1, v0];
+  if (faceIndex === 4) return [u0, plane, v1, u1, plane, v1, u1, plane, v0, u0, plane, v0];
+  return [u0, plane, v0, u1, plane, v0, u1, plane, v1, u0, plane, v1];
+}
+
+function analyzeVoxelVolume(volume, { collectQuads = false } = {}) {
   const dims = volume?.dimensions || [0, 0, 0];
   const dx = Math.max(1, Math.ceil(Number(dims[0]) || 0));
   const dy = Math.max(1, Math.ceil(Number(dims[1]) || 0));
@@ -240,11 +289,14 @@ function analyzeVoxelVolume(volume) {
   const dense = paddedCount <= 3_000_000 && (paddedCount <= 65_536 || cells.length * 24 >= paddedCount);
   const grid = dense ? new Uint8Array(paddedCount) : null;
   const occupancy = dense ? null : new Map();
+  const cellKeys = new Int32Array(cells.length);
   let allCubes = true;
-  for (const cell of cells) {
+  for (let i = 0; i < cells.length; i++) {
+    const cell = cells[i];
     const code = cell.s ? voxelShapeCode(cell) : 'cube';
     if (code !== 'cube') allCubes = false;
     const key = (cell.x + 1) * strideX + (cell.y + 1) * strideY + (cell.z + 1) * strideZ;
+    cellKeys[i] = key;
     if (dense) grid[key] = code === 'cube' ? 1 : 2;
     else occupancy.set(key, code === 'cube' ? 1 : 2);
   }
@@ -259,16 +311,108 @@ function analyzeVoxelVolume(volume) {
   const faceKeyDeltas = FACES.map((face) => (
     face.normal[0] * strideX + face.normal[1] * strideY + face.normal[2] * strideZ
   ));
+  const lookup = (key) => (dense ? grid[key] : (occupancy.get(key) || 0));
+
+  // Greedy meshing merges coplanar same-colour cube faces into rectangles.
+  // Only large all-cube volumes pay for the merge; smaller and mixed-shape
+  // volumes keep exact per-face counts (the 672-face railing, block probes).
+  if (allCubes && cells.length >= GREEDY_MIN_CELLS) {
+    const colourByKey = new Map();
+    const paletteColorKeys = new Array(paletteColors.length);
+    for (let i = 0; i < paletteColors.length; i++) {
+      const colour = paletteColors[i] || WHITE_RGB;
+      const key = colourKeyOf(colour);
+      paletteColorKeys[i] = key;
+      if (!colourByKey.has(key)) colourByKey.set(key, colour);
+    }
+    const quads = collectQuads ? [] : null;
+    let quadCount = 0;
+    const gridDims = [dx, dy, dz];
+    for (const dir of GREEDY_DIRECTIONS) {
+      const du = gridDims[dir.uAxis];
+      const dv = gridDims[dir.vAxis];
+      const planes = new Map();
+      const faceDelta = faceKeyDeltas[dir.face];
+      for (let i = 0; i < cells.length; i++) {
+        if (lookup(cellKeys[i] + faceDelta) !== 0) continue;
+        const cell = cells[i];
+        let colour;
+        if (!overrides) {
+          colour = paletteColors[cell.c] || WHITE_RGB;
+        } else {
+          const entry = overrides[`${cell.x},${cell.y},${cell.z}`];
+          const cellOverride = entry && typeof entry === 'object' ? entry : null;
+          colour = cellFaceColour(cell, FACES[dir.face], paletteColors, overrides, cellOverride, hasGlobalOverrides ? overrides : null);
+          const key = colourKeyOf(colour);
+          if (!colourByKey.has(key)) colourByKey.set(key, colour);
+        }
+        const colorKey = colourKeyOf(colour);
+        const planeCoord = cell[dir.axis === 0 ? 'x' : dir.axis === 1 ? 'y' : 'z'] + (dir.sign > 0 ? 1 : 0);
+        let plane = planes.get(planeCoord);
+        if (!plane) {
+          plane = new Map();
+          planes.set(planeCoord, plane);
+        }
+        const u = cell[dir.uAxis === 0 ? 'x' : dir.uAxis === 1 ? 'y' : 'z'];
+        const v = cell[dir.vAxis === 0 ? 'x' : dir.vAxis === 1 ? 'y' : 'z'];
+        plane.set(u + v * du, colorKey);
+      }
+      for (const [planeCoord, plane] of planes) {
+        const entries = [...plane.entries()];
+        entries.sort((a, b) => {
+          const va = Math.floor(a[0] / du);
+          const vb = Math.floor(b[0] / du);
+          return (va - vb) || ((a[0] % du) - (b[0] % du));
+        });
+        const used = new Set();
+        for (const [rawKey, colorKey] of entries) {
+          if (used.has(rawKey)) continue;
+          const v0 = Math.floor(rawKey / du);
+          const u0 = rawKey - v0 * du;
+          let w = 1;
+          while (u0 + w < du) {
+            const key = v0 * du + u0 + w;
+            if (plane.get(key) !== colorKey || used.has(key)) break;
+            w += 1;
+          }
+          let h = 1;
+          outer: while (v0 + h < dv) {
+            for (let i = 0; i < w; i++) {
+              const key = (v0 + h) * du + u0 + i;
+              if (plane.get(key) !== colorKey || used.has(key)) break outer;
+            }
+            h += 1;
+          }
+          for (let j = 0; j < h; j++) {
+            for (let i = 0; i < w; i++) used.add((v0 + j) * du + u0 + i);
+          }
+          quadCount += 1;
+          if (quads) {
+            quads.push({
+              face: dir.face,
+              corners: greedyQuadCorners(dir.face, planeCoord, u0, v0, w, h),
+              colour: colourByKey.get(colorKey) || WHITE_RGB,
+            });
+          }
+        }
+      }
+    }
+    return {
+      cells, occupancy, dense, grid, allCubes, strideX, strideY, strideZ, offsets, cellSize,
+      paletteColors, overrides, hasGlobalOverrides, faceKeyDeltas, cellKeys,
+      greedy: true, greedyQuads: quads, vertexCount: quadCount * 6, faceCount: quadCount,
+    };
+  }
+
   let vertexCount = 0;
   let faceCount = 0;
-  for (const cell of cells) {
-    const key = (cell.x + 1) * strideX + (cell.y + 1) * strideY + (cell.z + 1) * strideZ;
+  for (let i = 0; i < cells.length; i++) {
+    const cell = cells[i];
+    const key = cellKeys[i];
     const shape = allCubes ? 'cube' : (cell.s ? voxelShapeCode(cell) : 'cube');
     if (shape === 'cube') {
       for (let f = 0; f < FACES.length; f++) {
-        const neighbourKey = key + faceKeyDeltas[f];
-        const neighbour = dense ? grid[neighbourKey] : (occupancy.get(neighbourKey) || 0);
-        if (allCubes ? neighbour !== 0 : neighbour === 1) continue;
+        if (lookup(key + faceKeyDeltas[f]) !== 0 && (allCubes || lookup(key + faceKeyDeltas[f]) === 1)) continue;
         vertexCount += 6;
         faceCount += 1;
       }
@@ -278,8 +422,7 @@ function analyzeVoxelVolume(volume) {
     for (const face of faces) {
       if (face.boundary) {
         const off = face.boundary;
-        const neighbourKey = key + off[0] * strideX + off[1] * strideY + off[2] * strideZ;
-        const neighbour = dense ? grid[neighbourKey] : (occupancy.get(neighbourKey) || 0);
+        const neighbour = lookup(key + off[0] * strideX + off[1] * strideY + off[2] * strideZ);
         if (neighbour === 1) continue;
       }
       vertexCount += face.tri.length;
@@ -288,11 +431,67 @@ function analyzeVoxelVolume(volume) {
   }
   return {
     cells, occupancy, dense, grid, allCubes, strideX, strideY, strideZ, offsets, cellSize,
-    paletteColors, overrides, hasGlobalOverrides, faceKeyDeltas, vertexCount, faceCount,
+    paletteColors, overrides, hasGlobalOverrides, faceKeyDeltas, cellKeys,
+    greedy: false, greedyQuads: null, vertexCount, faceCount,
   };
 }
 
+function fillGreedyAttribute(analysis) {
+  const { greedyQuads, offsets, cellSize, vertexCount } = analysis;
+  const positions = new Float32Array(vertexCount * 3);
+  const normals = new Float32Array(vertexCount * 3);
+  const colors = new Float32Array(vertexCount * 4);
+  let vp = 0;
+  let cp = 0;
+  for (const quad of greedyQuads) {
+    const normal = FACES[quad.face].normal;
+    const colour = quad.colour;
+    for (let o = 0; o < QUAD_ORDER.length; o++) {
+      const base = QUAD_ORDER[o] * 3;
+      positions[vp] = (quad.corners[base] - offsets[0]) * cellSize;
+      positions[vp + 1] = (quad.corners[base + 1] - offsets[1]) * cellSize;
+      positions[vp + 2] = (quad.corners[base + 2] - offsets[2]) * cellSize;
+      normals[vp] = normal[0];
+      normals[vp + 1] = normal[1];
+      normals[vp + 2] = normal[2];
+      vp += 3;
+      colors[cp] = colour[0];
+      colors[cp + 1] = colour[1];
+      colors[cp + 2] = colour[2];
+      colors[cp + 3] = 1;
+      cp += 4;
+    }
+  }
+  return { positions, normals, colors };
+}
+
+function fillGreedyPacked(analysis) {
+  const { greedyQuads, offsets, cellSize, vertexCount } = analysis;
+  const data = new Float32Array(vertexCount * 12);
+  let dp = 0;
+  for (const quad of greedyQuads) {
+    const normal = FACES[quad.face].normal;
+    const colour = quad.colour;
+    for (let o = 0; o < QUAD_ORDER.length; o++) {
+      const base = QUAD_ORDER[o] * 3;
+      data[dp] = (quad.corners[base] - offsets[0]) * cellSize;
+      data[dp + 1] = (quad.corners[base + 1] - offsets[1]) * cellSize;
+      data[dp + 2] = (quad.corners[base + 2] - offsets[2]) * cellSize;
+      data[dp + 3] = normal[0];
+      data[dp + 4] = normal[1];
+      data[dp + 5] = normal[2];
+      data[dp + 8] = colour[0];
+      data[dp + 9] = colour[1];
+      data[dp + 10] = colour[2];
+      data[dp + 11] = 1;
+      dp += 12;
+    }
+  }
+  return data;
+}
+
 function fillAttributeGeometry(analysis) {
+  if (analysis.greedy) return fillGreedyAttribute(analysis);
   const {
     cells, occupancy, dense, grid, allCubes, strideX, strideY, strideZ, offsets, cellSize,
     paletteColors, overrides, hasGlobalOverrides, faceKeyDeltas, vertexCount,
@@ -376,6 +575,7 @@ function fillAttributeGeometry(analysis) {
 }
 
 function fillPackedGeometry(analysis) {
+  if (analysis.greedy) return fillGreedyPacked(analysis);
   const {
     cells, occupancy, dense, grid, allCubes, strideX, strideY, strideZ, offsets, cellSize,
     paletteColors, overrides, hasGlobalOverrides, faceKeyDeltas, vertexCount,
@@ -471,7 +671,7 @@ export function voxelMesh(volume) {
     const cached = attributeMeshCache.get(volume);
     if (cached) return cached;
   }
-  const analysis = analyzeVoxelVolume(volume);
+  const analysis = analyzeVoxelVolume(volume, { collectQuads: true });
   const attributes = fillAttributeGeometry(analysis);
   const stats = cacheStats(volume, analysis);
   const mesh = {
@@ -492,7 +692,7 @@ export function voxelMeshPacked(volume) {
     const cached = packedMeshCache.get(volume);
     if (cached) return cached;
   }
-  const analysis = analyzeVoxelVolume(volume);
+  const analysis = analyzeVoxelVolume(volume, { collectQuads: true });
   const data = fillPackedGeometry(analysis);
   const stats = cacheStats(volume, analysis);
   const mesh = {
@@ -506,13 +706,276 @@ export function voxelMeshPacked(volume) {
   return mesh;
 }
 
+export function voxelChunkKey(cx, cy, cz) {
+  return cx + cy * 64 + cz * 4096;
+}
+
+function hashMix(hash, value) {
+  return Math.imul(hash ^ (value >>> 0), 16777619) >>> 0;
+}
+
+function hashText(hash, text) {
+  if (!text) return hashMix(hash, 0);
+  const str = String(text);
+  let h = hash;
+  for (let i = 0; i < str.length; i++) h = hashMix(h, str.charCodeAt(i) + i);
+  return hashMix(h, str.length);
+}
+
+/**
+ * Split a large all-cube volume into fixed chunks and return a content hash per
+ * chunk (including a 1-cell halo so an edit at a chunk boundary invalidates the
+ * adjacent chunk too). The editor's retained renderer reuses the packed GPU
+ * meshes of unchanged chunks instead of remeshing a 60k+ cell level per brush
+ * move. Returns `eligible: false` for mixed shapes or small volumes.
+ */
+export function voxelChunkSignatures(volume, chunkSize = 32) {
+  const cells = volume?.cells || [];
+  const dims = volume?.dimensions || [0, 0, 0];
+  const eligibleBase = cells.length >= GREEDY_MIN_CELLS && dims[0] > chunkSize
+    || cells.length >= GREEDY_MIN_CELLS && dims[1] > chunkSize
+    || cells.length >= GREEDY_MIN_CELLS && dims[2] > chunkSize;
+  if (!eligibleBase) return { eligible: false, chunkSize, chunks: new Map(), volumeKey: 0 };
+  for (const cell of cells) {
+    if (cell.s && !shapeIsCube(voxelShapeCode(cell))) {
+      return { eligible: false, chunkSize, chunks: new Map(), volumeKey: 0 };
+    }
+  }
+  let volumeKey = 2166136261;
+  volumeKey = hashMix(volumeKey, dims[0]);
+  volumeKey = hashMix(volumeKey, dims[1]);
+  volumeKey = hashMix(volumeKey, dims[2]);
+  volumeKey = hashText(volumeKey, String(volume.cellSize ?? 1));
+  volumeKey = hashText(volumeKey, (volume.palette || []).join('|'));
+  if (volume.faces && typeof volume.faces === 'object') {
+    volumeKey = hashText(volumeKey, JSON.stringify(volume.faces));
+  } else {
+    volumeKey = hashMix(volumeKey, 0);
+  }
+  volumeKey = hashMix(volumeKey, chunkSize);
+  const cxCount = Math.ceil(dims[0] / chunkSize);
+  const cyCount = Math.ceil(dims[1] / chunkSize);
+  const czCount = Math.ceil(dims[2] / chunkSize);
+  const chunks = new Map();
+  const accumulate = (cx, cy, cz, cellHash) => {
+    if (cx < 0 || cy < 0 || cz < 0 || cx >= cxCount || cy >= cyCount || cz >= czCount) return;
+    const key = voxelChunkKey(cx, cy, cz);
+    let entry = chunks.get(key);
+    if (!entry) {
+      entry = { key, cx, cy, cz, hash: 2166136261 };
+      chunks.set(key, entry);
+    }
+    entry.hash = hashMix(entry.hash, cellHash);
+  };
+  for (const cell of cells) {
+    let h = 2166136261;
+    h = hashMix(h, cell.x + 4096);
+    h = hashMix(h, cell.y + 4096);
+    h = hashMix(h, cell.z + 4096);
+    h = hashMix(h, cell.c + 1);
+    const cx = Math.floor(cell.x / chunkSize);
+    const cy = Math.floor(cell.y / chunkSize);
+    const cz = Math.floor(cell.z / chunkSize);
+    accumulate(cx, cy, cz, h);
+    const lx = cell.x - cx * chunkSize;
+    const ly = cell.y - cy * chunkSize;
+    const lz = cell.z - cz * chunkSize;
+    if (lx === 0) accumulate(cx - 1, cy, cz, h);
+    if (lx === chunkSize - 1) accumulate(cx + 1, cy, cz, h);
+    if (ly === 0) accumulate(cx, cy - 1, cz, h);
+    if (ly === chunkSize - 1) accumulate(cx, cy + 1, cz, h);
+    if (lz === 0) accumulate(cx, cy, cz - 1, h);
+    if (lz === chunkSize - 1) accumulate(cx, cy, cz + 1, h);
+  }
+  return { eligible: true, chunkSize, chunks, volumeKey };
+}
+
+/**
+ * Build one chunk's packed interleaved geometry for a large all-cube volume.
+ * Faces are culled against a 1-cell halo from neighbouring chunks and merged
+ * greedily within the chunk; world positions still use the full volume's
+ * centring and cell size, so chunk meshes line up exactly with a full mesh.
+ */
+export function voxelChunkMeshPacked(volume, chunk, chunkSize = 32) {
+  const dims = volume?.dimensions || [0, 0, 0];
+  const cellSize = Math.max(1e-6, Number(volume?.cellSize) || 1);
+  const offsets = [dims[0] / 2, dims[1] / 2, dims[2] / 2];
+  const x0 = chunk.cx * chunkSize;
+  const y0 = chunk.cy * chunkSize;
+  const z0 = chunk.cz * chunkSize;
+  const cw = Math.min(chunkSize, dims[0] - x0);
+  const ch = Math.min(chunkSize, dims[1] - y0);
+  const cd = Math.min(chunkSize, dims[2] - z0);
+  if (cw <= 0 || ch <= 0 || cd <= 0) {
+    return { data: new Float32Array(0), vertexCount: 0, triangleCount: 0, faces: 0, voxels: 0 };
+  }
+  const sx = cw + 2;
+  const sy = ch + 2;
+  const sz = cd + 2;
+  const grid = new Uint8Array(sx * sy * sz);
+  const cells = volume.cells || [];
+  const padKey = (x, y, z) => (x - x0 + 1) + (y - y0 + 1) * sx + (z - z0 + 1) * sx * sy;
+  // Locate the z range in the sorted compact cell list (binary search), then
+  // populate the chunk occupancy plus its 1-cell halo.
+  const zLow = z0 - 1;
+  const zHigh = Math.min(dims[2], z0 + cd + 1);
+  let lo = 0;
+  let hi = cells.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (cells[mid].z < zLow) lo = mid + 1;
+    else hi = mid;
+  }
+  const chunkCells = [];
+  for (let i = lo; i < cells.length; i++) {
+    const cell = cells[i];
+    if (cell.z >= zHigh) break;
+    if (cell.x < x0 - 1 || cell.x > x0 + cw || cell.y < y0 - 1 || cell.y > y0 + ch) continue;
+    grid[padKey(cell.x, cell.y, cell.z)] = 1;
+    if (cell.x >= x0 && cell.x < x0 + cw && cell.y >= y0 && cell.y < y0 + ch && cell.z >= z0 && cell.z < z0 + cd) {
+      chunkCells.push(cell);
+    }
+  }
+  if (!chunkCells.length) {
+    return { data: new Float32Array(0), vertexCount: 0, triangleCount: 0, faces: 0, voxels: 0 };
+  }
+  const paletteColors = (volume.palette || []).map((hex) => {
+    const [r, g, b] = hexRgb(hex);
+    return [r / 255, g / 255, b / 255];
+  });
+  const overrides = volume.faces && typeof volume.faces === 'object' ? volume.faces : null;
+  const hasGlobalOverrides = overrides
+    ? FACES.some((face) => typeof overrides[face.name] === 'string')
+    : false;
+  const colourByKey = new Map();
+  const paletteColorKeys = paletteColors.map((colour) => {
+    const key = colourKeyOf(colour || WHITE_RGB);
+    if (!colourByKey.has(key)) colourByKey.set(key, colour || WHITE_RGB);
+    return key;
+  });
+  const base = [x0, y0, z0];
+  const localDeltas = FACES.map((face) => face.normal[0] + face.normal[1] * sx + face.normal[2] * sx * sy);
+  const quads = [];
+  const localDims = [cw, ch, cd];
+  for (const dir of GREEDY_DIRECTIONS) {
+    const du = localDims[dir.uAxis];
+    const dv = localDims[dir.vAxis];
+    const planes = new Map();
+    const delta = localDeltas[dir.face];
+    for (const cell of chunkCells) {
+      const key = padKey(cell.x, cell.y, cell.z);
+      if (grid[key + delta] !== 0) continue;
+      let colour;
+      if (!overrides) {
+        colour = paletteColors[cell.c] || WHITE_RGB;
+      } else {
+        const entry = overrides[`${cell.x},${cell.y},${cell.z}`];
+        const cellOverride = entry && typeof entry === 'object' ? entry : null;
+        colour = cellFaceColour(cell, FACES[dir.face], paletteColors, overrides, cellOverride, hasGlobalOverrides ? overrides : null);
+        const keyOut = colourKeyOf(colour);
+        if (!colourByKey.has(keyOut)) colourByKey.set(keyOut, colour);
+      }
+      const colorKey = overrides ? colourKeyOf(colour) : (paletteColorKeys[cell.c] ?? 0xffffff);
+      const lx = cell.x - x0;
+      const ly = cell.y - y0;
+      const lz = cell.z - z0;
+      const local = [lx, ly, lz];
+      const planeCoord = local[dir.axis] + (dir.sign > 0 ? 1 : 0);
+      let plane = planes.get(planeCoord);
+      if (!plane) {
+        plane = new Map();
+        planes.set(planeCoord, plane);
+      }
+      plane.set(local[dir.uAxis] + local[dir.vAxis] * du, colorKey);
+    }
+    for (const [planeCoord, plane] of planes) {
+      const entries = [...plane.entries()];
+      entries.sort((a, b) => {
+        const va = Math.floor(a[0] / du);
+        const vb = Math.floor(b[0] / du);
+        return (va - vb) || ((a[0] % du) - (b[0] % du));
+      });
+      const used = new Set();
+      for (const [rawKey, colorKey] of entries) {
+        if (used.has(rawKey)) continue;
+        const v0 = Math.floor(rawKey / du);
+        const u0 = rawKey - v0 * du;
+        let w = 1;
+        while (u0 + w < du) {
+          const key = v0 * du + u0 + w;
+          if (plane.get(key) !== colorKey || used.has(key)) break;
+          w += 1;
+        }
+        let h = 1;
+        outer: while (v0 + h < dv) {
+          for (let i = 0; i < w; i++) {
+            const key = (v0 + h) * du + u0 + i;
+            if (plane.get(key) !== colorKey || used.has(key)) break outer;
+          }
+          h += 1;
+        }
+        for (let j = 0; j < h; j++) {
+          for (let i = 0; i < w; i++) used.add((v0 + j) * du + u0 + i);
+        }
+        const globalPlane = base[dir.axis] + planeCoord;
+        const globalU = base[dir.uAxis] + u0;
+        const globalV = base[dir.vAxis] + v0;
+        quads.push({
+          face: dir.face,
+          corners: greedyQuadCorners(dir.face, globalPlane, globalU, globalV, w, h),
+          colour: colourByKey.get(colorKey) || WHITE_RGB,
+        });
+      }
+    }
+  }
+  const vertexCount = quads.length * 6;
+  const data = new Float32Array(vertexCount * 12);
+  let dp = 0;
+  for (const quad of quads) {
+    const normal = FACES[quad.face].normal;
+    const colour = quad.colour;
+    for (let o = 0; o < QUAD_ORDER.length; o++) {
+      const corner = QUAD_ORDER[o] * 3;
+      data[dp] = (quad.corners[corner] - offsets[0]) * cellSize;
+      data[dp + 1] = (quad.corners[corner + 1] - offsets[1]) * cellSize;
+      data[dp + 2] = (quad.corners[corner + 2] - offsets[2]) * cellSize;
+      data[dp + 3] = normal[0];
+      data[dp + 4] = normal[1];
+      data[dp + 5] = normal[2];
+      data[dp + 8] = colour[0];
+      data[dp + 9] = colour[1];
+      data[dp + 10] = colour[2];
+      data[dp + 11] = 1;
+      dp += 12;
+    }
+  }
+  return {
+    data,
+    vertexCount,
+    triangleCount: vertexCount / 3,
+    faces: quads.length,
+    voxels: volume.cells?.length || 0,
+  };
+}
+
+/** Store externally computed face/vertex counts for a volume (chunked meshes). */
+export function registerVoxelMeshStats(volume, stats) {
+  if (!volume || typeof volume !== 'object' || !stats) return;
+  voxelStatsCache.set(volume, {
+    faces: Number(stats.faces) || 0,
+    vertices: Number(stats.vertices) || 0,
+    triangles: Number(stats.triangles) || 0,
+    voxels: Number(stats.voxels ?? volume.cells?.length) || 0,
+  });
+}
+
 /** Face/vertex counts without allocating mesh arrays; cached per immutable volume. */
 export function voxelMeshStats(volume) {
   if (volume && typeof volume === 'object') {
     const cached = voxelStatsCache.get(volume);
     if (cached) return cached;
   }
-  const analysis = analyzeVoxelVolume(volume);
+  const analysis = analyzeVoxelVolume(volume, { collectQuads: false });
   return cacheStats(volume, analysis);
 }
 
@@ -595,12 +1058,39 @@ export function voxelRaycast(volume, origin, direction) {
     tMax = Math.min(tMax, t2);
     if (tMin > tMax) return null;
   }
-  const occupancy = new Map();
-  for (const cell of volume.cells) occupancy.set(`${cell.x},${cell.y},${cell.z}`, cell);
-  let onlyCubes = true;
-  for (const cell of volume.cells) {
-    if (!shapeIsCube(voxelShapeCode(cell))) { onlyCubes = false; break; }
+  // Cells stay sorted (z,y,x), so the DDA can binary-search the sparse list in
+  // O(log n) per step instead of rebuilding a string-keyed occupancy Map of the
+  // whole volume for every hover/click. A 67k-cell raycast drops from ~25 ms to
+  // well under 1 ms.
+  let meta = rayMetaCache.get(volume);
+  if (!meta) {
+    let onlyCubes = true;
+    for (const cell of volume.cells) {
+      if (cell.s && !shapeIsCube(voxelShapeCode(cell))) { onlyCubes = false; break; }
+    }
+    meta = { onlyCubes };
+    rayMetaCache.set(volume, meta);
   }
+  const { onlyCubes } = meta;
+  const cells = volume.cells;
+  const findCell = (x, y, z) => {
+    let lo = 0;
+    let hi = cells.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const entry = cells[mid];
+      if (entry.z === z) {
+        if (entry.y === y) {
+          if (entry.x === x) return entry;
+          if (entry.x < x) lo = mid + 1;
+          else hi = mid - 1;
+        } else if (entry.y < y) lo = mid + 1;
+        else hi = mid - 1;
+      } else if (entry.z < z) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return null;
+  };
   const startT = Math.max(0, tMin);
   const start = [
     p[0] + d[0] * startT,
@@ -619,7 +1109,7 @@ export function voxelRaycast(volume, origin, direction) {
   for (let guard = 0; guard < dims[0] + dims[1] + dims[2] + 8; guard++) {
     if (cell[0] < 0 || cell[1] < 0 || cell[2] < 0
       || cell[0] >= dims[0] || cell[1] >= dims[1] || cell[2] >= dims[2]) break;
-    const hit = occupancy.get(`${cell[0]},${cell[1]},${cell[2]}`);
+    const hit = findCell(cell[0], cell[1], cell[2]);
     if (hit) {
       const shape = voxelShapeCode(hit);
       if (onlyCubes || shape === 'cube') {

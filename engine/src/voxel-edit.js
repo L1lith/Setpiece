@@ -13,6 +13,34 @@ import {
 export const MAX_EDIT_DIMENSION = 512;
 export const MAX_BRUSH_RADIUS = 32;
 
+// Chunk-renderer edit metadata. Kept in a WeakMap so volumes serialize exactly
+// as before; tokens are numbers so edit records never retain a chain of old
+// volume objects.
+const editInfoCache = new WeakMap();
+const volumeTokenCache = new WeakMap();
+let nextVolumeToken = 1;
+export function voxelVolumeToken(volume) {
+  if (!volume || typeof volume !== 'object') return 0;
+  let token = volumeTokenCache.get(volume);
+  if (token == null) {
+    token = nextVolumeToken++;
+    volumeTokenCache.set(volume, token);
+  }
+  return token;
+}
+export function voxelVolumeEditInfo(volume) {
+  return volume && typeof volume === 'object' ? editInfoCache.get(volume) || null : null;
+}
+function recordEditInfo(volume, base, { cells = null, all = false, mixed = false } = {}) {
+  if (!volume || typeof volume !== 'object' || volume === base) return;
+  editInfoCache.set(volume, {
+    baseToken: voxelVolumeToken(base),
+    all: Boolean(all),
+    cells: all ? null : (cells || []),
+    mixed: Boolean(mixed),
+  });
+}
+
 const SHAPE_DIR_ROTATE_90 = { '+x': '-z', '-z': '-x', '-x': '+z', '+z': '+x' };
 const SHAPE_DIR_FLIP_X = { '+x': '-x', '-x': '+x', '+z': '+z', '-z': '-z' };
 const SHAPE_DIR_FLIP_Z = { '+x': '+x', '-x': '-x', '+z': '-z', '-z': '+z' };
@@ -36,6 +64,19 @@ function compareCells(a, b) {
 
 function sortedCells(cells) {
   return cells.slice().sort(compareCells);
+}
+
+function lowerBoundCell(cells, x, y, z) {
+  let lo = 0;
+  let hi = cells.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    const cell = cells[mid];
+    const cmp = (cell.z - z) || (cell.y - y) || (cell.x - x);
+    if (cmp < 0) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }
 
 function mergeSortedCells(first, second) {
@@ -201,6 +242,7 @@ export function trimVoxelVolume(volume) {
   }
   const out = { ...volume, dimensions: newDims, cells };
   if (nextFaces) out.faces = nextFaces;
+  recordEditInfo(out, volume, { all: true });
   return { volume: out, localOffset, resized: true };
 }
 
@@ -267,8 +309,37 @@ export function placeVoxelCells(volume, cells, {
   }
 
   const baseCells = base.cells || [];
+  // Fast path for brush-sized edits: binary-search and splice the sorted cell
+  // array instead of scanning/copying every cell in a 60k+ volume. Large fills
+  // keep the linear merge path below.
+  if (!grown.resized && targets.size <= 64) {
+    const nextCells = baseCells.slice();
+    const touched = [];
+    let changed = false;
+    for (const target of targets.values()) {
+      const index = lowerBoundCell(nextCells, target.x, target.y, target.z);
+      const existing = nextCells[index]
+        && nextCells[index].x === target.x && nextCells[index].y === target.y && nextCells[index].z === target.z
+        ? nextCells[index] : null;
+      if (existing && (onlyEmpty || !replace)) continue;
+      if (existing && existing.c === safeColor && (existing.s || 'cube') === nextShape) continue;
+      const next = { x: target.x, y: target.y, z: target.z, c: safeColor };
+      if (storedShape) next.s = storedShape;
+      if (existing) nextCells[index] = next;
+      else nextCells.splice(index, 0, next);
+      touched.push([target.x, target.y, target.z]);
+      changed = true;
+    }
+    if (!changed) {
+      return { volume, localOffset: grown.localOffset, shift: grown.shift, changed: false };
+    }
+    const out = { ...working, cells: nextCells };
+    recordEditInfo(out, volume, { cells: touched, mixed: shapeCode !== 'cube' });
+    return { volume: out, localOffset: grown.localOffset, shift: grown.shift, changed: true };
+  }
   const nextCells = [];
   const additions = [];
+  const touched = [];
   let changed = Boolean(grown.resized);
   for (const cell of baseCells) {
     const key = packKey(cell.x, cell.y, cell.z);
@@ -289,15 +360,18 @@ export function placeVoxelCells(volume, cells, {
     const next = { x: cell.x, y: cell.y, z: cell.z, c: safeColor };
     if (storedShape) next.s = storedShape;
     nextCells.push(next);
+    touched.push([cell.x, cell.y, cell.z]);
     changed = true;
   }
   for (const target of targets.values()) {
     const next = { x: target.x, y: target.y, z: target.z, c: safeColor };
     if (storedShape) next.s = storedShape;
     additions.push(next);
+    touched.push([target.x, target.y, target.z]);
     changed = true;
   }
   if (!changed) {
+    if (grown.resized) recordEditInfo(base, volume, { all: true });
     return { volume: grown.resized ? base : volume, localOffset: grown.localOffset, shift: grown.shift, changed: Boolean(grown.resized) };
   }
   let merged = nextCells;
@@ -306,20 +380,57 @@ export function placeVoxelCells(volume, cells, {
     merged = mergeSortedCells(nextCells, additions);
   }
   const out = { ...working, cells: merged };
+  recordEditInfo(out, volume, {
+    all: Boolean(grown.resized),
+    cells: grown.resized ? null : touched,
+    mixed: shapeCode !== 'cube',
+  });
   return { volume: out, localOffset: grown.localOffset, shift: grown.shift, changed: true };
 }
 
 /** Remove cells; never grows the volume. */
 export function eraseVoxelCells(volume, cells) {
   if (!cells || !cells.length) return { volume, localOffset: [0, 0, 0], changed: false };
-  const targets = new Set();
+  const targets = new Map();
   for (const cell of cells) {
     const x = Math.trunc(Number(Array.isArray(cell) ? cell[0] : cell.x) || 0);
     const y = Math.trunc(Number(Array.isArray(cell) ? cell[1] : cell.y) || 0);
     const z = Math.trunc(Number(Array.isArray(cell) ? cell[2] : cell.z) || 0);
-    targets.add(packKey(x, y, z));
+    const key = packKey(x, y, z);
+    if (!targets.has(key)) targets.set(key, { x, y, z });
+  }
+  if (targets.size <= 64) {
+    const nextCells = (volume.cells || []).slice();
+    const removedCells = [];
+    let changed = false;
+    let faces = volume.faces;
+    let facesCloned = false;
+    for (const target of targets.values()) {
+      const index = lowerBoundCell(nextCells, target.x, target.y, target.z);
+      const cell = nextCells[index];
+      if (!cell || cell.x !== target.x || cell.y !== target.y || cell.z !== target.z) continue;
+      nextCells.splice(index, 1);
+      removedCells.push([target.x, target.y, target.z]);
+      changed = true;
+      if (faces) {
+        const faceKey = cellKey(target.x, target.y, target.z);
+        if (faceKey in faces) {
+          if (!facesCloned) {
+            faces = { ...faces };
+            facesCloned = true;
+          }
+          delete faces[faceKey];
+        }
+      }
+    }
+    if (!changed) return { volume, localOffset: [0, 0, 0], changed: false };
+    const out = { ...volume, cells: nextCells };
+    if (facesCloned) out.faces = faces;
+    recordEditInfo(out, volume, { cells: removedCells });
+    return { volume: out, localOffset: [0, 0, 0], changed: true };
   }
   const kept = [];
+  const removedCells = [];
   let changed = false;
   let faces = volume.faces;
   let facesCloned = false;
@@ -329,6 +440,7 @@ export function eraseVoxelCells(volume, cells) {
       continue;
     }
     changed = true;
+    removedCells.push([cell.x, cell.y, cell.z]);
     if (faces) {
       const key = cellKey(cell.x, cell.y, cell.z);
       if (key in faces) {
@@ -343,6 +455,7 @@ export function eraseVoxelCells(volume, cells) {
   if (!changed) return { volume, localOffset: [0, 0, 0], changed: false };
   const out = { ...volume, cells: kept };
   if (facesCloned) out.faces = faces;
+  recordEditInfo(out, volume, { cells: removedCells });
   return { volume: out, localOffset: [0, 0, 0], changed: true };
 }
 
@@ -371,14 +484,66 @@ export function paintVoxelCells(volume, cells, {
   const shapeStored = shape != null ? storeVoxelShape(normalizeVoxelShape(shape)) : null;
   const shapeRequested = shape != null;
   const faceHex = faceColor != null ? normalizeVoxelHex(faceColor) : null;
-  const targets = new Set();
+  const targets = new Map();
   for (const cell of cells) {
     const x = Math.trunc(Number(Array.isArray(cell) ? cell[0] : cell.x) || 0);
     const y = Math.trunc(Number(Array.isArray(cell) ? cell[1] : cell.y) || 0);
     const z = Math.trunc(Number(Array.isArray(cell) ? cell[2] : cell.z) || 0);
-    targets.add(packKey(x, y, z));
+    const key = packKey(x, y, z);
+    if (!targets.has(key)) targets.set(key, { x, y, z });
+  }
+  if (targets.size <= 64) {
+    const sourceCells = working.cells || [];
+    const nextCells = sourceCells.slice();
+    const touched = [];
+    let faces = working.faces;
+    let facesCloned = false;
+    let changed = working !== volume;
+    for (const target of targets.values()) {
+      const index = lowerBoundCell(sourceCells, target.x, target.y, target.z);
+      const cell = sourceCells[index];
+      if (!cell || cell.x !== target.x || cell.y !== target.y || cell.z !== target.z) continue;
+      let next = cell;
+      if (colorIndex != null && next.c !== colorIndex) {
+        if (next === cell) next = { ...cell };
+        next.c = colorIndex;
+        changed = true;
+      }
+      if (shapeRequested) {
+        const nextShape = shapeStored || 'cube';
+        if ((next.s || 'cube') !== nextShape) {
+          if (next === cell) next = { ...cell };
+          if (shapeStored) next.s = shapeStored;
+          else delete next.s;
+          changed = true;
+        }
+      }
+      let cellTouched = next !== cell;
+      if (face && faceHex) {
+        if (!facesCloned) {
+          faces = faces ? { ...faces } : {};
+          facesCloned = true;
+        }
+        const key = cellKey(target.x, target.y, target.z);
+        const previous = faces[key] && typeof faces[key] === 'object' ? faces[key] : {};
+        faces[key] = { ...previous, [face]: faceHex };
+        changed = true;
+        cellTouched = true;
+      }
+      if (next !== cell) nextCells[index] = next;
+      if (cellTouched) touched.push([target.x, target.y, target.z]);
+    }
+    if (!changed) return { volume, localOffset: [0, 0, 0], changed: false };
+    const out = { ...working, cells: nextCells };
+    if (facesCloned) out.faces = faces;
+    recordEditInfo(out, volume, {
+      cells: touched,
+      mixed: Boolean(shapeRequested && shapeStored && shapeStored !== 'cube'),
+    });
+    return { volume: out, localOffset: [0, 0, 0], changed: true };
   }
   const nextCells = [];
+  const touched = [];
   let faces = working.faces;
   let facesCloned = false;
   let changed = working !== volume;
@@ -403,6 +568,7 @@ export function paintVoxelCells(volume, cells, {
       }
     }
     nextCells.push(next);
+    let cellTouched = next !== cell;
     if (face && faceHex) {
       if (!facesCloned) {
         faces = faces ? { ...faces } : {};
@@ -412,11 +578,17 @@ export function paintVoxelCells(volume, cells, {
       const previous = faces[key] && typeof faces[key] === 'object' ? faces[key] : {};
       faces[key] = { ...previous, [face]: faceHex };
       changed = true;
+      cellTouched = true;
     }
+    if (cellTouched) touched.push([cell.x, cell.y, cell.z]);
   }
   if (!changed) return { volume, localOffset: [0, 0, 0], changed: false };
   const out = { ...working, cells: nextCells };
   if (facesCloned) out.faces = faces;
+  recordEditInfo(out, volume, {
+    cells: touched,
+    mixed: Boolean(shapeRequested && shapeStored && shapeStored !== 'cube'),
+  });
   return { volume: out, localOffset: [0, 0, 0], changed: true };
 }
 
@@ -750,7 +922,10 @@ export function pasteVoxelClipboard(volume, clipboard, target = [0, 0, 0], {
     if (entry.faces) operations.push({ faceKey: key, faceName: null, facesValue: entry.faces });
     changed = true;
   }
-  if (!changed) return { volume: grown.resized ? working : volume, localOffset: grown.localOffset, shift: grown.shift, changed: grown.resized };
+  if (!changed) {
+    if (grown.resized) recordEditInfo(working, volume, { all: true });
+    return { volume: grown.resized ? working : volume, localOffset: grown.localOffset, shift: grown.shift, changed: grown.resized };
+  }
   let result = finalizeFromMap(working, map);
   const faceInserts = operations.filter((operation) => operation.facesValue);
   if (faceInserts.length) {
@@ -758,6 +933,7 @@ export function pasteVoxelClipboard(volume, clipboard, target = [0, 0, 0], {
     for (const operation of faceInserts) faces[operation.faceKey] = { ...operation.facesValue };
     result = { ...result, faces };
   }
+  recordEditInfo(result, volume, { all: true });
   return { volume: result, localOffset: grown.localOffset, shift: grown.shift, changed: true };
 }
 
@@ -856,12 +1032,14 @@ export function stackVoxelClipboard(volume, clipboard, {
     map.set(cellKey(x, y, z), next);
     changed = true;
   }
+  const stacked = finalizeFromMap(working, map, placements.map((placement) => ({
+    faceKey: cellKey(placement.coordinate[0] + cellShift[0], placement.coordinate[1] + cellShift[1], placement.coordinate[2] + cellShift[2]),
+    faceName: null,
+    facesValue: placement.entry.faces || null,
+  })));
+  if (changed) recordEditInfo(stacked, volume, { all: true });
   return {
-    volume: finalizeFromMap(working, map, placements.map((placement) => ({
-      faceKey: cellKey(placement.coordinate[0] + cellShift[0], placement.coordinate[1] + cellShift[1], placement.coordinate[2] + cellShift[2]),
-      faceName: null,
-      facesValue: placement.entry.faces || null,
-    }))),
+    volume: stacked,
     localOffset: grown.localOffset,
     shift: grown.shift,
     changed,
@@ -894,7 +1072,9 @@ export function replaceVoxelColor(volume, cells, toColor) {
     changed = true;
   }
   if (!changed) return { volume, localOffset: [0, 0, 0], changed: false };
-  return { volume: finalizeFromMap(working, map), localOffset: [0, 0, 0], changed: true };
+  const out = finalizeFromMap(working, map);
+  recordEditInfo(out, volume, { all: true });
+  return { volume: out, localOffset: [0, 0, 0], changed: true };
 }
 
 // --- Stable content digest for editor history -------------------------------
@@ -906,17 +1086,63 @@ export function voxelVolumeDigest(volume) {
   if (!volume || typeof volume !== 'object') return '';
   const cached = digestCache.get(volume);
   if (cached != null) return cached;
-  const parts = [
-    (volume.dimensions || []).join('x'),
-    String(volume.cellSize ?? 1),
-    (volume.palette || []).join(','),
-    (volume.cells || []).map((cell) => {
-      const shape = storeVoxelShape(cell.s);
-      return `${cell.x},${cell.y},${cell.z},${cell.c}${shape ? `:${shape}` : ''}`;
-    }).join(';'),
-    volume.faces ? JSON.stringify(volume.faces) : '',
-  ];
-  const digest = parts.join('|');
+  // Compact 64-bit-ish content hash instead of a full serialized cell string:
+  // history snapshots retain volumes, so a multi-megabyte string per undo step
+  // was both slow to build and a memory leak on large voxel levels. The cell
+  // loop inlines the FNV-style mixing to avoid ~500k function calls.
+  let h1 = 2166136261;
+  let h2 = 2246822519;
+  const mix = (value) => {
+    const v = value >>> 0;
+    h1 = Math.imul(h1 ^ v, 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ (v + 0x9e3779b9), 0x85ebca6b) >>> 0;
+  };
+  const mixText = (text) => {
+    if (!text) { mix(0); return; }
+    const str = String(text);
+    for (let i = 0; i < str.length; i++) mix(str.charCodeAt(i) + i);
+    mix(str.length);
+  };
+  const dims = volume.dimensions || [];
+  mix(dims.length);
+  for (const value of dims) mix(Number(value) || 0);
+  mixText(String(volume.cellSize ?? 1));
+  const palette = volume.palette || [];
+  mix(palette.length);
+  for (const entry of palette) mixText(entry);
+  const cells = volume.cells || [];
+  mix(cells.length);
+  for (let i = 0; i < cells.length; i++) {
+    const cell = cells[i];
+    let v = (cell.x + 4096) >>> 0;
+    h1 = Math.imul(h1 ^ v, 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ (v + 0x9e3779b9), 0x85ebca6b) >>> 0;
+    v = (cell.y + 4096) >>> 0;
+    h1 = Math.imul(h1 ^ v, 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ (v + 0x9e3779b9), 0x85ebca6b) >>> 0;
+    v = (cell.z + 4096) >>> 0;
+    h1 = Math.imul(h1 ^ v, 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ (v + 0x9e3779b9), 0x85ebca6b) >>> 0;
+    v = (cell.c + 1) >>> 0;
+    h1 = Math.imul(h1 ^ v, 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ (v + 0x9e3779b9), 0x85ebca6b) >>> 0;
+    const shape = cell.s ? String(cell.s) : '';
+    if (shape) {
+      for (let j = 0; j < shape.length; j++) {
+        v = (shape.charCodeAt(j) + j) >>> 0;
+        h1 = Math.imul(h1 ^ v, 16777619) >>> 0;
+        h2 = Math.imul(h2 ^ (v + 0x9e3779b9), 0x85ebca6b) >>> 0;
+      }
+      v = shape.length >>> 0;
+    } else {
+      v = 0;
+    }
+    h1 = Math.imul(h1 ^ v, 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ (v + 0x9e3779b9), 0x85ebca6b) >>> 0;
+  }
+  if (volume.faces && typeof volume.faces === 'object') mixText(JSON.stringify(volume.faces));
+  else mix(0);
+  const digest = `${dims.join('x')}|${cells.length}|${h1.toString(36)}${h2.toString(36)}`;
   digestCache.set(volume, digest);
   return digest;
 }

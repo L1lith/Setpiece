@@ -7,7 +7,15 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as M4 from '../engine/src/mat4.js';
-import { voxelMesh, voxelMeshPacked, voxelMeshStats, voxelRaycast, voxelCellShapeBoxes } from '../engine/src/voxel.js';
+import {
+  voxelMesh,
+  voxelMeshPacked,
+  voxelMeshStats,
+  voxelChunkSignatures,
+  voxelChunkMeshPacked,
+  voxelRaycast,
+  voxelCellShapeBoxes,
+} from '../engine/src/voxel.js';
 import {
   addVoxelPaletteColor,
   brushCells,
@@ -28,6 +36,8 @@ import {
   transformVoxelClipboard,
   trimVoxelVolume,
   voxelVolumeDigest,
+  voxelVolumeEditInfo,
+  voxelVolumeToken,
   wandSelectionCells,
 } from '../engine/src/voxel-edit.js';
 import {
@@ -285,6 +295,52 @@ const migratedVoxel = migrated.objects[0].voxel;
 check(migratedVoxel.cells[0].s === 'slab_top' || migratedVoxel.cells[1].s === 'slab_top',
   'scene migration keeps slab shapes');
 check(migratedVoxel.cells.some((cell) => cell.s === 'slope:+z:3'), 'scene migration keeps slope shapes');
+
+// Large all-cube volumes split into chunks; edits carry base-token metadata
+// so the retained renderer can rebuild only touched chunks.
+const chunkCells = [];
+for (let x = 0; x < 48; x++) for (let y = 0; y < 5; y++) for (let z = 0; z < 5; z++) {
+  chunkCells.push({ x, y, z, c: (x + y + z) % 2 });
+}
+chunkCells.sort((a, b) => (a.z - b.z) || (a.y - b.y) || (a.x - b.x));
+const chunkVolume = {
+  dimensions: [48, 8, 8],
+  palette: ['#ff9f43', '#4dabf7'],
+  cellSize: 1,
+  cells: chunkCells,
+};
+const beforeSignatures = voxelChunkSignatures(chunkVolume, 32);
+check(chunkCells.length === 1200 && beforeSignatures.eligible && beforeSignatures.chunks.size === 2,
+  `chunk signatures split the 48-wide volume into two chunks (${beforeSignatures.chunks.size})`);
+const chunkMeshA = voxelChunkMeshPacked(chunkVolume, [...beforeSignatures.chunks.values()].find((chunk) => chunk.cx === 0), 32);
+check(chunkMeshA.vertexCount > 0 && chunkMeshA.data instanceof Float32Array
+  && chunkMeshA.data.length === chunkMeshA.vertexCount * 12 && chunkMeshA.triangleCount === chunkMeshA.faces * 2,
+`chunk packed mesh layout ${chunkMeshA.vertexCount}/${chunkMeshA.faces}`);
+const placedChunk = placeVoxelCells(chunkVolume, [[10, 5, 2]], { color: 1 });
+const placedInfo = voxelVolumeEditInfo(placedChunk.volume);
+check(placedInfo && placedInfo.baseToken === voxelVolumeToken(chunkVolume) && !placedInfo.all && !placedInfo.mixed
+  && placedInfo.cells.length === 1 && placedInfo.cells[0].join(',') === '10,5,2',
+`place edit carries incremental chunk metadata (${JSON.stringify(placedInfo)})`);
+const afterSignatures = voxelChunkSignatures(placedChunk.volume, 32);
+const chunkKeyA = [...beforeSignatures.chunks.values()].find((chunk) => chunk.cx === 0).key;
+const chunkKeyB = [...beforeSignatures.chunks.values()].find((chunk) => chunk.cx === 1).key;
+check(afterSignatures.chunks.get(chunkKeyA).hash !== beforeSignatures.chunks.get(chunkKeyA).hash
+  && afterSignatures.chunks.get(chunkKeyB).hash === beforeSignatures.chunks.get(chunkKeyB).hash,
+'editing chunk 0 invalidates its hash and leaves chunk 1 reusable');
+const erasedChunk = eraseVoxelCells(chunkVolume, [[10, 0, 0]]);
+const erasedInfo = voxelVolumeEditInfo(erasedChunk.volume);
+check(erasedInfo && !erasedInfo.all && erasedInfo.cells.length === 1 && erasedInfo.cells[0].join(',') === '10,0,0',
+'erase edit carries its removed cell');
+const paintedChunk = paintVoxelCells(chunkVolume, [[10, 1, 1]], { color: 1 });
+const paintedInfo = voxelVolumeEditInfo(paintedChunk.volume);
+check(paintedInfo && !paintedInfo.all && paintedInfo.cells.length === 1, 'paint edit carries its recoloured cell');
+const grownChunk = placeVoxelCells(chunkVolume, [[50, 1, 1]], { color: 0 });
+const grownInfo = voxelVolumeEditInfo(grownChunk.volume);
+check(grownChunk.changed && grownInfo?.all === true, 'auto-grow marks all chunks for rebuild');
+const mixedChunk = placeVoxelCells(chunkVolume, [[10, 6, 2]], { color: 0, shape: 'slab' });
+check(mixedChunk.changed && voxelVolumeEditInfo(mixedChunk.volume)?.mixed === true, 'partial shape marks chunk metadata mixed');
+const trimmedChunk = trimVoxelVolume(placedChunk.volume);
+check(trimmedChunk.resized && voxelVolumeEditInfo(trimmedChunk.volume)?.all === true, 'Trim marks all chunks for rebuild');
 
 // --- Browser: Edit tool entry, isolation, toolbox, undo/redo, exit ----------
 const worldVolumeAabb = (object) => {
@@ -860,8 +916,9 @@ try {
   }));
   check(!blankMenu.hidden && blankMenu.actions.includes('edit-voxel')
     && blankMenu.actions.includes('duplicate') && blankMenu.actions.includes('delete')
-    && blankMenu.actions.includes('rename') && blankMenu.actions.includes('visibility'),
-  `object context menu offers edit/duplicate/delete and helpers (${JSON.stringify(blankMenu)})`);
+    && blankMenu.actions.includes('rename') && blankMenu.actions.includes('visibility')
+    && !blankMenu.actions.includes('add-object'),
+  `object context menu offers edit/duplicate/delete and helpers, without world-only Add object (${JSON.stringify(blankMenu)})`);
   await page.click('#object-context-menu [data-context-action="edit-voxel"]');
   await new Promise((resolve) => setTimeout(resolve, 400));
   const menuStudio = await page.evaluate(() => window.__scene3d.voxelStudioState());
@@ -1014,6 +1071,176 @@ try {
   };
   check(perf.cells >= 4096 && perf.downMs < 250 && perf.upMs < 250,
     `large-volume edit stays bounded (${JSON.stringify(metrics.largeVolume)})`);
+
+  // World-view right-click uses the same object context menu and adds a
+  // hover-expanded Add object submenu mirroring the sidebar Add dropdown.
+  await page.evaluate(async (url) => {
+    const ed = window.__scene3d;
+    await ed.loadSceneFromUrl(url);
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    ed.setRendererMode('webgl2');
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }, `${server.url}/demos/slice/scene.json`);
+  const worldPoint = await page.evaluate(() => {
+    const ed = window.__scene3d;
+    const rect = document.getElementById('view').getBoundingClientRect();
+    const m = ed.measure();
+    const p = ed.project(56, 12, 0);
+    return { x: rect.left + p[0] * rect.width / m.render.width, y: rect.top + p[1] * rect.height / m.render.height };
+  });
+  await page.mouse.click(worldPoint.x, worldPoint.y, { button: 'right' });
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  const worldMenu = await page.evaluate(() => ({
+    hidden: document.getElementById('object-context-menu').hidden,
+    actions: [...document.querySelectorAll('#object-context-menu > button, #object-context-menu > .context-menu-item > button')]
+      .map((button) => button.dataset.contextAction),
+  }));
+  check(!worldMenu.hidden && worldMenu.actions.includes('edit-voxel')
+    && worldMenu.actions.includes('duplicate') && worldMenu.actions.includes('delete')
+    && worldMenu.actions.includes('add-object'),
+  `world right-click opens object actions plus Add object (${JSON.stringify(worldMenu)})`);
+  await page.hover('#object-context-menu [data-context-action="add-object"]');
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  const submenuState = await page.evaluate(() => {
+    const menu = document.getElementById('object-context-menu');
+    const submenu = menu.querySelector('.context-submenu');
+    const sidebarOptions = [...document.querySelectorAll('#source option')].map((option) => [option.value, option.textContent]);
+    const submenuOptions = [...submenu.querySelectorAll('button')].map((button) => [button.dataset.addSource, button.textContent]);
+    const sidebarGroups = [...document.querySelectorAll('#source optgroup')].map((group) => group.label);
+    const submenuGroups = [...submenu.querySelectorAll('.menu-group-label')].map((label) => label.textContent);
+    return {
+      hidden: submenu.hidden,
+      rect: submenu.getBoundingClientRect().toJSON(),
+      menuRect: menu.getBoundingClientRect().toJSON(),
+      sidebarOptions,
+      submenuOptions,
+      sidebarGroups,
+      submenuGroups,
+    };
+  });
+  check(!submenuState.hidden, 'hovering Add object opens the add submenu');
+  check(JSON.stringify(submenuState.submenuOptions) === JSON.stringify(submenuState.sidebarOptions)
+    && JSON.stringify(submenuState.submenuGroups) === JSON.stringify(submenuState.sidebarGroups),
+  'world Add object submenu exposes the exact sidebar Add options and groups');
+  check(submenuState.rect.left >= 8 && submenuState.rect.right <= 1272
+    && submenuState.rect.top >= 8 && submenuState.rect.bottom <= 792
+    && (submenuState.rect.left >= submenuState.menuRect.right - 1
+      || submenuState.rect.right <= submenuState.menuRect.left + 1),
+  `Add object submenu stays next to the menu and inside the viewport (${JSON.stringify({ sub: submenuState.rect, menu: submenuState.menuRect })})`);
+  const beforeWorldAdd = await page.evaluate(() => window.__scene3d.measure().objects.length);
+  await page.click('#object-context-menu [data-add-source="voxel:blank"]');
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const worldAdded = await page.evaluate(() => ({
+    studio: window.__scene3d.voxelStudioState(),
+    objects: window.__scene3d.measure().objects.length,
+    menuHidden: document.getElementById('object-context-menu').hidden,
+  }));
+  check(worldAdded.studio.active && worldAdded.objects === beforeWorldAdd + 1 && worldAdded.menuHidden,
+    `Add object submenu Blank runs the same add action (${JSON.stringify(worldAdded)})`);
+  const worldBlankId = worldAdded.studio.objectId;
+  await page.click('#voxel-done');
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  await page.evaluate((id) => window.__scene3d.remove(id), worldBlankId);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+
+  await page.mouse.click(1210, 95, { button: 'right' });
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const emptyMenu = await page.evaluate(() => ({
+    hidden: document.getElementById('object-context-menu').hidden,
+    actions: [...document.querySelectorAll('#object-context-menu > button, #object-context-menu > .context-menu-item > button')]
+      .map((button) => button.dataset.contextAction),
+  }));
+  check(!emptyMenu.hidden && emptyMenu.actions.length === 1 && emptyMenu.actions[0] === 'add-object',
+    `empty world right-click offers only Add object (${JSON.stringify(emptyMenu)})`);
+  await page.hover('#object-context-menu [data-context-action="add-object"]');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const beforePlane = await page.evaluate(() => window.__scene3d.measure().objects.length);
+  await page.click('#object-context-menu [data-add-source="primitive:plane"]');
+  await new Promise((resolve) => setTimeout(resolve, 450));
+  const afterPlane = await page.evaluate(() => ({
+    objects: window.__scene3d.measure().objects.length,
+    names: window.__scene3d.measure().objects.map((object) => object.name),
+    menuHidden: document.getElementById('object-context-menu').hidden,
+  }));
+  check(afterPlane.objects === beforePlane + 1 && afterPlane.names.some((name) => name.startsWith('Plane')) && afterPlane.menuHidden,
+    `world Add object submenu adds primitives (${JSON.stringify(afterPlane)})`);
+
+  // Chunked incremental edit path: a 96×96×8 solid cube gives 9 chunks; a
+  // paint click touches one chunk instead of rebuilding all nine.
+  const chunkProbe = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    if (ed.voxelStudioState().active) ed.exitVoxelStudio();
+    const blank = ed.addBlankVoxel({ dimensions: [96, 96, 8], name: 'Chunk probe' });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    ed.voxelStudioSetTool('select');
+    ed.voxelStudioAction('selectAll');
+    ed.voxelStudioSetOptions({ fillMode: 'solid' });
+    ed.voxelStudioAction('fill');
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    const measured = ed.measure();
+    const object = measured.objects.find((entry) => entry.id === blank.id);
+    const gl = measured.renderer?.gl || {};
+    return {
+      id: blank.id,
+      cells: object?.voxel?.cells || 0,
+      chunks: gl.voxelChunks || 0,
+      builds: gl.voxelChunkBuilds || 0,
+      draws: measured.render?.draws || 0,
+      retained: Boolean(measured.render?.retained),
+      faces: object?.voxel?.faces || 0,
+    };
+  });
+  check(chunkProbe.cells === 96 * 96 * 8 && chunkProbe.faces > 0, `chunk probe filled the volume (${JSON.stringify(chunkProbe)})`);
+  check(chunkProbe.retained && chunkProbe.draws === 1 && chunkProbe.chunks >= 9,
+    `large voxel renders as one retained draw across cached chunks (${JSON.stringify(chunkProbe)})`);
+  const chunkEdit = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    ed.voxelStudioSetTool('paint');
+    ed.voxelStudioSetOptions({ paintMode: 'paint', paintRadius: 0 });
+    ed.voxelStudioSetColor('#00ff00');
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const canvas = document.getElementById('view');
+    const before = ed.measure().renderer?.gl || {};
+    const t0 = performance.now();
+    canvas.dispatchEvent(new PointerEvent('pointerdown', { clientX: 640, clientY: 400, button: 0, pointerId: 1, bubbles: true }));
+    const downMs = performance.now() - t0;
+    canvas.dispatchEvent(new PointerEvent('pointerup', { clientX: 640, clientY: 400, button: 0, pointerId: 1, bubbles: true }));
+    const upMs = performance.now() - t0 - downMs;
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const frameMs = performance.now() - t0;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const after = ed.measure();
+    const gl = after.renderer?.gl || {};
+    const snap = await ed.sceneSnapshot();
+    const doc = snap.doc || snap.scene || snap;
+    const object = doc.objects.find((entry) => entry.id === ed.voxelStudioState().objectId);
+    return {
+      downMs,
+      upMs,
+      frameMs,
+      chunks: gl.voxelChunks || 0,
+      buildsBefore: before.voxelChunkBuilds || 0,
+      buildsAfter: gl.voxelChunkBuilds || 0,
+      cells: object.voxel.cells.length,
+      palette: object.voxel.palette.slice(),
+      matrices: ed.measure().objects.length,
+    };
+  });
+  await page.evaluate(() => window.__scene3d.exitVoxelStudio());
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await page.evaluate((id) => window.__scene3d.remove(id), chunkProbe.id);
+  const chunkBuilds = chunkEdit.buildsAfter - chunkEdit.buildsBefore;
+  metrics.chunkedEdit = {
+    chunks: chunkEdit.chunks,
+    rebuilds: chunkBuilds,
+    downMs: Math.round(chunkEdit.downMs * 10) / 10,
+    upMs: Math.round(chunkEdit.upMs * 10) / 10,
+    frameMs: Math.round(chunkEdit.frameMs * 10) / 10,
+  };
+  check(chunkBuilds >= 1 && chunkBuilds <= 4 && chunkBuilds < chunkEdit.chunks,
+    `paint on a 73k-cell volume rebuilds only dirty chunks (${JSON.stringify(metrics.chunkedEdit)})`);
+  check(chunkEdit.palette.includes('#00ff00') && chunkEdit.cells === 96 * 96 * 8,
+    `incremental chunk paint changes colour without changing cell count (${chunkEdit.cells})`);
 
   await page.close();
 } finally {

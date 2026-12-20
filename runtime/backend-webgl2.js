@@ -201,6 +201,51 @@ const MESH_VERTEX_SOURCE = `#version 300 es
                    p.x * u_rot_sin + p.y * u_rot_cos) / max(u_tile_size, 1e-4);
   }`;
 
+// Unlit vertex-colour meshes (voxels, extrusion bands, untextured cube faces)
+// need neither normals/UVs/material coordinates nor lighting. Skipping those
+// ALU ops and varyings matters on software GL, where the 67k-cell voxel test
+// scene is vertex/raster bound.
+const MESH_COLOR_VERTEX_SOURCE = `#version 300 es
+  layout(location = 0) in vec3 a_position;
+  layout(location = 3) in vec4 a_color;
+  uniform mat4 u_view;
+  uniform mat4 u_model;
+  uniform vec2 u_viewport;
+  uniform float u_focal;
+  uniform float u_ortho_scale;
+  uniform int u_ortho;
+  uniform float u_near;
+  uniform float u_far;
+  out vec4 v_color;
+  void main() {
+    vec4 view = u_view * u_model * vec4(a_position, 1.0);
+    if (u_ortho == 1) {
+      float clipZ = (view.z - u_near) / max(u_far - u_near, 1e-6) * 2.0 - 1.0;
+      gl_Position = vec4(
+        view.x * 2.0 * u_ortho_scale / u_viewport.x,
+        view.y * 2.0 * u_ortho_scale / u_viewport.y,
+        clipZ, 1.0);
+    } else {
+      float clipZ = ((u_far + u_near) * view.z - 2.0 * u_far * u_near)
+        / max(u_far - u_near, 1e-6);
+      gl_Position = vec4(
+        view.x * 2.0 * u_focal / u_viewport.x,
+        view.y * 2.0 * u_focal / u_viewport.y,
+        clipZ,
+        view.z);
+    }
+    v_color = a_color;
+  }`;
+
+const MESH_COLOR_FRAGMENT_SOURCE = `#version 300 es
+  precision highp float;
+  uniform float u_opacity;
+  in vec4 v_color;
+  out vec4 outColor;
+  void main() {
+    outColor = vec4(v_color.rgb, v_color.a * u_opacity);
+  }`;
+
 const MESH_LIT_VERTEX_SOURCE = `#version 300 es
   layout(location = 0) in vec3 a_position;
   layout(location = 1) in vec3 a_normal;
@@ -450,6 +495,8 @@ export function createWebGL2Backend(canvas, options = {}) {
     const meshProgram = linkProgram(MESH_VERTEX_SOURCE, meshFragmentSource(mode, false));
     meshPrograms[mode] = { program: meshProgram, uniforms: programUniforms(meshProgram) };
   }
+  const meshColorProgram = linkProgram(MESH_COLOR_VERTEX_SOURCE, MESH_COLOR_FRAGMENT_SOURCE);
+  const meshColorUniforms = programUniforms(meshColorProgram);
   // Lit programs are compiled only when lighting is first enabled. Editor,
   // unlit Rendered mode and the runtime therefore pay neither shader compile
   // time nor GPU-process memory for lighting they are not using (important on
@@ -697,16 +744,19 @@ export function createWebGL2Backend(canvas, options = {}) {
     if (useLit) ensureLightingPrograms();
     const resolvedCameraPos = cameraPos || camera.position || [0, 0, 0];
     let activeKind = null;
+    let activeUniforms = null;
     function useKind(kind) {
       const key = `${useLit ? 'lit:' : ''}${kind}`;
       if (activeKind === key) return;
       activeKind = key;
       const isMesh = kind.startsWith('mesh-');
+      const fastColor = isMesh && !useLit && kind === 'mesh-color';
       const meshTable = useLit ? meshLitPrograms : meshPrograms;
       const meshEntry = isMesh ? meshTable[kind.slice(5)] : null;
-      const target = isMesh ? meshEntry.program : (useLit ? litProgram : program);
-      const targetUniforms = isMesh ? meshEntry.uniforms : (useLit ? litUniforms : uniforms);
+      const target = fastColor ? meshColorProgram : (isMesh ? meshEntry.program : (useLit ? litProgram : program));
+      const targetUniforms = fastColor ? meshColorUniforms : (isMesh ? meshEntry.uniforms : (useLit ? litUniforms : uniforms));
       gl.useProgram(target);
+      activeUniforms = targetUniforms;
       gl.uniformMatrix4fv(targetUniforms.view, false, new Float32Array(view));
       gl.uniform2f(targetUniforms.viewport, width, height);
       gl.uniform1f(targetUniforms.focal, focal);
@@ -741,9 +791,9 @@ export function createWebGL2Backend(canvas, options = {}) {
         gl.depthMask(true);
         // Color meshes do not set material uniforms; give the shared vertex
         // shader benign defaults so v_matuv stays finite and cheap.
-        gl.uniform1f(targetUniforms.materialTileSize, 100);
-        gl.uniform1f(targetUniforms.rotCos, 1);
-        gl.uniform1f(targetUniforms.rotSin, 0);
+        if (targetUniforms.materialTileSize != null) gl.uniform1f(targetUniforms.materialTileSize, 100);
+        if (targetUniforms.rotCos != null) gl.uniform1f(targetUniforms.rotCos, 1);
+        if (targetUniforms.rotSin != null) gl.uniform1f(targetUniforms.rotSin, 0);
       } else if (depthTest) {
         // Scene-editor depth mode: textured quads depth-test against solid
         // meshes already drawn (floor, voxel, cube) but do not write depth.
@@ -774,13 +824,26 @@ export function createWebGL2Backend(canvas, options = {}) {
         }
       }
       if (object.mesh) {
+        // Back-face culling for outward-wound voxel solids: a closed voxel
+        // surface has roughly half its faces away from the camera. Skip if a
+        // mirrored model matrix would invert winding.
+        const m = object.model;
+        const det = m[0] * (m[5] * m[10] - m[6] * m[9])
+          - m[4] * (m[1] * m[10] - m[2] * m[9])
+          + m[8] * (m[1] * m[6] - m[2] * m[5]);
+        if (object.cull && det > 0) {
+          gl.enable(gl.CULL_FACE);
+          gl.cullFace(gl.BACK);
+        } else {
+          gl.disable(gl.CULL_FACE);
+        }
         const preset = object.material
           ? (object.material.preset === 'grid'
             ? 'grid'
             : (object.material.preset === 'triplanar' ? 'triplanar' : 'checker'))
           : 'color';
         useKind(`mesh-${preset}`);
-        const meshUniforms = (useLit ? meshLitPrograms : meshPrograms)[preset].uniforms;
+        const meshUniforms = activeUniforms;
         // Without cross-object depth mode each band is depth-sorted against
         // itself only. In scene-editor depthTest mode objects in the same
         // priority group share the depth buffer (cleared per priority group).
@@ -809,6 +872,7 @@ export function createWebGL2Backend(canvas, options = {}) {
         gl.drawArrays(gl.TRIANGLES, 0, object.mesh.vertexCount);
       } else {
         useKind('textured');
+        gl.disable(gl.CULL_FACE);
         const quadUniforms = useLit ? litUniforms : uniforms;
         if (depthTest) {
           gl.enable(gl.DEPTH_TEST);
@@ -830,6 +894,7 @@ export function createWebGL2Backend(canvas, options = {}) {
       state.drawCalls += 1;
     }
     gl.bindVertexArray(null);
+    gl.disable(gl.CULL_FACE);
     gl.disable(gl.DEPTH_TEST);
     gl.depthMask(false);
     gl.useProgram(program);

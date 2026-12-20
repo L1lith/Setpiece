@@ -21,7 +21,14 @@ import { analyzePartLayers, buildLayerScene } from '../engine/src/part-layers.js
 import { applyPartOverrides } from '../engine/src/parts.js';
 import { createWebGL2Backend } from '../runtime/backend-webgl2.js';
 import { buildBoxMesh } from '../engine/src/material.js';
-import { voxelMeshPacked } from '../engine/src/voxel.js';
+import {
+  voxelMeshPacked,
+  voxelChunkSignatures,
+  voxelChunkMeshPacked,
+  voxelChunkKey,
+  registerVoxelMeshStats,
+} from '../engine/src/voxel.js';
+import { voxelVolumeEditInfo, voxelVolumeToken } from '../engine/src/voxel-edit.js';
 import {
   ZERO_PADDING,
   normalizePadding,
@@ -258,6 +265,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
   const boxMeshes = new Map();
   const voxelMeshes = new Map();
   let prepareCount = 0;
+  let voxelChunkBuilds = 0;
   let partUpdates = 0;
   let partUpdateMs = 0;
   let partPlans = 0;
@@ -438,20 +446,194 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     return record;
   }
 
+  // Large all-cube volumes are split into 32³ chunks. Only chunks touched by
+  // an edit are remeshed and re-uploaded; unchanged chunk buffers stay resident.
+  const VOXEL_CHUNK_SIZE = 32;
+
+  function voxelRecordTotals(record) {
+    let faces = 0;
+    let vertices = 0;
+    let triangles = 0;
+    for (const chunk of record.chunks.values()) {
+      faces += chunk.faces;
+      vertices += chunk.vertexCount;
+      triangles += chunk.triangles;
+    }
+    return { faces, vertices, triangles };
+  }
+
+  function disposeVoxelResources(record) {
+    return record?.resource ? [record.resource] : [];
+  }
+
+  function combineVoxelChunks(chunks) {
+    let vertexCount = 0;
+    let faces = 0;
+    let triangles = 0;
+    for (const chunk of chunks.values()) {
+      vertexCount += chunk.vertexCount;
+      faces += chunk.faces;
+      triangles += chunk.triangles;
+    }
+    const data = new Float32Array(vertexCount * 12);
+    let offset = 0;
+    for (const chunk of chunks.values()) {
+      data.set(chunk.data, offset);
+      offset += chunk.data.length;
+    }
+    return { data, vertexCount, faces, triangles };
+  }
+
   function voxelMeshResource(object) {
+    const volume = object.voxel;
     const cached = voxelMeshes.get(object.id);
-    if (cached && cached.volume === object.voxel) return cached;
-    const geometry = voxelMeshPacked(object.voxel);
-    const resource = cached?.resource || backend.createMesh();
+    if (cached && cached.volume === volume) return cached;
+    const info = voxelVolumeEditInfo(volume);
+
+    // Incremental edit path: the cached chunk set belongs to the immediate
+    // predecessor volume and the edit did not resize/reindex or introduce a
+    // partial shape, so only chunks containing touched cells (and face-adjacent
+    // chunks across a chunk border) need rebuilding.
+    if (cached?.mode === 'chunks' && cached.chunkSize === VOXEL_CHUNK_SIZE
+      && info && !info.all && !info.mixed && info.baseToken === cached.token) {
+      const chunks = new Map(cached.chunks);
+      const dims = volume.dimensions || [0, 0, 0];
+      const cxCount = Math.max(1, Math.ceil(dims[0] / VOXEL_CHUNK_SIZE));
+      const cyCount = Math.max(1, Math.ceil(dims[1] / VOXEL_CHUNK_SIZE));
+      const czCount = Math.max(1, Math.ceil(dims[2] / VOXEL_CHUNK_SIZE));
+      const dirty = new Map();
+      const addDirty = (cx, cy, cz) => {
+        if (cx < 0 || cy < 0 || cz < 0 || cx >= cxCount || cy >= cyCount || cz >= czCount) return;
+        const key = voxelChunkKey(cx, cy, cz);
+        if (!dirty.has(key)) dirty.set(key, { key, cx, cy, cz });
+      };
+      for (const coord of info.cells || []) {
+        const x = coord[0];
+        const y = coord[1];
+        const z = coord[2];
+        const cx = Math.floor(x / VOXEL_CHUNK_SIZE);
+        const cy = Math.floor(y / VOXEL_CHUNK_SIZE);
+        const cz = Math.floor(z / VOXEL_CHUNK_SIZE);
+        addDirty(cx, cy, cz);
+        const lx = x - cx * VOXEL_CHUNK_SIZE;
+        const ly = y - cy * VOXEL_CHUNK_SIZE;
+        const lz = z - cz * VOXEL_CHUNK_SIZE;
+        if (lx === 0) addDirty(cx - 1, cy, cz);
+        if (lx === VOXEL_CHUNK_SIZE - 1) addDirty(cx + 1, cy, cz);
+        if (ly === 0) addDirty(cx, cy - 1, cz);
+        if (ly === VOXEL_CHUNK_SIZE - 1) addDirty(cx, cy + 1, cz);
+        if (lz === 0) addDirty(cx, cy, cz - 1);
+        if (lz === VOXEL_CHUNK_SIZE - 1) addDirty(cx, cy, cz + 1);
+      }
+      for (const chunk of dirty.values()) {
+        voxelChunkBuilds += 1;
+        const geometry = voxelChunkMeshPacked(volume, chunk, VOXEL_CHUNK_SIZE);
+        if (!geometry.vertexCount) {
+          chunks.delete(chunk.key);
+          continue;
+        }
+        chunks.set(chunk.key, {
+          key: chunk.key, cx: chunk.cx, cy: chunk.cy, cz: chunk.cz,
+          data: geometry.data,
+          vertexCount: geometry.vertexCount,
+          triangles: geometry.triangleCount,
+          faces: geometry.faces,
+        });
+      }
+      // One combined draw call: concatenating the cached chunk arrays is a
+      // 2 MB memcpy for the 67k-cell test level, far cheaper than issuing ~40
+      // extra draws per frame under software GL, and unchanged chunks are not
+      // rebuilt or re-merged.
+      const combined = combineVoxelChunks(chunks);
+      const resource = cached.resource || backend.createMesh();
+      backend.uploadPackedMesh(resource, combined.data, combined.vertexCount);
+      const record = {
+        volume,
+        mode: 'chunks',
+        chunkSize: VOXEL_CHUNK_SIZE,
+        chunks,
+        resource,
+        data: combined.data,
+        faces: combined.faces,
+        triangles: combined.triangles,
+        vertexCount: combined.vertexCount,
+        token: voxelVolumeToken(volume),
+      };
+      registerVoxelMeshStats(volume, {
+        faces: combined.faces,
+        vertices: combined.vertexCount,
+        triangles: combined.triangles,
+        voxels: volume.cells?.length || 0,
+      });
+      voxelMeshes.set(object.id, record);
+      return record;
+    }
+
+    // Full rebuild path (first load, undo/redo, resize, copy/paste, palette
+    // replace or mixed shapes): reuse available mesh buffers, then publish the
+    // complete chunk set (or a single mesh for small/mixed volumes).
+    const layout = voxelChunkSignatures(volume, VOXEL_CHUNK_SIZE);
+    if (layout.eligible && layout.chunks.size > 1) {
+      const recycle = disposeVoxelResources(cached);
+      const chunks = new Map();
+      for (const chunk of layout.chunks.values()) {
+        voxelChunkBuilds += 1;
+        const geometry = voxelChunkMeshPacked(volume, chunk, VOXEL_CHUNK_SIZE);
+        if (!geometry.vertexCount) continue;
+        chunks.set(chunk.key, {
+          key: chunk.key, cx: chunk.cx, cy: chunk.cy, cz: chunk.cz,
+          data: geometry.data,
+          vertexCount: geometry.vertexCount,
+          triangles: geometry.triangleCount,
+          faces: geometry.faces,
+        });
+      }
+      const combined = combineVoxelChunks(chunks);
+      const resource = recycle.pop() || backend.createMesh();
+      for (const extra of recycle) backend.deleteMesh(extra);
+      backend.uploadPackedMesh(resource, combined.data, combined.vertexCount);
+      const record = {
+        volume,
+        mode: 'chunks',
+        chunkSize: VOXEL_CHUNK_SIZE,
+        chunks,
+        resource,
+        data: combined.data,
+        faces: combined.faces,
+        triangles: combined.triangles,
+        vertexCount: combined.vertexCount,
+        token: voxelVolumeToken(volume),
+      };
+      registerVoxelMeshStats(volume, {
+        faces: combined.faces,
+        vertices: combined.vertexCount,
+        triangles: combined.triangles,
+        voxels: volume.cells?.length || 0,
+      });
+      voxelMeshes.set(object.id, record);
+      return record;
+    }
+    const geometry = voxelMeshPacked(volume);
+    const recycle = disposeVoxelResources(cached);
+    const resource = recycle.pop() || backend.createMesh();
+    for (const extra of recycle) backend.deleteMesh(extra);
     backend.uploadPackedMesh(resource, geometry.data, geometry.vertexCount);
     const record = {
-      volume: object.voxel,
+      volume,
+      mode: 'single',
       resource,
       data: geometry.data,
       triangles: geometry.triangleCount,
       faces: geometry.faces,
       vertexCount: geometry.vertexCount,
+      token: voxelVolumeToken(volume),
     };
+    registerVoxelMeshStats(volume, {
+      faces: geometry.faces,
+      vertices: geometry.vertexCount,
+      triangles: geometry.triangleCount,
+      voxels: volume.cells?.length || 0,
+    });
     voxelMeshes.set(object.id, record);
     return record;
   }
@@ -801,16 +983,16 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       }
       if (entry.voxelMesh && entry.object.kind === 'voxel') {
         const mesh = voxelMeshResource(entry.object);
-        objects.push({
+        const shared = {
           objectId: entry.object.id,
           model: entry.root,
           opacity: clamp(Number(entry.displayOpacity ?? entry.object.opacity ?? 1), 0, 1),
-          mesh: mesh.resource,
-          record: mesh,
+          cull: true,
           lighting: objectLighting(entry.object),
           priority: Number(entry.priority) || 0,
           entry,
-        });
+        };
+        objects.push({ ...shared, mesh: mesh.resource, record: mesh });
         continue;
       }
       if (entry.meshMaterial && entry.object.kind === 'cube') {
@@ -1029,7 +1211,9 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     meshes.clear();
     for (const record of boxMeshes.values()) backend.deleteMesh(record.resource);
     boxMeshes.clear();
-    for (const record of voxelMeshes.values()) backend.deleteMesh(record.resource);
+    for (const record of voxelMeshes.values()) {
+      for (const resource of disposeVoxelResources(record)) backend.deleteMesh(resource);
+    }
     voxelMeshes.clear();
     backend.dispose?.();
   }
@@ -1049,6 +1233,8 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       meshes: meshes.size,
       reasons: [...new Set(reasons.values())],
       prepared: prepareCount,
+      voxelChunks: [...voxelMeshes.values()].reduce((sum, record) => sum + (record.mode === 'chunks' ? record.chunks.size : 0), 0),
+      voxelChunkBuilds,
     };
   }
 
