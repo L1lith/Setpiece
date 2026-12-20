@@ -1165,6 +1165,89 @@ try {
   check(afterPlane.objects === beforePlane + 1 && afterPlane.names.some((name) => name.startsWith('Plane')) && afterPlane.menuHidden,
     `world Add object submenu adds primitives (${JSON.stringify(afterPlane)})`);
 
+  // Camera rows and world camera icons support right-click too.
+  await page.click('.object.camera .row-hit', { button: 'right' });
+  await new Promise((resolve) => setTimeout(resolve, 160));
+  const cameraMenu = await page.evaluate(() => ({
+    hidden: document.getElementById('object-context-menu').hidden,
+    actions: [...document.querySelectorAll('#object-context-menu > button, #object-context-menu > .context-menu-item > button')]
+      .map((button) => button.dataset.contextAction),
+    cameras: window.__scene3d.measure().cameras.list.length,
+  }));
+  check(!cameraMenu.hidden && cameraMenu.actions.includes('camera-rename')
+    && cameraMenu.actions.includes('camera-duplicate') && !cameraMenu.actions.includes('add-object'),
+  `camera row context menu works and stays list-scoped (${JSON.stringify(cameraMenu)})`);
+  await page.click('#object-context-menu [data-context-action="camera-duplicate"]');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const camerasAfterDup = await page.evaluate(() => window.__scene3d.measure().cameras.list.length);
+  check(camerasAfterDup === 2, `camera Duplicate adds a camera (${camerasAfterDup})`);
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  check((await page.evaluate(() => window.__scene3d.measure().cameras.list.length)) === 1, 'undo removes the duplicated camera');
+  const cameraWorldPoint = await page.evaluate(() => {
+    const ed = window.__scene3d;
+    const m = ed.measure();
+    const screen = m.cameraDebug?.[0]?.screen;
+    const rect = document.getElementById('view').getBoundingClientRect();
+    return {
+      x: rect.left + (screen?.[0] ?? 0) * rect.width / m.canvas[0],
+      y: rect.top + (screen?.[1] ?? 0) * rect.height / m.canvas[1],
+      screen,
+    };
+  });
+  await page.mouse.click(cameraWorldPoint.x, cameraWorldPoint.y, { button: 'right' });
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const cameraWorldMenu = await page.evaluate(() => ({
+    hidden: document.getElementById('object-context-menu').hidden,
+    actions: [...document.querySelectorAll('#object-context-menu > button, #object-context-menu > .context-menu-item > button')]
+      .map((button) => button.dataset.contextAction),
+  }));
+  check(!cameraWorldMenu.hidden && cameraWorldMenu.actions.includes('camera-duplicate')
+    && cameraWorldMenu.actions.includes('add-object'),
+  `right-clicking the world camera icon opens camera actions (${JSON.stringify(cameraWorldMenu)})`);
+  await page.keyboard.press('Escape');
+  await new Promise((resolve) => setTimeout(resolve, 100));
+
+  // Empty right-click inside a large empty voxel's rectangular bounds must
+  // offer Add object only, not the voxel's object actions.
+  const emptyVoxel = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    const blank = ed.addBlankVoxel({ dimensions: [64, 64, 64], name: 'Empty bounds probe' });
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    ed.exitVoxelStudio();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    ed.setMouseMode('select');
+    ed.select?.(null);
+    const m = ed.measure();
+    const object = m.objects.find((entry) => entry.id === blank.id);
+    const rect = document.getElementById('view').getBoundingClientRect();
+    const p = ed.project(object.matrix[12], object.matrix[13], object.matrix[14]);
+    return {
+      id: blank.id,
+      x: rect.left + p[0] * rect.width / m.render.width,
+      y: rect.top + p[1] * rect.height / m.render.height,
+    };
+  });
+  // Close the inspector left open by the blank's selection so the point is on
+  // the canvas rather than over the right-hand panel.
+  await page.keyboard.press('Escape');
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  await page.mouse.click(emptyVoxel.x, emptyVoxel.y, { button: 'right' });
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  const emptyBoundsMenu = await page.evaluate(() => ({
+    hidden: document.getElementById('object-context-menu').hidden,
+    actions: [...document.querySelectorAll('#object-context-menu > button, #object-context-menu > .context-menu-item > button')]
+      .map((button) => button.dataset.contextAction),
+  }));
+  check(!emptyBoundsMenu.hidden && emptyBoundsMenu.actions.length === 1 && emptyBoundsMenu.actions[0] === 'add-object',
+    `empty space inside a voxel bounding box still offers Add object only (${JSON.stringify(emptyBoundsMenu)})`);
+  await page.keyboard.press('Escape');
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await page.evaluate((id) => window.__scene3d.remove(id), emptyVoxel.id);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+
   // Chunked incremental edit path: a 96×96×8 solid cube gives 9 chunks; a
   // paint click touches one chunk instead of rebuilding all nine.
   const chunkProbe = await page.evaluate(async () => {

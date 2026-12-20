@@ -3655,6 +3655,55 @@ function contextMenuWithSubmenu(label, actionId, buildSubmenu) {
   return { item, open, close };
 }
 
+function showCameraContextMenu(event, camera, { worldView = false } = {}) {
+  if (!camera || !objectContextMenu) return;
+  event.preventDefault();
+  event.stopPropagation();
+  objectContextMenu.replaceChildren();
+  const submenuClosers = [];
+  const record = cameraRecordById(camera.id) || camera;
+  if (record.id !== state.activeCameraId) {
+    objectContextMenu.appendChild(contextMenuButton('Make active', () => {
+      selectCamera({ id: record.id });
+    }, { actionId: 'camera-active' }));
+  }
+  objectContextMenu.appendChild(contextMenuButton('Rename', () => {
+    requestAnimationFrame(() => beginRowRename('camera', record.id));
+  }, { shortcut: 'Double-click', actionId: 'camera-rename' }));
+  objectContextMenu.appendChild(contextMenuButton('Duplicate', () => {
+    duplicateCameraRecord(record.id);
+  }, { shortcut: 'Ctrl+D', actionId: 'camera-duplicate' }));
+  if (cameraRecords().length > 1) {
+    const sep = document.createElement('div');
+    sep.className = 'menu-sep';
+    sep.setAttribute('role', 'separator');
+    objectContextMenu.appendChild(sep);
+    objectContextMenu.appendChild(contextMenuButton('Delete', () => {
+      deleteCameraWithHistory(record.id);
+    }, { danger: true, actionId: 'camera-delete' }));
+  }
+  if (worldView) {
+    const sep = document.createElement('div');
+    sep.className = 'menu-sep';
+    sep.setAttribute('role', 'separator');
+    objectContextMenu.appendChild(sep);
+    const submenu = contextMenuWithSubmenu('Add object', 'add-object', contextMenuAddSubmenu);
+    objectContextMenu.appendChild(submenu.item);
+    submenuClosers.push(submenu.close);
+  }
+  objectContextMenu.hidden = false;
+  for (const child of objectContextMenu.children) {
+    if (child.classList.contains('has-submenu')) continue;
+    child.addEventListener('pointerenter', () => { for (const close of submenuClosers) close(); });
+  }
+  const rect = objectContextMenu.getBoundingClientRect();
+  const x = Math.max(8, Math.min(window.innerWidth - rect.width - 8, event.clientX));
+  const y = Math.max(8, Math.min(window.innerHeight - rect.height - 8, event.clientY));
+  objectContextMenu.style.left = `${x}px`;
+  objectContextMenu.style.top = `${y}px`;
+  requestAnimationFrame(() => objectContextMenu.querySelector('button')?.focus({ preventScroll: true }));
+}
+
 function showObjectContextMenu(event, object, { worldView = false } = {}) {
   if ((!object && !worldView) || !objectContextMenu) return;
   event.preventDefault();
@@ -11231,6 +11280,57 @@ function renameCameraRecord(id, name) {
   return record;
 }
 
+function uniqueCameraName(label) {
+  const names = new Set(cameraRecords().map((camera) => camera.name || 'Camera'));
+  if (!names.has(label)) return label;
+  let index = 2;
+  while (names.has(`${label} ${index}`)) index += 1;
+  return `${label} ${index}`;
+}
+
+function renameCameraWithHistory(id, name) {
+  const record = cameraRecordById(id);
+  const next = String(name || '').trim();
+  if (!record || !next || next === record.name) return false;
+  const historyBefore = captureHistorySnapshot();
+  renameCameraRecord(id, next);
+  updateObjectList();
+  updateInspector();
+  pushHistory(historyBefore);
+  markProjectDirty();
+  requestRender(1);
+  return true;
+}
+
+function duplicateCameraRecord(id) {
+  const source = cameraRecordById(id);
+  if (!source) return null;
+  const historyBefore = captureHistorySnapshot();
+  const record = addCameraRecord({
+    name: uniqueCameraName(`${source.name || 'Camera'} copy`),
+    camera: source,
+    activate: true,
+  });
+  updateObjectList();
+  updateInspector();
+  pushHistory(historyBefore);
+  markProjectDirty();
+  requestRender(1);
+  return record;
+}
+
+function deleteCameraWithHistory(id) {
+  if (cameraRecords().length <= 1) return false;
+  const historyBefore = captureHistorySnapshot();
+  if (!removeCameraRecord(id)) return false;
+  updateObjectList();
+  updateInspector();
+  pushHistory(historyBefore);
+  markProjectDirty();
+  requestRender(1);
+  return true;
+}
+
 function updateCameraRecord(id, patch = {}) {
   const record = cameraRecordById(id);
   if (!record) return null;
@@ -11722,7 +11822,9 @@ function beginRowRename(kind, id) {
   if (!row || !hit) return;
   const name = kind === 'group'
     ? groupById(id)?.name
-    : state.objects.find((object) => object.id === id)?.name;
+    : kind === 'camera'
+      ? cameraRecordById(id)?.name
+      : state.objects.find((object) => object.id === id)?.name;
   if (!name) return;
   const hitRect = hit.getBoundingClientRect();
   const nameRect = hit.querySelector('.key')?.getBoundingClientRect();
@@ -11751,6 +11853,7 @@ function beginRowRename(kind, id) {
     const next = input.value.trim();
     if (commit && next && next !== name) {
       if (kind === 'group') renameGroup(id, next);
+      else if (kind === 'camera') renameCameraWithHistory(id, next);
       else renameObject(id, next);
     } else {
       updateObjectList();
@@ -12405,6 +12508,10 @@ function updateObjectList() {
       activateCameraRecord(camera.id);
       selectCamera({ id: camera.id });
       setViewMode('camera');
+    });
+    cameraRow.addEventListener('contextmenu', (event) => {
+      if (voxelStudio?.active()) return;
+      showCameraContextMenu(event, camera, { worldView: false });
     });
     cameraRow.append(cameraSpacer, cameraHit);
     objectsEl.appendChild(cameraRow);
@@ -19012,8 +19119,12 @@ async function objectIdAtClientPoint(clientX, clientY) {
       y: renderY,
     });
     if (objectId) return objectId;
+    // Shape primitives have their own local quad origin; a plane's rectangular
+    // bounds are exact. Never use the rectangular fallback for voxels/SVGs with
+    // click-through on: their bounding boxes cover empty pixels, which made
+    // empty-space right-clicks look like object actions.
     const bounds = pickByBounds(camera, renderX, renderY);
-    return bounds?.object?.id || null;
+    return bounds?.object?.kind === 'shape' ? bounds.object.id : null;
   }
   const overlayHit = waterOverlayHitAt(renderX, renderY, camera);
   if (overlayHit) return overlayHit.id;
@@ -22106,12 +22217,18 @@ canvas.addEventListener('contextmenu', (event) => {
     return;
   }
   const { clientX, clientY } = event;
+  const syntheticEvent = { preventDefault() {}, stopPropagation() {}, clientX, clientY };
+  const cameraHit = cameraAtClientPoint(clientX, clientY);
+  if (cameraHit) {
+    showCameraContextMenu(syntheticEvent, cameraHit, { worldView: true });
+    return;
+  }
   objectIdAtClientPoint(clientX, clientY).then((objectId) => {
     const object = objectId ? state.objects.find((entry) => entry.id === objectId) || null : null;
-    showObjectContextMenu({ preventDefault() {}, stopPropagation() {}, clientX, clientY }, object, { worldView: true });
+    showObjectContextMenu(syntheticEvent, object, { worldView: true });
   }).catch((error) => {
     console.warn('context pick failed', error);
-    showObjectContextMenu({ preventDefault() {}, stopPropagation() {}, clientX, clientY }, null, { worldView: true });
+    showObjectContextMenu(syntheticEvent, null, { worldView: true });
   });
 });
 
@@ -22266,7 +22383,8 @@ window.addEventListener('keydown', (event) => {
     if (key === 'd') {
       event.preventDefault();
       if (state.modal || state.extrude) return;
-      duplicateSelectedObjects();
+      if (cameraSelected() && state.selected?.id) duplicateCameraRecord(state.selected.id);
+      else duplicateSelectedObjects();
       return;
     }
     if (key === 'c') {

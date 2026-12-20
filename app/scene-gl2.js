@@ -450,6 +450,34 @@ export function createSceneGL2Renderer(canvas, options = {}) {
   // an edit are remeshed and re-uploaded; unchanged chunk buffers stay resident.
   const VOXEL_CHUNK_SIZE = 32;
 
+  function uploadVoxelPacked(resource, data, vertexCount) {
+    if (typeof backend.uploadPackedMesh === 'function') {
+      backend.uploadPackedMesh(resource, data, vertexCount);
+      return;
+    }
+    // Compatibility with a cached older backend module (during development a
+    // stale runtime/backend-webgl2.js may not expose uploadPackedMesh yet).
+    const positions = new Float32Array(vertexCount * 3);
+    const normals = new Float32Array(vertexCount * 3);
+    const colors = new Float32Array(vertexCount * 4);
+    for (let i = 0; i < vertexCount; i++) {
+      const s = i * 12;
+      const p = i * 3;
+      const c = i * 4;
+      positions[p] = data[s];
+      positions[p + 1] = data[s + 1];
+      positions[p + 2] = data[s + 2];
+      normals[p] = data[s + 3];
+      normals[p + 1] = data[s + 4];
+      normals[p + 2] = data[s + 5];
+      colors[c] = data[s + 8];
+      colors[c + 1] = data[s + 9];
+      colors[c + 2] = data[s + 10];
+      colors[c + 3] = data[s + 11];
+    }
+    backend.uploadMesh(resource, positions, normals, null, colors);
+  }
+
   function voxelRecordTotals(record) {
     let faces = 0;
     let vertices = 0;
@@ -546,7 +574,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       // rebuilt or re-merged.
       const combined = combineVoxelChunks(chunks);
       const resource = cached.resource || backend.createMesh();
-      backend.uploadPackedMesh(resource, combined.data, combined.vertexCount);
+      uploadVoxelPacked(resource, combined.data, combined.vertexCount);
       const record = {
         volume,
         mode: 'chunks',
@@ -591,7 +619,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       const combined = combineVoxelChunks(chunks);
       const resource = recycle.pop() || backend.createMesh();
       for (const extra of recycle) backend.deleteMesh(extra);
-      backend.uploadPackedMesh(resource, combined.data, combined.vertexCount);
+      uploadVoxelPacked(resource, combined.data, combined.vertexCount);
       const record = {
         volume,
         mode: 'chunks',
@@ -617,7 +645,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     const recycle = disposeVoxelResources(cached);
     const resource = recycle.pop() || backend.createMesh();
     for (const extra of recycle) backend.deleteMesh(extra);
-    backend.uploadPackedMesh(resource, geometry.data, geometry.vertexCount);
+    uploadVoxelPacked(resource, geometry.data, geometry.vertexCount);
     const record = {
       volume,
       mode: 'single',
