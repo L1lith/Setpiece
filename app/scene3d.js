@@ -198,7 +198,7 @@ import {
   sampleCameraAnimation,
   cameraAnimationDuration,
 } from '../engine/src/camera-animation.js';
-import { voxelFromImageData, voxelMesh, voxelRaycast, volumeSize } from '../engine/src/voxel.js';
+import { voxelFromImageData, voxelMesh, voxelMeshStats, voxelRaycast, volumeSize } from '../engine/src/voxel.js';
 import { voxelVolumeDigest } from '../engine/src/voxel-edit.js';
 import {
   decodeHdrEnvironment,
@@ -510,6 +510,7 @@ const voxelFileInput = document.getElementById('voxel-file');
 const voxelEditRow = document.getElementById('voxel-edit-row');
 const voxelEditButton = document.getElementById('voxel-edit-button');
 const dropOverlay = document.getElementById('drop-overlay');
+const objectContextMenu = document.getElementById('object-context-menu');
 const viewportEl = canvas.parentElement;
 const alignCountEl = document.getElementById('align-count');
 const alignGrid = document.getElementById('align-grid');
@@ -3477,6 +3478,121 @@ function pasteClipboardObjects() {
   return pastedIds.length;
 }
 
+/** Duplicate the selected objects as new logical records, offset beside them. */
+function duplicateSelectedObjects() {
+  const sources = selectedObjects();
+  if (!sources.length) return 0;
+  const historyBefore = captureHistorySnapshot();
+  const copiedIds = [];
+  sources.forEach((source, index) => {
+    const step = Math.max(2, Math.max(source.size?.[0] || 0, source.size?.[1] || 0) * 0.08);
+    const copy = {
+      ...source,
+      id: `object${++state.objectSeq}`,
+      name: uniqueName(source.name || 'object'),
+      matrix: M4.multiply(M4.translate(step, -step, 0), source.matrix),
+      partTransforms: source.partTransforms
+        ? JSON.parse(JSON.stringify(source.partTransforms))
+        : undefined,
+      partVisibility: source.partVisibility
+        ? JSON.parse(JSON.stringify(source.partVisibility))
+        : undefined,
+      partOpacity: source.partOpacity
+        ? JSON.parse(JSON.stringify(source.partOpacity))
+        : undefined,
+      faceCamera: { ...(source.faceCamera || {}) },
+      order: nextOrder(source.groupId || null),
+      renderCacheMap: null,
+    };
+    copiedIds.push(copy.id);
+    insertNewObject(copy, {
+      historyBefore: index === 0 ? historyBefore : null,
+      fit: false,
+      select: false,
+    });
+  });
+  state.selectedIds = copiedIds;
+  state.selected = copiedIds.length ? { kind: 'object', id: copiedIds[copiedIds.length - 1] } : null;
+  clearSelectedParts();
+  markProjectDirty();
+  updateObjectList();
+  updateInspector();
+  requestRender(1);
+  return copiedIds.length;
+}
+
+function closeObjectContextMenu() {
+  if (!objectContextMenu || objectContextMenu.hidden) return;
+  objectContextMenu.hidden = true;
+  objectContextMenu.replaceChildren();
+}
+
+function contextMenuButton(label, action, { shortcut = '', danger = false, actionId = '' } = {}) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.setAttribute('role', 'menuitem');
+  if (actionId) button.dataset.contextAction = actionId;
+  if (danger) button.classList.add('danger');
+  const text = document.createElement('span');
+  text.textContent = label;
+  button.appendChild(text);
+  if (shortcut) {
+    const key = document.createElement('span');
+    key.className = 'menu-shortcut';
+    key.textContent = shortcut;
+    button.appendChild(key);
+  }
+  button.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    closeObjectContextMenu();
+    action();
+  });
+  return button;
+}
+
+function showObjectContextMenu(event, object) {
+  if (!object || !objectContextMenu) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (!state.selectedIds.includes(object.id)) selectObject(object.id);
+  const count = state.selectedIds.length || 1;
+  objectContextMenu.replaceChildren();
+  if (object.kind === 'voxel') {
+    objectContextMenu.appendChild(contextMenuButton('Edit Voxel', () => enterVoxelStudio(object.id), { actionId: 'edit-voxel' }));
+    const sep = document.createElement('div');
+    sep.className = 'menu-sep';
+    sep.setAttribute('role', 'separator');
+    objectContextMenu.appendChild(sep);
+  }
+  objectContextMenu.appendChild(contextMenuButton('Rename', () => {
+    requestAnimationFrame(() => beginRowRename('object', object.id));
+  }, { shortcut: 'Double-click', actionId: 'rename' }));
+  objectContextMenu.appendChild(contextMenuButton(count > 1 ? `Duplicate ${count} objects` : 'Duplicate', () => duplicateSelectedObjects(), {
+    shortcut: 'Ctrl+D',
+    actionId: 'duplicate',
+  }));
+  objectContextMenu.appendChild(contextMenuButton(object.visible === false ? 'Show' : 'Hide', () => {
+    setObjectVisible(object.id, object.visible === false);
+  }, { actionId: 'visibility' }));
+  const sep = document.createElement('div');
+  sep.className = 'menu-sep';
+  sep.setAttribute('role', 'separator');
+  objectContextMenu.appendChild(sep);
+  objectContextMenu.appendChild(contextMenuButton(count > 1 ? `Delete ${count} objects` : 'Delete', () => deleteSelectedObject(), {
+    shortcut: 'Del',
+    danger: true,
+    actionId: 'delete',
+  }));
+  objectContextMenu.hidden = false;
+  const rect = objectContextMenu.getBoundingClientRect();
+  const x = Math.max(8, Math.min(window.innerWidth - rect.width - 8, event.clientX));
+  const y = Math.max(8, Math.min(window.innerHeight - rect.height - 8, event.clientY));
+  objectContextMenu.style.left = `${x}px`;
+  objectContextMenu.style.top = `${y}px`;
+  requestAnimationFrame(() => objectContextMenu.querySelector('button')?.focus({ preventScroll: true }));
+}
+
 function insertNewObject(object, { historyBefore = null, fit = true, select = true } = {}) {
   if (!Number.isFinite(object.order)) object.order = nextOrder(null);
   state.objects.push(object);
@@ -3547,9 +3663,9 @@ function voxelMeshForObject(object) {
 
 function voxelStudioStatsForObject(object) {
   if (object?.kind !== 'voxel' || !object.voxel) return null;
-  const mesh = voxelMeshForObject(object);
-  return mesh
-    ? { faces: mesh.faces, triangles: mesh.triangleCount, vertices: mesh.vertexCount, cells: mesh.voxels }
+  const stats = voxelMeshStats(object.voxel);
+  return stats
+    ? { faces: stats.faces, triangles: stats.triangles, vertices: stats.vertices, cells: stats.voxels }
     : null;
 }
 
@@ -12190,6 +12306,10 @@ function updateObjectList() {
     row.dataset.depth = String(depth);
     row.style.paddingLeft = `${depth * 14}px`;
     row.draggable = false;
+    row.addEventListener('contextmenu', (event) => {
+      if (voxelStudio?.active()) return;
+      showObjectContextMenu(event, object);
+    });
     row.setAttribute('aria-current', String(selected));
     row.classList.toggle('primary', primaryPart);
     const ownVisible = partVisibility[node.key] !== false;
@@ -12294,6 +12414,10 @@ function updateObjectList() {
     });
     row.addEventListener('dragend', clearDragState);
     attachRowDropTarget(row, { kind: 'object', node: object });
+    row.addEventListener('contextmenu', (event) => {
+      if (voxelStudio?.active()) return;
+      showObjectContextMenu(event, object);
+    });
     row.setAttribute('aria-current', String(objectCurrent));
     row.classList.toggle('primary', !partSelected
       && state.selected?.kind === 'object' && state.selected.id === object.id);
@@ -13111,10 +13235,18 @@ bindCardToggle(inspector);
 // start on the canvas. Pinned panels are siblings, so they are unaffected.
 document.addEventListener('pointerdown', (event) => {
   if (voxelStudio?.active()) return;
+  if (event.button === 2) return;
   if (inspector.hidden) return;
   if (event.target instanceof Element && event.target.closest('#inspector')) return;
   dismissInspector();
 }, true);
+window.addEventListener('pointerdown', (event) => {
+  if (!objectContextMenu || objectContextMenu.hidden) return;
+  if (event.target instanceof Node && objectContextMenu.contains(event.target)) return;
+  closeObjectContextMenu();
+}, true);
+window.addEventListener('blur', closeObjectContextMenu);
+window.addEventListener('resize', closeObjectContextMenu);
 
 let opacityHistoryBefore = null;
 
@@ -21889,6 +22021,12 @@ canvas.addEventListener('wheel', (event) => {
 }, { passive: false });
 
 window.addEventListener('keydown', (event) => {
+  if (objectContextMenu && !objectContextMenu.hidden && event.key === 'Escape') {
+    event.preventDefault();
+    event.stopPropagation();
+    closeObjectContextMenu();
+    return;
+  }
   if (voxelStudio?.active() && voxelStudio.handleKeyDown(event)) return;
   if (state.playback?.active) return;
   if (!exportBackdrop.hidden) return;
@@ -21915,6 +22053,12 @@ window.addEventListener('keydown', (event) => {
       if (state.modal) return;
       if (event.shiftKey) ungroupSelectedObjects();
       else groupSelectedObjects();
+      return;
+    }
+    if (key === 'd') {
+      event.preventDefault();
+      if (state.modal || state.extrude) return;
+      duplicateSelectedObjects();
       return;
     }
     if (key === 'c') {
@@ -22706,6 +22850,7 @@ window.__scene3d = {
   setSideColorMode(mode) { setSideColorMode(mode); },
   copySelection() { return copySelectionToClipboard(); },
   pasteClipboard() { return pasteClipboardObjects(); },
+  duplicateSelection() { return duplicateSelectedObjects(); },
   setSideSolidColor(colour) { setSideSolidColor(colour); },
   setRendererMode(mode) {
     setRendererPreference(mode);

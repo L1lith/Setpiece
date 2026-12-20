@@ -549,6 +549,16 @@ export function createWebGL2Backend(canvas, options = {}) {
     return resource;
   }
 
+  // Upload an already-interleaved 12-float vertex buffer (voxel meshes), so a
+  // large geometry update does not allocate and copy a second full-size array.
+  function uploadPackedMesh(resource, data, vertexCount = Math.floor((data?.length || 0) / 12)) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, resource.buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, data || new Float32Array(0), gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    resource.vertexCount = vertexCount;
+    return resource;
+  }
+
   function deleteMesh(resource) {
     if (!resource) return;
     gl.deleteBuffer(resource.buffer);
@@ -864,6 +874,7 @@ export function createWebGL2Backend(canvas, options = {}) {
     prepareSolid,
     createMesh,
     uploadMesh,
+    uploadPackedMesh,
     deleteMesh,
     updateTexture,
     uploadImage,

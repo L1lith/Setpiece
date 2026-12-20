@@ -1985,6 +1985,9 @@
   .voxel-row .voxel-field { flex: 1 1 0; }
   .voxel-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
   .voxel-grid.three { grid-template-columns: 1fr 1fr 1fr; }
+  .voxel-wall-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 4px; }
+  .voxel-wall-grid button { padding: 4px 0 !important; font-size: 10.5px !important; }
+  .voxel-wall-grid button.active { background: #2b3a57; border-color: #4d6fa9; color: #fff; }
   .voxel-panel button { padding: 5px 6px; }
   .voxel-hint { color: var(--faint); font-size: 10.5px; line-height: 1.35; }
   .voxel-info { color: var(--muted); font-size: 10.5px; line-height: 1.35; font-variant-numeric: tabular-nums; }
@@ -2012,6 +2015,24 @@
     pointer-events: none !important;
   }
 
+.context-menu {
+    position: fixed; z-index: 90; min-width: 170px; padding: 4px;
+    display: flex; flex-direction: column; gap: 2px;
+    background: rgba(22,24,28,.98); border: 1px solid var(--line);
+    border-radius: 8px; box-shadow: 0 12px 30px rgba(0,0,0,.48);
+    backdrop-filter: blur(10px); font-size: 12px;
+  }
+  .context-menu[hidden] { display: none; }
+  .context-menu button {
+    display: flex; align-items: center; justify-content: space-between; gap: 18px;
+    width: 100%; padding: 6px 9px; border: 0; border-radius: 5px;
+    background: transparent; color: var(--text); font: inherit; text-align: left; cursor: pointer;
+  }
+  .context-menu button:hover, .context-menu button:focus-visible { background: #252a33; outline: none; }
+  .context-menu button.danger { color: #ff9a9a; }
+  .context-menu button.danger:hover { background: #3a2022; }
+  .context-menu .menu-shortcut { color: var(--faint); font-size: 10px; }
+  .context-menu .menu-sep { height: 1px; margin: 3px 4px; background: var(--line); }
 </style>
 </head>
 <body>
@@ -2906,6 +2927,21 @@
           <button type="button" id="voxel-select-all">Select all</button>
           <button type="button" id="voxel-select-clear">Clear</button>
         </div>
+        <div class="voxel-field"><span>Fill mode</span>
+          <select id="voxel-fill-mode">
+            <option value="solid">Solid</option>
+            <option value="walls">All walls</option>
+            <option value="custom">Selected walls</option>
+          </select>
+        </div>
+        <div class="voxel-wall-grid" id="voxel-fill-wall-row" hidden>
+          <button type="button" class="voxel-wall active" data-voxel-wall="-x" title="Fill the -X wall">−X</button>
+          <button type="button" class="voxel-wall active" data-voxel-wall="+x" title="Fill the +X wall">+X</button>
+          <button type="button" class="voxel-wall active" data-voxel-wall="-y" title="Fill the -Y wall">−Y</button>
+          <button type="button" class="voxel-wall active" data-voxel-wall="+y" title="Fill the +Y wall">+Y</button>
+          <button type="button" class="voxel-wall active" data-voxel-wall="-z" title="Fill the -Z wall">−Z</button>
+          <button type="button" class="voxel-wall active" data-voxel-wall="+z" title="Fill the +Z wall">+Z</button>
+        </div>
         <div class="voxel-grid">
           <button type="button" id="voxel-fill">Fill</button>
           <button type="button" id="voxel-replace">Replace colour</button>
@@ -3063,6 +3099,7 @@
     </div>
   </section>
 </div>
+<div id="object-context-menu" class="context-menu" role="menu" aria-label="Object actions" hidden></div>
 <script type="module" src="./scene3d.js"></script>
 </body>
 </html>

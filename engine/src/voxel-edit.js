@@ -21,8 +21,34 @@ function cellKey(x, y, z) {
   return `${x},${y},${z}`;
 }
 
+// Numeric sparse-cell key: exact for integer coordinates in [-4096, 4095],
+// far beyond the 512^3 edit bound, and collision-free across axes.
+const KEY_OFFSET = 4096;
+const KEY_Z_STRIDE = 8192;
+const KEY_Y_STRIDE = 8192 * 8192;
+function packKey(x, y, z) {
+  return (x + KEY_OFFSET) * KEY_Y_STRIDE + (y + KEY_OFFSET) * KEY_Z_STRIDE + (z + KEY_OFFSET);
+}
+
+function compareCells(a, b) {
+  return (a.z - b.z) || (a.y - b.y) || (a.x - b.x);
+}
+
 function sortedCells(cells) {
-  return cells.slice().sort((a, b) => (a.z - b.z) || (a.y - b.y) || (a.x - b.x));
+  return cells.slice().sort(compareCells);
+}
+
+function mergeSortedCells(first, second) {
+  const out = new Array(first.length + second.length);
+  let i = 0;
+  let j = 0;
+  let k = 0;
+  while (i < first.length && j < second.length) {
+    out[k++] = compareCells(first[i], second[j]) <= 0 ? first[i++] : second[j++];
+  }
+  while (i < first.length) out[k++] = first[i++];
+  while (j < second.length) out[k++] = second[j++];
+  return out;
 }
 
 function cloneCell(cell) {
@@ -129,7 +155,7 @@ export function growVoxelVolume(volume, coordinates = []) {
   const out = {
     ...volume,
     dimensions: newDims,
-    cells: sortedCells(cells),
+    cells,
   };
   if (nextFaces) out.faces = nextFaces;
   return { volume: out, localOffset, resized: true, shift };
@@ -173,7 +199,7 @@ export function trimVoxelVolume(volume) {
       nextFaces[cellKey(x + shift[0], y + shift[1], z + shift[2])] = value;
     }
   }
-  const out = { ...volume, dimensions: newDims, cells: sortedCells(cells) };
+  const out = { ...volume, dimensions: newDims, cells };
   if (nextFaces) out.faces = nextFaces;
   return { volume: out, localOffset, resized: true };
 }
@@ -220,51 +246,104 @@ export function placeVoxelCells(volume, cells, {
   const shift = grown.shift;
   let working = base;
   let colorIndex = color;
-  if (typeof color === 'string') colorIndex = resolveVoxelColor(base, color).index;
+  if (typeof color === 'string') {
+    const resolved = resolveVoxelColor(base, color);
+    working = resolved.volume;
+    colorIndex = resolved.index;
+  }
   if (!Number.isInteger(colorIndex)) colorIndex = 0;
+  const paletteSize = (working.palette || []).length;
+  const safeColor = colorIndex >= 0 && colorIndex < paletteSize ? colorIndex : Math.max(0, paletteSize - 1);
   const shapeCode = normalizeVoxelShape(shape);
   const storedShape = storeVoxelShape(shapeCode);
-  const map = new Map((base.cells || []).map((cell) => [cellKey(cell.x, cell.y, cell.z), cloneCell(cell)]));
-  let changed = grown.resized;
-  for (let i = 0; i < normalizedCoordinates.length; i++) {
-    const coordinate = normalizedCoordinates[i];
+  const nextShape = storedShape || 'cube';
+
+  const targets = new Map();
+  for (const coordinate of normalizedCoordinates) {
     const x = coordinate[0] + shift[0];
     const y = coordinate[1] + shift[1];
     const z = coordinate[2] + shift[2];
-    const key = cellKey(x, y, z);
-    const existing = map.get(key);
-    if (onlyEmpty && existing) continue;
-    if (!replace && existing) continue;
-    const palette = working.palette || [];
-    const safeColor = colorIndex >= 0 && colorIndex < palette.length ? colorIndex : Math.max(0, palette.length - 1);
-    const next = { x, y, z, c: safeColor };
+    targets.set(packKey(x, y, z), { x, y, z });
+  }
+
+  const baseCells = base.cells || [];
+  const nextCells = [];
+  const additions = [];
+  let changed = Boolean(grown.resized);
+  for (const cell of baseCells) {
+    const key = packKey(cell.x, cell.y, cell.z);
+    const target = targets.get(key);
+    if (!target) {
+      nextCells.push(cell);
+      continue;
+    }
+    targets.delete(key);
+    if (onlyEmpty || !replace) {
+      nextCells.push(cell);
+      continue;
+    }
+    if (cell.c === safeColor && (cell.s || 'cube') === nextShape) {
+      nextCells.push(cell);
+      continue;
+    }
+    const next = { x: cell.x, y: cell.y, z: cell.z, c: safeColor };
     if (storedShape) next.s = storedShape;
-    if (existing
-      && existing.c === next.c
-      && (existing.s || 'cube') === (next.s || 'cube')) continue;
-    map.set(key, next);
+    nextCells.push(next);
     changed = true;
   }
-  if (!changed) return { volume: grown.resized ? base : volume, localOffset: grown.localOffset, shift: grown.shift, changed: grown.resized };
-  return { volume: finalizeFromMap(working, map), localOffset: grown.localOffset, shift: grown.shift, changed: true };
+  for (const target of targets.values()) {
+    const next = { x: target.x, y: target.y, z: target.z, c: safeColor };
+    if (storedShape) next.s = storedShape;
+    additions.push(next);
+    changed = true;
+  }
+  if (!changed) {
+    return { volume: grown.resized ? base : volume, localOffset: grown.localOffset, shift: grown.shift, changed: Boolean(grown.resized) };
+  }
+  let merged = nextCells;
+  if (additions.length) {
+    additions.sort(compareCells);
+    merged = mergeSortedCells(nextCells, additions);
+  }
+  const out = { ...working, cells: merged };
+  return { volume: out, localOffset: grown.localOffset, shift: grown.shift, changed: true };
 }
 
 /** Remove cells; never grows the volume. */
 export function eraseVoxelCells(volume, cells) {
-  const map = new Map((volume.cells || []).map((cell) => [cellKey(cell.x, cell.y, cell.z), cloneCell(cell)]));
-  const removedFaces = [];
-  let changed = false;
-  for (const cell of cells || []) {
+  if (!cells || !cells.length) return { volume, localOffset: [0, 0, 0], changed: false };
+  const targets = new Set();
+  for (const cell of cells) {
     const x = Math.trunc(Number(Array.isArray(cell) ? cell[0] : cell.x) || 0);
     const y = Math.trunc(Number(Array.isArray(cell) ? cell[1] : cell.y) || 0);
     const z = Math.trunc(Number(Array.isArray(cell) ? cell[2] : cell.z) || 0);
-    const key = cellKey(x, y, z);
-    if (!map.delete(key)) continue;
-    removedFaces.push({ removeFaceCell: key });
+    targets.add(packKey(x, y, z));
+  }
+  const kept = [];
+  let changed = false;
+  let faces = volume.faces;
+  let facesCloned = false;
+  for (const cell of volume.cells || []) {
+    if (!targets.has(packKey(cell.x, cell.y, cell.z))) {
+      kept.push(cell);
+      continue;
+    }
     changed = true;
+    if (faces) {
+      const key = cellKey(cell.x, cell.y, cell.z);
+      if (key in faces) {
+        if (!facesCloned) {
+          faces = { ...faces };
+          facesCloned = true;
+        }
+        delete faces[key];
+      }
+    }
   }
   if (!changed) return { volume, localOffset: [0, 0, 0], changed: false };
-  return { volume: finalizeFromMap(volume, map, removedFaces), localOffset: [0, 0, 0], changed: true };
+  const out = { ...volume, cells: kept };
+  if (facesCloned) out.faces = faces;
+  return { volume: out, localOffset: [0, 0, 0], changed: true };
 }
 
 /**
@@ -289,41 +368,56 @@ export function paintVoxelCells(volume, cells, {
       colorIndex = color;
     }
   }
-  const shapeCode = shape != null ? normalizeVoxelShape(shape) : null;
+  const shapeStored = shape != null ? storeVoxelShape(normalizeVoxelShape(shape)) : null;
+  const shapeRequested = shape != null;
   const faceHex = faceColor != null ? normalizeVoxelHex(faceColor) : null;
-  const map = new Map((working.cells || []).map((cell) => [cellKey(cell.x, cell.y, cell.z), cloneCell(cell)]));
-  const operations = [];
-  let changed = working !== volume;
+  const targets = new Set();
   for (const cell of cells) {
     const x = Math.trunc(Number(Array.isArray(cell) ? cell[0] : cell.x) || 0);
     const y = Math.trunc(Number(Array.isArray(cell) ? cell[1] : cell.y) || 0);
     const z = Math.trunc(Number(Array.isArray(cell) ? cell[2] : cell.z) || 0);
-    const key = cellKey(x, y, z);
-    const existing = map.get(key);
-    if (!existing) continue;
-    if (colorIndex != null && existing.c !== colorIndex) {
-      existing.c = colorIndex;
-      map.set(key, existing);
+    targets.add(packKey(x, y, z));
+  }
+  const nextCells = [];
+  let faces = working.faces;
+  let facesCloned = false;
+  let changed = working !== volume;
+  for (const cell of working.cells || []) {
+    if (!targets.has(packKey(cell.x, cell.y, cell.z))) {
+      nextCells.push(cell);
+      continue;
+    }
+    let next = cell;
+    if (colorIndex != null && next.c !== colorIndex) {
+      if (next === cell) next = { ...cell };
+      next.c = colorIndex;
       changed = true;
     }
-    if (shapeCode != null) {
-      const stored = storeVoxelShape(shapeCode);
-      const previous = existing.s || 'cube';
-      const nextShape = stored || 'cube';
-      if (previous !== nextShape) {
-        if (stored) existing.s = stored;
-        else delete existing.s;
-        map.set(key, existing);
+    if (shapeRequested) {
+      const nextShape = shapeStored || 'cube';
+      if ((next.s || 'cube') !== nextShape) {
+        if (next === cell) next = { ...cell };
+        if (shapeStored) next.s = shapeStored;
+        else delete next.s;
         changed = true;
       }
     }
+    nextCells.push(next);
     if (face && faceHex) {
-      operations.push({ faceKey: key, faceName: face, faceColor: faceHex });
+      if (!facesCloned) {
+        faces = faces ? { ...faces } : {};
+        facesCloned = true;
+      }
+      const key = cellKey(cell.x, cell.y, cell.z);
+      const previous = faces[key] && typeof faces[key] === 'object' ? faces[key] : {};
+      faces[key] = { ...previous, [face]: faceHex };
       changed = true;
     }
   }
   if (!changed) return { volume, localOffset: [0, 0, 0], changed: false };
-  return { volume: finalizeFromMap(working, map, operations), localOffset: [0, 0, 0], changed: true };
+  const out = { ...working, cells: nextCells };
+  if (facesCloned) out.faces = faces;
+  return { volume: out, localOffset: [0, 0, 0], changed: true };
 }
 
 /** Clone a volume without retaining shared cell/palette/face references. */
@@ -439,6 +533,57 @@ export function boxShapeCells(a, b, mode = 'fill') {
     if (mode === 'walls') return onX || onZ;
     return onX || onY || onZ;
   }).map((cell) => ({ x: cell[0], y: cell[1], z: cell[2] }));
+}
+
+/**
+ * Fill cells inside an inclusive selection box. `solid` fills the interior,
+ * `walls` fills all six bounding faces, and `custom` fills only the named
+ * faces (keys -x/+x/-y/+y/-z/+z). Returns null when the operation exceeds the
+ * cell budget so a huge selection cannot freeze the editor.
+ */
+export function selectionFillCells(a, b, { mode = 'solid', walls = null, maxCells = 262144 } = {}) {
+  const x0 = Math.min(Math.trunc(a[0]), Math.trunc(b[0]));
+  const y0 = Math.min(Math.trunc(a[1]), Math.trunc(b[1]));
+  const z0 = Math.min(Math.trunc(a[2]), Math.trunc(b[2]));
+  const x1 = Math.max(Math.trunc(a[0]), Math.trunc(b[0]));
+  const y1 = Math.max(Math.trunc(a[1]), Math.trunc(b[1]));
+  const z1 = Math.max(Math.trunc(a[2]), Math.trunc(b[2]));
+  const dx = x1 - x0 + 1;
+  const dy = y1 - y0 + 1;
+  const dz = z1 - z0 + 1;
+  if (mode === 'solid') {
+    if (dx * dy * dz > maxCells) return null;
+    const cells = [];
+    for (let z = z0; z <= z1; z++) {
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) cells.push({ x, y, z });
+      }
+    }
+    return cells;
+  }
+  const pick = walls && typeof walls === 'object' ? walls : null;
+  const custom = mode === 'custom' && pick;
+  const useMinX = custom ? Boolean(pick['-x']) : true;
+  const useMaxX = custom ? Boolean(pick['+x']) : true;
+  const useMinY = custom ? Boolean(pick['-y']) : true;
+  const useMaxY = custom ? Boolean(pick['+y']) : true;
+  const useMinZ = custom ? Boolean(pick['-z']) : true;
+  const useMaxZ = custom ? Boolean(pick['+z']) : true;
+  if (!useMinX && !useMaxX && !useMinY && !useMaxY && !useMinZ && !useMaxZ) return [];
+  const cells = [];
+  for (let z = z0; z <= z1; z++) {
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const hit = (useMinX && x === x0) || (useMaxX && x === x1)
+          || (useMinY && y === y0) || (useMaxY && y === y1)
+          || (useMinZ && z === z0) || (useMaxZ && z === z1);
+        if (!hit) continue;
+        cells.push({ x, y, z });
+        if (cells.length > maxCells) return null;
+      }
+    }
+  }
+  return cells;
 }
 
 /** Sphere/ellipsoid cells around an integer centre. */

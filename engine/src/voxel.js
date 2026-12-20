@@ -144,18 +144,56 @@ const FACES = [
   },
 ];
 
-function faceColour(volume, cell, face, paletteRgb) {
-  const overrides = volume.faces;
+const QUAD_ORDER = [0, 1, 2, 0, 2, 3];
+const WHITE_RGB = [1, 1, 1];
+const voxelMeshCache = new WeakMap();
+const shapeFaceCache = new Map();
+const colourChannelCache = new Map();
+
+function colourChannels(hex) {
+  const key = String(hex || '');
+  const cached = colourChannelCache.get(key);
+  if (cached) return cached;
+  const [r, g, b] = hexRgb(hex);
+  const value = [r / 255, g / 255, b / 255];
+  colourChannelCache.set(key, value);
+  return value;
+}
+
+/** Shape faces with cached boundary offsets and triangle-fan indices. */
+function preparedShapeFaces(shape) {
+  const cached = shapeFaceCache.get(shape);
+  if (cached) return cached;
+  const prepared = shapeFaces(shape).map((face) => {
+    const vertices = face.vertices || [];
+    const tri = [];
+    for (let i = 1; i < vertices.length - 1; i++) tri.push(0, i, i + 1);
+    const boundary = boundaryNeighbor({ normal: face.normal, vertices });
+    return {
+      name: face.name,
+      normal: face.normal,
+      normalKey: `${face.normal[0]},${face.normal[1]},${face.normal[2]}`,
+      vertices,
+      tri,
+      boundary,
+    };
+  });
+  shapeFaceCache.set(shape, prepared);
+  return prepared;
+}
+
+function cellFaceColour(cell, face, paletteColors, overrides, cellOverride, globalFaceOverrides) {
   if (overrides) {
-    const cellOverride = overrides[`${cell.x},${cell.y},${cell.z}`];
-    if (cellOverride && typeof cellOverride === 'object') {
-      const value = cellOverride[face.name] || cellOverride[`${face.normal[0]},${face.normal[1]},${face.normal[2]}`];
-      if (typeof value === 'string') return hexRgb(value);
+    if (cellOverride) {
+      const local = cellOverride[face.name] || cellOverride[face.normalKey];
+      if (typeof local === 'string') return colourChannels(local);
     }
-    const globalOverride = overrides[face.name];
-    if (typeof globalOverride === 'string') return hexRgb(globalOverride);
+    if (globalFaceOverrides) {
+      const global = globalFaceOverrides[face.name];
+      if (typeof global === 'string') return colourChannels(global);
+    }
   }
-  return paletteRgb[cell.c] || [255, 255, 255];
+  return paletteColors[cell.c] || WHITE_RGB;
 }
 
 /** Offset to the neighbouring cell when a face lies flat on a cell boundary. */
@@ -172,91 +210,315 @@ function boundaryNeighbor(face) {
   return null;
 }
 
-/** Build a triangle-list mesh of only exposed voxel faces ("face culling"). */
-export function voxelMesh(volume) {
+// Build a triangle-list mesh of only exposed voxel faces ("face culling").
+//
+// The hot path uses padded numeric cell keys instead of string keys, counts
+// vertices first and fills typed arrays directly. Large volumes are edited one
+// immutable copy at a time; memoizing the result per volume object keeps the
+// stats panel, retained WebGL2 upload and CPU fallback from meshing the same
+// volume twice. `voxelMeshPacked` writes the backend's 12-float interleaved
+// layout directly, avoiding a second full-size copy in uploadMesh.
+const attributeMeshCache = new WeakMap();
+const packedMeshCache = new WeakMap();
+const voxelStatsCache = new WeakMap();
+
+function analyzeVoxelVolume(volume) {
   const dims = volume?.dimensions || [0, 0, 0];
+  const dx = Math.max(1, Math.ceil(Number(dims[0]) || 0));
+  const dy = Math.max(1, Math.ceil(Number(dims[1]) || 0));
+  const dz = Math.max(1, Math.ceil(Number(dims[2]) || 0));
   const cellSize = Math.max(1e-6, Number(volume?.cellSize) || 1);
   const offsets = [dims[0] / 2, dims[1] / 2, dims[2] / 2];
-  const occupancy = new Map();
+  const strideX = 1;
+  const strideY = dx + 2;
+  const strideZ = (dx + 2) * (dy + 2);
+  const cells = volume?.cells || [];
+  const paddedCount = strideZ * (dz + 2);
+  // Dense numeric occupancy for ordinary volumes: direct typed-array lookups
+  // are much faster than a Map during face culling. Very large coordinate
+  // spaces keep the sparse Map fallback. Value 1 = full cube, 2 = partial.
+  const dense = paddedCount <= 3_000_000 && (paddedCount <= 65_536 || cells.length * 24 >= paddedCount);
+  const grid = dense ? new Uint8Array(paddedCount) : null;
+  const occupancy = dense ? null : new Map();
   let allCubes = true;
-  for (const cell of volume?.cells || []) {
-    occupancy.set(`${cell.x},${cell.y},${cell.z}`, cell);
-    if (!shapeIsCube(voxelShapeCode(cell))) allCubes = false;
+  for (const cell of cells) {
+    const code = cell.s ? voxelShapeCode(cell) : 'cube';
+    if (code !== 'cube') allCubes = false;
+    const key = (cell.x + 1) * strideX + (cell.y + 1) * strideY + (cell.z + 1) * strideZ;
+    if (dense) grid[key] = code === 'cube' ? 1 : 2;
+    else occupancy.set(key, code === 'cube' ? 1 : 2);
   }
-  const paletteRgb = (volume?.palette || []).map(hexRgb);
-  const positions = [];
-  const normals = [];
-  const colors = [];
-  let faces = 0;
-  const pushVertex = (corner, cell, face, colour) => {
-    positions.push(
-      (cell.x + corner[0] - offsets[0]) * cellSize,
-      (cell.y + corner[1] - offsets[1]) * cellSize,
-      (cell.z + corner[2] - offsets[2]) * cellSize,
-    );
-    normals.push(face.normal[0], face.normal[1], face.normal[2]);
-    colors.push(colour[0] / 255, colour[1] / 255, colour[2] / 255, 1);
-  };
-  for (const cell of volume?.cells || []) {
-    if (allCubes) {
-      for (const face of FACES) {
-        const nx = cell.x + face.normal[0];
-        const ny = cell.y + face.normal[1];
-        const nz = cell.z + face.normal[2];
-        if (occupancy.has(`${nx},${ny},${nz}`)) continue;
-        const colour = faceColour(volume, cell, face, paletteRgb);
-        faces += 1;
-        for (const index of [0, 1, 2, 0, 2, 3]) {
-          pushVertex(face.corners[index], cell, face, colour);
-        }
-      }
-      continue;
-    }
-    const shape = voxelShapeCode(cell);
+  const paletteColors = (volume?.palette || []).map((hex) => {
+    const [r, g, b] = hexRgb(hex);
+    return [r / 255, g / 255, b / 255];
+  });
+  const overrides = volume?.faces && typeof volume.faces === 'object' ? volume.faces : null;
+  const hasGlobalOverrides = overrides
+    ? FACES.some((face) => typeof overrides[face.name] === 'string')
+    : false;
+  const faceKeyDeltas = FACES.map((face) => (
+    face.normal[0] * strideX + face.normal[1] * strideY + face.normal[2] * strideZ
+  ));
+  let vertexCount = 0;
+  let faceCount = 0;
+  for (const cell of cells) {
+    const key = (cell.x + 1) * strideX + (cell.y + 1) * strideY + (cell.z + 1) * strideZ;
+    const shape = allCubes ? 'cube' : (cell.s ? voxelShapeCode(cell) : 'cube');
     if (shape === 'cube') {
-      for (const face of FACES) {
-        const neighbor = occupancy.get(`${cell.x + face.normal[0]},${cell.y + face.normal[1]},${cell.z + face.normal[2]}`);
-        // A partial neighbour no longer fills the whole shared boundary; keep
-        // the cube face (the depth buffer hides any overlapping interior part).
-        if (neighbor && shapeIsCube(voxelShapeCode(neighbor))) continue;
-        const colour = faceColour(volume, cell, face, paletteRgb);
-        faces += 1;
-        for (const index of [0, 1, 2, 0, 2, 3]) {
-          pushVertex(face.corners[index], cell, face, colour);
-        }
+      for (let f = 0; f < FACES.length; f++) {
+        const neighbourKey = key + faceKeyDeltas[f];
+        const neighbour = dense ? grid[neighbourKey] : (occupancy.get(neighbourKey) || 0);
+        if (allCubes ? neighbour !== 0 : neighbour === 1) continue;
+        vertexCount += 6;
+        faceCount += 1;
       }
       continue;
     }
-    for (const face of shapeFaces(shape)) {
-      const offset = boundaryNeighbor(face);
-      if (offset) {
-        const neighbor = occupancy.get(`${cell.x + offset[0]},${cell.y + offset[1]},${cell.z + offset[2]}`);
-        if (neighbor && shapeIsCube(voxelShapeCode(neighbor))) continue;
+    const faces = preparedShapeFaces(shape);
+    for (const face of faces) {
+      if (face.boundary) {
+        const off = face.boundary;
+        const neighbourKey = key + off[0] * strideX + off[1] * strideY + off[2] * strideZ;
+        const neighbour = dense ? grid[neighbourKey] : (occupancy.get(neighbourKey) || 0);
+        if (neighbour === 1) continue;
       }
-      const colour = faceColour(volume, cell, face, paletteRgb);
-      faces += 1;
-      const vertices = face.vertices;
-      for (let index = 1; index < vertices.length - 1; index++) {
-        pushVertex(vertices[0], cell, face, colour);
-        pushVertex(vertices[index], cell, face, colour);
-        pushVertex(vertices[index + 1], cell, face, colour);
-      }
+      vertexCount += face.tri.length;
+      faceCount += 1;
     }
   }
   return {
-    positions: new Float32Array(positions),
-    normals: new Float32Array(normals),
-    colors: new Float32Array(colors),
-    vertexCount: positions.length / 3,
-    triangleCount: positions.length / 9,
-    faces,
-    voxels: volume?.cells?.length || 0,
+    cells, occupancy, dense, grid, allCubes, strideX, strideY, strideZ, offsets, cellSize,
+    paletteColors, overrides, hasGlobalOverrides, faceKeyDeltas, vertexCount, faceCount,
   };
+}
+
+function fillAttributeGeometry(analysis) {
+  const {
+    cells, occupancy, dense, grid, allCubes, strideX, strideY, strideZ, offsets, cellSize,
+    paletteColors, overrides, hasGlobalOverrides, faceKeyDeltas, vertexCount,
+  } = analysis;
+  const positions = new Float32Array(vertexCount * 3);
+  const normals = new Float32Array(vertexCount * 3);
+  const colors = new Float32Array(vertexCount * 4);
+  let vp = 0;
+  let cp = 0;
+  for (const cell of cells) {
+    const key = (cell.x + 1) * strideX + (cell.y + 1) * strideY + (cell.z + 1) * strideZ;
+    const shape = allCubes ? 'cube' : (cell.s ? voxelShapeCode(cell) : 'cube');
+    let cellOverride = null;
+    if (overrides) {
+      const entry = overrides[`${cell.x},${cell.y},${cell.z}`];
+      if (entry && typeof entry === 'object') cellOverride = entry;
+    }
+    const baseX = (cell.x - offsets[0]) * cellSize;
+    const baseY = (cell.y - offsets[1]) * cellSize;
+    const baseZ = (cell.z - offsets[2]) * cellSize;
+    if (shape === 'cube') {
+      for (let f = 0; f < FACES.length; f++) {
+        const face = FACES[f];
+        const neighbourKey = key + faceKeyDeltas[f];
+        const neighbour = dense ? grid[neighbourKey] : (occupancy.get(neighbourKey) || 0);
+        if (allCubes ? neighbour !== 0 : neighbour === 1) continue;
+        const colour = overrides
+          ? cellFaceColour(cell, face, paletteColors, overrides, cellOverride, hasGlobalOverrides ? overrides : null)
+          : (paletteColors[cell.c] || WHITE_RGB);
+        const corners = face.corners;
+        const normal = face.normal;
+        for (let o = 0; o < QUAD_ORDER.length; o++) {
+          const corner = corners[QUAD_ORDER[o]];
+          positions[vp] = baseX + corner[0] * cellSize;
+          positions[vp + 1] = baseY + corner[1] * cellSize;
+          positions[vp + 2] = baseZ + corner[2] * cellSize;
+          normals[vp] = normal[0];
+          normals[vp + 1] = normal[1];
+          normals[vp + 2] = normal[2];
+          vp += 3;
+          colors[cp] = colour[0];
+          colors[cp + 1] = colour[1];
+          colors[cp + 2] = colour[2];
+          colors[cp + 3] = 1;
+          cp += 4;
+        }
+      }
+      continue;
+    }
+    const faces = preparedShapeFaces(shape);
+    for (const face of faces) {
+      if (face.boundary) {
+        const off = face.boundary;
+        const neighbourKey = key + off[0] * strideX + off[1] * strideY + off[2] * strideZ;
+        const neighbour = dense ? grid[neighbourKey] : (occupancy.get(neighbourKey) || 0);
+        if (neighbour === 1) continue;
+      }
+      const colour = overrides
+        ? cellFaceColour(cell, face, paletteColors, overrides, cellOverride, hasGlobalOverrides ? overrides : null)
+        : (paletteColors[cell.c] || WHITE_RGB);
+      const vertices = face.vertices;
+      const normal = face.normal;
+      for (let t = 0; t < face.tri.length; t++) {
+        const corner = vertices[face.tri[t]];
+        positions[vp] = baseX + corner[0] * cellSize;
+        positions[vp + 1] = baseY + corner[1] * cellSize;
+        positions[vp + 2] = baseZ + corner[2] * cellSize;
+        normals[vp] = normal[0];
+        normals[vp + 1] = normal[1];
+        normals[vp + 2] = normal[2];
+        vp += 3;
+        colors[cp] = colour[0];
+        colors[cp + 1] = colour[1];
+        colors[cp + 2] = colour[2];
+        colors[cp + 3] = 1;
+        cp += 4;
+      }
+    }
+  }
+  return { positions, normals, colors };
+}
+
+function fillPackedGeometry(analysis) {
+  const {
+    cells, occupancy, dense, grid, allCubes, strideX, strideY, strideZ, offsets, cellSize,
+    paletteColors, overrides, hasGlobalOverrides, faceKeyDeltas, vertexCount,
+  } = analysis;
+  // 12 floats per vertex, matching backend-webgl2 uploadMesh:
+  // position(3), normal(3), uv(2), colour(4). UVs stay zero for voxels.
+  const data = new Float32Array(vertexCount * 12);
+  let dp = 0;
+  for (const cell of cells) {
+    const key = (cell.x + 1) * strideX + (cell.y + 1) * strideY + (cell.z + 1) * strideZ;
+    const shape = allCubes ? 'cube' : (cell.s ? voxelShapeCode(cell) : 'cube');
+    let cellOverride = null;
+    if (overrides) {
+      const entry = overrides[`${cell.x},${cell.y},${cell.z}`];
+      if (entry && typeof entry === 'object') cellOverride = entry;
+    }
+    const baseX = (cell.x - offsets[0]) * cellSize;
+    const baseY = (cell.y - offsets[1]) * cellSize;
+    const baseZ = (cell.z - offsets[2]) * cellSize;
+    if (shape === 'cube') {
+      for (let f = 0; f < FACES.length; f++) {
+        const face = FACES[f];
+        const neighbourKey = key + faceKeyDeltas[f];
+        const neighbour = dense ? grid[neighbourKey] : (occupancy.get(neighbourKey) || 0);
+        if (allCubes ? neighbour !== 0 : neighbour === 1) continue;
+        const colour = overrides
+          ? cellFaceColour(cell, face, paletteColors, overrides, cellOverride, hasGlobalOverrides ? overrides : null)
+          : (paletteColors[cell.c] || WHITE_RGB);
+        const corners = face.corners;
+        const normal = face.normal;
+        for (let o = 0; o < QUAD_ORDER.length; o++) {
+          const corner = corners[QUAD_ORDER[o]];
+          data[dp] = baseX + corner[0] * cellSize;
+          data[dp + 1] = baseY + corner[1] * cellSize;
+          data[dp + 2] = baseZ + corner[2] * cellSize;
+          data[dp + 3] = normal[0];
+          data[dp + 4] = normal[1];
+          data[dp + 5] = normal[2];
+          data[dp + 8] = colour[0];
+          data[dp + 9] = colour[1];
+          data[dp + 10] = colour[2];
+          data[dp + 11] = 1;
+          dp += 12;
+        }
+      }
+      continue;
+    }
+    const faces = preparedShapeFaces(shape);
+    for (const face of faces) {
+      if (face.boundary) {
+        const off = face.boundary;
+        const neighbourKey = key + off[0] * strideX + off[1] * strideY + off[2] * strideZ;
+        const neighbour = dense ? grid[neighbourKey] : (occupancy.get(neighbourKey) || 0);
+        if (neighbour === 1) continue;
+      }
+      const colour = overrides
+        ? cellFaceColour(cell, face, paletteColors, overrides, cellOverride, hasGlobalOverrides ? overrides : null)
+        : (paletteColors[cell.c] || WHITE_RGB);
+      const vertices = face.vertices;
+      const normal = face.normal;
+      for (let t = 0; t < face.tri.length; t++) {
+        const corner = vertices[face.tri[t]];
+        data[dp] = baseX + corner[0] * cellSize;
+        data[dp + 1] = baseY + corner[1] * cellSize;
+        data[dp + 2] = baseZ + corner[2] * cellSize;
+        data[dp + 3] = normal[0];
+        data[dp + 4] = normal[1];
+        data[dp + 5] = normal[2];
+        data[dp + 8] = colour[0];
+        data[dp + 9] = colour[1];
+        data[dp + 10] = colour[2];
+        data[dp + 11] = 1;
+        dp += 12;
+      }
+    }
+  }
+  return data;
+}
+
+function cacheStats(volume, analysis) {
+  const stats = {
+    faces: analysis.faceCount,
+    vertices: analysis.vertexCount,
+    triangles: analysis.vertexCount / 3,
+    voxels: analysis.cells.length,
+  };
+  if (volume && typeof volume === 'object') voxelStatsCache.set(volume, stats);
+  return stats;
+}
+
+export function voxelMesh(volume) {
+  if (volume && typeof volume === 'object') {
+    const cached = attributeMeshCache.get(volume);
+    if (cached) return cached;
+  }
+  const analysis = analyzeVoxelVolume(volume);
+  const attributes = fillAttributeGeometry(analysis);
+  const stats = cacheStats(volume, analysis);
+  const mesh = {
+    positions: attributes.positions,
+    normals: attributes.normals,
+    colors: attributes.colors,
+    vertexCount: stats.vertices,
+    triangleCount: stats.triangles,
+    faces: stats.faces,
+    voxels: stats.voxels,
+  };
+  if (volume && typeof volume === 'object') attributeMeshCache.set(volume, mesh);
+  return mesh;
+}
+
+export function voxelMeshPacked(volume) {
+  if (volume && typeof volume === 'object') {
+    const cached = packedMeshCache.get(volume);
+    if (cached) return cached;
+  }
+  const analysis = analyzeVoxelVolume(volume);
+  const data = fillPackedGeometry(analysis);
+  const stats = cacheStats(volume, analysis);
+  const mesh = {
+    data,
+    vertexCount: stats.vertices,
+    triangleCount: stats.triangles,
+    faces: stats.faces,
+    voxels: stats.voxels,
+  };
+  if (volume && typeof volume === 'object') packedMeshCache.set(volume, mesh);
+  return mesh;
+}
+
+/** Face/vertex counts without allocating mesh arrays; cached per immutable volume. */
+export function voxelMeshStats(volume) {
+  if (volume && typeof volume === 'object') {
+    const cached = voxelStatsCache.get(volume);
+    if (cached) return cached;
+  }
+  const analysis = analyzeVoxelVolume(volume);
+  return cacheStats(volume, analysis);
 }
 
 /** Ray against a convex partial block in cell-local [0,1]^3 coordinates. */
 function rayPartialShape(shape, cell, indexOrigin, indexDirection) {
-  const faces = shapeFaces(shape);
+  const faces = preparedShapeFaces(shape);
   const localOrigin = [
     indexOrigin[0] - cell[0],
     indexOrigin[1] - cell[1],

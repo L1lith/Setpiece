@@ -7,7 +7,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as M4 from '../engine/src/mat4.js';
-import { voxelMesh, voxelRaycast, voxelCellShapeBoxes } from '../engine/src/voxel.js';
+import { voxelMesh, voxelMeshPacked, voxelMeshStats, voxelRaycast, voxelCellShapeBoxes } from '../engine/src/voxel.js';
 import {
   addVoxelPaletteColor,
   brushCells,
@@ -22,6 +22,7 @@ import {
   placeVoxelCells,
   replaceVoxelColor,
   selectionBounds,
+  selectionFillCells,
   sphereShapeCells,
   stackVoxelClipboard,
   transformVoxelClipboard,
@@ -192,6 +193,34 @@ check(sphereShapeCells([0, 0, 0], 1).length === 19, 'sphere shape radius 1');
 check(cylinderShapeCells([0, 0, 0], 1, 3, 'y').length === 27, 'cylinder shape radius 1 height 3');
 const line = lineCells([0, 0, 0], [4, 0, 0]);
 check(line.length === 5 && line[0].x === 0 && line[4].x === 4, 'line shape cells');
+
+// Selection fill helpers: solid, all six walls and named wall subsets.
+const fillSolid = selectionFillCells([0, 0, 0], [2, 2, 2], { mode: 'solid' });
+check(fillSolid.length === 27 && fillSolid.some((cell) => cell.x === 1 && cell.y === 1 && cell.z === 1),
+  'solid selection fill covers the interior');
+const fillShell = selectionFillCells([0, 0, 0], [2, 2, 2], { mode: 'walls' });
+check(fillShell.length === 26 && !fillShell.some((cell) => cell.x === 1 && cell.y === 1 && cell.z === 1),
+  'all-walls selection fill is the hollow shell');
+const fillTop = selectionFillCells([0, 0, 0], [2, 2, 2], { mode: 'custom', walls: { '+y': true } });
+check(fillTop.length === 9 && fillTop.every((cell) => cell.y === 2), 'custom wall fill selects only +Y');
+const fillCorner = selectionFillCells([0, 0, 0], [2, 2, 2], { mode: 'custom', walls: { '+x': true, '-z': true } });
+check(fillCorner.length === 15 && fillCorner.every((cell) => cell.x === 2 || cell.z === 0),
+  'custom wall fill unions selected faces without duplicates');
+check(selectionFillCells([0, 0, 0], [2, 2, 2], { mode: 'custom', walls: {} }).length === 0,
+  'custom wall fill with no walls selected is empty');
+check(selectionFillCells([0, 0, 0], [9, 9, 9], { mode: 'solid', maxCells: 100 }) === null,
+  'selection fill budget returns null for oversized volumes');
+
+// Mesh caches are per immutable volume; packed layout matches backend stride.
+const cachedMeshA = voxelMesh(mixed);
+const cachedMeshB = voxelMesh(mixed);
+const cachedPacked = voxelMeshPacked(mixed);
+const cachedStats = voxelMeshStats(mixed);
+check(cachedMeshA === cachedMeshB, 'voxelMesh memoizes per volume object');
+check(cachedPacked.data.length === cachedPacked.vertexCount * 12
+  && cachedPacked.vertexCount === cachedMeshA.vertexCount
+  && cachedStats.faces === cachedMeshA.faces && cachedStats.triangles === cachedMeshA.triangleCount,
+'packed mesh layout and shared stats agree with attribute mesh');
 
 const twoColour = {
   dimensions: [3, 1, 1],
@@ -820,6 +849,171 @@ try {
   check(blankReopen.active && blankReopen.objectId === blankExit.selected, 'Edit Voxel button reopens the studio');
   await page.click('#voxel-done');
   await new Promise((resolve) => setTimeout(resolve, 300));
+
+  // Right-click object context menu works regardless of the active mouse tool.
+  await page.evaluate(() => window.__scene3d.setMouseMode('edit'));
+  await page.click(`.object[data-id="${blankExit.selected}"] .row-hit`, { button: 'right' });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const blankMenu = await page.evaluate(() => ({
+    hidden: document.getElementById('object-context-menu').hidden,
+    actions: [...document.querySelectorAll('#object-context-menu button')].map((button) => button.dataset.contextAction),
+  }));
+  check(!blankMenu.hidden && blankMenu.actions.includes('edit-voxel')
+    && blankMenu.actions.includes('duplicate') && blankMenu.actions.includes('delete')
+    && blankMenu.actions.includes('rename') && blankMenu.actions.includes('visibility'),
+  `object context menu offers edit/duplicate/delete and helpers (${JSON.stringify(blankMenu)})`);
+  await page.click('#object-context-menu [data-context-action="edit-voxel"]');
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  const menuStudio = await page.evaluate(() => window.__scene3d.voxelStudioState());
+  check(menuStudio.active && menuStudio.objectId === blankExit.selected,
+    'context-menu Edit Voxel reopens the voxel regardless of mouse tool');
+  // The earlier brush test left one starter cell; undo it so wall-fill counts
+  // below measure only the fill operation.
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const reopenedCells = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    const snap = await ed.sceneSnapshot();
+    const doc = snap.doc || snap.scene || snap;
+    return doc.objects.find((entry) => entry.id === ed.voxelStudioState().objectId).voxel.cells.length;
+  });
+  check(reopenedCells === 0, `undo in reopened studio returns the blank volume to empty (${reopenedCells})`);
+
+  // Selection fill modes on the 8×8×8 blank volume: solid, all walls, chosen walls.
+  const fillResult = async (options) => page.evaluate(async (fillOptions) => {
+    const ed = window.__scene3d;
+    ed.voxelStudioSetTool('select');
+    ed.voxelStudioAction('selectAll');
+    ed.voxelStudioSetOptions(fillOptions);
+    ed.voxelStudioAction('fill');
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const snap = await ed.sceneSnapshot();
+    const doc = snap.doc || snap.scene || snap;
+    const object = doc.objects.find((entry) => entry.id === ed.voxelStudioState().objectId);
+    return {
+      cells: object.voxel.cells.length,
+      ys: [...new Set(object.voxel.cells.map((cell) => cell.y))],
+      xs: [...new Set(object.voxel.cells.map((cell) => cell.x))],
+      zs: [...new Set(object.voxel.cells.map((cell) => cell.z))],
+    };
+  }, options);
+  const undoStudio = async () => {
+    await page.evaluate(() => window.__scene3d.voxelStudioAction('clearSelection'));
+    await page.keyboard.down('Control');
+    await page.keyboard.press('KeyZ');
+    await page.keyboard.up('Control');
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  };
+  const solidFill = await fillResult({ fillMode: 'solid' });
+  check(solidFill.cells === 512 && solidFill.ys.length === 8, `selection solid fill = 512 cells (${JSON.stringify(solidFill)})`);
+  await undoStudio();
+  const wallFill = await fillResult({ fillMode: 'walls' });
+  check(wallFill.cells === 296, `selection all-walls fill = 296 shell cells (${JSON.stringify(wallFill)})`);
+  await undoStudio();
+  const topWallFill = await fillResult({ fillMode: 'custom', fillWalls: { '-x': false, '+x': false, '-y': false, '+y': true, '-z': false, '+z': false } });
+  check(topWallFill.cells === 64 && topWallFill.ys.length === 1 && topWallFill.ys[0] === 7,
+    `selection chosen +Y wall fill = 64 cells at y=7 (${JSON.stringify(topWallFill)})`);
+  await undoStudio();
+  const cornerWallFill = await fillResult({ fillMode: 'custom', fillWalls: { '-x': true, '+x': false, '-y': false, '+y': false, '-z': false, '+z': true } });
+  check(cornerWallFill.cells === 120, `selection two chosen walls fill = 120 union cells (${JSON.stringify(cornerWallFill)})`);
+  await undoStudio();
+  await page.click('#voxel-done');
+  await new Promise((resolve) => setTimeout(resolve, 400));
+
+  // Duplicate/Delete context actions work for every object kind and undo as one step.
+  await page.evaluate(() => window.__scene3d.setMouseMode('select'));
+  await page.click('.object[data-id="railing"] .row-hit', { button: 'right' });
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  await page.click('#object-context-menu [data-context-action="duplicate"]');
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const duplicated = await page.evaluate(() => ({
+    count: window.__scene3d.measure().objects.length,
+    selected: window.__scene3d.measure().selected?.id || null,
+    names: window.__scene3d.measure().objects.map((entry) => entry.name),
+  }));
+  check(duplicated.count === 8 && duplicated.selected && duplicated.selected !== 'railing'
+    && duplicated.names.some((name) => name.startsWith('Voxel railing')),
+  `context Duplicate adds one selected copy (${JSON.stringify(duplicated)})`);
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  check((await page.evaluate(() => window.__scene3d.measure().objects.length)) === 7, 'undo removes the duplicated object');
+
+  await page.click('.object[data-id="actor"] .row-hit', { button: 'right' });
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const actorMenu = await page.evaluate(() => [...document.querySelectorAll('#object-context-menu button')].map((button) => button.dataset.contextAction));
+  check(!actorMenu.includes('edit-voxel') && actorMenu.includes('duplicate') && actorMenu.includes('delete'),
+    `non-voxel context menu omits Edit Voxel (${actorMenu.join(',')})`);
+  await page.keyboard.press('Escape');
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  check(await page.evaluate(() => document.getElementById('object-context-menu').hidden), 'Escape closes the context menu');
+  await page.click('.object[data-id="actor"] .row-hit', { button: 'right' });
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  await page.click('#object-context-menu [data-context-action="delete"]');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  check((await page.evaluate(() => window.__scene3d.measure().objects.length)) === 6, 'context Delete removes the object');
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  check((await page.evaluate(() => window.__scene3d.measure().objects.length)) === 7, 'undo restores the deleted object');
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyD');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  check((await page.evaluate(() => window.__scene3d.measure().objects.length)) === 8, 'Ctrl+D duplicates the selection');
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+
+  // Bounded large-volume edit measurement (4096 solid cells).
+  const perf = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    const blank = ed.addBlankVoxel({ dimensions: [16, 16, 16], name: 'Perf probe' });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    ed.voxelStudioSetTool('select');
+    ed.voxelStudioAction('selectAll');
+    ed.voxelStudioSetOptions({ fillMode: 'solid' });
+    const fillStart = performance.now();
+    ed.voxelStudioAction('fill');
+    const fillMs = performance.now() - fillStart;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    ed.voxelStudioAction('clearSelection');
+    ed.voxelStudioSetTool('brush');
+    ed.voxelStudioSetShape('cube');
+    ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'single' });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const canvas = document.getElementById('view');
+    const downStart = performance.now();
+    canvas.dispatchEvent(new PointerEvent('pointerdown', { clientX: 640, clientY: 400, button: 0, pointerId: 1, bubbles: true }));
+    const downMs = performance.now() - downStart;
+    const upStart = performance.now();
+    canvas.dispatchEvent(new PointerEvent('pointerup', { clientX: 640, clientY: 400, button: 0, pointerId: 1, bubbles: true }));
+    const upMs = performance.now() - upStart;
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const state = ed.voxelStudioState();
+    const snap = await ed.sceneSnapshot();
+    const doc = snap.doc || snap.scene || snap;
+    const object = doc.objects.find((entry) => entry.id === state.objectId);
+    const cells = object.voxel.cells.length;
+    ed.exitVoxelStudio();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    ed.remove(blank.id);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    return { cells, fillMs, downMs, upMs, studio: state.active };
+  });
+  metrics.largeVolume = {
+    cells: perf.cells,
+    fillMs: Math.round(perf.fillMs * 10) / 10,
+    editDownMs: Math.round(perf.downMs * 10) / 10,
+    editUpMs: Math.round(perf.upMs * 10) / 10,
+  };
+  check(perf.cells >= 4096 && perf.downMs < 250 && perf.upMs < 250,
+    `large-volume edit stays bounded (${JSON.stringify(metrics.largeVolume)})`);
 
   await page.close();
 } finally {

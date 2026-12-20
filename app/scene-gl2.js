@@ -21,7 +21,7 @@ import { analyzePartLayers, buildLayerScene } from '../engine/src/part-layers.js
 import { applyPartOverrides } from '../engine/src/parts.js';
 import { createWebGL2Backend } from '../runtime/backend-webgl2.js';
 import { buildBoxMesh } from '../engine/src/material.js';
-import { voxelMesh } from '../engine/src/voxel.js';
+import { voxelMeshPacked } from '../engine/src/voxel.js';
 import {
   ZERO_PADDING,
   normalizePadding,
@@ -210,14 +210,15 @@ function sideMeshGeometry(object) {
  * were culled. `t` is the parameter along the camera's view-space ray, the same
  * space and the same units as the cap plane test, so the two can be compared.
  */
-function rayMeshHit(positions, modelView, ray) {
+function rayMeshHit(positions, modelView, ray, stride = 3) {
   const origin = ray.origin;
   const direction = ray.direction;
+  const step = stride * 3;
   let best = null;
-  for (let i = 0; i + 8 < positions.length; i += 9) {
+  for (let i = 0; i + stride * 2 + 2 < positions.length; i += step) {
     const a = M4.transformPoint(modelView, positions[i], positions[i + 1], positions[i + 2]);
-    const b = M4.transformPoint(modelView, positions[i + 3], positions[i + 4], positions[i + 5]);
-    const c = M4.transformPoint(modelView, positions[i + 6], positions[i + 7], positions[i + 8]);
+    const b = M4.transformPoint(modelView, positions[i + stride], positions[i + stride + 1], positions[i + stride + 2]);
+    const c = M4.transformPoint(modelView, positions[i + stride * 2], positions[i + stride * 2 + 1], positions[i + stride * 2 + 2]);
     const e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     const e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
     const p = cross(direction, e2);
@@ -440,17 +441,16 @@ export function createSceneGL2Renderer(canvas, options = {}) {
   function voxelMeshResource(object) {
     const cached = voxelMeshes.get(object.id);
     if (cached && cached.volume === object.voxel) return cached;
-    const geometry = voxelMesh(object.voxel);
+    const geometry = voxelMeshPacked(object.voxel);
     const resource = cached?.resource || backend.createMesh();
-    backend.uploadMesh(resource, geometry.positions, geometry.normals, null, geometry.colors);
+    backend.uploadPackedMesh(resource, geometry.data, geometry.vertexCount);
     const record = {
       volume: object.voxel,
       resource,
-      positions: geometry.positions,
-      normals: geometry.normals,
-      colors: geometry.colors,
+      data: geometry.data,
       triangles: geometry.triangleCount,
       faces: geometry.faces,
+      vertexCount: geometry.vertexCount,
     };
     voxelMeshes.set(object.id, record);
     return record;
@@ -961,7 +961,9 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     for (const object of built.objects) {
       const modelView = M4.multiply(camera.view, object.model);
       if (object.mesh) {
-        const t = rayMeshHit(object.record.positions, modelView, ray);
+        const t = object.record.data
+          ? rayMeshHit(object.record.data, modelView, ray, 12)
+          : rayMeshHit(object.record.positions, modelView, ray);
         if (t != null) consider(object, t);
         continue;
       }

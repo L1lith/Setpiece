@@ -21,6 +21,7 @@ import {
   placeVoxelCells,
   replaceVoxelColor,
   selectionBounds,
+  selectionFillCells,
   sphereShapeCells,
   stackVoxelClipboard,
   transformVoxelClipboard,
@@ -116,6 +117,9 @@ export function createVoxelStudio(host) {
     selectWand: byId('voxel-select-wand'),
     selectAll: byId('voxel-select-all'),
     selectClear: byId('voxel-select-clear'),
+    fillMode: byId('voxel-fill-mode'),
+    fillWallRow: byId('voxel-fill-wall-row'),
+    fillWallButtons: [...document.querySelectorAll('[data-voxel-wall]')],
     fill: byId('voxel-fill'),
     replace: byId('voxel-replace'),
     deleteSel: byId('voxel-delete'),
@@ -178,6 +182,9 @@ export function createVoxelStudio(host) {
     pastePending: false,
     stroke: null,
     selectionMode: 'box',
+    fillMode: 'solid',
+    fillWalls: { '-x': true, '+x': true, '-y': true, '+y': true, '-z': true, '+z': true },
+    paletteSignature: '',
   };
 
   let bound = false;
@@ -424,6 +431,13 @@ export function createVoxelStudio(host) {
     }
     if (dom.selectBox) dom.selectBox.classList.toggle('active', state.selectionMode === 'box');
     if (dom.selectWand) dom.selectWand.classList.toggle('active', state.selectionMode === 'wand');
+    if (dom.fillMode) dom.fillMode.value = state.fillMode;
+    if (dom.fillWallRow) dom.fillWallRow.hidden = state.fillMode !== 'custom';
+    for (const button of dom.fillWallButtons) {
+      const active = Boolean(state.fillWalls[button.dataset.voxelWall]);
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-pressed', String(active));
+    }
     if (dom.paste) dom.paste.disabled = !state.clipboard;
     if (dom.stack) dom.stack.disabled = !state.clipboard;
     updateSelectionInfo();
@@ -543,9 +557,13 @@ export function createVoxelStudio(host) {
     if (!event) host.requestRender(1);
   }
 
-  function afterMutation({ refreshPalette = true } = {}) {
-    if (refreshPalette) renderPalette();
-    updateStats();
+  function afterMutation({ refreshPalette = true, stats = true } = {}) {
+    const paletteSig = (volume()?.palette || []).join('|');
+    if (refreshPalette && paletteSig !== state.paletteSignature) {
+      state.paletteSignature = paletteSig;
+      renderPalette();
+    }
+    if (stats) updateStats();
     updateSelectionInfo();
     if (state.selection) {
       const v = volume();
@@ -673,6 +691,8 @@ export function createVoxelStudio(host) {
       shape: settings.shape,
       radius: settings.radius,
       axis: settings.axis,
+      pending: null,
+      frame: 0,
     };
     const cells = cellBrush(strokeCell, settings);
     let result;
@@ -684,11 +704,16 @@ export function createVoxelStudio(host) {
       commitVolumeResult(result, { before });
       state.stroke.changed = true;
     }
-    afterMutation();
+    afterMutation({ refreshPalette: false, stats: false });
   }
 
   function finishStroke() {
     if (!state.stroke) return;
+    if (state.stroke.frame) {
+      cancelAnimationFrame(state.stroke.frame);
+      state.stroke.frame = 0;
+    }
+    flushStrokePending();
     const stroke = state.stroke;
     state.stroke = null;
     if (stroke.changed) host.pushHistory(stroke.before);
@@ -697,6 +722,10 @@ export function createVoxelStudio(host) {
 
   function cancelStroke() {
     if (!state.stroke) return;
+    if (state.stroke.frame) {
+      cancelAnimationFrame(state.stroke.frame);
+      state.stroke.frame = 0;
+    }
     const stroke = state.stroke;
     state.stroke = null;
     if (stroke.changed) host.pushHistory(stroke.before);
@@ -839,6 +868,37 @@ export function createVoxelStudio(host) {
     return true;
   }
 
+  function flushStrokePending() {
+    const stroke = state.stroke;
+    if (!stroke || !stroke.pending) return;
+    const next = stroke.pending;
+    stroke.pending = null;
+    const last = stroke.last;
+    if (!last || (last[0] === next[0] && last[1] === next[1] && last[2] === next[2])) return;
+    const changed = applyBrushStrokeSegment(last, next, {
+      mode: stroke.mode,
+      shape: stroke.shape,
+      radius: stroke.radius,
+      axis: stroke.axis,
+      before: stroke.before,
+    });
+    stroke.changed = stroke.changed || changed;
+    stroke.last = next;
+    afterMutation({ refreshPalette: false, stats: false });
+    host.requestRender(1);
+  }
+
+  function scheduleStrokeFlush() {
+    const stroke = state.stroke;
+    if (!stroke || stroke.frame) return;
+    const frame = requestAnimationFrame(() => {
+      if (!state.stroke || state.stroke.frame !== frame) return;
+      state.stroke.frame = 0;
+      flushStrokePending();
+    });
+    stroke.frame = frame;
+  }
+
   function handlePointerMove(event) {
     if (!state.active) return false;
     const obj = object();
@@ -849,21 +909,12 @@ export function createVoxelStudio(host) {
       const next = state.stroke.mode === 'place'
         ? placementCell(hit)
         : [hit.cell[0], hit.cell[1], hit.cell[2]];
-      if (next && state.stroke.last) {
-        const last = state.stroke.last;
-        if (last[0] !== next[0] || last[1] !== next[1] || last[2] !== next[2]) {
-          const mode = state.stroke.mode;
-          const changed = applyBrushStrokeSegment(last, next, {
-            mode,
-            shape: state.stroke.shape,
-            radius: state.stroke.radius,
-            axis: state.stroke.axis,
-            before: state.stroke.before,
-          });
-          state.stroke.changed = state.stroke.changed || changed;
-          state.stroke.last = next;
-          afterMutation();
-        }
+      if (next) {
+        // Pointermove can fire far faster than a frame when a large volume edit
+        // is expensive. Coalesce moves and apply one interpolated segment per
+        // animation frame; pointerup flushes the final position synchronously.
+        state.stroke.pending = next;
+        scheduleStrokeFlush();
       }
     } else {
       state.previewCells = computePreviewCells(hit);
@@ -877,7 +928,14 @@ export function createVoxelStudio(host) {
 
   function handlePointerUp() {
     if (!state.active) return false;
-    if (state.stroke) finishStroke();
+    if (state.stroke) {
+      if (state.stroke.frame) {
+        cancelAnimationFrame(state.stroke.frame);
+        state.stroke.frame = 0;
+      }
+      flushStrokePending();
+      finishStroke();
+    }
     return true;
   }
 
@@ -907,8 +965,26 @@ export function createVoxelStudio(host) {
   }
 
   function fillSelection() {
-    if (!state.selection) return;
-    const cells = currentSelectionCellsForOps();
+    const sel = state.selection;
+    if (!sel) return;
+    let cells;
+    if (sel.kind === 'cells' && state.fillMode === 'solid') {
+      cells = selectedCells();
+    } else {
+      const bounds = sel.kind === 'box'
+        ? { min: sel.min, max: sel.max }
+        : selectionBounds(sel.cells || []);
+      if (!bounds) return;
+      cells = selectionFillCells(bounds.min, bounds.max, {
+        mode: state.fillMode,
+        walls: state.fillWalls,
+        maxCells: 262144,
+      });
+      if (cells === null) {
+        host.notify?.('selection is too large to fill');
+        return;
+      }
+    }
     if (!cells.length) return;
     const result = placeVoxelCells(volume(), cells, { color: colorHex(), shape: blockShapeCode(), replace: true });
     if (result.changed) applyResult(result);
@@ -1111,6 +1187,19 @@ export function createVoxelStudio(host) {
     dom.selectWand?.addEventListener('click', () => { state.selectionMode = 'wand'; state.anchor = null; syncControls(); refreshPreview(); });
     dom.selectAll?.addEventListener('click', selectAllVoxels);
     dom.selectClear?.addEventListener('click', () => { state.selection = null; state.anchor = null; syncControls(); refreshPreview(); host.requestRender(1); });
+    dom.fillMode?.addEventListener('change', () => {
+      state.fillMode = dom.fillMode.value;
+      syncControls();
+      refreshPreview();
+    });
+    for (const button of dom.fillWallButtons) {
+      button.addEventListener('click', () => {
+        const wall = button.dataset.voxelWall;
+        state.fillWalls[wall] = !state.fillWalls[wall];
+        syncControls();
+        refreshPreview();
+      });
+    }
     dom.fill?.addEventListener('click', fillSelection);
     dom.replace?.addEventListener('click', replaceSelectionColor);
     dom.deleteSel?.addEventListener('click', deleteSelection);
@@ -1149,6 +1238,7 @@ export function createVoxelStudio(host) {
     state.anchor = null;
     state.pastePending = false;
     state.stroke = null;
+    state.paletteSignature = (v.palette || []).join('|');
     renderPalette();
     updateStats();
     syncControls();
@@ -1189,10 +1279,13 @@ export function createVoxelStudio(host) {
     state.sculptMode = 'raise';
     state.sculptRadius = 1;
     state.selectionMode = 'box';
+    state.fillMode = 'solid';
+    state.fillWalls = { '-x': true, '+x': true, '-y': true, '+y': true, '-z': true, '+z': true };
     state.colorHex = normalizeVoxelHex(obj.voxel.palette?.[0] || '#ffffff');
     state.swatchIndex = 0;
     host.onEnter?.(objectId);
     if (dom.root) dom.root.hidden = false;
+    state.paletteSignature = (obj.voxel.palette || []).join('|');
     renderPalette();
     syncControls();
     updateStats();
@@ -1202,6 +1295,7 @@ export function createVoxelStudio(host) {
   function exit() {
     if (!state.active) return false;
     if (state.stroke) {
+      if (state.stroke.frame) cancelAnimationFrame(state.stroke.frame);
       const stroke = state.stroke;
       state.stroke = null;
       if (stroke.changed) host.pushHistory(stroke.before);
@@ -1534,6 +1628,7 @@ export function createVoxelStudio(host) {
             cells: state.selection.cells?.length || 0,
           }
           : null,
+        fill: { mode: state.fillMode, walls: { ...state.fillWalls } },
         clipboard: state.clipboard ? { size: state.clipboard.size.slice(), cells: state.clipboard.cells.length } : null,
         pastePending: state.pastePending,
         hover: state.hover ? { cell: state.hover.cell.slice(), normal: state.hover.normal.slice(), shape: state.hover.shape, empty: Boolean(state.hover.empty) } : null,
@@ -1572,6 +1667,12 @@ export function createVoxelStudio(host) {
       if (patch.brushAxis) state.brushAxis = patch.brushAxis;
       if (patch.paintMode) state.paintMode = patch.paintMode;
       if (patch.paintRadius != null) state.paintRadius = Math.max(0, Math.min(32, Math.trunc(patch.paintRadius)));
+      if (patch.fillMode) state.fillMode = ['solid', 'walls', 'custom'].includes(patch.fillMode) ? patch.fillMode : 'solid';
+      if (patch.fillWalls && typeof patch.fillWalls === 'object') {
+        for (const wall of ['-x', '+x', '-y', '+y', '-z', '+z']) {
+          if (wall in patch.fillWalls) state.fillWalls[wall] = Boolean(patch.fillWalls[wall]);
+        }
+      }
       if (patch.shapeKind) state.shapeKind = patch.shapeKind;
       if (patch.shapeBoxMode) state.shapeBoxMode = patch.shapeBoxMode;
       if (patch.shapeRadius != null) state.shapeRadius = Math.max(1, Math.min(32, Math.trunc(patch.shapeRadius)));
