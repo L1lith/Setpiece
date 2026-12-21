@@ -33,6 +33,10 @@ import {
   shapeHeight,
   voxelShapeCode,
 } from '../../engine/src/voxel-shapes.js';
+import {
+  normalizeVoxelBoundaryMode,
+  normalizeVoxelBoundaryWallsFirst,
+} from '../../engine/src/scene-schema.js';
 
 function byId(id) {
   return document.getElementById(id);
@@ -91,6 +95,8 @@ export function createVoxelStudio(host) {
     toolButtons: [...document.querySelectorAll('[data-voxel-tool]')],
     panels: [...document.querySelectorAll('[data-voxel-panel]')],
     mirrorButtons: [...document.querySelectorAll('[data-voxel-mirror]')],
+    boundaryButtons: [...document.querySelectorAll('[data-voxel-boundary]')],
+    boundaryWallsFirst: byId('voxel-boundary-walls-first'),
     trim: byId('voxel-trim'),
     undo: byId('voxel-undo'),
     redo: byId('voxel-redo'),
@@ -172,6 +178,8 @@ export function createVoxelStudio(host) {
     swatchIndex: 0,
     selectedSwatch: 0,
     mirror: { x: false, y: false, z: false },
+    boundaryMode: 'inside',
+    boundaryWallsFirst: false,
     hover: null,
     previewCells: [],
     previewKind: 'brush',
@@ -389,7 +397,7 @@ export function createVoxelStudio(host) {
       ? `${state.brushShape} ${state.brushRadius} · ${state.brushMode}`
       : (state.tool === 'shape' ? `${state.shapeKind}` : (state.tool === 'paint' ? state.paintMode : state.tool));
     const shape = blockShapeCode() === 'cube' ? 'cube' : blockShapeCode();
-    dom.hud.textContent = `${hintFor()}  ·  ${mode}  ·  ${shape}  ·  ${coords}`;
+    dom.hud.textContent = `${hintFor()}  ·  ${mode}  ·  ${shape}  ·  boundary ${state.boundaryMode}${state.boundaryWallsFirst ? ' (walls first)' : ''}  ·  ${coords}`;
   }
 
   function syncControls() {
@@ -429,6 +437,12 @@ export function createVoxelStudio(host) {
       const axis = button.dataset.voxelMirror;
       button.setAttribute('aria-pressed', String(Boolean(state.mirror[axis])));
     }
+    for (const button of dom.boundaryButtons) {
+      button.setAttribute('aria-pressed', String(button.dataset.voxelBoundary === state.boundaryMode));
+    }
+    if (dom.boundaryWallsFirst) {
+      dom.boundaryWallsFirst.setAttribute('aria-pressed', String(state.boundaryWallsFirst === true));
+    }
     if (dom.selectBox) dom.selectBox.classList.toggle('active', state.selectionMode === 'box');
     if (dom.selectWand) dom.selectWand.classList.toggle('active', state.selectionMode === 'wand');
     if (dom.fillMode) dom.fillMode.value = state.fillMode;
@@ -452,6 +466,40 @@ export function createVoxelStudio(host) {
     syncControls();
     refreshPreview();
     host.requestRender(1);
+  }
+
+  function setBoundaryMode(mode) {
+    if (!state.active || !state.objectId) return false;
+    const next = normalizeVoxelBoundaryMode(mode);
+    if (next === state.boundaryMode) {
+      syncControls();
+      return false;
+    }
+    state.boundaryMode = next;
+    state.hover = null;
+    state.previewCells = [];
+    host.setBoundaryMode?.(state.objectId, next);
+    syncControls();
+    refreshPreview();
+    host.requestRender(1);
+    return true;
+  }
+
+  function setBoundaryWallsFirst(flag) {
+    if (!state.active || !state.objectId) return false;
+    const next = normalizeVoxelBoundaryWallsFirst(flag);
+    if (next === (state.boundaryWallsFirst === true)) {
+      syncControls();
+      return false;
+    }
+    state.boundaryWallsFirst = next;
+    state.hover = null;
+    state.previewCells = [];
+    host.setBoundaryWallsFirst?.(state.objectId, next);
+    syncControls();
+    refreshPreview();
+    host.requestRender(1);
+    return true;
   }
 
   function clearPreviewTransient() {
@@ -1162,6 +1210,10 @@ export function createVoxelStudio(host) {
         host.requestRender(1);
       });
     }
+    for (const button of dom.boundaryButtons) {
+      button.addEventListener('click', () => setBoundaryMode(button.dataset.voxelBoundary));
+    }
+    dom.boundaryWallsFirst?.addEventListener('click', () => setBoundaryWallsFirst(!state.boundaryWallsFirst));
     dom.undo?.addEventListener('click', () => { host.undo(); refreshFromHistory(); });
     dom.redo?.addEventListener('click', () => { host.redo(); refreshFromHistory(); });
     dom.trim?.addEventListener('click', trimVolume);
@@ -1250,6 +1302,11 @@ export function createVoxelStudio(host) {
     state.pastePending = false;
     state.stroke = null;
     state.paletteSignature = (v.palette || []).join('|');
+    const currentObject = object();
+    if (currentObject) {
+      state.boundaryMode = normalizeVoxelBoundaryMode(currentObject.boundaryMode);
+      state.boundaryWallsFirst = normalizeVoxelBoundaryWallsFirst(currentObject.boundaryWallsFirst);
+    }
     renderPalette();
     updateStats();
     syncControls();
@@ -1273,6 +1330,8 @@ export function createVoxelStudio(host) {
     state.pastePending = false;
     state.stroke = null;
     state.mirror = { x: false, y: false, z: false };
+    state.boundaryMode = normalizeVoxelBoundaryMode(obj.boundaryMode);
+    state.boundaryWallsFirst = normalizeVoxelBoundaryWallsFirst(obj.boundaryWallsFirst);
     state.blockKind = 'cube';
     state.slopeHeight = 2;
     state.slopeDir = '+x';
@@ -1634,6 +1693,8 @@ export function createVoxelStudio(host) {
         paint: { mode: state.paintMode, radius: state.paintRadius },
         sculpt: { mode: state.sculptMode, radius: state.sculptRadius },
         mirror: { ...state.mirror },
+        boundaryMode: state.boundaryMode,
+        boundaryWallsFirst: state.boundaryWallsFirst === true,
         color: colorHex(),
         selection: state.selection
           ? {
@@ -1646,11 +1707,13 @@ export function createVoxelStudio(host) {
         fill: { mode: state.fillMode, walls: { ...state.fillWalls } },
         clipboard: state.clipboard ? { size: state.clipboard.size.slice(), cells: state.clipboard.cells.length } : null,
         pastePending: state.pastePending,
-        hover: state.hover ? { cell: state.hover.cell.slice(), normal: state.hover.normal.slice(), shape: state.hover.shape, empty: Boolean(state.hover.empty) } : null,
+        hover: state.hover ? { cell: state.hover.cell.slice(), normal: state.hover.normal.slice(), shape: state.hover.shape, empty: Boolean(state.hover.empty), boundaryMode: state.hover.boundaryMode || null, boundaryFace: state.hover.boundaryFace ? { ...state.hover.boundaryFace } : null } : null,
         previewCells: state.previewCells.length,
       };
     },
     setTool,
+    setBoundaryMode,
+    setBoundaryWallsFirst,
     setBlockShape(shape) {
       const code = normalizeVoxelShape(shape);
       if (code === 'cube') state.blockKind = 'cube';
@@ -1723,6 +1786,8 @@ export function createVoxelStudio(host) {
       flipX: () => transformSelection({ flipX: true }),
       flipZ: () => transformSelection({ flipZ: true }),
       trim: trimVolume,
+      setBoundaryMode,
+      setBoundaryWallsFirst,
       addColor,
       recolorSwatch,
     },

@@ -2672,7 +2672,7 @@ Each of these was a real bug. Do not reintroduce them.
      the engine raycast stay exact. The browser check has 134 assertions and
      covers this Add flow, blank placement, inspector re-entry and the earlier
      railing/shape/clipboard/undo suite.
-     `tools/voxel-edit-check.mjs` has 182 assertions including the world-AABB
+     `tools/voxel-edit-check.mjs` has 204 assertions including the world-AABB
      compensation, one-step brush-drag undo, slab/slope placement, mirror,
      shapes, sculpt, eyedropper, clipboard/stack, retained WebGL2 isolation and
      scene snapshot round-trip; a 4,368-cell mixed volume meshes in ~30 ms.
@@ -2698,7 +2698,7 @@ Each of these was a real bug. Do not reintroduce them.
      289.5 ms to 73.1 ms; shared-cell numeric sparse edits avoid the previous
      string-Map clone/sort, brush moves coalesce to one interpolated edit per
      rAF, palette DOM only rebuilds when palette content changes, and stats
-     skip per-move work. `tools/voxel-edit-check.mjs` has 182 assertions
+     skip per-move work. `tools/voxel-edit-check.mjs` has 204 assertions
      including the context menu, wall fills and 16³ edit timing; remaining
      limit is whole-volume (not yet chunked) remesh on 100k+ face volumes.
 
@@ -2731,11 +2731,35 @@ Each of these was a real bug. Do not reintroduce them.
      upload method, and the dev server sends no-store cache headers. Measured
      on the 67,629-cell operator test level under SwiftShader WebGL2: 60 FPS
      continuous and 59.5 FPS orbit (was 30.7 FPS), studio edit frame ~35 ms
-     (was ~129 ms). `tools/voxel-edit-check.mjs` has 182 assertions covering the
+     (was ~129 ms). `tools/voxel-edit-check.mjs` has 204 assertions covering the
      world/camera menus, empty-space bounds picking, chunk signatures/metadata,
      9-chunk single-draw rendering and incremental rebuild count; limits are
      mixed-shape full rebuilds, combined-buffer re-upload on edit and
      auto-grow/paste full invalidation.
+
+204. **Voxel boundary controls pick a wall side, and a per-object Walls first
+     toggle swaps wall/block ray priority.** Voxel Studio's topbar has
+     Boundary Inside / Outside / None (default Inside) and a Walls first toggle
+     (default off). The mode only creates a boundary hit when the camera ray
+     misses every occupied cell, unless Walls first is enabled: with it off,
+     block hits/empty raycasts win and walls are used only in empty space; with
+     it on, a camera-facing boundary wall wins even when occupied blocks lie
+     along the ray (a None mode still disables walls and falls through to the
+     block ray). Inside targets the ~3 far boundary walls whose inward faces
+     look at the camera (the ray's AABB exit face) and places/selects the
+     boundary cell just inside the grid without growing the volume; Outside
+     targets the ~3 near walls whose outward faces look at the camera (the ray's
+     entry face) and places/selects one cell outside the grid, which auto-grows
+     and re-centres the volume as usual. None returns no virtual boundary hit
+     while occupied cell faces stay targetable. Both `boundaryMode` and
+     `boundaryWallsFirst` are normalized in scene-schema, stored per voxel object
+     in `scene.json` (legacy projects default to inside/off), included in the
+     undo snapshot key, and restored when loading a project or re-entering the
+     studio. `tools/voxel-edit-check.mjs` (204 assertions) verifies ~3 inside
+     faces and inside placement without dimension growth, outside placement with
+     one-axis growth and position compensation, None blocking boundary hits while
+     occupied faces still select, Walls first overriding a block hit and turning
+     off again, mode-change undo, and save/load restoration of both fields.
 
 ## Retained textured-plane runtime
 
@@ -4362,6 +4386,21 @@ of the active mouse tool. It offers:
 - The retained WebGL2 backend stays active for voxel objects (one mesh draw),
   and `engine/src/voxel-shapes.js` is in the Lili vendor manifest so exported
   projects and the runtime resolve the new module.
+- **Boundary drawing:** the studio topbar exposes Boundary Inside / Outside /
+  None (default Inside) plus a Walls first toggle (default off). Boundary hits
+  exist only when the ray misses occupied cells: Inside uses the AABB exit
+  (far) face — the ~3 walls whose inside faces look at the camera — and places
+  or selects the boundary cell inside the grid with no growth; Outside uses the
+  AABB entry (near) face — the ~3 walls whose outside faces look at the camera
+  — and places/selects one cell outside the grid, growing the volume with the
+  usual local-offset compensation; None disables boundary hits while occupied
+  cell faces keep their normal raycast path. Walls first swaps that order so
+  boundary walls are always considered first (except when the mode is None),
+  letting a wall win even with occupied blocks along the ray. Both fields are
+  saved per voxel object as `boundaryMode` and `boundaryWallsFirst`; the scene
+  normalizer defaults missing values to inside/off, history keys include both,
+  and reloading a project/re-entering the studio restores the controls and
+  hover behavior.
 
 ### Voxel editing performance
 
@@ -4429,7 +4468,7 @@ than hidden behind a preview resolution drop:
   than using per-chunk `bufferSubData`; very sparse 100k+ face volumes still
   pay exposed-face O(n) work.
 
-Measured by `tools/voxel-edit-check.mjs` (182 assertions): cube mesh
+Measured by `tools/voxel-edit-check.mjs` (204 assertions): cube mesh
 6 faces/12 triangles/36 vertices; slab 6/12; wedge 5/8/24; mixed cube+slab
 culling gives 11 faces; a 4,368-cell mixed volume (4,697 faces, 9,364
 triangles) builds its full mesh in ~30 ms; browser studio entry isolates the
@@ -4444,7 +4483,11 @@ row (single Add button, Image option, Voxel category with From file/Blank, no
 #add-image or #add-voxel buttons), creates a blank 8×8×8 voxel through
 `Voxel > Blank`, verifies the studio opens isolated on it with 0 cells, places
 the first cell through the virtual grid hit, exits to the seven-object scene,
-and reopens through the inspector's Edit Voxel button. It then checks the
+and reopens through the inspector's Edit Voxel button. Boundary checks cover
+Inside/Outside/None wall targeting, inside placement without growth, outside
+growth, None blocking boundary hits, Walls first ray-priority swapping, mode
+undo and save/load persistence; the boundary controls screenshot is
+`out/voxel-edit-check/boundary-mode.png`. It then checks the
 right-click object menu (Edit Voxel on an empty voxel with Edit mouse mode
 active, Duplicate and Delete for voxel and non-voxel rows, one-step undo,
 Escape close), fills the blank volume solid (512 cells), all walls (296), one
@@ -4641,7 +4684,7 @@ interpretable.
   distance, default Select mode, the Extrude label, placeholder selection and
   the sliding highlight's mid-transition position.
 
-- Voxel Studio checks: `node tools/voxel-edit-check.mjs` (182 assertions) covers
+- Voxel Studio checks: `node tools/voxel-edit-check.mjs` (204 assertions) covers
   block shape geometry (cubes, bottom/top slabs, all 16 slope direction/height
   combinations), mixed-shape face culling, partial-shape raycasts and slab
   collision height, auto-grow world-position compensation and Trim, brushes and
@@ -4659,8 +4702,10 @@ interpretable.
   empty-world Add object-only menu, camera row and world-icon right-click
   menus with Duplicate/undo, empty pixels inside an empty voxel bounding box
   offering Add object only, chunk signature/edit metadata, 96×96×8 chunked
-  single-draw rendering and dirty-chunk rebuild counts, and screenshots
-  `out/voxel-edit-check/studio.png` and `blank-studio.png`.
+  single-draw rendering and dirty-chunk rebuild counts, boundary
+  Inside/Outside/None + Walls first ray priority, growth rules, undo and
+  scene.json restoration, and screenshots `out/voxel-edit-check/studio.png`,
+  `blank-studio.png` and `boundary-mode.png`.
 
 - Project checks: `node tools/project-check.mjs` serializes the live scene,
   saves/reopens it through OPFS, exports/imports a bundle, loads the same

@@ -69,6 +69,8 @@ import {
   normalizeCameraRecord,
   defaultCameraRecord,
   faceCameraFromDocument,
+  normalizeVoxelBoundaryMode,
+  normalizeVoxelBoundaryWallsFirst,
   objectToDocument,
   normalizeOptionalSections,
   migrateSceneDocument,
@@ -3872,13 +3874,18 @@ function voxelLocalRayAtEvent(event, object) {
   };
 }
 
-// When the DDA misses an occupied cell (a blank or trimmed volume, a window
-// hole, or empty space between objects inside the bounds), the studio still
-// needs a target. The volume's bottom grid plane and entry faces supply a
-// virtual cell; scene picking and the engine voxelRaycast path stay exact.
+// When the DDA misses every occupied cell, the volume's boundary walls are the
+// edit target. `inside` targets the camera-facing INSIDE walls (the ~3 far
+// faces a ray exits through) and places/selects the boundary cell inside the
+// grid; `outside` targets the camera-facing OUTSIDE walls (the ~3 near faces a
+// ray enters through) and places/selects one cell outside the grid (auto-grow
+// on place); `none` ignores boundaries completely. Occupied cell faces keep
+// their normal raycast path in every mode.
 function voxelGridHitAtRay(object, ray) {
   const v = object?.voxel;
   if (!v) return null;
+  const mode = normalizeVoxelBoundaryMode(object.boundaryMode);
+  if (mode === 'none') return null;
   const dims = (Array.isArray(v.dimensions) ? v.dimensions : [8, 8, 8]).slice(0, 3)
     .map((value) => Math.max(1, Math.round(Number(value) || 1)));
   while (dims.length < 3) dims.push(8);
@@ -3888,55 +3895,94 @@ function voxelGridHitAtRay(object, ray) {
   const max = half;
   const o = ray.origin;
   const d = ray.direction;
-  const colour = v.palette?.[0] || '#ff9f43';
-  // Prefer the bottom grid plane: clicking inside an empty box places on its
-  // floor, like a blank Minecraft build area.
-  if (Math.abs(d[1]) > 1e-7) {
-    const t = (min[1] - o[1]) / d[1];
-    if (t > 1e-4) {
-      const px = o[0] + d[0] * t;
-      const pz = o[2] + d[2] * t;
-      if (px >= min[0] && px <= max[0] && pz >= min[2] && pz <= max[2]) {
-        const ix = Math.max(0, Math.min(dims[0] - 1, Math.floor((px - min[0]) / cs)));
-        const iz = Math.max(0, Math.min(dims[2] - 1, Math.floor((pz - min[2]) / cs)));
-        return {
-          hit: true, cell: [ix, 0, iz], normal: [0, 1, 0], shape: 'empty', empty: true,
-          colour, point: [px, min[1], pz], distance: t,
-        };
-      }
-    }
-  }
   let tmin = -Infinity;
   let tmax = Infinity;
-  let axis = -1;
-  let sign = 0;
-  for (let i = 0; i < 3; i++) {
-    if (Math.abs(d[i]) < 1e-8) {
-      if (o[i] < min[i] || o[i] > max[i]) return null;
+  let entryAxis = -1;
+  let entrySign = 0;
+  let exitAxis = -1;
+  let exitSign = 0;
+  for (let axis = 0; axis < 3; axis++) {
+    if (Math.abs(d[axis]) < 1e-9) {
+      if (o[axis] < min[axis] || o[axis] > max[axis]) return null;
       continue;
     }
-    let t1 = (min[i] - o[i]) / d[i];
-    let t2 = (max[i] - o[i]) / d[i];
-    const entrySign = d[i] > 0 ? -1 : 1;
-    if (t1 > t2) { const swap = t1; t1 = t2; t2 = swap; }
-    if (t1 > tmin) { tmin = t1; axis = i; sign = entrySign; }
-    tmax = Math.min(tmax, t2);
+    let t1 = (min[axis] - o[axis]) / d[axis];
+    let t2 = (max[axis] - o[axis]) / d[axis];
+    const entryNormal = d[axis] > 0 ? -1 : 1;
+    if (t1 > t2) {
+      const swap = t1;
+      t1 = t2;
+      t2 = swap;
+    }
+    if (t1 > tmin) {
+      tmin = t1;
+      entryAxis = axis;
+      entrySign = entryNormal;
+    }
+    if (t2 < tmax) {
+      tmax = t2;
+      exitAxis = axis;
+      exitSign = -entryNormal;
+    }
     if (tmin > tmax) return null;
   }
-  if (axis < 0 || tmax < 1e-4) return null;
-  const t = Math.max(tmin, 0);
+  const inside = mode === 'inside';
+  let t;
+  let axis;
+  let outward;
+  if (inside) {
+    if (exitAxis < 0 || !(tmax > 1e-4)) return null;
+    t = tmax;
+    axis = exitAxis;
+    outward = exitSign;
+  } else {
+    if (entryAxis < 0 || !(tmin > 1e-4)) return null;
+    t = tmin;
+    axis = entryAxis;
+    outward = entrySign;
+  }
   const point = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
-  const cell = [0, 1, 2].map((i) => Math.max(0, Math.min(dims[i] - 1, Math.floor((point[i] - min[i]) / cs))));
+  const cell = [0, 0, 0];
+  for (let i = 0; i < 3; i++) {
+    if (i === axis) {
+      if (inside) cell[i] = outward > 0 ? dims[i] - 1 : 0;
+      else cell[i] = outward > 0 ? dims[i] : -1;
+    } else {
+      const index = Math.floor((point[i] - min[i]) / cs);
+      cell[i] = Math.max(0, Math.min(dims[i] - 1, index));
+    }
+  }
   const normal = [0, 0, 0];
-  normal[axis] = sign || 1;
-  return { hit: true, cell, normal, shape: 'empty', empty: true, colour, point, distance: t };
+  normal[axis] = inside ? -outward : outward;
+  return {
+    hit: true,
+    cell,
+    normal,
+    shape: 'empty',
+    empty: true,
+    boundaryMode: mode,
+    boundaryFace: { axis, outward },
+    colour: v.palette?.[0] || '#ff9f43',
+    point,
+    distance: t,
+  };
 }
 
 function voxelHitAtEvent(event, object) {
   const ray = voxelLocalRayAtEvent(event, object);
   if (!ray) return null;
-  const hit = voxelRaycast(object.voxel, ray.origin, ray.direction)
-    || voxelGridHitAtRay(object, ray);
+  const blockHit = voxelRaycast(object.voxel, ray.origin, ray.direction);
+  const wallsFirst = object.boundaryWallsFirst === true;
+  let hit;
+  if (wallsFirst) {
+    // Always-prioritize-walls: boundary walls win even when occupied blocks
+    // lie along the ray. A disabled boundary mode still has no wall hit.
+    hit = voxelGridHitAtRay(object, ray) || blockHit;
+  } else {
+    // Default: block hits/empty raycast first; boundary walls apply only when
+    // the ray misses every occupied cell.
+    hit = blockHit || voxelGridHitAtRay(object, ray);
+  }
   if (!hit) return null;
   hit.shift = Boolean(event.shiftKey);
   return hit;
@@ -4097,6 +4143,36 @@ function initVoxelStudio() {
     applyVolumeResult(objectId, result, options = {}) {
       return applyVoxelVolumeResult(objectId, result, options);
     },
+    setBoundaryMode(objectId, mode) {
+      const object = state.objects.find((entry) => entry.id === objectId);
+      if (!object || object.kind !== 'voxel') return false;
+      const next = normalizeVoxelBoundaryMode(mode);
+      if (normalizeVoxelBoundaryMode(object.boundaryMode) === next) {
+        object.boundaryMode = next;
+        return false;
+      }
+      const historyBefore = captureHistorySnapshot();
+      object.boundaryMode = next;
+      pushHistory(historyBefore);
+      markProjectDirty();
+      requestRender(1);
+      return true;
+    },
+    setBoundaryWallsFirst(objectId, flag) {
+      const object = state.objects.find((entry) => entry.id === objectId);
+      if (!object || object.kind !== 'voxel') return false;
+      const next = normalizeVoxelBoundaryWallsFirst(flag);
+      if (normalizeVoxelBoundaryWallsFirst(object.boundaryWallsFirst) === next) {
+        object.boundaryWallsFirst = next;
+        return false;
+      }
+      const historyBefore = captureHistorySnapshot();
+      object.boundaryWallsFirst = next;
+      pushHistory(historyBefore);
+      markProjectDirty();
+      requestRender(1);
+      return true;
+    },
     voxelHitAt(event, object) {
       return voxelHitAtEvent(event, object);
     },
@@ -4181,6 +4257,8 @@ function addVoxelVolumeObject(volume, options = {}) {
     groupId: null,
     kind: 'voxel',
     kindLabel: 'VOXEL',
+    boundaryMode: 'inside',
+    boundaryWallsFirst: false,
   };
   insertNewObject(object, { historyBefore, select: true });
   requestRender(1);
@@ -20879,6 +20957,10 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
   if (entry.material) base.graph = entry.material;
   if (entry.materialId) base.materialId = entry.materialId;
   if (entry.level) base.level = entry.level;
+  if (kind === 'voxel') {
+    base.boundaryMode = normalizeVoxelBoundaryMode(entry.boundaryMode);
+    base.boundaryWallsFirst = normalizeVoxelBoundaryWallsFirst(entry.boundaryWallsFirst);
+  }
   if (kind === 'voxel' && entry.voxel) base.voxel = entry.voxel;
 
   let asset = null;
@@ -23130,6 +23212,14 @@ window.__scene3d = {
     voxelStudio?.setSelection(mode);
     return voxelStudio?.api() || null;
   },
+  voxelStudioSetBoundaryMode(mode) {
+    voxelStudio?.setBoundaryMode(mode);
+    return voxelStudio?.api() || null;
+  },
+  voxelStudioSetBoundaryWallsFirst(flag) {
+    voxelStudio?.setBoundaryWallsFirst(flag);
+    return voxelStudio?.api() || null;
+  },
   voxelStudioAction(name, ...args) {
     if (!voxelStudio) return null;
     if (voxelStudio.actions && typeof voxelStudio.actions[name] === 'function') {
@@ -23964,6 +24054,8 @@ window.__scene3d = {
             return { faces: sides.length, maxRaw: Math.round(maxRaw), maxSmooth: Math.round(maxSmooth), graded };
           })(),
         } : null,
+        boundaryMode: object.kind === 'voxel' ? normalizeVoxelBoundaryMode(object.boundaryMode) : null,
+        boundaryWallsFirst: object.kind === 'voxel' ? object.boundaryWallsFirst === true : null,
         voxel: (() => {
           if (object.kind !== 'voxel' || !object.voxel) return null;
           const stats = voxelMeshStats(object.voxel);

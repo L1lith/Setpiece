@@ -261,8 +261,8 @@ export function historySnapshotKey(snapshot) {
         face.x ? 1 : 0, face.y ? 1 : 0, face.z ? 1 : 0, face.mode || 'active',
         object.visible === false ? 0 : 1, object.groupId || '', object.order ?? 0,
         object.materialId || '', object.level || '',
-        object.kind === 'voxel' && object.voxel
-          ? voxelVolumeDigest(object.voxel)
+        object.kind === 'voxel'
+          ? `${object.boundaryMode || 'inside'}|${object.boundaryWallsFirst === true ? 1 : 0}|${object.voxel ? voxelVolumeDigest(object.voxel) : ''}`
           : null,
         object.partTransforms
           ? Object.entries(object.partTransforms)

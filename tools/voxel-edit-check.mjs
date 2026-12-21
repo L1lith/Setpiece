@@ -47,7 +47,14 @@ import {
   shapeHeight,
   voxelShapeCode,
 } from '../engine/src/voxel-shapes.js';
-import { migrateSceneDocument, normalizeVoxelVolume } from '../engine/src/scene-schema.js';
+import {
+  migrateSceneDocument,
+  normalizeVoxelVolume,
+  normalizeVoxelBoundaryMode,
+  normalizeVoxelBoundaryWallsFirst,
+  objectToDocument,
+  VOXEL_BOUNDARY_MODES,
+} from '../engine/src/scene-schema.js';
 import { createPhysicsWorld } from '../engine/src/collision.js';
 import { startWorkspaceServer, launchWebGLBrowser } from './gpu-harness.mjs';
 
@@ -71,6 +78,29 @@ check(normalizeVoxelShape('slab_bottom') === 'slab', 'slab alias normalizes');
 check(normalizeVoxelShape('slope:e:3') === 'slope:+x:3', 'slope friendly direction alias normalizes');
 check(normalizeVoxelShape('slope:+y:2') === 'cube', 'unsupported slope axis falls back to cube');
 check(near(shapeHeight('slab'), 0.5) && near(shapeHeight('slab_top'), 0.5), 'slabs are half height');
+check(VOXEL_BOUNDARY_MODES.join(',') === 'inside,outside,none', 'voxel boundary modes are inside/outside/none');
+check(normalizeVoxelBoundaryMode(undefined) === 'inside'
+  && normalizeVoxelBoundaryMode('outside') === 'outside'
+  && normalizeVoxelBoundaryMode('none') === 'none'
+  && normalizeVoxelBoundaryMode(' OPPOSITE ') === 'inside',
+'voxel boundary mode normalizes with inside default');
+const boundaryDoc = objectToDocument({
+  id: 'v1', name: 'Voxel', kind: 'voxel', matrix: M4.identity(),
+  voxel: { dimensions: [2, 2, 2], palette: ['#ff0000'], cellSize: 1, cells: [] },
+  boundaryMode: 'outside',
+  boundaryWallsFirst: true,
+});
+check(boundaryDoc.boundaryMode === 'outside' && boundaryDoc.boundaryWallsFirst === true,
+  'objectToDocument persists voxel boundaryMode and Walls first toggle');
+const defaultBoundaryDoc = objectToDocument({
+  id: 'v2', name: 'Voxel', kind: 'voxel', matrix: M4.identity(),
+  voxel: { dimensions: [2, 2, 2], palette: ['#ff0000'], cellSize: 1, cells: [] },
+});
+check(defaultBoundaryDoc.boundaryMode === 'inside' && defaultBoundaryDoc.boundaryWallsFirst === false,
+  'objectToDocument writes default inside boundaryMode and Walls first off');
+check(normalizeVoxelBoundaryWallsFirst(undefined) === false && normalizeVoxelBoundaryWallsFirst(true) === true
+  && normalizeVoxelBoundaryWallsFirst('true') === false, 'Walls first toggle normalizes to strict boolean');
+
 check(near(shapeHeight('slope:+x:1'), 0.25) && near(shapeHeight('slope:+x:4'), 1), 'slope heights span quarters to full');
 
 const unit = (cell, dimensions = [1, 1, 1], palette = ['#ff0000', '#00ff00']) => ({
@@ -1246,6 +1276,288 @@ try {
   await page.keyboard.press('Escape');
   await new Promise((resolve) => setTimeout(resolve, 100));
   await page.evaluate((id) => window.__scene3d.remove(id), emptyVoxel.id);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+
+  // Boundary drawing controls: per-object inside/outside/none mode stored in
+  // scene.json. Virtual boundary hits exist only when the ray misses every
+  // occupied cell; occupied faces keep the normal voxel raycast path.
+  const boundarySetup = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    if (ed.voxelStudioState().active) ed.exitVoxelStudio();
+    const blank = ed.addBlankVoxel({ dimensions: [8, 8, 8], name: 'Boundary probe' });
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const measured = ed.measure();
+    const object = measured.objects.find((entry) => entry.id === blank.id);
+    return {
+      id: blank.id,
+      api: ed.voxelStudioState(),
+      buttons: [...document.querySelectorAll('[data-voxel-boundary]')].map((button) => ({
+        mode: button.dataset.voxelBoundary,
+        label: button.textContent.trim(),
+        pressed: button.getAttribute('aria-pressed'),
+      })),
+      dimensions: object.voxel.dimensions.slice(),
+      cells: object.voxel.cells,
+      position: [object.matrix[12], object.matrix[13], object.matrix[14]],
+      boundaryMode: object.boundaryMode,
+      boundaryWallsFirst: object.boundaryWallsFirst,
+      wallsFirstPressed: document.getElementById('voxel-boundary-walls-first')?.getAttribute('aria-pressed'),
+    };
+  });
+  check(boundarySetup.api.active && boundarySetup.api.boundaryMode === 'inside' && boundarySetup.boundaryMode === 'inside',
+    `new voxel gets default inside boundary mode (${boundarySetup.api.boundaryMode}/${boundarySetup.boundaryMode})`);
+  check(boundarySetup.api.boundaryWallsFirst === false && boundarySetup.boundaryWallsFirst === false
+    && boundarySetup.wallsFirstPressed === 'false',
+  `Walls first priority toggle is off by default (${boundarySetup.api.boundaryWallsFirst}/${boundarySetup.wallsFirstPressed})`);
+  check(boundarySetup.buttons.length === 3
+    && boundarySetup.buttons.map((entry) => entry.label).join(',') === 'Inside,Outside,None'
+    && boundarySetup.buttons.find((entry) => entry.mode === 'inside').pressed === 'true'
+    && boundarySetup.buttons.filter((entry) => entry.pressed === 'true').length === 1,
+  `boundary control shows Inside/Outside/None with Inside active (${JSON.stringify(boundarySetup.buttons)})`);
+
+  const boundaryPoints = [
+    [640, 400], [540, 330], [760, 330], [540, 470], [760, 470],
+    [450, 400], [850, 400], [640, 250], [640, 550],
+  ];
+  const sampleHovers = async (points) => {
+    const out = [];
+    for (const [x, y] of points) {
+      await page.mouse.move(x, y);
+      await new Promise((resolve) => setTimeout(resolve, 70));
+      const hover = await page.evaluate(() => window.__scene3d.voxelStudioState().hover);
+      out.push({ x, y, hover });
+    }
+    return out;
+  };
+  const insideHovers = await sampleHovers(boundaryPoints);
+  const insideHits = insideHovers.filter((entry) => entry.hover);
+  const insideFaces = new Set();
+  let insideAllValid = insideHits.length > 0;
+  for (const { hover } of insideHits) {
+    const cell = hover.cell;
+    const face = hover.boundaryFace;
+    if (!hover.empty || hover.boundaryMode !== 'inside' || !face) {
+      insideAllValid = false;
+      continue;
+    }
+    insideFaces.add(`${face.axis}:${face.outward}`);
+    const dims = boundarySetup.dimensions;
+    const target = face.outward > 0 ? dims[face.axis] - 1 : 0;
+    if (cell[face.axis] !== target) insideAllValid = false;
+    if (cell.some((value, axis) => value < 0 || value >= dims[axis])) insideAllValid = false;
+  }
+  check(insideAllValid && insideFaces.size >= 3,
+    `inside boundary targets the ~3 camera-facing inside walls and cells inside the grid (${insideFaces.size} faces: ${[...insideFaces].join(',')})`);
+
+  const insideTarget = insideHovers.find((entry) => entry.hover)?.hover;
+  await page.mouse.click(640, 400);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const afterInsidePlace = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    const snap = await ed.sceneSnapshot();
+    const doc = snap.doc || snap.scene || snap;
+    const id = ed.voxelStudioState().objectId;
+    const object = doc.objects.find((entry) => entry.id === id);
+    const measured = ed.measure().objects.find((entry) => entry.id === id);
+    return {
+      dimensions: object.voxel.dimensions,
+      cells: object.voxel.cells.length,
+      position: [measured.matrix[12], measured.matrix[13], measured.matrix[14]],
+      boundaryMode: object.boundaryMode,
+    };
+  });
+  check(insideTarget && afterInsidePlace.cells === 1
+    && afterInsidePlace.dimensions.join('x') === boundarySetup.dimensions.join('x')
+    && nearVec(afterInsidePlace.position, boundarySetup.position, 1e-3),
+  `inside boundary drawing places a cell inside the seam without growing the volume (${JSON.stringify(afterInsidePlace)})`);
+
+  await page.click('[data-voxel-boundary="outside"]');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const outsideState = await page.evaluate(() => {
+    const ed = window.__scene3d;
+    const m = ed.measure();
+    const id = ed.voxelStudioState().objectId;
+    return {
+      api: ed.voxelStudioState(),
+      objectMode: m.objects.find((entry) => entry.id === id)?.boundaryMode || null,
+      insidePressed: document.querySelector('[data-voxel-boundary="inside"]').getAttribute('aria-pressed'),
+      outsidePressed: document.querySelector('[data-voxel-boundary="outside"]').getAttribute('aria-pressed'),
+    };
+  });
+  check(outsideState.api.boundaryMode === 'outside' && outsideState.objectMode === 'outside'
+    && outsideState.outsidePressed === 'true' && outsideState.insidePressed === 'false',
+  `Outside button switches the per-object boundary mode (${JSON.stringify(outsideState)})`);
+  const outsideHovers = await sampleHovers(boundaryPoints);
+  const outsideHits = outsideHovers.filter((entry) => entry.hover?.empty && entry.hover.boundaryMode === 'outside');
+  let outsideValid = outsideHits.length > 0;
+  for (const { hover } of outsideHits) {
+    const cell = hover.cell;
+    const dims = boundarySetup.dimensions;
+    if (!cell.some((value, axis) => value < 0 || value >= dims[axis])) outsideValid = false;
+    if (!hover.boundaryFace) outsideValid = false;
+  }
+  check(outsideValid, `outside boundary targets cells outside the grid (${outsideHits.length} hits)`);
+  const outsideTarget = outsideHits[0];
+  if (outsideTarget) {
+    await page.mouse.click(outsideTarget.x, outsideTarget.y);
+    await new Promise((resolve) => setTimeout(resolve, 350));
+  }
+  const afterOutsidePlace = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    const snap = await ed.sceneSnapshot();
+    const doc = snap.doc || snap.scene || snap;
+    const id = ed.voxelStudioState().objectId;
+    const object = doc.objects.find((entry) => entry.id === id);
+    const measured = ed.measure().objects.find((entry) => entry.id === id);
+    return {
+      dimensions: object.voxel.dimensions,
+      cells: object.voxel.cells.length,
+      position: [measured.matrix[12], measured.matrix[13], measured.matrix[14]],
+    };
+  });
+  check(outsideTarget && afterOutsidePlace.cells === 2
+    && afterOutsidePlace.dimensions.reduce((sum, value) => sum + value, 0) === boundarySetup.dimensions.reduce((sum, value) => sum + value, 0) + 1
+    && !nearVec(afterOutsidePlace.position, boundarySetup.position, 1e-3),
+  `outside boundary drawing grows the volume outside the seam and re-centres it (${JSON.stringify(afterOutsidePlace)})`);
+
+  await page.click('[data-voxel-boundary="none"]');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  let noneMiss = null;
+  for (const point of boundaryPoints) {
+    await page.mouse.move(point[0], point[1]);
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    const hover = await page.evaluate(() => window.__scene3d.voxelStudioState().hover);
+    if (!hover) {
+      noneMiss = { x: point[0], y: point[1] };
+      break;
+    }
+  }
+  check(Boolean(noneMiss), 'None mode exposes no boundary hit when the ray misses occupied cells');
+  const beforeNoneClick = await page.evaluate(() => {
+    const ed = window.__scene3d;
+    const id = ed.voxelStudioState().objectId;
+    const o = ed.measure().objects.find((entry) => entry.id === id);
+    return { cells: o.voxel.cells, dimensions: o.voxel.dimensions.slice() };
+  });
+  if (noneMiss) {
+    await page.mouse.click(noneMiss.x, noneMiss.y);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  const afterNoneClick = await page.evaluate(() => {
+    const ed = window.__scene3d;
+    const id = ed.voxelStudioState().objectId;
+    const o = ed.measure().objects.find((entry) => entry.id === id);
+    const api = ed.voxelStudioState();
+    return { cells: o.voxel.cells, dimensions: o.voxel.dimensions.slice(), boundaryMode: api.boundaryMode, nonePressed: document.querySelector('[data-voxel-boundary="none"]').getAttribute('aria-pressed') };
+  });
+  check(afterNoneClick.boundaryMode === 'none' && afterNoneClick.nonePressed === 'true'
+    && afterNoneClick.cells === beforeNoneClick.cells
+    && afterNoneClick.dimensions.join('x') === beforeNoneClick.dimensions.join('x'),
+  `None mode disables boundary drawing without changing the volume (${JSON.stringify(afterNoneClick)})`);
+  await page.mouse.move(640, 400);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const noneOccupied = await page.evaluate(() => window.__scene3d.voxelStudioState().hover);
+  check(noneOccupied && noneOccupied.empty === false && !noneOccupied.boundaryMode,
+    `occupied cell faces stay selectable under None boundary mode (${JSON.stringify(noneOccupied)})`);
+  await page.screenshot({ path: join(OUT, 'boundary-mode.png'), timeout: 20_000 });
+
+  // Two-step undo: first the occupied-cell edit, then the mode change itself.
+  await page.click('#voxel-undo');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await page.click('#voxel-undo');
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const afterModeUndo = await page.evaluate(() => {
+    const ed = window.__scene3d;
+    const id = ed.voxelStudioState().objectId;
+    const object = ed.measure().objects.find((entry) => entry.id === id);
+    return {
+      apiMode: ed.voxelStudioState().boundaryMode,
+      objectMode: object?.boundaryMode || null,
+      outsidePressed: document.querySelector('[data-voxel-boundary="outside"]').getAttribute('aria-pressed'),
+      cells: object?.voxel?.cells,
+    };
+  });
+  check(afterModeUndo.apiMode === 'outside' && afterModeUndo.objectMode === 'outside'
+    && afterModeUndo.outsidePressed === 'true',
+  `undoing a boundary mode switch restores the prior mode (${JSON.stringify(afterModeUndo)})`);
+
+  // Walls-first priority toggle swaps block hits vs boundary walls. With the
+  // toggle off the placed far-wall cell wins the ray; with it on the inside
+  // boundary wall wins instead even though the occupied cell lies on the ray.
+  await page.click('[data-voxel-boundary="inside"]');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await page.mouse.move(640, 400);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const beforeWallsFirst = await page.evaluate(() => window.__scene3d.voxelStudioState().hover);
+  check(beforeWallsFirst && beforeWallsFirst.empty === false,
+    `with Walls first off a block hit wins over the boundary wall (${JSON.stringify(beforeWallsFirst)})`);
+  await page.click('#voxel-boundary-walls-first');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const wallsFirstOn = await page.evaluate(() => {
+    const ed = window.__scene3d;
+    const id = ed.voxelStudioState().objectId;
+    const object = ed.measure().objects.find((entry) => entry.id === id);
+    return {
+      api: ed.voxelStudioState(),
+      objectFlag: object?.boundaryWallsFirst,
+      button: document.getElementById('voxel-boundary-walls-first').getAttribute('aria-pressed'),
+    };
+  });
+  await page.mouse.move(640, 400);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const afterWallsFirst = await page.evaluate(() => window.__scene3d.voxelStudioState().hover);
+  check(wallsFirstOn.api.boundaryWallsFirst === true && wallsFirstOn.objectFlag === true
+    && wallsFirstOn.button === 'true' && afterWallsFirst?.empty === true
+    && afterWallsFirst?.boundaryMode === 'inside',
+  `Walls first on prioritises the boundary wall over the block hit (${JSON.stringify({ wallsFirstOn, afterWallsFirst })})`);
+  await page.click('#voxel-boundary-walls-first');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await page.mouse.move(640, 400);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const wallsFirstOffAgain = await page.evaluate(() => ({
+    apiWallsFirst: window.__scene3d.voxelStudioState().boundaryWallsFirst,
+    hover: window.__scene3d.voxelStudioState().hover,
+    button: document.getElementById('voxel-boundary-walls-first').getAttribute('aria-pressed'),
+  }));
+  check(wallsFirstOffAgain.apiWallsFirst === false && wallsFirstOffAgain.button === 'false'
+    && wallsFirstOffAgain.hover?.empty === false,
+  `Walls first off restores block-hit priority (${JSON.stringify(wallsFirstOffAgain)})`);
+  // Persist the non-default pair (outside walls + Walls first on).
+  await page.click('[data-voxel-boundary="outside"]');
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  await page.click('#voxel-boundary-walls-first');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+
+  await page.click('#voxel-done');
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  const boundaryPersisted = await page.evaluate(async (id) => {
+    const ed = window.__scene3d;
+    const snap = await ed.sceneSnapshot();
+    const doc = snap.doc || snap.scene || snap;
+    const object = doc.objects.find((entry) => entry.id === id);
+    return { id, savedMode: object?.boundaryMode || null, savedWallsFirst: object?.boundaryWallsFirst, snap, docCount: doc.objects.length };
+  }, boundarySetup.id);
+  check(boundaryPersisted.savedMode === 'outside' && boundaryPersisted.savedWallsFirst === true,
+    `scene.json persists boundaryMode and Walls first per object (${boundaryPersisted.savedMode}/${boundaryPersisted.savedWallsFirst})`);
+  const afterBoundaryReload = await page.evaluate(async (snapshot, id) => {
+    const ed = window.__scene3d;
+    await ed.loadSceneSnapshot(snapshot);
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    const measured = ed.measure().objects.find((entry) => entry.id === id);
+    ed.enterVoxelStudio(id);
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    const api = ed.voxelStudioState();
+    const pressed = document.querySelector('[data-voxel-boundary="outside"]').getAttribute('aria-pressed');
+    const wallsPressed = document.getElementById('voxel-boundary-walls-first').getAttribute('aria-pressed');
+    ed.exitVoxelStudio();
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    return { id, mode: measured?.boundaryMode || null, wallsFirst: measured?.boundaryWallsFirst, apiMode: api.boundaryMode, apiWallsFirst: api.boundaryWallsFirst, pressed, wallsPressed };
+  }, boundaryPersisted.snap, boundarySetup.id);
+  check(afterBoundaryReload.mode === 'outside' && afterBoundaryReload.apiMode === 'outside'
+    && afterBoundaryReload.wallsFirst === true && afterBoundaryReload.apiWallsFirst === true
+    && afterBoundaryReload.pressed === 'true' && afterBoundaryReload.wallsPressed === 'true',
+  `reloading the project restores boundaryMode and Walls first in the studio controls (${JSON.stringify(afterBoundaryReload)})`);
+  await page.evaluate((id) => window.__scene3d.remove(id), afterBoundaryReload.id);
   await new Promise((resolve) => setTimeout(resolve, 200));
 
   // Chunked incremental edit path: a 96×96×8 solid cube gives 9 chunks; a

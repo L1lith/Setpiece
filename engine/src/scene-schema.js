@@ -19,6 +19,14 @@ import { storeVoxelShape } from './voxel-shapes.js';
 
 export const SCENE_FORMAT = 'setpiece.scene';
 export const SCENE_VERSION = 2;
+export const VOXEL_BOUNDARY_MODES = ['inside', 'outside', 'none'];
+export function normalizeVoxelBoundaryMode(value) {
+  const mode = String(value || '').trim().toLowerCase();
+  return mode === 'outside' || mode === 'none' ? mode : 'inside';
+}
+export function normalizeVoxelBoundaryWallsFirst(value) {
+  return value === true;
+}
 
 // Optional sections every v2 document may carry. Absent sections normalize to
 // their defaults, which keeps a plain visual scene small and v1 files readable.
@@ -442,6 +450,8 @@ function normalizeObject(entry) {
     if (entry.voxel && typeof entry.voxel === 'object') out.voxel = normalizeVoxelVolume(entry.voxel);
     if (Array.isArray(entry.size)) out.size = entry.size.slice(0, 3).map(Number);
     if (typeof entry.asset === 'string') out.asset = entry.asset;
+    out.boundaryMode = normalizeVoxelBoundaryMode(entry.boundaryMode);
+    out.boundaryWallsFirst = normalizeVoxelBoundaryWallsFirst(entry.boundaryWallsFirst);
   }
   // Authored extras that belong to the object rather than a section: material
   // binding, level membership, and the material graph (kept for compatibility
@@ -1050,6 +1060,8 @@ export function objectToDocument(object) {
     if (object.voxel) entry.voxel = clone(object.voxel);
     if (Array.isArray(object.size)) entry.size = object.size.slice(0, 3);
     if (object.voxelAsset) entry.asset = object.voxelAsset;
+    entry.boundaryMode = normalizeVoxelBoundaryMode(object.boundaryMode);
+    entry.boundaryWallsFirst = normalizeVoxelBoundaryWallsFirst(object.boundaryWallsFirst);
   }
   if (object.partTransforms && typeof object.partTransforms === 'object'
     && !Array.isArray(object.partTransforms)) {

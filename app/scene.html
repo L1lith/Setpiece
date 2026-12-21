@@ -1961,6 +1961,9 @@
   .voxel-top-spacer { flex: 1 1 auto; min-width: 4px; }
   .voxel-mirror, .voxel-top-actions { display: flex; align-items: center; gap: 4px; color: var(--faint); font-size: 10.5px; }
   .voxel-mirror button { width: 26px; padding: 4px 0; text-align: center; }
+  .voxel-boundary { display: flex; align-items: center; gap: 4px; color: var(--faint); font-size: 10.5px; }
+  .voxel-boundary button { padding: 4px 6px; font-size: 10.5px; white-space: nowrap; }
+  #voxel-boundary-walls-first { margin-left: 3px; }
   .voxel-panel, .voxel-palette-panel {
     position: absolute; top: 66px;
     display: flex; flex-direction: column; gap: 9px;
@@ -2840,6 +2843,13 @@
         <button type="button" data-voxel-mirror="x" aria-pressed="false" title="Mirror X">X</button>
         <button type="button" data-voxel-mirror="y" aria-pressed="false" title="Mirror Y">Y</button>
         <button type="button" data-voxel-mirror="z" aria-pressed="false" title="Mirror Z">Z</button>
+      </div>
+      <div class="voxel-boundary" role="group" aria-label="Boundary drawing">
+        <span>Boundary</span>
+        <button type="button" data-voxel-boundary="inside" aria-pressed="true" title="Draw/select camera-facing inside boundary walls">Inside</button>
+        <button type="button" data-voxel-boundary="outside" aria-pressed="false" title="Draw/select camera-facing outside boundary walls">Outside</button>
+        <button type="button" data-voxel-boundary="none" aria-pressed="false" title="Disable drawing and selecting on boundaries">None</button>
+        <button type="button" id="voxel-boundary-walls-first" aria-pressed="false" title="Off: block hits win; boundary walls apply only in empty space. On: boundary walls always win.">Walls first</button>
       </div>
       <div class="voxel-top-actions">
         <button type="button" id="voxel-trim" title="Trim empty border cells">Trim</button>
