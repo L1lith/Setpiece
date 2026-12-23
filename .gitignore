@@ -19,3 +19,6 @@
 # Session exports
 /resume-context-*/
 
+
+# Generated GitHub Pages artifact
+/_site/
