@@ -17,7 +17,6 @@ import { viewPixelRatio } from '../engine/src/resolution.js';
 
 const DOCUMENTS = [
   { path: 'user/1796378247323-Deepsandlogo.svg', label: 'Deepsand logo' },
-  { path: 'user/1796371618831-Skultulaartwork.svg', label: 'Skulltula artwork' },
   { path: 'inkscape/tiger.svg', label: 'Tiger' },
   { path: 'inkscape/stars.svg', label: 'Stars' },
   { path: 'inkscape/gradient.svg', label: 'Gradient' },

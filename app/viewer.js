@@ -13,7 +13,6 @@ import { maxRasterScale, viewPixelRatio } from '../engine/src/resolution.js';
 
 // Paths are relative to /corpus.
 const DOCUMENTS = [
-  'user/1796371618831-Skultulaartwork.svg',
   'inkscape/tiger.svg',
   'inkscape/gradient.svg',
   'inkscape/markers.svg',

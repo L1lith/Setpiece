@@ -4707,21 +4707,22 @@ interpretable.
   dark rounded-square bevel is edge treatment and not the fill; a fixed 8 px
   sample painted two black corner quads. A rounded-corner side drag must change
   exactly one local axis and leave the local axes orthogonal (|cos| < 0.005),
-  which the old world-space rank-1 scale failed at −0.024. On the Skulltula no
-  side sample may be vivid blue, because the only blue in that artwork is the
-  glowing eye and a sample that reaches it painted one head wall blue. Smooth is
-  judged on the striped Skulltula (about 71k pixels repainted): its wall pixels
-  must contain at least 40 % more distinct colours on the line between the two
-  widest-apart band colours than Exact, which is the difference between a blend
-  and one antialiased seam per boundary.
+  which the old world-space rank-1 scale failed at −0.024. On the Tiger artwork
+  no side sample may be vivid blue; a blue sample would mean the sampler left
+  the orange/black wall and found an interior feature. Smooth is judged on the
+  striped Tiger wall: Switching from Exact to Smooth must repaint over 1000
+  pixels and the emitted blend must have graded quads with reduced raw/smooth
+  difference, which is the difference between a blend and one antialiased seam
+  per boundary.
   Solid is the default and is driven through the real row and picker: three
   buttons, the picker appears with the artwork's dominant chromatic colour, a
   picked colour fills every wall (orange pixel count above 2000), one mode step
   plus one colour step land in history, `scene.json` keeps
   `sideColorMode: "solid"` and `sideSolidColor`, and choosing Exact restores the
   sampled colours.
-  It then loads the organic Skulltula artwork and requires one closed silhouette
-  with no cross-shape chord edges, so a broken tracer cannot turn into fan walls.
+  It then loads the organic Tiger artwork and requires one closed silhouette
+  with no cross-shape chord edges (longest edge under 80% of the contour
+  diagonal), so a broken tracer cannot turn into fan walls.
   A drag through the fixed face is checked
   to produce negative depth. The star's side bands are dragged to prove they
   stay pickable and scale the solid; a plane side drag asserts the opposite

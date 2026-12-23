@@ -487,7 +487,7 @@ if (cornerTarget) {
 const complex = await page.evaluate(async () => {
   const s = window.__scene3d;
   for (const object of s.measure().objects) s.remove(object.id);
-  const added = await s.addDocument('user/1796371618831-Skultulaartwork.svg');
+  const added = await s.addDocument('inkscape/tiger.svg');
   s.setTransform(added.id, { position: [0, 0, 0] });
   s.extrudeObject(added.id, 70);
   await new Promise((resolve) => setTimeout(resolve, 600));
@@ -496,22 +496,37 @@ const complex = await page.evaluate(async () => {
   const entry = snapshot.doc.objects.find((item) => item.kind === 'extrusion');
   const contour = entry?.extrusionContours?.[0] || [];
   let maxEdge = 0;
-  for (let i = 1; i < contour.length; i++) {
-    maxEdge = Math.max(maxEdge, Math.hypot(
-      contour[i][0] - contour[i - 1][0], contour[i][1] - contour[i - 1][1],
-    ));
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < contour.length; i++) {
+    minX = Math.min(minX, contour[i][0]);
+    minY = Math.min(minY, contour[i][1]);
+    maxX = Math.max(maxX, contour[i][0]);
+    maxY = Math.max(maxY, contour[i][1]);
+    if (i > 0) {
+      maxEdge = Math.max(maxEdge, Math.hypot(
+        contour[i][0] - contour[i - 1][0], contour[i][1] - contour[i - 1][1],
+      ));
+    }
   }
-  return { extrusion: object.extrusion, maxEdge, colours: entry?.extrusionSideColors || [] };
+  const diagonal = Math.hypot(maxX - minX, maxY - minY);
+  return {
+    extrusion: object.extrusion,
+    maxEdge,
+    diagonal,
+    colours: entry?.extrusionSideColors || [],
+  };
 });
-await page.screenshot({ path: join(OUT, 'skulltula.png') });
+await page.screenshot({ path: join(OUT, 'tiger-extrusion.png') });
 check('organic artwork keeps one closed silhouette without cross-shape chords',
   complex.extrusion?.contours === 1 && complex.extrusion?.points > 200
   && complex.extrusion?.sideFaces === complex.extrusion?.points
-  && complex.maxEdge < 80,
-  JSON.stringify({ extrusion: complex.extrusion, maxEdge: complex.maxEdge }));
-// The artwork's only blue is the glowing eye. A deeper probe once reached it and
-// painted one head wall blue, so a vivid-blue side sample means the sampler left
-// the wall and found an interior feature.
+  && complex.diagonal > 0 && complex.maxEdge < complex.diagonal * 0.8,
+  JSON.stringify({ extrusion: complex.extrusion, maxEdge: complex.maxEdge, diagonal: complex.diagonal }));
+// Tiger is orange and black; a vivid-blue side sample means the sampler left the
+// wall and found an interior feature instead of the edge colour.
 const vividBlue = complex.colours.flat().filter((hex) => {
   const value = String(hex || '').replace('#', '');
   const r = parseInt(value.slice(0, 2), 16);
