@@ -2790,7 +2790,7 @@ Each of these was a real bug. Do not reintroduce them.
      adapter `createUserPlugin(api)` that imports the project script, so a
      developer can edit the script, replace the adapter, or still treat the
      exported project as ordinary Lili code. `api.log`/`logs` and `setOpacity`
-     exist in both APIs. `tools/files-script-check.mjs` (34 assertions) covers
+     exist in both APIs. `tools/files-script-check.mjs` (50 assertions) covers
      schema/generator normalization, runtime host event/tick/unmount behavior,
      SVG preview and source view, New script/edit/filter/save, relative-import
      script execution in editor Play (`player.x = 10` after 5 fixed steps,
@@ -2801,6 +2801,33 @@ Each of these was a real bug. Do not reintroduce them.
      synchronously and are not awaited if async, script source edits are saved
      files rather than scene undo entries (entry selection is undoable), and
      trusted project scripts run without a sandbox.
+
+206. **The Files dialog is also a project file manager with syntax-highlighted
+     code editing.** The header places **Import file** to the left of **New
+     script**. Importing (file input, multiple files) sends `.js`/`.mjs` to a
+     unique `scripts/<name>.js` (auto-setting the entry when none exists) and
+     every other file to `assets/<name>`; `state.extraFiles` holds imports for
+     static/bundle projects while open projects write straight to the backend,
+     and serialization/export includes them. Right-clicking a file row opens a
+     context menu with Open, Rename (F2), Duplicate, Download, Set as entry for
+     non-entry scripts, and Delete. Rename uses an inline row input; scripts
+     must remain `.js`/`.mjs` under `scripts/`, renaming the entry updates
+     `scripts.entry`, renaming a script rewrites matching relative import/export
+     specifiers in other scripts, renaming a referenced asset rewrites
+     `asset.src`/`path` and manifest output, and existing targets are rejected. Duplicate uses
+     `<stem>-copy` with collision numbering; Download saves the raw bytes;
+     Delete confirms, removes scripts and clears the entry if needed, removes
+     unreferenced assets, and refuses to delete an asset still referenced by
+     scene objects/HDRI. Syntax highlighting is a dependency-free tokenizer
+     (JS/GLSL keywords, strings, comments, numbers, calls; JSON keys; markup
+     tags/attributes; CSS selectors/properties) rendered in a read-only `<pre>`
+     or behind a transparent-text `<textarea>` overlay with synchronized
+     scroll, Tab inserts two spaces and Enter keeps indentation; sources over
+     300 KB fall back to plain escaped text. `tools/files-script-check.mjs`
+     now covers the file menu, inline rename, entry/asset rename, collision and
+     referenced-delete guards, Import file (text, PNG preview, script), Duplicate
+     and confirmed Delete, SVG/JS syntax tokens, imported-file persistence in
+     OPFS and ZIP round-trips, and the same editor-Play/Lili script parity.
 
 ## Retained textured-plane runtime
 
@@ -4749,14 +4776,16 @@ interpretable.
   `blank-studio.png` and `boundary-mode.png`.
 
 - File viewer and project-script checks: `node tools/files-script-check.mjs`
-  (34 assertions) opens Project > Files on the slice demo, verifies SVG image
-  preview and Source toggle, creates/edits/saves `scripts/script.js` with a
-  relative `./math.js` helper, filters the list, runs editor Play to move the
-  player and hide an entity, checks Stop restores the authored actor, saves and
-  reopens the project through OPFS, previews `scene.json`, round-trips a ZIP
-  bundle, and exports/boots the Lili project where the same script moves the
-  player and changes entity visibility identically; screenshots are
-  `out/files-script-check/files-viewer.png` and `files-script.png`.
+  (50 assertions) opens Project > Files on the slice demo, verifies SVG image
+  preview, highlighted source toggle, Import file left of New script, context
+  menu actions, inline rename of the entry script, imported text/PNG/script
+  files, asset rename manifest updates, collision/referenced-delete guards,
+  Duplicate and confirmed Delete, highlighted JS editing, filtering, relative
+  `./math.js` imports, editor Play movement/visibility, Stop restoration, OPFS
+  save/reopen, scene.json preview, imported-file persistence, ZIP round-trip,
+  and the Lili export running the identical script; screenshots are
+  `out/files-script-check/files-viewer.png`, `files-script.png`,
+  `files-context.png` and `files-rename.png`.
 
 - Project checks: `node tools/project-check.mjs` serializes the live scene,
   saves/reopens it through OPFS, exports/imports a bundle, loads the same

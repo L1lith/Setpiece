@@ -20998,6 +20998,238 @@ function setProjectScriptEntry(path, { history = true } = {}) {
   return true;
 }
 
+async function writeWorkspaceFileBytes(path, bytes) {
+  const normalized = normalizeProjectPath(path);
+  const value = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (state.project) {
+    await state.project.writeBytes(normalized, value);
+  } else {
+    if (!(state.extraFiles instanceof Map)) state.extraFiles = new Map();
+    state.extraFiles.set(normalized, value);
+  }
+  markProjectDirty();
+  return normalized;
+}
+
+function numberedWorkspacePath(path, start = 2) {
+  const normalized = normalizeProjectPath(path);
+  const slash = normalized.lastIndexOf('/');
+  const directory = slash >= 0 ? normalized.slice(0, slash + 1) : '';
+  const name = slash >= 0 ? normalized.slice(slash + 1) : normalized;
+  const dot = name.lastIndexOf('.');
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const extension = dot > 0 ? name.slice(dot) : '';
+  return `${directory}${stem}-${start}${extension}`;
+}
+
+async function uniqueWorkspacePath(path, existing = null) {
+  const set = new Set(existing || await listWorkspaceFilePaths());
+  if (!set.has(path)) return path;
+  let index = 2;
+  while (index < 10000) {
+    const candidate = numberedWorkspacePath(path, index);
+    if (!set.has(candidate)) return candidate;
+    index += 1;
+  }
+  throw new Error(`could not find a free filename for ${path}`);
+}
+
+function workspacePathMatches(value, target) {
+  if (typeof value !== 'string' || !value) return false;
+  try {
+    return normalizeProjectPath(value) === target;
+  } catch {
+    return false;
+  }
+}
+
+function workspaceAssetReferences(path) {
+  const objects = [];
+  for (const object of state.objects) {
+    const asset = object.asset;
+    if (!asset) continue;
+    if (workspacePathMatches(asset.src, path) || workspacePathMatches(asset.path, path)
+      || workspacePathMatches(object.path, path)) {
+      objects.push(object);
+    }
+  }
+  const hdri = state.worldHdriAsset && (
+    workspacePathMatches(state.worldHdriAsset.src, path)
+    || workspacePathMatches(state.worldHdriAsset.path, path)
+  ) ? state.worldHdriAsset : null;
+  return { objects, hdri };
+}
+
+async function duplicateWorkspaceFile(path) {
+  const source = normalizeProjectPath(path);
+  if (source === SCENE_FILE) throw new Error('scene.json cannot be duplicated here');
+  const existing = await listWorkspaceFilePaths();
+  if (isEditableScriptPath(source)) {
+    const text = await readProjectScriptText(source);
+    const slash = source.lastIndexOf('/');
+    const directory = slash >= 0 ? source.slice(0, slash + 1) : '';
+    const name = slash >= 0 ? source.slice(slash + 1) : source;
+    const dot = name.lastIndexOf('.');
+    const stem = dot > 0 ? name.slice(0, dot) : name;
+    const extension = dot > 0 ? name.slice(dot) : '';
+    const candidate = await uniqueWorkspacePath(`${directory}${stem}-copy${extension}`, existing);
+    return writeProjectScriptText(candidate, text);
+  }
+  const bytes = await readWorkspaceFileBytes(source);
+  const slash = source.lastIndexOf('/');
+  const directory = slash >= 0 ? source.slice(0, slash + 1) : '';
+  const name = slash >= 0 ? source.slice(slash + 1) : source;
+  const dot = name.lastIndexOf('.');
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const extension = dot > 0 ? name.slice(dot) : '';
+  const candidate = await uniqueWorkspacePath(`${directory}${stem}-copy${extension}`, existing);
+  return writeWorkspaceFileBytes(candidate, bytes);
+}
+
+function resolveScriptRelative(fromPath, specifier) {
+  const slash = fromPath.lastIndexOf('/');
+  const base = slash > 0 ? fromPath.slice(0, slash) : '';
+  const parts = [];
+  for (const part of `${base ? `${base}/` : ''}${specifier}`.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (!parts.length) return null;
+      parts.pop();
+    } else {
+      parts.push(part);
+    }
+  }
+  return parts.length ? parts.join('/') : null;
+}
+
+function relativeScriptSpecifier(fromPath, targetPath) {
+  const slash = fromPath.lastIndexOf('/');
+  const fromDir = slash > 0 ? fromPath.slice(0, slash).split('/') : [];
+  const targetParts = targetPath.split('/');
+  let common = 0;
+  while (common < fromDir.length && common < targetParts.length - 1
+    && fromDir[common] === targetParts[common]) {
+    common += 1;
+  }
+  const ups = fromDir.length - common;
+  const down = targetParts.slice(common).join('/');
+  return ups === 0 ? `./${down}` : `${'../'.repeat(ups)}${down}`;
+}
+
+async function rewriteScriptImportsForRename(oldPath, newPath) {
+  const specifierRe = /(\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(['"])([^'"]+)\2(\s*\))?/g;
+  for (const [importer, source] of [...state.scriptFiles]) {
+    if (importer === oldPath || importer === newPath) continue;
+    let changed = false;
+    const rewritten = source.replace(specifierRe, (whole, lead, quote, specifier, tail = '') => {
+      if (!specifier.startsWith('./') && !specifier.startsWith('../')) return whole;
+      if (resolveScriptRelative(importer, specifier) !== oldPath) return whole;
+      changed = true;
+      return `${lead}${quote}${relativeScriptSpecifier(importer, newPath)}${quote}${tail}`;
+    });
+    if (changed) await writeProjectScriptText(importer, rewritten);
+  }
+}
+
+async function renameWorkspaceFile(path, nextPath) {
+  const source = normalizeProjectPath(path);
+  const target = normalizeProjectPath(nextPath);
+  if (source === target) return source;
+  if (source === SCENE_FILE || target === SCENE_FILE) {
+    throw new Error('scene.json cannot be renamed');
+  }
+  const existing = new Set(await listWorkspaceFilePaths());
+  if (existing.has(target)) throw new Error(`file already exists: ${target}`);
+  if (isEditableScriptPath(source) || isEditableScriptPath(target)) {
+    if (!isEditableScriptPath(source) || !isEditableScriptPath(target)) {
+      throw new Error('scripts must stay .js or .mjs files under scripts/');
+    }
+    const text = await readProjectScriptText(source);
+    await writeProjectScriptText(target, text);
+    if (state.project) await state.project.remove(source);
+    state.scriptFiles.delete(source);
+    state.extraFiles?.delete?.(source);
+    await rewriteScriptImportsForRename(source, target);
+    const entry = normalizeScriptsSection(state.scripts).entry;
+    if (entry === source) {
+      state.scripts = { ...normalizeScriptsSection(state.scripts), entry: target };
+    }
+    markProjectDirty();
+    return target;
+  }
+  const bytes = await readWorkspaceFileBytes(source);
+  await writeWorkspaceFileBytes(target, bytes);
+  if (state.project) await state.project.remove(source);
+  state.extraFiles?.delete?.(source);
+  state.scriptFiles.delete(source);
+  for (const object of state.objects) {
+    const asset = object.asset;
+    if (asset) {
+      let touched = false;
+      if (workspacePathMatches(asset.src, source)) { asset.src = target; touched = true; }
+      if (workspacePathMatches(asset.path, source)) { asset.path = target; touched = true; }
+      if (touched && state.project) asset.persisted = true;
+    }
+    if (workspacePathMatches(object.path, source)) object.path = target;
+  }
+  if (state.worldHdriAsset) {
+    if (workspacePathMatches(state.worldHdriAsset.src, source)) state.worldHdriAsset.src = target;
+    if (workspacePathMatches(state.worldHdriAsset.path, source)) state.worldHdriAsset.path = target;
+  }
+  markProjectDirty();
+  updateObjectList();
+  updateInspector();
+  return target;
+}
+
+async function deleteWorkspaceFile(path) {
+  const source = normalizeProjectPath(path);
+  if (source === SCENE_FILE) throw new Error('scene.json cannot be deleted here');
+  if (isEditableScriptPath(source)) {
+    if (state.project) await state.project.remove(source);
+    state.scriptFiles.delete(source);
+    state.extraFiles?.delete?.(source);
+    if (normalizeScriptsSection(state.scripts).entry === source) {
+      state.scripts = { ...normalizeScriptsSection(state.scripts), entry: null };
+    }
+    markProjectDirty();
+    return { path: source, kind: 'script', removedObjects: 0 };
+  }
+  const refs = workspaceAssetReferences(source);
+  if (refs.objects.length || refs.hdri) {
+    const count = refs.objects.length + (refs.hdri ? 1 : 0);
+    throw new Error(`file is still used by ${count} scene item${count === 1 ? '' : 's'}; remove them first`);
+  }
+  if (state.project) await state.project.remove(source);
+  state.extraFiles?.delete?.(source);
+  state.scriptFiles.delete(source);
+  markProjectDirty();
+  return { path: source, kind: 'file', removedObjects: 0 };
+}
+
+async function importWorkspaceFiles(fileList) {
+  const files = [...(fileList || [])];
+  if (!files.length) return [];
+  const existing = new Set(await listWorkspaceFilePaths());
+  const imported = [];
+  for (const file of files) {
+    const rawName = String(file?.name || 'file').replace(/[\\/]+/g, '-').replace(/^\.+/, '') || 'file';
+    const isScript = /\.(?:m?js)$/i.test(rawName);
+    const basePath = `${isScript ? 'scripts' : 'assets'}/${rawName}`;
+    const target = await uniqueWorkspacePath(basePath, existing);
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (isScript) {
+      await writeProjectScriptText(target, new TextDecoder().decode(bytes));
+      if (!normalizeScriptsSection(state.scripts).entry) setProjectScriptEntry(target);
+    } else {
+      await writeWorkspaceFileBytes(target, bytes);
+    }
+    existing.add(target);
+    imported.push(target);
+  }
+  return imported;
+}
+
 async function listWorkspaceFilePaths() {
   const paths = new Set();
   let projectListed = false;
@@ -21026,6 +21258,9 @@ async function listWorkspaceFilePaths() {
   for (const path of state.scriptFiles?.keys?.() || []) {
     try { paths.add(normalizeProjectPath(path)); } catch { /* ignore */ }
   }
+  for (const path of state.extraFiles?.keys?.() || []) {
+    try { paths.add(normalizeProjectPath(path)); } catch { /* ignore */ }
+  }
   return [...paths].sort((a, b) => a.localeCompare(b));
 }
 
@@ -21038,12 +21273,14 @@ async function readWorkspaceFileBytes(path) {
       if (state.scriptFiles.has(normalized)) {
         return new TextEncoder().encode(state.scriptFiles.get(normalized));
       }
+      if (state.extraFiles?.has?.(normalized)) return state.extraFiles.get(normalized);
       if (!normalized.startsWith('scripts/')) throw error;
     }
   }
   if (state.scriptFiles.has(normalized)) {
     return new TextEncoder().encode(state.scriptFiles.get(normalized));
   }
+  if (state.extraFiles?.has?.(normalized)) return state.extraFiles.get(normalized);
   if (normalized === SCENE_FILE) {
     const { doc } = await serializeSceneDocument({ allAssets: false });
     return new TextEncoder().encode(JSON.stringify(doc, null, 2));
@@ -21152,6 +21389,16 @@ async function serializeSceneDocument({ allAssets = false } = {}) {
       files.push({ src, bytes: new TextEncoder().encode(text) });
     }
   }
+  for (const [src, bytes] of state.extraFiles || []) {
+    try {
+      const normalized = normalizeProjectPath(src);
+      if (normalized !== SCENE_FILE && !files.some((file) => file.src === normalized)) {
+        files.push({ src: normalized, bytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes) });
+      }
+    } catch {
+      // Ignore stale or external extra paths.
+    }
+  }
   const scriptEntry = normalizeScriptsSection(state.scripts).entry;
   if (scriptEntry && !scriptFiles.has(scriptEntry) && state.project) {
     try {
@@ -21159,6 +21406,16 @@ async function serializeSceneDocument({ allAssets = false } = {}) {
       if (!files.some((file) => file.src === scriptEntry)) files.push({ src: scriptEntry, bytes });
     } catch {
       // Missing entry remains an explicit Play error when the script is loaded.
+    }
+  }
+  if (state.project && allAssets && typeof state.project.listFiles === 'function') {
+    try {
+      for (const path of await state.project.listFiles()) {
+        if (path === SCENE_FILE || files.some((file) => file.src === path)) continue;
+        files.push({ src: path, bytes: await state.project.readBytes(path) });
+      }
+    } catch {
+      // A readable project still exports its referenced assets.
     }
   }
   const sections = normalizeOptionalSections(state);
@@ -21434,6 +21691,7 @@ async function applySceneDocument(input, sources = {}) {
   }
   const sections = normalizeOptionalSections(doc);
   const scriptFiles = new Map();
+  const extraFiles = new Map();
   const scriptEntry = sections.scripts?.entry || null;
   const addScriptFile = (path, content) => {
     try {
@@ -21445,7 +21703,17 @@ async function applySceneDocument(input, sources = {}) {
     }
   };
   if (sources.files) {
-    for (const [path, bytes] of sources.files) addScriptFile(path, bytes);
+    for (const [path, bytes] of sources.files) {
+      addScriptFile(path, bytes);
+      try {
+        const normalized = normalizeProjectPath(path);
+        if (normalized !== SCENE_FILE && !isEditableScriptPath(normalized) && normalized !== scriptEntry) {
+          extraFiles.set(normalized, bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+        }
+      } catch {
+        // Ignore non-project paths in the bundle.
+      }
+    }
   }
   if (sources.project) {
     let projectPaths = [];
@@ -21548,6 +21816,7 @@ async function applySceneDocument(input, sources = {}) {
   state.voxel = sections.voxel;
   state.scripts = sections.scripts || defaultScriptsSection();
   state.scriptFiles = scriptFiles;
+  state.extraFiles = extraFiles;
   state.scriptSourceBaseUrl = sources.baseUrl || null;
   state.play = sections.play;
   state.world = sections.world;
@@ -21684,6 +21953,10 @@ function getFilesViewer() {
     readFile: (path) => readWorkspaceFileBytes(path),
     writeScript: (path, text) => writeProjectScriptText(path, text),
     createScript: () => createProjectScriptFile(),
+    importFiles: (files) => importWorkspaceFiles(files),
+    rename: (path, nextPath) => renameWorkspaceFile(path, nextPath),
+    duplicate: (path) => duplicateWorkspaceFile(path),
+    delete: (path) => deleteWorkspaceFile(path),
     setEntry: (path) => setProjectScriptEntry(path),
     getEntry: () => normalizeScriptsSection(state.scripts).entry,
   });
@@ -22062,6 +22335,7 @@ function newProject() {
   state.cameraShotSeq = 0;
   state.scripts = defaultScriptsSection();
   state.scriptFiles = new Map();
+  state.extraFiles = new Map();
   state.scriptSourceBaseUrl = null;
   state.play = defaultPlaySection();
   state.input = defaultInputSection();
@@ -24293,6 +24567,18 @@ window.__scene3d = {
   },
   filesSetEntry() {
     return getFilesViewer()?.setEntry() || null;
+  },
+  filesRename(path, nextPath) {
+    return renameWorkspaceFile(path, nextPath);
+  },
+  filesDelete(path) {
+    return deleteWorkspaceFile(path);
+  },
+  filesDuplicate(path) {
+    return duplicateWorkspaceFile(path);
+  },
+  filesImport(fileList) {
+    return importWorkspaceFiles(fileList);
   },
   listProjectFiles() {
     return listWorkspaceFilePaths();

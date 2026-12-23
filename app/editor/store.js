@@ -157,6 +157,7 @@ export function createEditorState({ initialProjectMode = () => 'folder', cameraM
     voxel: defaultVoxelSection(),
     scripts: defaultScriptsSection(),
     scriptFiles: new Map(),
+    extraFiles: new Map(),
     scriptSourceBaseUrl: null,
     play: defaultPlaySection(),
     world: defaultWorldSection(),
