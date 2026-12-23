@@ -198,6 +198,8 @@ export function createGame(options = {}) {
   const objectsById = new Map((scene.objects || []).map((object) => [object.id, object]));
   const input = options.input || { keys: new Set() };
   const events = [];
+  const eventListeners = new Map();
+  const fixedStepHooks = [];
   let accumulator = 0;
   let clock = 0;
   let stepCount = 0;
@@ -230,11 +232,36 @@ export function createGame(options = {}) {
   let cameraAnimationSession = 0;
   const firedTimelineEvents = [];
 
+  const on = (type, listener) => {
+    if (typeof type !== 'string' || typeof listener !== 'function') return () => {};
+    if (!eventListeners.has(type)) eventListeners.set(type, new Set());
+    eventListeners.get(type).add(listener);
+    return () => off(type, listener);
+  };
+  const off = (type, listener) => {
+    eventListeners.get(type)?.delete(listener);
+  };
   const emit = (type, payload = {}) => {
     const event = { type, time: clock, ...payload };
     events.push(event);
+    for (const listener of [...(eventListeners.get(type) || [])]) {
+      try {
+        listener(event);
+      } catch (error) {
+        if (typeof options.onListenerError === 'function') options.onListenerError(error, type);
+        else console.warn(`game listener ${type} failed`, error);
+      }
+    }
     if (typeof options.onEvent === 'function') options.onEvent(event);
     return event;
+  };
+  const addFixedStepHook = (hook) => {
+    if (typeof hook !== 'function') return () => {};
+    fixedStepHooks.push(hook);
+    return () => {
+      const index = fixedStepHooks.indexOf(hook);
+      if (index >= 0) fixedStepHooks.splice(index, 1);
+    };
   };
 
   const entityList = () => [...entities.values()];
@@ -815,6 +842,7 @@ export function createGame(options = {}) {
       });
       emitShotEvents(shotUpdate.events);
     }
+    for (const hook of fixedStepHooks.slice()) hook(dt, clock, stepCount, activeLevel);
     return dt;
   };
 
@@ -970,6 +998,10 @@ export function createGame(options = {}) {
     scene,
     fixedStep,
     gravity,
+    on,
+    off,
+    emit,
+    addFixedStepHook,
     rng,
     entities,
     events,

@@ -72,7 +72,7 @@ export function setpieceVendorUrl(path) {
   return new URL(`../../${path}`, import.meta.url).href;
 }
 
-export function liliProjectFiles(sceneName = 'Setpiece Game') {
+export function liliProjectFiles(sceneName = 'Setpiece Game', { scriptEntry = null } = {}) {
   const safeName = String(sceneName || 'Setpiece Game')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
@@ -193,7 +193,21 @@ globalThis.setpiece = Object.assign(api, {
 globalThis.__setpieceReady = true;
 `;
 
-  const userPlugin = `// Default slice user plugin: reacts to a loading-zone trigger through the
+  const scriptModulePath = scriptEntry ? `./${String(scriptEntry).replace(/^\/+/, '')}` : null;
+  const userPlugin = scriptModulePath
+    ? `// Generated adapter for the project's local script entry.
+// Edit the script file itself or replace this adapter with custom game logic.
+import * as scriptModule from ${JSON.stringify(scriptModulePath)};
+const factory = scriptModule.createScript || scriptModule.createUserPlugin || scriptModule.default;
+export function createUserPlugin(api) {
+  if (typeof factory === 'function') {
+    return factory(api) || { types: ['user'], mount() {}, tick() {}, unmount() {} };
+  }
+  if (factory && typeof factory === 'object') return factory;
+  return { types: ['user'], mount() {}, tick() {}, unmount() {} };
+}
+`
+    : `// Default slice user plugin: reacts to a loading-zone trigger through the
 // public API. Replace this file with your own game logic.
 export function createUserPlugin(api) {
   const offs = [];
@@ -315,7 +329,7 @@ Open the printed URL. \`npm run build\` bundles \`game.js\` and its imports
   deterministic 3D physics plugin, the trigger/level plugin and \`user-plugin.js\`.
 - \`user-plugin.js\`: replace with game logic. Use the \`api\` object passed to
   \`createUserPlugin(api)\` (\`player()\`, \`getEntity()\`, \`setPosition()\`,
-  \`setVisible()\`, \`loadLevel()\`, \`triggerAnimation()\`, \`on()\`, ...).
+  \`setVisible()\`, \`loadLevel()\`, \`triggerAnimation()\`, \`on()\`, ...).${scriptModulePath ? `\n  This export adapts the project script at \`${String(scriptEntry)}\`; edit that\n  file to change the game or replace this adapter with custom code.` : ''}
 - \`vendor/setpiece/\`: engine and integration modules used by the project,
   including the vendored Lux-Pad 0.2.0 bundle and its MIT/SDL notices.
 

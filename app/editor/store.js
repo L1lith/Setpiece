@@ -9,6 +9,7 @@ import {
   defaultCameraDocument,
   normalizeCameraRecord,
   defaultPlaySection,
+  defaultScriptsSection,
   defaultVoxelSection,
   defaultWorldSection,
 } from '../../engine/src/scene-schema.js';
@@ -154,6 +155,9 @@ export function createEditorState({ initialProjectMode = () => 'folder', cameraM
     stateMachines: [],
     rig: [],
     voxel: defaultVoxelSection(),
+    scripts: defaultScriptsSection(),
+    scriptFiles: new Map(),
+    scriptSourceBaseUrl: null,
     play: defaultPlaySection(),
     world: defaultWorldSection(),
     // Derived HDRI runtime records (bytes/environment/background caches) are
@@ -240,6 +244,7 @@ export function captureHistorySnapshot(state, includeView = false) {
     stateMachines: cloneSection(state.stateMachines || []),
     rig: cloneSection(state.rig || []),
     voxel: cloneSection(state.voxel || defaultVoxelSection()),
+    scripts: cloneSection(state.scripts || defaultScriptsSection()),
     play: cloneSection(state.play || defaultPlaySection()),
     world: cloneSection(state.world || defaultWorldSection()),
     ...(includeView ? { view: cloneViewState(state) } : {}),
@@ -315,6 +320,7 @@ export function historySnapshotKey(snapshot) {
     stateMachines: snapshot.stateMachines || [],
     rig: snapshot.rig || [],
     voxel: snapshot.voxel || null,
+    scripts: snapshot.scripts || null,
     play: snapshot.play || null,
     world: snapshot.world || null,
   });

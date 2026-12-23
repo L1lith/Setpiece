@@ -2761,6 +2761,47 @@ Each of these was a real bug. Do not reintroduce them.
      occupied faces still select, Walls first overriding a block hit and turning
      off again, mode-change undo, and save/load restoration of both fields.
 
+205. **A project has a Files viewer/editor, and project-local scripts share one
+     host across editor Play and exported Lili projects without removing the
+     external `user-plugin.js` seam.** `Project > Files…` opens a modal that
+     lists real project-directory files through `listFiles()` on FSA/OPFS/IDB
+     (or referenced assets/scripts plus a virtual `scene.json` for URL, bundle
+     and static projects). It previews SVG/PNG/JPEG/WebP/GIF/AVIF/BMP images
+     (SVG has a Source toggle), pretty-printed JSON and text/code, and a hex
+     dump for binaries; `.js`/`.mjs` files under `scripts/` are editable with
+     Save, Revert, New script and Set as entry, writing through the project
+     backend or the in-memory bundle map. `scene.json` gains an optional
+     `scripts: { entry, apiVersion: 1 }` section (relative path normalized,
+     traversal/absolute/URL entries rejected); script files stay in the project
+     filesystem, are included in saves, ZIP bundles, scene snapshots and Lili
+     exports, and the scripts section participates in undo history. The shared
+     `runtime/script-host.js` exposes `createRuntimeGameApi` over
+     `runtime/game.js` and `createScriptHost` (factories `createScript`,
+     `createUserPlugin` or default; hooks `mount`/`tick`/`unmount`). Editor Play
+     mounts the entry after `createGame`, registers a fixed-step hook so ticks
+     run inside `stepFixed` after physics/animation/events, bridges game events
+     (`triggerenter`, `trigger-event`, timeline events, camera events) to
+     `api.on`, contains errors into the Play status/badge, and unmounts/removes
+     hooks on Stop. `app/script-loader.js` loads modules from FSA/OPFS/IDB,
+     imported bundle bytes or a URL scene through blob URLs, rewriting relative
+     ESM imports recursively and rejecting bare-package or escaping imports.
+     Lili export keeps the external scripting seam: with no script entry it
+     emits the existing default `user-plugin.js`; with an entry it emits an
+     adapter `createUserPlugin(api)` that imports the project script, so a
+     developer can edit the script, replace the adapter, or still treat the
+     exported project as ordinary Lili code. `api.log`/`logs` and `setOpacity`
+     exist in both APIs. `tools/files-script-check.mjs` (34 assertions) covers
+     schema/generator normalization, runtime host event/tick/unmount behavior,
+     SVG preview and source view, New script/edit/filter/save, relative-import
+     script execution in editor Play (`player.x = 10` after 5 fixed steps,
+     entity visibility change), Stop restoration, OPFS save/reopen, scene.json
+     preview, ZIP bundle round-trip, and the exported Lili project running the
+     identical script to the same player position and visibility. Limits:
+     one entry module per project (helpers are relative imports), scripts tick
+     synchronously and are not awaited if async, script source edits are saved
+     files rather than scene undo entries (entry selection is undoable), and
+     trusted project scripts run without a sandbox.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
@@ -4706,6 +4747,16 @@ interpretable.
   Inside/Outside/None + Walls first ray priority, growth rules, undo and
   scene.json restoration, and screenshots `out/voxel-edit-check/studio.png`,
   `blank-studio.png` and `boundary-mode.png`.
+
+- File viewer and project-script checks: `node tools/files-script-check.mjs`
+  (34 assertions) opens Project > Files on the slice demo, verifies SVG image
+  preview and Source toggle, creates/edits/saves `scripts/script.js` with a
+  relative `./math.js` helper, filters the list, runs editor Play to move the
+  player and hide an entity, checks Stop restores the authored actor, saves and
+  reopens the project through OPFS, previews `scene.json`, round-trips a ZIP
+  bundle, and exports/boots the Lili project where the same script moves the
+  player and changes entity visibility identically; screenshots are
+  `out/files-script-check/files-viewer.png` and `files-script.png`.
 
 - Project checks: `node tools/project-check.mjs` serializes the live scene,
   saves/reopens it through OPFS, exports/imports a bundle, loads the same

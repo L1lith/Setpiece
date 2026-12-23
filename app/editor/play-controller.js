@@ -7,6 +7,7 @@
 // the game is the deterministic clock shared with the exported Lili game.
 
 import { createGame } from '../../runtime/game.js';
+import { createScriptHost, createRuntimeGameApi } from '../../runtime/script-host.js';
 import { createLuxPadInput } from '../input/lux-pad-input.js';
 
 const GAMEPLAY_KEYS = new Set([
@@ -37,6 +38,9 @@ export function createPlayController({
   renderNow,
   onStateChange,
   onControllerStatus,
+  loadScriptModule,
+  onScriptError,
+  onScriptLog,
 }) {
   const state = getState();
   const keys = new Set();
@@ -121,6 +125,34 @@ export function createPlayController({
       config: doc.input,
       onStatus: (status) => onControllerStatus?.(status),
     });
+    let scriptSource = null;
+    let scriptHost = null;
+    let removeFixedStepHook = null;
+    const entry = doc.scripts?.entry || null;
+    if (entry && typeof loadScriptModule === 'function') {
+      scriptSource = await loadScriptModule(doc);
+      if (scriptSource?.module) {
+        const api = createRuntimeGameApi(game, {
+          onLog: (line) => onScriptLog?.(line, entry),
+          onListenerError: (error, type) => {
+            const message = `listener ${type}: ${error?.message || error}`;
+            onScriptError?.(message, entry);
+          },
+        });
+        scriptHost = createScriptHost({
+          game,
+          api,
+          module: scriptSource.module,
+          entry,
+          onError: (message) => onScriptError?.(message, entry),
+          onLog: (line) => onScriptLog?.(line, entry),
+        });
+        await scriptHost.mount();
+        removeFixedStepHook = game.addFixedStepHook((dt, time, step) => {
+          scriptHost.tick(dt, time, step);
+        });
+      }
+    }
     session = {
       active: true,
       paused: false,
@@ -132,6 +164,10 @@ export function createPlayController({
       allowedKeys: configuredKeys(doc.input),
       renderMap: new Map(),
       renderState: null,
+      scriptEntry: entry,
+      scriptSource,
+      scriptHost,
+      removeFixedStepHook,
       startedAt: typeof performance !== 'undefined' ? performance.now() : Date.now(),
     };
     state.playback = session;
@@ -178,6 +214,9 @@ export function createPlayController({
     window.removeEventListener('blur', blur);
     keys.clear();
     input.padActions = {};
+    try { session.removeFixedStepHook?.(); } catch { /* ignore */ }
+    try { session.scriptHost?.unmount?.(); } catch { /* ignore */ }
+    try { session.scriptSource?.dispose?.(); } catch { /* ignore */ }
     try { session.pad?.destroy?.(); } catch { /* ignore */ }
     const savedView = session.savedView;
     state.playback = null;
@@ -270,6 +309,10 @@ export function createPlayController({
       cameraTurn: cameraState.cameraTurn || null,
       cameraShot: cameraState.shot || { active: false },
       controller: session.pad?.status?.() || { connected: false, count: 0, controller: null },
+      script: session.scriptEntry ? {
+        entry: session.scriptEntry,
+        errors: session.scriptHost?.errors?.() || [],
+      } : null,
       cameraAttached: cameraState.attached === true,
       cameraAttachment: cameraState.attachment || null,
       camera: {

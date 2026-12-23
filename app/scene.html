@@ -566,6 +566,100 @@
   canvas.dragging { cursor: grabbing; }
   canvas.modal { cursor: crosshair; }
 
+
+  .files-backdrop { z-index: 70; }
+  .files-dialog {
+    width: min(1040px, calc(100vw - 48px));
+    height: min(700px, calc(100vh - 48px));
+    display: flex;
+    flex-direction: column;
+    background: var(--panel);
+    border: 1px solid #30333a;
+    border-radius: 10px;
+    box-shadow: 0 24px 70px rgba(0,0,0,.6);
+    overflow: hidden;
+  }
+  .files-dialog header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 11px 14px;
+    border-bottom: 1px solid var(--line);
+  }
+  .files-heading { display: flex; align-items: baseline; gap: 9px; min-width: 0; }
+  .files-heading h2 { margin: 0; font-size: 12.5px; font-weight: 600; }
+  .files-heading span { color: var(--faint); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .files-header-actions { display: flex; align-items: center; gap: 5px; flex: 0 0 auto; }
+  .files-dialog header #files-close {
+    width: 24px; height: 24px; padding: 0; border: 0; border-radius: 5px;
+    background: transparent; color: var(--muted); font-size: 17px; line-height: 1; cursor: pointer;
+  }
+  .files-dialog header #files-close:hover { background: #23262b; color: var(--text); }
+  .files-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 238px minmax(0, 1fr); }
+  .files-sidebar { min-height: 0; display: flex; flex-direction: column; gap: 7px; padding: 9px; border-right: 1px solid var(--line); }
+  .files-sidebar input {
+    width: 100%; box-sizing: border-box; background: #1b1d21; color: var(--text);
+    border: 1px solid var(--line); border-radius: 5px; padding: 5px 7px;
+    font: inherit; font-size: 11px; outline: none;
+  }
+  .files-sidebar input:focus { border-color: #34446a; }
+  .files-list { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 1px; }
+  .files-empty { padding: 10px 7px; color: var(--faint); font-size: 10.5px; }
+  .files-row {
+    display: flex; align-items: center; gap: 6px; width: 100%;
+    padding: 5px 7px; border: 0; border-radius: 5px;
+    background: transparent; color: var(--muted); text-align: left;
+    font: inherit; font-size: 11px; cursor: pointer;
+  }
+  .files-row:hover { background: #1d2026; color: var(--text); }
+  .files-row.active { background: #202734; color: #fff; }
+  .files-row-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .files-badge {
+    flex: 0 0 auto; padding: 1px 4px; border: 1px solid #30333a; border-radius: 3px;
+    background: #17191d; color: #9296a1; font-size: 8.5px; letter-spacing: .04em;
+  }
+  .files-row.active .files-badge { color: #cfe0ff; border-color: #3e548a; background: #1a2335; }
+  .files-row.entry .files-badge { color: #b8f0c8; border-color: #356947; background: #15271b; }
+  .files-viewer { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+  .files-viewer-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    min-height: 48px; box-sizing: border-box; padding: 8px 12px; border-bottom: 1px solid var(--line);
+  }
+  .files-viewer-title { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .files-viewer-title strong { font-size: 11.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .files-viewer-title span { color: var(--faint); font-size: 10px; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .files-viewer-actions { display: flex; align-items: center; gap: 5px; flex: 0 0 auto; }
+  .files-btn {
+    padding: 4px 8px; border: 1px solid var(--line); border-radius: 5px;
+    background: #1b1d21; color: var(--text); font: inherit; font-size: 10.5px; cursor: pointer;
+    white-space: nowrap;
+  }
+  .files-btn:hover:not(:disabled) { background: #23262b; }
+  .files-btn.primary { background: #2a3b60; border-color: #3d5685; color: #fff; }
+  .files-btn.primary:hover:not(:disabled) { background: #344a77; }
+  .files-btn:disabled { opacity: .4; cursor: default; }
+  .files-content { flex: 1; min-height: 0; overflow: auto; background: #0f1114; padding: 12px; box-sizing: border-box; }
+  .files-content.empty { display: grid; place-items: center; color: var(--faint); font-size: 11.5px; }
+  .files-content.editing { padding: 0; display: flex; }
+  .files-image-wrap {
+    height: 100%; min-height: 240px; display: grid; place-items: center; box-sizing: border-box; padding: 10px;
+    border-radius: 6px; overflow: hidden;
+    background: repeating-conic-gradient(#15171b 0% 25%, #101216 0% 50%) 50% / 20px 20px;
+  }
+  .files-image-wrap img { max-width: 100%; max-height: 100%; display: block; object-fit: contain; }
+  .files-code, .files-editor {
+    margin: 0; font: 11.5px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: #d7dbe4; tab-size: 2;
+  }
+  .files-code { white-space: pre; }
+  .files-editor {
+    flex: 1; width: 100%; min-height: 0; box-sizing: border-box; resize: none; outline: none;
+    border: 0; background: #111317; padding: 12px; display: block;
+  }
+  .files-footer { min-height: 28px; box-sizing: border-box; padding: 6px 12px; border-top: 1px solid var(--line); color: var(--faint); font-size: 10.5px; }
+  .files-footer .error { color: #ff9e9e; }
+
   .export-backdrop {
     position: fixed;
     inset: 0;
@@ -2327,6 +2421,8 @@
         <button type="button" data-project="reconnect" data-mode-only="folder" id="project-reconnect" hidden>Reconnect project</button>
         <button type="button" data-project="new-tab" data-mode-only="folder" id="project-new-tab" hidden>Open in a new tab</button>
         <div class="project-sep"></div>
+        <button type="button" data-project="files">Files…</button>
+        <div class="project-sep"></div>
         <button type="button" data-project="export-lili">Export Lili project…</button>
         <div class="project-sep" data-mode-only="bundle"></div>
         <button type="button" data-project="export" data-mode-only="bundle">Export bundle…</button>
@@ -3035,6 +3131,39 @@
     <div class="voxel-hud" id="voxel-hud"></div>
   </div>
 </main>
+
+<div class="export-backdrop files-backdrop" id="files-dialog" hidden>
+  <section class="files-dialog" role="dialog" aria-modal="true" aria-labelledby="files-title">
+    <header>
+      <div class="files-heading"><h2 id="files-title">Files</h2><span id="files-subtitle"></span></div>
+      <div class="files-header-actions">
+        <button id="files-new-script" type="button" class="files-btn" title="Create a project script under scripts/">New script</button>
+        <button id="files-refresh" type="button" class="files-btn" title="Reload the file list from the project">Refresh</button>
+        <button id="files-close" type="button" aria-label="Close">&times;</button>
+      </div>
+    </header>
+    <div class="files-body">
+      <div class="files-sidebar">
+        <input id="files-filter" type="search" placeholder="Filter files" aria-label="Filter files" spellcheck="false">
+        <div class="files-list" id="files-list" role="listbox" aria-label="Project files"></div>
+      </div>
+      <div class="files-viewer">
+        <div class="files-viewer-head">
+          <div class="files-viewer-title"><strong id="files-file-name">No file selected</strong><span id="files-file-meta"></span></div>
+          <div class="files-viewer-actions">
+            <button id="files-preview-toggle" type="button" class="files-btn" hidden>Source</button>
+            <button id="files-set-entry" type="button" class="files-btn" hidden>Set as entry</button>
+            <button id="files-revert" type="button" class="files-btn" hidden>Revert</button>
+            <button id="files-save" type="button" class="files-btn primary" hidden>Save</button>
+          </div>
+        </div>
+        <div class="files-content empty" id="files-content">Select a file to view</div>
+      </div>
+    </div>
+    <footer class="files-footer"><span id="files-status"></span></footer>
+  </section>
+</div>
+
 <div class="export-backdrop" id="export-backdrop" hidden>
   <section class="export-dialog" role="dialog" aria-modal="true" aria-labelledby="export-title">
     <header>

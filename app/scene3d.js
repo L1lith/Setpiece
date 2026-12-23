@@ -80,6 +80,8 @@ import {
   defaultWorldLight,
   defaultWorldSection,
   defaultPlaySection,
+  defaultScriptsSection,
+  normalizeScriptsSection,
   normalizeCameraShot,
   normalizeTimelineEvent,
 } from '../engine/src/scene-schema.js';
@@ -171,6 +173,8 @@ import {
 } from './editor/project-bridge.js';
 import { emptyGraphDoc } from './editor/graph-bridge.js';
 import { createPlayController } from './editor/play-controller.js';
+import { createProjectFilesViewer } from './editor/files-viewer.js';
+import { loadScriptModule } from './script-loader.js';
 import { collectParts, partKey, visualNodeBounds, partRestPivot, applyPartOverrides, partStatesForScene } from '../engine/src/parts.js';
 import * as M2 from '../engine/src/matrix.js';
 import {
@@ -525,6 +529,7 @@ const overlapApply = document.getElementById('overlap-apply');
 const overlapInputs = ['x', 'y', 'z'].map((axis) => document.getElementById(`overlap-${axis}`));
 const exportOpenButton = document.getElementById('export-open');
 const exportBackdrop = document.getElementById('export-backdrop');
+const filesDialogEl = document.getElementById('files-dialog');
 const exportTitle = document.getElementById('export-title');
 const exportSource = document.getElementById('export-source');
 const exportStyle = document.getElementById('export-style');
@@ -1310,6 +1315,7 @@ function restoreHistorySnapshot(snapshot) {
   if (snapshot.stateMachines) state.stateMachines = JSON.parse(JSON.stringify(snapshot.stateMachines));
   if (snapshot.rig) state.rig = JSON.parse(JSON.stringify(snapshot.rig));
   if (snapshot.voxel) state.voxel = JSON.parse(JSON.stringify(snapshot.voxel));
+  if (snapshot.scripts) state.scripts = normalizeScriptsSection(snapshot.scripts);
   if (snapshot.play) state.play = JSON.parse(JSON.stringify(snapshot.play));
   if (snapshot.world) {
     state.world = cloneWorldSettings(snapshot.world);
@@ -4562,6 +4568,10 @@ function playInfoFromState() {
     time: playback.game.clock,
     stepCount: playback.game.stepCount,
     level: playback.game.level,
+    script: playback.scriptEntry ? {
+      entry: playback.scriptEntry,
+      errors: playback.scriptHost?.errors?.() || [],
+    } : null,
   };
 }
 
@@ -4569,8 +4579,12 @@ function updatePlayStatus(info = playInfoFromState()) {
   if (!playStatusEl) return;
   if (!info.active) { playStatusEl.textContent = 'Stopped'; return; }
   const level = info.level ? ` · ${info.level}` : '';
-  if (info.paused) playStatusEl.textContent = `Paused ${info.time.toFixed(2)}s${level}`;
-  else playStatusEl.textContent = `Playing ${info.time.toFixed(2)}s${level}`;
+  const errors = info.script?.errors?.length || (state.playScriptError ? 1 : 0);
+  const script = errors
+    ? ' · script error'
+    : (info.script?.entry ? ` · script ${info.script.entry.split('/').pop()}` : '');
+  if (info.paused) playStatusEl.textContent = `Paused ${info.time.toFixed(2)}s${level}${script}`;
+  else playStatusEl.textContent = `Playing ${info.time.toFixed(2)}s${level}${script}`;
 }
 
 function syncPlayUI(info = playInfoFromState()) {
@@ -4862,6 +4876,7 @@ function commitPlayVolumeChange() {
 
 function enterPlayView() {
   state.animationPreview = null;
+  state.playScriptError = null;
   if (state.view.mode !== 'camera') {
     state.view.mode = 'camera';
     syncToolbar();
@@ -4884,6 +4899,7 @@ function restorePlayView(saved) {
 const playController = createPlayController({
   getState: () => state,
   buildDocument: async () => (await serializeSceneDocument()).doc,
+  loadScriptModule: (doc) => loadProjectScriptModule(doc),
   enterView: enterPlayView,
   restoreView: restorePlayView,
   renderNow: () => {
@@ -4894,6 +4910,17 @@ const playController = createPlayController({
   onControllerStatus: (status) => {
     state.controllerStatus = status;
     syncInputUI?.();
+  },
+  onScriptError: (message, entry) => {
+    state.playScriptError = { entry, message };
+    if (badgeEl) badgeEl.textContent = `script error: ${message}`;
+    updatePlayStatus();
+  },
+  onScriptLog: (line, entry) => {
+    if (!Array.isArray(state.scriptLogs)) state.scriptLogs = [];
+    state.scriptLogs.push({ entry, line });
+    if (state.scriptLogs.length > 200) state.scriptLogs.shift();
+    console.log(`[script ${entry}] ${line}`);
   },
 });
 
@@ -20840,6 +20867,215 @@ function sequenceFromId(id) {
   return match ? Number(match[1]) : 0;
 }
 
+const DEFAULT_SCRIPT_SOURCE = `export function createScript(api) {
+  return {
+    mount() {},
+    tick(clock) {},
+    unmount() {},
+  };
+}
+`;
+
+function isEditableScriptPath(path) {
+  return /^scripts\/.+\.(?:m?js)$/i.test(String(path || ''));
+}
+
+function isScriptEntryPath(path) {
+  return /\.(?:m?js)$/i.test(String(path || ''));
+}
+
+function scriptTextFromBytes(bytes) {
+  return new TextDecoder().decode(bytes);
+}
+
+/** Re-read every scripts/ module from an open project folder/OPFS/IDB. */
+async function refreshProjectScriptFiles() {
+  if (!state.project || typeof state.project.listFiles !== 'function') return;
+  let paths = [];
+  try {
+    paths = await state.project.listFiles();
+  } catch {
+    return;
+  }
+  const next = new Map();
+  for (const path of paths) {
+    if (!isEditableScriptPath(path)) continue;
+    try {
+      next.set(path, await state.project.readText(path));
+    } catch {
+      // A file may have disappeared between listing and reading.
+    }
+  }
+  const entry = normalizeScriptsSection(state.scripts).entry;
+  if (entry && isScriptEntryPath(entry) && !next.has(entry)) {
+    try {
+      next.set(entry, await state.project.readText(entry));
+    } catch {
+      // Missing entry is reported when Play tries to load the script.
+    }
+  }
+  // Keep in-memory scripts that have not reached a freshly created project yet.
+  for (const [path, text] of state.scriptFiles || []) {
+    if (!next.has(path) && isEditableScriptPath(path)) next.set(path, text);
+  }
+  state.scriptFiles = next;
+}
+
+/** Read a script module from the project, an imported bundle or a URL scene. */
+async function readProjectScriptText(path) {
+  const normalized = normalizeProjectPath(path);
+  if (state.project) {
+    try {
+      const text = await state.project.readText(normalized);
+      state.scriptFiles.set(normalized, text);
+      return text;
+    } catch (error) {
+      if (!state.scriptFiles.has(normalized)) throw error;
+    }
+  }
+  if (state.scriptFiles.has(normalized)) return state.scriptFiles.get(normalized);
+  if (state.scriptSourceBaseUrl) {
+    const response = await fetch(new URL(normalized, state.scriptSourceBaseUrl));
+    if (response.ok) {
+      const text = await response.text();
+      state.scriptFiles.set(normalized, text);
+      return text;
+    }
+  }
+  throw new Error(`script file not found: ${normalized}`);
+}
+
+/** Save a viewed/edited script file into the project and memory bundle. */
+async function writeProjectScriptText(path, text) {
+  const normalized = normalizeProjectPath(path);
+  if (!isEditableScriptPath(normalized)) {
+    throw new Error('only .js and .mjs files under scripts/ can be edited');
+  }
+  const value = String(text ?? '');
+  const previous = state.scriptFiles.get(normalized);
+  state.scriptFiles.set(normalized, value);
+  if (state.project && typeof state.project.writeText === 'function') {
+    try {
+      await state.project.writeText(normalized, value);
+    } catch (error) {
+      if (previous === undefined) state.scriptFiles.delete(normalized);
+      else state.scriptFiles.set(normalized, previous);
+      throw error;
+    }
+  }
+  markProjectDirty();
+  return normalized;
+}
+
+async function nextProjectScriptPath() {
+  const existing = new Set(await listWorkspaceFilePaths());
+  let index = 1;
+  while (true) {
+    const path = index === 1 ? 'scripts/script.js' : `scripts/script${index}.js`;
+    if (!existing.has(path)) return path;
+    index += 1;
+  }
+}
+
+async function createProjectScriptFile(path = null, source = DEFAULT_SCRIPT_SOURCE) {
+  const target = path ? normalizeProjectPath(path) : await nextProjectScriptPath();
+  if (!isEditableScriptPath(target)) throw new Error('scripts must be .js or .mjs files under scripts/');
+  await writeProjectScriptText(target, source);
+  if (!normalizeScriptsSection(state.scripts).entry) {
+    setProjectScriptEntry(target);
+  }
+  return target;
+}
+
+function setProjectScriptEntry(path, { history = true } = {}) {
+  const normalized = normalizeProjectPath(path);
+  if (!isScriptEntryPath(normalized)) throw new Error('script entry must be a .js or .mjs file');
+  if (normalizeScriptsSection(state.scripts).entry === normalized) return false;
+  const before = history ? captureHistorySnapshot() : null;
+  state.scripts = { ...normalizeScriptsSection(state.scripts), entry: normalized, apiVersion: 1 };
+  if (before) pushHistory(before);
+  else markProjectDirty();
+  return true;
+}
+
+async function listWorkspaceFilePaths() {
+  const paths = new Set();
+  let projectListed = false;
+  if (state.project?.listFiles) {
+    try {
+      for (const path of await state.project.listFiles()) paths.add(path);
+      projectListed = true;
+    } catch {
+      // Fall through to the in-memory view.
+    }
+  }
+  if (!projectListed) {
+    const assets = [];
+    for (const object of state.objects) {
+      if (object.asset) assets.push(object.asset);
+    }
+    if (state.worldHdriAsset) assets.push(state.worldHdriAsset);
+    for (const asset of assets) {
+      for (const key of [asset?.src, asset?.path]) {
+        if (typeof key !== 'string' || !key) continue;
+        try { paths.add(normalizeProjectPath(key)); } catch { /* external URL */ }
+      }
+    }
+    paths.add(SCENE_FILE);
+  }
+  for (const path of state.scriptFiles?.keys?.() || []) {
+    try { paths.add(normalizeProjectPath(path)); } catch { /* ignore */ }
+  }
+  return [...paths].sort((a, b) => a.localeCompare(b));
+}
+
+async function readWorkspaceFileBytes(path) {
+  const normalized = normalizeProjectPath(path);
+  if (state.project) {
+    try {
+      return await state.project.readBytes(normalized);
+    } catch (error) {
+      if (state.scriptFiles.has(normalized)) {
+        return new TextEncoder().encode(state.scriptFiles.get(normalized));
+      }
+      if (!normalized.startsWith('scripts/')) throw error;
+    }
+  }
+  if (state.scriptFiles.has(normalized)) {
+    return new TextEncoder().encode(state.scriptFiles.get(normalized));
+  }
+  if (normalized === SCENE_FILE) {
+    const { doc } = await serializeSceneDocument({ allAssets: false });
+    return new TextEncoder().encode(JSON.stringify(doc, null, 2));
+  }
+  const assets = [];
+  for (const object of state.objects) {
+    if (object.asset) assets.push({ asset: object.asset, objectPath: object.path });
+  }
+  if (state.worldHdriAsset) assets.push({ asset: state.worldHdriAsset, objectPath: null });
+  for (const { asset, objectPath } of assets) {
+    const keys = [asset?.src, asset?.path, asset?.name, objectPath].filter(Boolean);
+    const matches = keys.some((key) => {
+      try { return normalizeProjectPath(key) === normalized; } catch { return false; }
+    });
+    if (matches) return assetBytes(asset);
+  }
+  if (state.scriptSourceBaseUrl) {
+    const response = await fetch(new URL(normalized, state.scriptSourceBaseUrl));
+    if (response.ok) return new Uint8Array(await response.arrayBuffer());
+  }
+  throw new Error(`file not found: ${normalized}`);
+}
+
+async function loadProjectScriptModule(doc) {
+  const entry = doc?.scripts?.entry || normalizeScriptsSection(state.scripts).entry || null;
+  if (!entry) return null;
+  return loadScriptModule({
+    entry,
+    readText: readProjectScriptText,
+  });
+}
+
 async function assetBytes(asset) {
   if (asset.text != null) return new TextEncoder().encode(asset.text);
   if (asset.blob) return new Uint8Array(await asset.blob.arrayBuffer());
@@ -20900,7 +21136,31 @@ async function collectSceneAssets({ all = false } = {}) {
 async function serializeSceneDocument({ allAssets = false } = {}) {
   hydratePartTrackPivots();
   if (state.graphEditor && state.graphTargetId) saveGraphForTarget(state.graphTargetId);
+  if (state.project) await refreshProjectScriptFiles();
   const { manifest, files } = await collectSceneAssets({ all: allAssets });
+  const scriptFiles = new Map();
+  for (const [src, text] of state.scriptFiles || []) {
+    try {
+      const normalized = normalizeProjectPath(src);
+      scriptFiles.set(normalized, String(text ?? ''));
+    } catch {
+      // Ignore stale or external script paths.
+    }
+  }
+  for (const [src, text] of scriptFiles) {
+    if (!files.some((file) => file.src === src)) {
+      files.push({ src, bytes: new TextEncoder().encode(text) });
+    }
+  }
+  const scriptEntry = normalizeScriptsSection(state.scripts).entry;
+  if (scriptEntry && !scriptFiles.has(scriptEntry) && state.project) {
+    try {
+      const bytes = await state.project.readBytes(scriptEntry);
+      if (!files.some((file) => file.src === scriptEntry)) files.push({ src: scriptEntry, bytes });
+    } catch {
+      // Missing entry remains an explicit Play error when the script is loaded.
+    }
+  }
   const sections = normalizeOptionalSections(state);
   const doc = migrateSceneDocument({
     format: SCENE_FORMAT,
@@ -21173,6 +21433,45 @@ async function applySceneDocument(input, sources = {}) {
     builtObjects.push(await objectFromDocument(entry, manifest, sources, assetCache));
   }
   const sections = normalizeOptionalSections(doc);
+  const scriptFiles = new Map();
+  const scriptEntry = sections.scripts?.entry || null;
+  const addScriptFile = (path, content) => {
+    try {
+      const normalized = normalizeProjectPath(path);
+      if (!isEditableScriptPath(normalized) && normalized !== scriptEntry) return;
+      scriptFiles.set(normalized, typeof content === 'string' ? content : scriptTextFromBytes(content));
+    } catch {
+      // Non-project or invalid paths are ignored.
+    }
+  };
+  if (sources.files) {
+    for (const [path, bytes] of sources.files) addScriptFile(path, bytes);
+  }
+  if (sources.project) {
+    let projectPaths = [];
+    try {
+      projectPaths = await sources.project.listFiles?.() || [];
+    } catch {
+      projectPaths = [];
+    }
+    if (scriptEntry && !projectPaths.includes(scriptEntry)) projectPaths.push(scriptEntry);
+    for (const path of projectPaths) {
+      if (!isEditableScriptPath(path) && path !== scriptEntry) continue;
+      try {
+        scriptFiles.set(normalizeProjectPath(path), await sources.project.readText(path));
+      } catch {
+        // Ignore unreadable helper files; the entry is checked when Play loads it.
+      }
+    }
+  }
+  if (sources.baseUrl && scriptEntry && !scriptFiles.has(scriptEntry)) {
+    try {
+      const response = await fetch(new URL(scriptEntry, sources.baseUrl));
+      if (response.ok) scriptFiles.set(scriptEntry, await response.text());
+    } catch {
+      // Remote optional scripts are fetched again when Play starts.
+    }
+  }
   let loadedHdri = null;
   if (sections.world.hdri.asset) {
     const hdriMeta = manifest[sections.world.hdri.asset];
@@ -21247,6 +21546,9 @@ async function applySceneDocument(input, sources = {}) {
   state.stateMachines = sections.stateMachines;
   state.rig = sections.rig;
   state.voxel = sections.voxel;
+  state.scripts = sections.scripts || defaultScriptsSection();
+  state.scriptFiles = scriptFiles;
+  state.scriptSourceBaseUrl = sources.baseUrl || null;
   state.play = sections.play;
   state.world = sections.world;
   state.cameraAnimations = sections.cameraAnimations || [];
@@ -21365,6 +21667,34 @@ async function loadSceneFromUrl(url, { assetBase = null } = {}) {
   state.projectDirty = false;
   forgetProject().catch((error) => console.warn('could not clear the last project', error));
   updateSceneMeta();
+}
+
+// --- project files viewer ---------------------------------------------------
+
+let filesViewer = null;
+
+function getFilesViewer() {
+  if (filesViewer) return filesViewer;
+  filesViewer = createProjectFilesViewer({
+    projectLabel: () => state.project?.name || state.sceneName || 'Project',
+    refresh: async () => {
+      if (state.project) await refreshProjectScriptFiles();
+    },
+    listFiles: () => listWorkspaceFilePaths(),
+    readFile: (path) => readWorkspaceFileBytes(path),
+    writeScript: (path, text) => writeProjectScriptText(path, text),
+    createScript: () => createProjectScriptFile(),
+    setEntry: (path) => setProjectScriptEntry(path),
+    getEntry: () => normalizeScriptsSection(state.scripts).entry,
+  });
+  return filesViewer;
+}
+
+async function openFilesViewer(path = null) {
+  const viewer = getFilesViewer();
+  if (!viewer) return false;
+  await viewer.open(path);
+  return true;
 }
 
 // --- project commands -------------------------------------------------------
@@ -21730,6 +22060,9 @@ function newProject() {
   state.attachmentSeq = 0;
   state.cameraShots = [];
   state.cameraShotSeq = 0;
+  state.scripts = defaultScriptsSection();
+  state.scriptFiles = new Map();
+  state.scriptSourceBaseUrl = null;
   state.play = defaultPlaySection();
   state.input = defaultInputSection();
   state.cameraClipId = null;
@@ -21802,7 +22135,11 @@ async function collectLiliProjectEntries() {
     }
     entries[path] = file.bytes instanceof Uint8Array ? file.bytes : new Uint8Array(file.bytes);
   }
-  const generated = liliProjectFiles(state.sceneName || state.project?.name || 'Setpiece Game');
+  const scriptEntry = doc.scripts?.entry || null;
+  if (scriptEntry && !entries[scriptEntry]) {
+    throw new Error(`script entry is missing from the project: ${scriptEntry}`);
+  }
+  const generated = liliProjectFiles(state.sceneName || state.project?.name || 'Setpiece Game', { scriptEntry });
   entries['game.js'] = strToU8(generated.gameSource);
   entries['user-plugin.js'] = strToU8(generated.userPlugin);
   entries['index.html'] = strToU8(generated.indexHtml);
@@ -22437,6 +22774,7 @@ window.addEventListener('keydown', (event) => {
   if (voxelStudio?.active() && voxelStudio.handleKeyDown(event)) return;
   if (state.playback?.active) return;
   if (!exportBackdrop.hidden) return;
+  if (filesDialogEl && !filesDialogEl.hidden) return;
   if (state.extrude && (event.key === 'Escape' || event.key === 'Enter')) {
     event.preventDefault();
     if (event.key === 'Escape') cancelExtrudeDrag();
@@ -23935,6 +24273,45 @@ window.__scene3d = {
       reconnect: Boolean(state.projectRecord && !state.project),
     };
   },
+  openFiles(path = null) {
+    return openFilesViewer(path);
+  },
+  closeFiles() {
+    return getFilesViewer()?.close({ force: true }) ?? false;
+  },
+  filesState() {
+    return getFilesViewer()?.state() || null;
+  },
+  filesSelect(path) {
+    return getFilesViewer()?.select(path) || null;
+  },
+  filesSave() {
+    return getFilesViewer()?.save() || null;
+  },
+  filesNewScript() {
+    return getFilesViewer()?.newScript() || null;
+  },
+  filesSetEntry() {
+    return getFilesViewer()?.setEntry() || null;
+  },
+  listProjectFiles() {
+    return listWorkspaceFilePaths();
+  },
+  projectScriptFiles() {
+    return {
+      entry: normalizeScriptsSection(state.scripts).entry,
+      files: Object.fromEntries(state.scriptFiles || []),
+    };
+  },
+  createProjectScript(path = null, source = undefined) {
+    return createProjectScriptFile(path, source === undefined ? DEFAULT_SCRIPT_SOURCE : source);
+  },
+  writeProjectScript(path, text) {
+    return writeProjectScriptText(path, text);
+  },
+  setProjectScriptEntry(path) {
+    return setProjectScriptEntry(path);
+  },
   measure() {
     return {
       mode: state.view.mode,
@@ -24597,6 +24974,7 @@ async function runProjectCommand(command) {
   else if (command === 'save-as') await saveProject({ saveAs: true });
   else if (command === 'reconnect') await reconnectProject();
   else if (command === 'new-tab') window.open(window.location.href, '_blank', 'noopener');
+  else if (command === 'files') await openFilesViewer();
   else if (command === 'export') await exportProjectBundle();
   else if (command === 'export-lili') await exportLiliProject();
   else if (command === 'import') projectImportInput?.click();

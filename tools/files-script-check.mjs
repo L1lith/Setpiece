@@ -1,0 +1,428 @@
+#!/usr/bin/env node
+// In-editor file viewer + project-local script checks.
+//
+// Verifies the project file browser (SVG preview/source, text/JSON, script
+// editing, entry selection), OPFS/bundle persistence of scripts, deterministic
+// editor Play with relative-import script modules, and the exported Lili
+// project running the same script through its generated user-plugin adapter.
+
+import puppeteer from 'puppeteer';
+import { execFileSync } from 'node:child_process';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { extname, join, normalize } from 'node:path';
+import { startWorkspaceServer, launchWebGLBrowser } from './gpu-harness.mjs';
+import {
+  createSceneDocument,
+  defaultScriptsSection,
+  normalizeScriptsSection,
+} from '../engine/src/scene-schema.js';
+import { liliProjectFiles } from '../integrations/lilis/project-files.js';
+import { createGame } from '../runtime/game.js';
+import { createRuntimeGameApi, createScriptHost } from '../runtime/script-host.js';
+
+const OUT = 'out/files-script-check';
+const EXPORT_DIR = join(OUT, 'lili');
+await rm(OUT, { recursive: true, force: true });
+await mkdir(OUT, { recursive: true });
+
+const failures = [];
+let checks = 0;
+const check = (condition, message) => {
+  checks += 1;
+  if (!condition) failures.push(message);
+};
+
+// --- Pure schema/generator checks -------------------------------------------
+check(defaultScriptsSection().entry === null && defaultScriptsSection().apiVersion === 1,
+  'default scripts section has no entry and apiVersion 1');
+check(normalizeScriptsSection({ entry: './scripts/main.js' }).entry === 'scripts/main.js',
+  'script entry normalizes leading ./');
+check(normalizeScriptsSection({ entry: '../escape.js' }).entry === null
+  && normalizeScriptsSection({ entry: '/abs/main.js' }).entry === null
+  && normalizeScriptsSection({ entry: 'https://example.com/main.js' }).entry === null,
+  'script entry rejects parent traversal, absolute paths and URLs');
+const scriptDoc = createSceneDocument({ name: 'Scripted', scripts: { entry: 'scripts/main.js' } });
+check(scriptDoc.scripts.entry === 'scripts/main.js' && scriptDoc.scripts.apiVersion === 1,
+  'scene document preserves the scripts section');
+const defaultLili = liliProjectFiles('Demo');
+const scriptLili = liliProjectFiles('Demo', { scriptEntry: 'scripts/main.js' });
+check(defaultLili.userPlugin.includes('Default slice user plugin')
+  && scriptLili.userPlugin.includes('./scripts/main.js')
+  && scriptLili.userPlugin.includes('createScript'),
+  'Lili generator emits a script-entry adapter while preserving default user-plugin output');
+check(scriptLili.readme.includes('scripts/main.js'), 'Lili README documents the project script entry');
+
+// --- Pure runtime script host: events, fixed-step hook and API parity -------
+{
+  const game = createGame({
+    scene: {
+      format: 'setpiece.scene',
+      version: 2,
+      name: 'Host test',
+      objects: [{
+        id: 'actor', name: 'Actor', kind: 'shape',
+        matrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 22, 0, 1],
+        size: [24, 44], level: 'main',
+      }],
+      play: { playerObjectId: 'actor' },
+    },
+    input: { keys: new Set() },
+  });
+  const seen = [];
+  let ticks = 0;
+  const api = createRuntimeGameApi(game);
+  const host = createScriptHost({
+    game,
+    api,
+    entry: 'test',
+    module: {
+      createScript(scriptApi) {
+        return {
+          mount() {
+            scriptApi.on('triggerenter', (event) => {
+              seen.push(event.triggerId);
+              scriptApi.setPosition(scriptApi.player().id, [7, 8, 9]);
+            });
+          },
+          tick(clock) { ticks += 1; },
+          unmount() {},
+        };
+      },
+    },
+  });
+  await host.mount();
+  game.emit('triggerenter', { triggerId: 'door', name: 'Door' });
+  check(seen.length === 1 && seen[0] === 'door' && game.player?.x === 7 && game.player?.y === 8,
+    `runtime script API bridges game events and entity writes (${JSON.stringify({ seen, player: game.player })})`);
+  const removeHook = game.addFixedStepHook((dt, time, step) => host.tick(dt, time, step));
+  game.stepFixed();
+  check(ticks === 1, `script host ticks exactly once per fixed step (${ticks})`);
+  removeHook();
+  await host.unmount();
+  game.stepFixed();
+  game.emit('triggerenter', { triggerId: 'door', name: 'Door' });
+  check(ticks === 1 && seen.length === 1 && host.errorCount === 0,
+    `script unmount removes listeners and fixed-step ticking (${ticks}/${seen.length}/${host.errorCount})`);
+}
+
+const server = await startWorkspaceServer();
+const browser = await launchWebGLBrowser();
+try {
+  const page = await browser.newPage();
+  await page.setViewport({ width: 1280, height: 800 });
+  const pageErrors = [];
+  page.on('pageerror', (error) => pageErrors.push(String(error?.stack || error)));
+  page.on('console', (message) => { if (message.type() === 'error') pageErrors.push(message.text()); });
+  await page.evaluateOnNewDocument(() => {
+    Object.defineProperty(navigator, 'webdriver', { get: () => false });
+    window.__SETPIECE_HEADLESS__ = true;
+  });
+  await page.goto(`${server.url}/app/scene.html?demo=slice`, { waitUntil: 'load', timeout: 30_000 });
+  await page.waitForFunction('window.__sceneReady === true && window.__demoSceneReady === true', { timeout: 30_000 });
+
+  // Open Files from the Project menu and preview the demo SVG + source.
+  await page.click('#project-menu-button');
+  await page.click('[data-project="files"]');
+  await page.waitForFunction('window.__scene3d.filesState()?.open === true && window.__scene3d.filesState().selected', { timeout: 10_000 });
+  await page.waitForFunction(() => {
+    const img = document.querySelector('#files-content img');
+    return Boolean(img && img.complete && img.naturalWidth > 0);
+  }, { timeout: 10_000 });
+  const assetView = await page.evaluate(() => ({
+    state: window.__scene3d.filesState(),
+    image: (() => {
+      const img = document.querySelector('#files-content img');
+      return img ? { width: img.naturalWidth, height: img.naturalHeight } : null;
+    })(),
+    rows: [...document.querySelectorAll('#files-list .files-row')].map((row) => row.dataset.path),
+  }));
+  check(assetView.state.files.includes('assets/hero.svg') && assetView.rows.includes('assets/hero.svg'),
+    `Files viewer lists the project asset (${JSON.stringify(assetView.files)})`);
+  check(assetView.state.isSvg && assetView.state.isImage && assetView.image?.width > 0,
+    `SVG asset renders a preview (${JSON.stringify(assetView.image)})`);
+  await page.click('#files-preview-toggle');
+  check((await page.evaluate(() => document.querySelector('#files-content .files-code')?.textContent || '')).includes('<svg'),
+    'SVG Source toggle shows the vector source');
+  await page.click('#files-preview-toggle');
+  await page.screenshot({ path: join(OUT, 'files-viewer.png'), timeout: 20_000 });
+
+  // Create a script from the viewer, add a relative helper, edit and save.
+  await page.click('#files-new-script');
+  await page.waitForFunction(() => {
+    const state = window.__scene3d.filesState();
+    return state?.isScript && state.selected?.startsWith('scripts/') && state.dirty === false;
+  }, { timeout: 10_000 });
+  const created = await page.evaluate(() => window.__scene3d.filesState());
+  check(created.selected === 'scripts/script.js' && created.entry === 'scripts/script.js' && created.isScript,
+    `New script creates and selects a script entry (${created.selected}/${created.entry})`);
+  await page.evaluate(() => window.__scene3d.writeProjectScript(
+    'scripts/math.js',
+    'export function nextX(ticks) { return ticks * 2; }\n',
+  ));
+  await page.click('#files-refresh');
+  await page.waitForFunction(() => window.__scene3d.filesState().files.includes('scripts/math.js'), { timeout: 5_000 });
+  const scriptSource = `import { nextX } from './math.js';
+
+export function createScript(api) {
+  let ticks = 0;
+  return {
+    mount() {
+      api.log('mounted');
+      api.on('triggerenter', (event) => {
+        const player = api.player();
+        if (player) player.scriptTrigger = event.triggerId || event.name || 'trigger';
+      });
+    },
+    tick() {
+      ticks += 1;
+      const player = api.player();
+      if (player) api.setPosition(player.id, [nextX(ticks), 22, 0]);
+      const door = api.getEntity('exit-door');
+      if (door) api.setVisible(door.id, ticks < 3);
+    },
+    unmount() {},
+  };
+}
+`;
+  await page.evaluate((source) => {
+    const textarea = document.querySelector('.files-editor');
+    textarea.value = source;
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+  }, scriptSource);
+  await page.waitForFunction('window.__scene3d.filesState().dirty === true', { timeout: 5_000 });
+  await page.click('#files-save');
+  await page.waitForFunction('window.__scene3d.filesState().status.startsWith("saved ")', { timeout: 5_000 });
+  const savedScript = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    const doc = await ed.sceneJSON();
+    return { state: ed.filesState(), scripts: ed.projectScriptFiles(), docScripts: doc.scripts };
+  });
+  check(savedScript.state.dirty === false && savedScript.state.status === 'saved scripts/script.js',
+    `script editor saves through the Files viewer (${savedScript.state.status})`);
+  check(savedScript.docScripts?.entry === 'scripts/script.js' && savedScript.docScripts?.apiVersion === 1,
+    `scene document stores the script entry (${JSON.stringify(savedScript.docScripts)})`);
+  check(savedScript.scripts.files['scripts/script.js'] === scriptSource
+    && savedScript.scripts.files['scripts/math.js'].includes('nextX'),
+  'project script cache holds both main and relative helper modules');
+  await page.evaluate(() => {
+    const filter = document.getElementById('files-filter');
+    filter.value = 'scripts';
+    filter.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await page.waitForFunction(() => document.querySelectorAll('#files-list .files-row').length === 2, { timeout: 5_000 });
+  check(true, 'Files filter narrows the list');
+  await page.evaluate(() => {
+    const filter = document.getElementById('files-filter');
+    filter.value = '';
+    filter.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await page.screenshot({ path: join(OUT, 'files-script.png'), timeout: 20_000 });
+  await page.click('#files-close');
+  await page.waitForFunction('window.__scene3d.filesState().open === false', { timeout: 5_000 });
+
+  // Editor Play runs the same module, including its relative import.
+  const editorRun = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    await ed.play();
+    ed.pausePlay();
+    ed.playAdvance(5);
+    const state = ed.playState();
+    const door = state.snapshot?.entities?.find((entry) => entry.id === 'exit-door');
+    const actorBeforeStop = ed.measure().objects.find((entry) => entry.id === 'actor')?.matrix?.[12] ?? null;
+    ed.stopPlay();
+    const after = ed.playState();
+    const actorAuthored = ed.measure().objects.find((entry) => entry.id === 'actor')?.matrix?.[12] ?? null;
+    return {
+      script: state.script || null,
+      player: state.player,
+      stepCount: state.stepCount,
+      time: state.time,
+      doorVisible: door?.visible,
+      actorBeforeStop,
+      actorAuthored,
+      activeAfterStop: after.active,
+    };
+  });
+  check(editorRun.script?.entry === 'scripts/script.js' && editorRun.script?.errors?.length === 0,
+    `editor Play loads the project script with no errors (${JSON.stringify(editorRun.script)})`);
+  check(editorRun.player?.x === 10 && editorRun.player?.y === 22,
+    `script tick moves the player deterministically through its relative import (${JSON.stringify(editorRun.player)})`);
+  check(editorRun.doorVisible === false,
+    `script entity/visibility API reaches runtime entities (${editorRun.doorVisible})`);
+  check(editorRun.activeAfterStop === false && editorRun.actorAuthored === 0,
+    `stopping Play restores the authored actor (${editorRun.actorAuthored})`);
+
+  // OPFS save/open persists scene.json, scripts/ and the entry binding.
+  const projectSaved = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    await ed.saveProject({ backend: 'opfs', name: 'files-script-check' });
+    return {
+      project: ed.projectState(),
+      files: await ed.listProjectFiles(),
+      scripts: ed.projectScriptFiles(),
+      doc: await ed.sceneJSON(),
+    };
+  });
+  check(projectSaved.project.dirty === false && projectSaved.files.includes('scene.json')
+    && projectSaved.files.includes('assets/hero.svg')
+    && projectSaved.files.includes('scripts/script.js') && projectSaved.files.includes('scripts/math.js'),
+  `OPFS project stores scene, assets and scripts (${JSON.stringify(projectSaved.files)})`);
+  check(projectSaved.doc.scripts?.entry === 'scripts/script.js'
+    && projectSaved.scripts.files['scripts/script.js']?.includes('./math.js'),
+  'saved scene.json records the script entry and script files');
+
+  // Viewer in saved-project mode shows scene.json and restored scripts.
+  await page.evaluate(() => window.__scene3d.openFiles('scene.json'));
+  await page.waitForFunction(() => window.__scene3d.filesState()?.selected === 'scene.json' && !window.__scene3d.filesState().isScript, { timeout: 10_000 });
+  await page.waitForFunction(() => (document.querySelector('#files-content .files-code')?.textContent || '').includes('"scripts"'), { timeout: 10_000 });
+  const jsonView = await page.evaluate(() => ({
+    files: window.__scene3d.filesState().files,
+    text: document.querySelector('#files-content .files-code')?.textContent || '',
+  }));
+  check(jsonView.files.includes('scene.json') && jsonView.files.includes('scripts/script.js')
+    && jsonView.text.includes('"entry": "scripts/script.js"'),
+  'Files viewer previews scene.json from the project folder');
+  await page.evaluate(() => window.__scene3d.filesSelect('scripts/math.js'));
+  await page.waitForFunction(() => window.__scene3d.filesState()?.selected === 'scripts/math.js', { timeout: 10_000 });
+  check((await page.evaluate(() => window.__scene3d.filesState().text || '')).includes('nextX'),
+    'Files viewer shows a saved helper script');
+  await page.evaluate(() => window.__scene3d.closeFiles());
+
+  const reopened = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    ed.newProject();
+    await ed.openProject({ backend: 'opfs', name: 'files-script-check', force: true });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await ed.play();
+    ed.pausePlay();
+    ed.playAdvance(3);
+    const state = ed.playState();
+    ed.stopPlay();
+    return {
+      files: await ed.listProjectFiles(),
+      scripts: ed.projectScriptFiles(),
+      entry: state.script?.entry || null,
+      errors: state.script?.errors || [],
+      x: state.player?.x ?? null,
+    };
+  });
+  check(reopened.files.includes('scripts/math.js') && reopened.scripts.entry === 'scripts/script.js',
+    `reopened project restores scripts and entry (${JSON.stringify(reopened.scripts.entry)})`);
+  check(reopened.entry === 'scripts/script.js' && reopened.errors.length === 0 && reopened.x === 6,
+    `reopened project runs the script in Play (${JSON.stringify({ entry: reopened.entry, x: reopened.x, errors: reopened.errors })})`);
+
+  // Zip bundle round-trip carries scripts too.
+  const bundled = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    const dataUrl = await ed.exportProjectDataUrl();
+    const binary = atob(dataUrl.split(',')[1]);
+    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    ed.newProject();
+    await ed.importProjectBytes(bytes, 'files-script-check.setpiece.zip', { force: true });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const files = await ed.listProjectFiles();
+    const scripts = ed.projectScriptFiles();
+    await ed.play();
+    ed.pausePlay();
+    ed.playAdvance(2);
+    const state = ed.playState();
+    ed.stopPlay();
+    return { files, scripts, x: state.player?.x ?? null, entry: state.script?.entry || null };
+  });
+  check(bundled.files.includes('scripts/script.js') && bundled.files.includes('scripts/math.js')
+    && bundled.scripts.entry === 'scripts/script.js',
+  `ZIP bundle round-trips scripts (${JSON.stringify(bundled.files)})`);
+  check(bundled.entry === 'scripts/script.js' && bundled.x === 4,
+    `imported bundle runs the project script in Play (${bundled.x})`);
+
+  // Export Lili project: adapter imports same script, and exported game runs it.
+  const exported = await page.evaluate(() => window.__scene3d.exportLiliProject());
+  const fileMap = new Map(exported.files.map((file) => [file.path, Buffer.from(file.base64, 'base64')]));
+  check(fileMap.has('scripts/script.js') && fileMap.has('scripts/math.js'),
+    'Lili export copies project script modules');
+  check(fileMap.get('user-plugin.js')?.toString('utf8').includes('./scripts/script.js')
+    && fileMap.get('user-plugin.js')?.toString('utf8').includes('export function createUserPlugin(api)'),
+  'Lili export keeps the user-plugin seam as an adapter for the project script');
+  check(JSON.parse(fileMap.get('scene.json').toString('utf8')).scripts?.entry === 'scripts/script.js',
+    'Lili exported scene.json keeps the script entry');
+  await mkdir(EXPORT_DIR, { recursive: true });
+  for (const [relative, bytes] of fileMap) {
+    const target = normalize(join(EXPORT_DIR, relative));
+    if (!target.startsWith(normalize(EXPORT_DIR))) continue;
+    await mkdir(join(target, '..'), { recursive: true });
+    await writeFile(target, bytes);
+  }
+  execFileSync(process.execPath, [join(EXPORT_DIR, 'build.mjs')], { cwd: process.cwd(), stdio: 'pipe' });
+
+  const liliPage = await browser.newPage();
+  await liliPage.setViewport({ width: 640, height: 360 });
+  const liliErrors = [];
+  liliPage.on('pageerror', (error) => liliErrors.push(String(error?.stack || error)));
+  liliPage.on('console', (message) => { if (message.type() === 'error') liliErrors.push(message.text()); });
+  await liliPage.evaluateOnNewDocument(() => {
+    window.__SETPIECE_MANUAL__ = true;
+    window.__SETPIECE_WIDTH__ = 640;
+    window.__SETPIECE_HEIGHT__ = 360;
+  });
+  const TYPES = {
+    '.html': 'text/html; charset=utf-8',
+    '.js': 'text/javascript; charset=utf-8',
+    '.mjs': 'text/javascript; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+    '.svg': 'image/svg+xml',
+    '.png': 'image/png',
+  };
+  await liliPage.setRequestInterception(true);
+  liliPage.on('request', async (request) => {
+    const url = new URL(request.url());
+    if (url.hostname !== 'lili.local') return request.abort();
+    const relative = decodeURIComponent(url.pathname === '/' ? '/index.html' : url.pathname);
+    const full = normalize(join(EXPORT_DIR, relative));
+    if (!full.startsWith(normalize(EXPORT_DIR))) return request.abort();
+    try {
+      request.respond({
+        status: 200,
+        contentType: TYPES[extname(full)] || 'application/octet-stream',
+        body: await readFile(full),
+      });
+    } catch {
+      request.respond({ status: 404, body: 'not found' });
+    }
+  });
+  await liliPage.goto('http://lili.local/index.html', { waitUntil: 'load', timeout: 30_000 });
+  try {
+    await liliPage.waitForFunction('window.__setpieceReady === true', { timeout: 20_000 });
+  } catch (error) {
+    console.error('exported project boot errors:', liliErrors);
+    throw error;
+  }
+  const liliRun = await liliPage.evaluate(async () => {
+    const api = window.setpiece;
+    await api.step(1000 / 60, 5);
+    await api.whenIdle();
+    const player = api.player();
+    const door = api.entityForObject('exit-door');
+    return {
+      x: player?.x ?? null,
+      y: player?.y ?? null,
+      z: player?.z ?? null,
+      doorVisible: door?.visible,
+      state: api.state(),
+    };
+  });
+  check(liliRun.x === 10 && liliRun.y === 22,
+    `exported Lili game runs the same project script (${JSON.stringify({ x: liliRun.x, y: liliRun.y })})`);
+  check(liliRun.doorVisible === false,
+    `exported Lili script entity/visibility API works (${liliRun.doorVisible})`);
+  for (const error of [...pageErrors, ...liliErrors]) {
+    failures.push(`browser error: ${error}`);
+  }
+  await liliPage.close();
+  await page.close();
+} finally {
+  await browser.close();
+  await server.close();
+}
+
+console.log(JSON.stringify({ ok: failures.length === 0 && checks > 0, checks, failures }, null, 2));
+if (failures.length) process.exit(1);

@@ -50,6 +50,7 @@ export function createSetpieceGameApi(options = {}) {
   let activeLevel = options.level || scene?.play?.startLevel || 'main';
   const listeners = new Map();
   const pending = new Set();
+  const logs = [];
 
   const list = () => flattenEntities(entities);
 
@@ -267,6 +268,12 @@ export function createSetpieceGameApi(options = {}) {
       entity.visible = Boolean(flag);
       return true;
     },
+    setOpacity(target, value) {
+      const entity = findEntity(target);
+      if (!entity) return false;
+      entity.opacity = Math.max(0, Math.min(1, Number(value) || 0));
+      return true;
+    },
     spawn(spec = {}) {
       if (!spec || typeof spec !== 'object') return null;
       const entity = createEntity({
@@ -357,6 +364,17 @@ export function createSetpieceGameApi(options = {}) {
     whenIdle() {
       return Promise.all([...pending]).then(() => undefined);
     },
+    log(...args) {
+      const line = args.map((value) => {
+        if (typeof value === 'string') return value;
+        try { return JSON.stringify(value); } catch { return String(value); }
+      }).join(' ');
+      logs.push(line);
+      if (logs.length > 200) logs.shift();
+      console.log(`[script] ${line}`);
+      return line;
+    },
+    logs() { return logs.slice(); },
     attachCore(core) {
       gameCore = core;
       return api;

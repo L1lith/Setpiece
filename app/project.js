@@ -75,6 +75,31 @@ export function createDirectoryProject(root, kind = 'fs', name = null) {
     await writable.write(bytes);
     await writable.close();
   };
+  const listFiles = async () => {
+    const out = [];
+    const walk = async (directory, prefix, depth = 0) => {
+      if (depth > 12) return;
+      const iterator = typeof directory.values === 'function'
+        ? directory.values()
+        : (typeof directory.entries === 'function' ? directory.entries() : null);
+      if (!iterator) return;
+      try {
+        for await (const entry of iterator) {
+          const [entryName, handle] = Array.isArray(entry)
+            ? entry
+            : [entry?.name, entry];
+          if (!entryName || !handle) continue;
+          const relative = prefix ? `${prefix}/${entryName}` : entryName;
+          if (handle.kind === 'directory') await walk(handle, relative, depth + 1);
+          else if (handle.kind === 'file') out.push(relative);
+        }
+      } catch {
+        // A directory handle can become unavailable after permission loss.
+      }
+    };
+    await walk(root, '');
+    return out.sort((a, b) => a.localeCompare(b));
+  };
   return {
     kind,
     name: projectName,
@@ -83,6 +108,7 @@ export function createDirectoryProject(root, kind = 'fs', name = null) {
     readText: async (path) => decodeText(await readBytes(path)),
     writeBytes,
     writeText: async (path, text) => writeBytes(path, encodeText(text)),
+    listFiles,
     async exists(path) {
       try {
         const { directory, name: fileName } = await getParent(root, path);
@@ -207,6 +233,34 @@ export function createIndexedDbProject(name = 'setpiece-project') {
   const writeBytes = async (path, bytes) => {
     await idbSet(FILES_STORE, keyFor(path), bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
   };
+  const listFiles = async () => {
+    const prefix = `${projectName}/`;
+    const database = await openDatabase();
+    return new Promise((resolve, reject) => {
+      const transaction = database.transaction(FILES_STORE, 'readonly');
+      const request = transaction.objectStore(FILES_STORE).openKeyCursor();
+      const paths = [];
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) return;
+        const key = String(cursor.key || '');
+        if (key.startsWith(prefix)) paths.push(key.slice(prefix.length));
+        cursor.continue();
+      };
+      transaction.oncomplete = () => {
+        database.close();
+        resolve(paths.sort((a, b) => a.localeCompare(b)));
+      };
+      transaction.onerror = () => {
+        database.close();
+        reject(transaction.error);
+      };
+      transaction.onabort = () => {
+        database.close();
+        reject(transaction.error || new Error('IndexedDB list aborted'));
+      };
+    });
+  };
   return {
     kind: 'idb',
     name: projectName,
@@ -214,6 +268,7 @@ export function createIndexedDbProject(name = 'setpiece-project') {
     readText: async (path) => decodeText(await readBytes(path)),
     writeBytes,
     writeText: async (path, text) => writeBytes(path, encodeText(text)),
+    listFiles,
     async exists(path) {
       try {
         return (await idbGet(FILES_STORE, keyFor(path))) != null;

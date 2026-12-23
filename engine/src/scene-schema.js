@@ -44,6 +44,7 @@ export const OPTIONAL_SECTIONS = [
   'attachments',
   'input',
   'cameraShots',
+  'scripts',
 ];
 
 // inverse(lookAt([-205.1, 125.8, -460.9], [0, 0, 0], [0, 1, 0])) — the editor's
@@ -67,6 +68,24 @@ export function defaultCameraDocument() {
     cropAspect: true,
     aimFit: false,
   };
+}
+
+export function defaultScriptsSection() {
+  return { entry: null, apiVersion: 1 };
+}
+
+export function normalizeScriptsSection(scripts = {}) {
+  const source = scripts && typeof scripts === 'object' ? scripts : {};
+  let entry = null;
+  if (typeof source.entry === 'string') {
+    const raw = source.entry.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+    const parts = raw.split('/').filter((part) => part && part !== '.');
+    if (raw && parts.length && !raw.startsWith('/') && !/^[a-z][a-z0-9+.-]*:/i.test(raw)
+      && !parts.some((part) => part === '..')) {
+      entry = parts.join('/');
+    }
+  }
+  return { entry, apiVersion: 1 };
 }
 
 export function defaultPlaySection() {
@@ -203,6 +222,7 @@ export function emptyOptionalSections() {
     attachments: [],
     input: defaultInputSection(),
     cameraShots: [],
+    scripts: defaultScriptsSection(),
   };
 }
 
@@ -897,6 +917,7 @@ export function normalizeOptionalSections(doc = {}) {
       .filter(Boolean),
     input: normalizeInputSection(doc.input),
     cameraShots,
+    scripts: normalizeScriptsSection(doc.scripts),
     play: {
       ...defaultPlaySection(),
       startLevel: typeof play.startLevel === 'string' && play.startLevel ? play.startLevel : 'main',
