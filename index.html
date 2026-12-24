@@ -1,0 +1,674 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Setpiece</title>
+<meta name="description" content="Setpiece — SVG scene editor, animation, and runtime.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23131722'/%3E%3Cpath d='M12 4.5 19 8.5v7l-7 4-7-4v-7z' fill='none' stroke='%238bafff' stroke-width='1.6' stroke-linejoin='round'/%3E%3Cpath d='m5 8.5 7 4 7-4M12 12.5v7' fill='none' stroke='%238bafff' stroke-width='1.6' stroke-linejoin='round'/%3E%3C/svg%3E">
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0d0e10;
+    --panel: #141518;
+    --panel-raised: #171a20;
+    --line: #24262b;
+    --line-strong: #333741;
+    --text: #e9e9ec;
+    --muted: #8b8d96;
+    --faint: #6d707a;
+    --accent: #5b8cff;
+    --accent-bright: #6c99ff;
+    --max-width: 1200px;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg);
+    color: var(--text);
+    font: 13px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    position: relative;
+    overflow-x: hidden;
+  }
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    background-image:
+      linear-gradient(rgba(255, 255, 255, 0.024) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255, 255, 255, 0.024) 1px, transparent 1px);
+    background-size: 48px 48px;
+    -webkit-mask-image: radial-gradient(ellipse 95% 70% at 62% 22%, #000 12%, transparent 78%);
+    mask-image: radial-gradient(ellipse 95% 70% at 62% 22%, #000 12%, transparent 78%);
+  }
+  body::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    background:
+      radial-gradient(760px 460px at 78% -8%, rgba(70, 116, 255, 0.17), transparent 68%),
+      radial-gradient(560px 340px at 8% 28%, rgba(91, 140, 255, 0.055), transparent 72%);
+  }
+  a { color: inherit; }
+  a:focus-visible, button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  svg { display: block; }
+
+  .site-header, main, .site-footer { position: relative; z-index: 1; }
+  .site-header {
+    width: 100%;
+    max-width: var(--max-width);
+    margin: 0 auto;
+    padding: 20px 28px;
+    display: flex;
+    align-items: center;
+    gap: 24px;
+  }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    flex: 0 0 auto;
+    color: var(--text);
+    text-decoration: none;
+    font-size: 15px;
+    font-weight: 650;
+    letter-spacing: -0.015em;
+  }
+  .brand-mark {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    display: grid;
+    place-items: center;
+    color: #91b2ff;
+    background: linear-gradient(145deg, #1a2540, #121620);
+    border: 1px solid #2d3e66;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  }
+  .brand-mark svg { width: 15px; height: 15px; }
+  .nav {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+    min-width: 0;
+  }
+  .nav a {
+    padding: 6px 10px;
+    border-radius: 6px;
+    color: #9a9da7;
+    font-size: 12px;
+    text-decoration: none;
+    white-space: nowrap;
+    transition: color 0.15s ease, background 0.15s ease;
+  }
+  .nav a:hover { color: #fff; background: #191b20; }
+  .nav .nav-github {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: 6px;
+    color: #c8cad2;
+    background: var(--panel);
+    border: 1px solid var(--line);
+  }
+  .nav .nav-github:hover { border-color: #383d48; background: #181a1f; color: #fff; }
+  .nav .nav-github svg { width: 12px; height: 12px; color: var(--muted); }
+
+  main {
+    flex: 1;
+    width: 100%;
+    max-width: var(--max-width);
+    margin: 0 auto;
+    padding: 0 28px;
+  }
+  .hero {
+    display: grid;
+    grid-template-columns: minmax(280px, 0.78fr) minmax(0, 1.32fr);
+    align-items: center;
+    gap: 44px;
+    padding: 52px 0 56px;
+  }
+  .hero-copy { max-width: 420px; }
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    margin-bottom: 20px;
+    padding: 4px 9px 4px 8px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--panel);
+    color: #9ea4b3;
+    font: 500 10.5px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    letter-spacing: 0.015em;
+  }
+  .eyebrow-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 0 3px rgba(91, 140, 255, 0.14);
+  }
+  .hero h1 {
+    margin: 0;
+    color: #f2f2f4;
+    font-size: clamp(46px, 5.6vw, 68px);
+    font-weight: 680;
+    line-height: 0.96;
+    letter-spacing: -0.045em;
+  }
+  .lede {
+    margin: 16px 0 0;
+    max-width: 34ch;
+    color: #a5a8b3;
+    font-size: 15px;
+    line-height: 1.55;
+  }
+  .hero-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 9px;
+    margin-top: 27px;
+  }
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    height: 39px;
+    padding: 0 15px;
+    border: 1px solid #2a2d35;
+    border-radius: 8px;
+    background: #17191e;
+    color: var(--text);
+    font: 550 12.5px/1 inherit;
+    text-decoration: none;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
+  }
+  .btn:hover {
+    background: #1c1f26;
+    border-color: #3a3f4b;
+    transform: translateY(-1px);
+  }
+  .btn svg { width: 14px; height: 14px; }
+  .btn-primary {
+    background: var(--accent);
+    border-color: #6e9aff;
+    color: #fff;
+    box-shadow: 0 8px 24px rgba(55, 95, 220, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  }
+  .btn-primary:hover {
+    background: var(--accent-bright);
+    border-color: #7fa7ff;
+    box-shadow: 0 10px 28px rgba(55, 95, 220, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+  }
+
+  .preview-panel {
+    min-width: 0;
+    overflow: hidden;
+    border: 1px solid #2a2d34;
+    border-radius: 12px;
+    background: var(--panel);
+    box-shadow: 0 28px 80px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  }
+  .preview-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 10px;
+    border-bottom: 1px solid #23252a;
+    background: #16181c;
+  }
+  .preview-tabs {
+    display: flex;
+    gap: 2px;
+    min-width: 0;
+    padding: 2px;
+    overflow-x: auto;
+    border: 1px solid #24262b;
+    border-radius: 7px;
+    background: #0f1013;
+    scrollbar-width: none;
+  }
+  .preview-tabs::-webkit-scrollbar { display: none; }
+  .preview-tab {
+    appearance: none;
+    border: 0;
+    border-radius: 5px;
+    padding: 5px 10px;
+    background: transparent;
+    color: var(--muted);
+    font: inherit;
+    font-size: 11px;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: color 0.15s ease, background 0.15s ease;
+  }
+  .preview-tab:hover { color: #d6d8df; }
+  .preview-tab[aria-selected="true"] {
+    background: #242934;
+    color: #fff;
+    box-shadow: inset 0 0 0 1px rgba(91, 140, 255, 0.28);
+  }
+  .preview-open {
+    flex: 0 0 auto;
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    color: #a9bdff;
+    font-size: 11px;
+    font-weight: 550;
+    text-decoration: none;
+    transition: background 0.15s ease, color 0.15s ease;
+  }
+  .preview-open:hover { background: #1c2130; color: #d7e1ff; }
+  .preview-open svg { width: 11px; height: 11px; }
+  .preview-stage {
+    position: relative;
+    aspect-ratio: 16 / 10;
+    overflow: hidden;
+    background: #0a0b0d;
+  }
+  .preview-stage::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.025);
+  }
+  .preview-stage img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    transition: opacity 0.18s ease;
+  }
+
+  .tools { padding: 0 0 62px; }
+  .tools-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 13px;
+  }
+  .tools h2 {
+    margin: 0;
+    color: #7d808b;
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+  }
+  .tool-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 11px;
+  }
+  .tool-card {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    min-width: 0;
+    padding: 13px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: linear-gradient(180deg, #15171b, #131518);
+    color: var(--text);
+    text-decoration: none;
+    transition: border-color 0.15s ease, background 0.15s ease, transform 0.15s ease;
+  }
+  .tool-card:hover {
+    border-color: #364563;
+    background: var(--panel-raised);
+    transform: translateY(-1px);
+  }
+  .tool-icon {
+    flex: 0 0 32px;
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    display: grid;
+    place-items: center;
+    color: #8fb0ff;
+    background: #1a1d23;
+    border: 1px solid #292d36;
+  }
+  .tool-icon svg { width: 16px; height: 16px; }
+  .tool-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .tool-copy strong {
+    font-size: 12.5px;
+    font-weight: 600;
+    letter-spacing: -0.005em;
+  }
+  .tool-copy span {
+    overflow: hidden;
+    color: var(--muted);
+    font-size: 10.5px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .tool-arrow {
+    flex: 0 0 auto;
+    margin-left: auto;
+    color: #545966;
+    transition: color 0.15s ease, transform 0.15s ease;
+  }
+  .tool-arrow svg { width: 13px; height: 13px; }
+  .tool-card:hover .tool-arrow { color: #9bb5ff; transform: translateX(2px); }
+
+  .site-footer {
+    width: 100%;
+    max-width: var(--max-width);
+    margin: 0 auto;
+    padding: 18px 28px 28px;
+    border-top: 1px solid #1f2126;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    color: var(--faint);
+    font-size: 11px;
+  }
+  .footer-links { display: flex; align-items: center; gap: 12px; }
+  .footer-links a { color: #8b8e98; text-decoration: none; }
+  .footer-links a:hover { color: #fff; }
+  .footer-sep { color: #3b3e46; }
+
+  @media (max-width: 980px) {
+    .hero {
+      grid-template-columns: 1fr;
+      gap: 30px;
+      padding: 36px 0 44px;
+    }
+    .hero-copy { max-width: 620px; }
+    .tool-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 760px) {
+    .site-header {
+      padding: 16px 18px;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .nav {
+      order: 3;
+      width: 100%;
+      margin-left: 0;
+      justify-content: flex-start;
+      gap: 0;
+      overflow-x: auto;
+      flex-wrap: nowrap;
+      padding-bottom: 2px;
+      scrollbar-width: none;
+    }
+    .nav::-webkit-scrollbar { display: none; }
+    .nav a { padding: 5px 5px; font-size: 11px; }
+    .nav .nav-github { margin-left: 2px; gap: 4px; padding: 5px 6px; }
+    main { padding: 0 18px; }
+    .site-footer {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 16px 18px 24px;
+    }
+  }
+  @media (max-width: 560px) {
+    .hero { padding-top: 24px; }
+    .hero h1 { font-size: 44px; }
+    .preview-bar { flex-wrap: wrap; }
+    .preview-open { width: 100%; justify-content: flex-end; margin-left: 0; padding: 2px 5px; }
+    .tool-grid { grid-template-columns: 1fr; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    * { transition: none !important; }
+  }
+</style>
+</head>
+<body>
+  <header class="site-header">
+    <a class="brand" href="/" aria-label="Setpiece home">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round">
+          <path d="M12 3.5 20 8v8l-8 4.5L4 16V8z"/>
+          <path d="m4 8 8 4.5L20 8M12 12.5v8"/>
+        </svg>
+      </span>
+      <span>Setpiece</span>
+    </a>
+    <nav class="nav" aria-label="Main">
+      <a href="/app/scene.html">Scene Editor</a>
+      <a href="/play">Play Demo</a>
+      <a href="/app/3d.html">Part Editor</a>
+      <a href="/app/index.html">2D Viewer</a>
+      <a class="nav-github" href="https://github.com/L1lith/Setpiece" target="_blank" rel="noopener">
+        GitHub
+        <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4.5 3.5h6v6M10.5 3.5 3.5 10.5"/>
+        </svg>
+      </a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <div class="hero-copy">
+        <div class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Scene editor &amp; runtime</div>
+        <h1>Setpiece</h1>
+        <p class="lede">SVG scene editor, animation, and runtime.</p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="/app/scene.html">
+            Open Scene Editor
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3.5 8h9M8.5 4l4 4-4 4"/>
+            </svg>
+          </a>
+          <a class="btn" href="/play">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5.2 3.7v8.6L12.3 8z"/>
+            </svg>
+            Play Demo
+          </a>
+        </div>
+      </div>
+
+      <div class="preview-panel" aria-label="Product preview">
+        <div class="preview-bar">
+          <div class="preview-tabs" role="tablist" aria-label="Preview tool">
+            <button class="preview-tab" type="button" role="tab" id="preview-tab-scene" aria-selected="true" aria-controls="preview-image" tabindex="0" data-preview="scene">Scene Editor</button>
+            <button class="preview-tab" type="button" role="tab" id="preview-tab-play" aria-selected="false" aria-controls="preview-image" tabindex="-1" data-preview="play">Play Demo</button>
+            <button class="preview-tab" type="button" role="tab" id="preview-tab-part" aria-selected="false" aria-controls="preview-image" tabindex="-1" data-preview="part">Part Editor</button>
+            <button class="preview-tab" type="button" role="tab" id="preview-tab-viewer" aria-selected="false" aria-controls="preview-image" tabindex="-1" data-preview="viewer">2D Viewer</button>
+          </div>
+          <a class="preview-open" id="preview-open" href="/app/scene.html" aria-label="Open Scene Editor">
+            Open
+            <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 7h6M7.5 4.5 10 7l-2.5 2.5"/>
+            </svg>
+          </a>
+        </div>
+        <div class="preview-stage">
+          <img id="preview-image" src="/app/home/scene-editor.webp" alt="Setpiece scene editor showing the slice demo" width="1440" height="900" decoding="async" fetchpriority="high">
+        </div>
+      </div>
+    </section>
+
+    <section class="tools" aria-labelledby="tools-title">
+      <div class="tools-head">
+        <h2 id="tools-title">Workspace</h2>
+      </div>
+      <div class="tool-grid">
+        <a class="tool-card" href="/app/scene.html">
+          <span class="tool-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round">
+              <path d="M12 3.5 20 8v8l-8 4.5L4 16V8z"/>
+              <path d="m4 8 8 4.5L20 8M12 12.5v8"/>
+            </svg>
+          </span>
+          <span class="tool-copy">
+            <strong>Scene Editor</strong>
+            <span>Scenes, voxels, materials</span>
+          </span>
+          <span class="tool-arrow" aria-hidden="true">
+            <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h6M7.5 4.5 10 7l-2.5 2.5"/></svg>
+          </span>
+        </a>
+        <a class="tool-card" href="/play">
+          <span class="tool-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round">
+              <path d="M8 5.5v13L19 12z"/>
+            </svg>
+          </span>
+          <span class="tool-copy">
+            <strong>Play Demo</strong>
+            <span>Slice demo scene</span>
+          </span>
+          <span class="tool-arrow" aria-hidden="true">
+            <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h6M7.5 4.5 10 7l-2.5 2.5"/></svg>
+          </span>
+        </a>
+        <a class="tool-card" href="/app/3d.html">
+          <span class="tool-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3v18M3 12h18"/>
+              <path d="M12 3 9.2 5.8M12 3l2.8 2.8M12 21l-2.8-2.8M12 21l2.8-2.8M3 12l2.8-2.8M3 12l2.8 2.8M21 12l-2.8-2.8M21 12l-2.8 2.8"/>
+            </svg>
+          </span>
+          <span class="tool-copy">
+            <strong>Part Editor</strong>
+            <span>SVG parts in 3D</span>
+          </span>
+          <span class="tool-arrow" aria-hidden="true">
+            <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h6M7.5 4.5 10 7l-2.5 2.5"/></svg>
+          </span>
+        </a>
+        <a class="tool-card" href="/app/index.html">
+          <span class="tool-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3.5" y="4.5" width="17" height="15" rx="2"/>
+              <circle cx="8.5" cy="9.5" r="1.4"/>
+              <path d="m5 17 4.6-4.3 3.4 3 2.3-2 3.7 3.3"/>
+            </svg>
+          </span>
+          <span class="tool-copy">
+            <strong>2D Viewer</strong>
+            <span>SVG documents</span>
+          </span>
+          <span class="tool-arrow" aria-hidden="true">
+            <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h6M7.5 4.5 10 7l-2.5 2.5"/></svg>
+          </span>
+        </a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <span>Setpiece</span>
+    <span class="footer-links">
+      <a href="/app/scene.html">Scene Editor</a>
+      <span class="footer-sep" aria-hidden="true">·</span>
+      <a href="/play">Play Demo</a>
+      <span class="footer-sep" aria-hidden="true">·</span>
+      <a href="https://github.com/L1lith/Setpiece" target="_blank" rel="noopener">GitHub</a>
+    </span>
+  </footer>
+
+  <script>
+    const previews = {
+      scene: {
+        src: '/app/home/scene-editor.webp',
+        href: '/app/scene.html',
+        label: 'Scene Editor',
+        alt: 'Setpiece scene editor showing the slice demo',
+      },
+      play: {
+        src: '/app/home/play-demo.webp',
+        href: '/play',
+        label: 'Play Demo',
+        alt: 'Slice demo running in Play mode',
+      },
+      part: {
+        src: '/app/home/part-editor.webp',
+        href: '/app/3d.html',
+        label: 'Part Editor',
+        alt: 'Part editor showing the DeepSand logo in 3D',
+      },
+      viewer: {
+        src: '/app/home/2d-viewer.webp',
+        href: '/app/index.html',
+        label: '2D Viewer',
+        alt: '2D viewer showing the tiger SVG document',
+      },
+    };
+    const tabs = [...document.querySelectorAll('.preview-tab')];
+    const previewImage = document.getElementById('preview-image');
+    const previewOpen = document.getElementById('preview-open');
+
+    function selectPreview(key, { focus = false } = {}) {
+      const item = previews[key];
+      if (!item) return;
+      for (const tab of tabs) {
+        const selected = tab.dataset.preview === key;
+        tab.setAttribute('aria-selected', String(selected));
+        tab.tabIndex = selected ? 0 : -1;
+        if (selected && focus) tab.focus();
+      }
+      previewOpen.href = item.href;
+      previewOpen.setAttribute('aria-label', `Open ${item.label}`);
+      if (!previewImage.getAttribute('src') || !previewImage.getAttribute('src').endsWith(item.src)) {
+        previewImage.style.opacity = '0';
+        const reveal = () => { previewImage.style.opacity = '1'; };
+        previewImage.addEventListener('load', reveal, { once: true });
+        previewImage.src = item.src;
+        previewImage.alt = item.alt;
+        if (previewImage.complete) requestAnimationFrame(reveal);
+      }
+    }
+
+    for (const tab of tabs) {
+      tab.addEventListener('click', () => selectPreview(tab.dataset.preview));
+      tab.addEventListener('keydown', (event) => {
+        const index = tabs.indexOf(tab);
+        let next = null;
+        if (event.key === 'ArrowRight') next = tabs[(index + 1) % tabs.length];
+        else if (event.key === 'ArrowLeft') next = tabs[(index - 1 + tabs.length) % tabs.length];
+        else if (event.key === 'Home') next = tabs[0];
+        else if (event.key === 'End') next = tabs[tabs.length - 1];
+        if (!next) return;
+        event.preventDefault();
+        selectPreview(next.dataset.preview, { focus: true });
+      });
+    }
+
+    for (const key of Object.keys(previews)) {
+      if (key === 'scene') continue;
+      const preload = new Image();
+      preload.src = previews[key].src;
+    }
+  </script>
+</body>
+</html>

@@ -4,7 +4,8 @@
 // The site is plain static ESM with no build step: the Rete graph bundle is
 // already committed, and the dev server's root redirects exist only in
 // tools/serve.mjs. This script copies the browser-served directories, writes
-// the custom-domain CNAME, and creates real index pages for the redirects.
+// the custom-domain CNAME, copies the site homepage to the root, and creates
+// real index pages for the redirects.
 
 import { cp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
@@ -70,7 +71,7 @@ for (const dir of SITE_DIRS) {
 const cname = (await readFile(join(root, 'CNAME'), 'utf8').catch(() => '')).trim() || DEFAULT_DOMAIN;
 await writeFile(join(outDir, 'CNAME'), `${cname}\n`, 'utf8');
 await writeFile(join(outDir, '.nojekyll'), '', 'utf8');
-await writeFile(join(outDir, 'index.html'), redirectHtml('/app/scene.html', { preserveQuery: true }), 'utf8');
+await cp(join(root, 'index.html'), join(outDir, 'index.html'));
 
 for (const [route, target] of [
   ['play', '/app/scene.html?demo=slice&play=1'],

@@ -45,7 +45,8 @@
     "check:timeline-events": "node tools/timeline-event-check.mjs",
     "check:depth": "node tools/depth-check.mjs",
     "check:voxel-edit": "node tools/voxel-edit-check.mjs",
-    "check:files-script": "node tools/files-script-check.mjs"
+    "check:files-script": "node tools/files-script-check.mjs",
+    "check:home": "node tools/home-check.mjs"
   },
   "engines": {
     "node": ">=22"

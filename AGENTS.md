@@ -24,6 +24,7 @@ to drop to single-digit frame rates, and record the measurement here.
 ## Layout
 
 ```
+index.html             site homepage served at the web root; previews live in app/home/
 engine/src/            shared core, plain ESM, zero dependencies
   xml.js               tolerant reader: DOCTYPE entities, prefixed names, CDATA
   css.js               declarations, selectors, specificity, cascade plan
@@ -88,7 +89,8 @@ app/                   2D viewer (index.html + viewer.js), part editor
                        generalized node catalogue (graph/nodes.js), built-in
                        composites (graph/composites.js), templates, CPU
                        evaluator and GLSL compiler; `editor/voxel-studio.js` owns
-                       the scene-editor Voxel Studio toolbox and gestures
+                       the scene-editor Voxel Studio toolbox and gestures;
+                       `app/home/` holds the homepage preview WebPs
 runtime/               retained textured-plane game runtime: shared boot,
                        camera and input in runtime.js; fixed-step shared
                        simulation in game.js; playable WebGL2 default in
@@ -111,6 +113,7 @@ tools/                 render, batch, parity, compare, isolate, sheet, shot, ser
                        checks), schema-check, play-check, collision-check,
                        anim-check, material-check, lilis-check, video-check,
                        video-encode (external ffmpeg fallback), voxel-check,
+                       home-check (root homepage + Pages artifact),
                        world-check (HDRI/lighting/graph composites), image
                        (Node embedded-PNG decode hook), inkscape
                        (reference build selection)
@@ -172,6 +175,7 @@ node tools/pick-check.mjs                      # rendered-pixel picking, groups,
 node tools/extrude-check.mjs                   # vector/face extrusion, history, project round-trip
 node tools/project-check.mjs                   # scene save/load/bundle/HTTP round-trip
 node tools/svg-image-check.mjs                 # ordinary SVG with embedded raster, both viewers
+node tools/home-check.mjs                      # homepage tabs/links, mobile layout, Pages build
 node tools/resolution-check.mjs                # view DPR, material/bake/export pixel budgets
 node tools/runtime-check.mjs                   # retained WebGL2 runtime: bake once, 60 FPS camera
 node tools/gpu-raster-check.mjs                # GPU coverage vs CPU reference on flat probes
@@ -220,7 +224,7 @@ node tools/shot.mjs out/scene.png --app=app/scene.html \
   --add=3d/g1-tilted-plane.svg --home
 node tools/shot.mjs out/scene-camera.png --app=app/scene.html \
   --add=3d/g1-tilted-plane.svg --home --select-camera --frame-camera --camera-view
-npm run serve                                 # port 4173; frees it, then opens the scene editor
+npm run serve                                 # port 4173; frees it, then opens the site homepage
 node tools/serve.mjs 4173 --no-open           # fixed port, headless (--no-kill to refuse)
 ```
 
@@ -2829,6 +2833,28 @@ Each of these was a real bug. Do not reintroduce them.
      and confirmed Delete, SVG/JS syntax tokens, imported-file persistence in
      OPFS and ZIP round-trips, and the same editor-Play/Lili script parity.
 
+207. **The site root is a real homepage, not a redirect.** `index.html` at the
+     repository root is the web entry point; `tools/build-pages.mjs` copies it
+     to the Pages artifact root and `tools/serve.mjs` serves it at `/` (opening
+     the homepage when no `--no-open` is passed) while `/app` still redirects to
+     the scene editor and `/play`/`/demo` keep their redirects. The page uses
+     the editor's dark palette (`#0d0e10` background, `#141518` panels, `#5b8cff`
+     accent), links directly to the Scene Editor, Play Demo, Part Editor, 2D
+     Viewer and GitHub, and shows a tabbed preview panel built from real
+     screenshots in `app/home/` (`scene-editor.webp`, `play-demo.webp`,
+     `part-editor.webp`, `2d-viewer.webp`, 1440x900, 206 KB total). The preview
+     tabs swap the image and the Open target, support Arrow/Home/End keyboard
+     navigation, and preload the inactive images; the four workspace cards
+     repeat the destinations. Responsive rules stack the hero at 980 px, wrap
+     the header navigation and keep all links visible on one row at 390 px
+     without horizontal overflow, and stack the cards to one column. The page
+     uses only inline CSS/JS and no new runtime dependency. `tools/home-check.mjs`
+     (22 assertions) runs the Pages build, verifies the copied root, both
+     redirects and preview files, starts `tools/serve.mjs` on an ephemeral port,
+     checks `/` and `/app`, drives all four preview tabs and keyboard switching,
+     validates desktop/mobile layout geometry, and captures
+     `out/home-check/home.png` and `home-mobile.png`.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
@@ -4787,6 +4813,15 @@ interpretable.
   and the Lili export running the identical script; screenshots are
   `out/files-script-check/files-viewer.png`, `files-script.png`,
   `files-context.png` and `files-rename.png`.
+
+- Homepage checks: `node tools/home-check.mjs` (22 assertions) verifies that
+  `tools/build-pages.mjs` copies the root `index.html` and all four preview
+  WebPs, keeps the `/play` and `/demo` redirects, and that `tools/serve.mjs`
+  serves the homepage at `/` while redirecting `/app`. It drives the four
+  preview tabs and keyboard arrow switching, checks the tool links, loads the
+  1440x900 image, asserts no horizontal overflow and that GitHub remains
+  visible at 390 px, and records `out/home-check/home.png` and
+  `home-mobile.png`.
 
 - Project checks: `node tools/project-check.mjs` serializes the live scene,
   saves/reopens it through OPFS, exports/imports a bundle, loads the same

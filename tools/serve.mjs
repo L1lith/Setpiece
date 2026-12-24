@@ -123,10 +123,12 @@ const handler = async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
     let path = decodeURIComponent(url.pathname);
-    // Serve the app from its real directory. Serving app HTML at "/" made
-    // "./viewer.js" resolve to "/viewer.js", so the module request 404'd with
-    // an empty content type and the page silently failed.
-    if (path === '/' || path === '/app' || path === '/app/') {
+    // Serve the site homepage at the root; redirect /app to the scene editor
+    // rather than serving app HTML at "/" (relative modules then resolve to
+    // the site root and 404).
+    if (path === '/') {
+      path = '/index.html';
+    } else if (path === '/app' || path === '/app/') {
       res.writeHead(302, { location: '/app/scene.html' });
       res.end();
       return;
@@ -172,12 +174,14 @@ function start(attempt = 0) {
     process.exitCode = 1;
   });
   server.listen(port, () => {
+    const homeUrl = `http://localhost:${port}/`;
     const sceneUrl = `http://localhost:${port}/app/scene.html`;
+    console.log(`Homepage:     ${homeUrl}`);
     console.log(`Scene editor: ${sceneUrl}`);
     console.log(`Slice demo:   http://localhost:${port}/play`);
     console.log(`Part editor:  http://localhost:${port}/app/3d.html`);
     console.log(`2D viewer:    http://localhost:${port}/app/index.html`);
-    if (!noOpen) openInBrowser(sceneUrl);
+    if (!noOpen) openInBrowser(homeUrl);
   });
 }
 
