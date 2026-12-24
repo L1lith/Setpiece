@@ -128,6 +128,8 @@ const handler = async (req, res) => {
     // the site root and 404).
     if (path === '/') {
       path = '/index.html';
+    } else if (path === '/ai-disclosure' || path === '/ai-disclosure/') {
+      path = '/ai-disclosure/index.html';
     } else if (path === '/app' || path === '/app/') {
       res.writeHead(302, { location: '/app/scene.html' });
       res.end();

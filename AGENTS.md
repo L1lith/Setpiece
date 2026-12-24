@@ -25,6 +25,7 @@ to drop to single-digit frame rates, and record the measurement here.
 
 ```
 index.html             site homepage served at the web root; previews live in app/home/
+ai-disclosure/         AI Disclosure page served at /ai-disclosure/ and linked in the footer
 engine/src/            shared core, plain ESM, zero dependencies
   xml.js               tolerant reader: DOCTYPE entities, prefixed names, CDATA
   css.js               declarations, selectors, specificity, cascade plan
@@ -2849,11 +2850,32 @@ Each of these was a real bug. Do not reintroduce them.
      the header navigation and keep all links visible on one row at 390 px
      without horizontal overflow, and stack the cards to one column. The page
      uses only inline CSS/JS and no new runtime dependency. `tools/home-check.mjs`
-     (22 assertions) runs the Pages build, verifies the copied root, both
+     (31 assertions) runs the Pages build, verifies the copied root, both
      redirects and preview files, starts `tools/serve.mjs` on an ephemeral port,
      checks `/` and `/app`, drives all four preview tabs and keyboard switching,
      validates desktop/mobile layout geometry, and captures
      `out/home-check/home.png` and `home-mobile.png`.
+
+208. **The homepage footer links to a Setpiece AI Disclosure page.** The footer
+     adds an `AI Disclosure` link to `/ai-disclosure/`, matching the reference
+     site's footer placement. `ai-disclosure/index.html` reuses the homepage's
+     dark palette, header, footer and grid backdrop, with a `Disclosure`
+     eyebrow, `AI Disclosure` heading, a lead crediting **Deepsand** and
+     **DeepSeek Flash**, two cards describing their roles (sandboxed
+     development environment; code generation, debugging, documentation and
+     website implementation), and a callout stating that AI-assisted changes
+     were reviewed and published by the repository maintainer and that
+     Setpiece is independent and not affiliated with Inkscape. The page uses
+     only Setpiece copy — no Cult of the Lamb / Remote Play Enhanced / Massive
+     Monster / Devolver Digital text. `tools/build-pages.mjs` publishes the
+     `ai-disclosure` directory, and `tools/serve.mjs` maps both `/ai-disclosure`
+     and `/ai-disclosure/` to its `index.html`. The footer link appears on the
+     homepage and disclosure page, with `aria-current="page"` on the latter.
+     `tools/home-check.mjs` (31 assertions) verifies the copied page, credits,
+     absence of reference-site copy, footer navigation from the homepage,
+     shared header/footer, two-column desktop cards and one-column mobile
+     layout; screenshots are `out/home-check/ai-disclosure.png` and
+     `ai-disclosure-mobile.png`.
 
 ## Retained textured-plane runtime
 
@@ -4814,14 +4836,16 @@ interpretable.
   `out/files-script-check/files-viewer.png`, `files-script.png`,
   `files-context.png` and `files-rename.png`.
 
-- Homepage checks: `node tools/home-check.mjs` (22 assertions) verifies that
-  `tools/build-pages.mjs` copies the root `index.html` and all four preview
-  WebPs, keeps the `/play` and `/demo` redirects, and that `tools/serve.mjs`
-  serves the homepage at `/` while redirecting `/app`. It drives the four
-  preview tabs and keyboard arrow switching, checks the tool links, loads the
-  1440x900 image, asserts no horizontal overflow and that GitHub remains
-  visible at 390 px, and records `out/home-check/home.png` and
-  `home-mobile.png`.
+- Homepage checks: `node tools/home-check.mjs` (31 assertions) verifies that
+  `tools/build-pages.mjs` copies the root `index.html`, all four preview WebPs
+  and the `ai-disclosure` page, keeps the `/play` and `/demo` redirects, and
+  that `tools/serve.mjs` serves the homepage at `/`, redirects `/app`, and
+  serves `/ai-disclosure/`. It drives the four preview tabs and keyboard arrow
+  switching, checks the tool and footer links, loads the 1440x900 image,
+  asserts no horizontal overflow and that GitHub remains visible at 390 px,
+  clicks the footer AI Disclosure link, checks the Setpiece-specific credits,
+  cards, callout and shared navigation, and records `out/home-check/home.png`,
+  `home-mobile.png`, `ai-disclosure.png` and `ai-disclosure-mobile.png`.
 
 - Project checks: `node tools/project-check.mjs` serializes the live scene,
   saves/reopens it through OPFS, exports/imports a bundle, loads the same

@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI Disclosure — Setpiece</title>
+<meta name="description" content="AI Disclosure for Setpiece: the project was made using Deepsand and DeepSeek Flash.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23131722'/%3E%3Cpath d='M12 4.5 19 8.5v7l-7 4-7-4v-7z' fill='none' stroke='%238bafff' stroke-width='1.6' stroke-linejoin='round'/%3E%3Cpath d='m5 8.5 7 4 7-4M12 12.5v7' fill='none' stroke='%238bafff' stroke-width='1.6' stroke-linejoin='round'/%3E%3C/svg%3E">
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0d0e10;
+    --panel: #141518;
+    --panel-raised: #171a20;
+    --line: #24262b;
+    --text: #e9e9ec;
+    --muted: #9a9da7;
+    --faint: #6d707a;
+    --accent: #5b8cff;
+    --accent-bright: #6c99ff;
+    --max-width: 1200px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg);
+    color: var(--text);
+    font: 13px/1.55 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    position: relative;
+    overflow-x: hidden;
+  }
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    background-image:
+      linear-gradient(rgba(255, 255, 255, 0.024) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255, 255, 255, 0.024) 1px, transparent 1px);
+    background-size: 48px 48px;
+    -webkit-mask-image: radial-gradient(ellipse 95% 70% at 62% 22%, #000 12%, transparent 78%);
+    mask-image: radial-gradient(ellipse 95% 70% at 62% 22%, #000 12%, transparent 78%);
+  }
+  body::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    background:
+      radial-gradient(760px 460px at 78% -8%, rgba(70, 116, 255, 0.17), transparent 68%),
+      radial-gradient(560px 340px at 8% 28%, rgba(91, 140, 255, 0.055), transparent 72%);
+  }
+  a { color: inherit; }
+  a:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  svg { display: block; }
+
+  .site-header, main, .site-footer { position: relative; z-index: 1; }
+  .site-header {
+    width: 100%;
+    max-width: var(--max-width);
+    margin: 0 auto;
+    padding: 20px 28px;
+    display: flex;
+    align-items: center;
+    gap: 24px;
+  }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    flex: 0 0 auto;
+    color: var(--text);
+    text-decoration: none;
+    font-size: 15px;
+    font-weight: 650;
+    letter-spacing: -0.015em;
+  }
+  .brand-mark {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    display: grid;
+    place-items: center;
+    color: #91b2ff;
+    background: linear-gradient(145deg, #1a2540, #121620);
+    border: 1px solid #2d3e66;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  }
+  .brand-mark svg { width: 15px; height: 15px; }
+  .nav {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+    min-width: 0;
+  }
+  .nav a {
+    padding: 6px 10px;
+    border-radius: 6px;
+    color: var(--muted);
+    font-size: 12px;
+    text-decoration: none;
+    white-space: nowrap;
+    transition: color 0.15s ease, background 0.15s ease;
+  }
+  .nav a:hover { color: #fff; background: #191b20; }
+  .nav .nav-github {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: 6px;
+    color: #c8cad2;
+    background: var(--panel);
+    border: 1px solid var(--line);
+  }
+  .nav .nav-github:hover { border-color: #383d48; background: #181a1f; color: #fff; }
+  .nav .nav-github svg { width: 12px; height: 12px; color: var(--muted); }
+
+  main {
+    flex: 1;
+    width: 100%;
+    max-width: var(--max-width);
+    margin: 0 auto;
+    padding: 0 28px;
+  }
+  .page { padding: 54px 0 86px; }
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    margin-bottom: 20px;
+    padding: 4px 9px 4px 8px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--panel);
+    color: #9ea4b3;
+    font: 500 10.5px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    letter-spacing: 0.015em;
+  }
+  .eyebrow-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 0 3px rgba(91, 140, 255, 0.14);
+  }
+  .page-head { max-width: 760px; margin-bottom: 32px; }
+  .page-head h1 {
+    margin: 0;
+    color: #f2f2f4;
+    font-size: clamp(40px, 5vw, 56px);
+    font-weight: 680;
+    line-height: 1;
+    letter-spacing: -0.04em;
+  }
+  .lead {
+    margin: 17px 0 0;
+    max-width: 64ch;
+    color: #aeb1bc;
+    font-size: 15px;
+    line-height: 1.65;
+  }
+  .lead a, .card a {
+    color: #a9bdff;
+    font-weight: 600;
+    text-decoration: underline;
+    text-decoration-color: rgba(91, 140, 255, 0.4);
+    text-underline-offset: 3px;
+    transition: color 0.15s ease, text-decoration-color 0.15s ease;
+  }
+  .lead a:hover, .card a:hover {
+    color: #d7e1ff;
+    text-decoration-color: rgba(169, 189, 255, 0.75);
+  }
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+  .card {
+    padding: 22px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--panel);
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.025);
+  }
+  .card h2 {
+    margin: 0 0 9px;
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+  .card p {
+    margin: 0;
+    color: var(--muted);
+    font-size: 12.5px;
+    line-height: 1.6;
+  }
+  .section { margin-top: 18px; }
+  .callout {
+    padding: 17px 19px;
+    border: 1px solid rgba(91, 140, 255, 0.26);
+    border-radius: 11px;
+    background: rgba(91, 140, 255, 0.075);
+    color: #c7d2ee;
+    font-size: 12.5px;
+    line-height: 1.6;
+  }
+
+  .site-footer {
+    width: 100%;
+    max-width: var(--max-width);
+    margin: 0 auto;
+    padding: 18px 28px 28px;
+    border-top: 1px solid #1f2126;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    color: var(--faint);
+    font-size: 11px;
+  }
+  .footer-links { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+  .footer-links a { color: #8b8e98; text-decoration: none; }
+  .footer-links a:hover { color: #fff; }
+  .footer-links a[aria-current="page"] { color: #c8cad2; }
+  .footer-sep { color: #3b3e46; }
+
+  @media (max-width: 760px) {
+    .site-header {
+      padding: 16px 18px;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .nav {
+      order: 3;
+      width: 100%;
+      margin-left: 0;
+      justify-content: flex-start;
+      gap: 0;
+      overflow-x: auto;
+      flex-wrap: nowrap;
+      padding-bottom: 2px;
+      scrollbar-width: none;
+    }
+    .nav::-webkit-scrollbar { display: none; }
+    .nav a { padding: 5px 5px; font-size: 11px; }
+    .nav .nav-github { margin-left: 2px; gap: 4px; padding: 5px 6px; }
+    main { padding: 0 18px; }
+    .page { padding: 38px 0 64px; }
+    .cards { grid-template-columns: 1fr; }
+    .card { padding: 18px; }
+    .site-footer {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 16px 18px 24px;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; }
+  }
+</style>
+</head>
+<body>
+  <header class="site-header">
+    <a class="brand" href="/" aria-label="Setpiece home">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round">
+          <path d="M12 3.5 20 8v8l-8 4.5L4 16V8z"/>
+          <path d="m4 8 8 4.5L20 8M12 12.5v8"/>
+        </svg>
+      </span>
+      <span>Setpiece</span>
+    </a>
+    <nav class="nav" aria-label="Main">
+      <a href="/app/scene.html">Scene Editor</a>
+      <a href="/play">Play Demo</a>
+      <a href="/app/3d.html">Part Editor</a>
+      <a href="/app/index.html">2D Viewer</a>
+      <a class="nav-github" href="https://github.com/L1lith/Setpiece" target="_blank" rel="noopener">
+        GitHub
+        <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4.5 3.5h6v6M10.5 3.5 3.5 10.5"/>
+        </svg>
+      </a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <div class="page">
+      <header class="page-head">
+        <div class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Disclosure</div>
+        <h1>AI Disclosure</h1>
+        <p class="lead">
+          Setpiece was made using
+          <a href="https://deepsand.webslc.com/" target="_blank" rel="noopener">Deepsand</a>
+          and
+          <a href="https://en.wikipedia.org/wiki/DeepSeek_(AI)" target="_blank" rel="noopener">DeepSeek Flash</a>.
+        </p>
+      </header>
+
+      <section aria-label="Tools used">
+        <div class="cards">
+          <article class="card">
+            <h2><a href="https://deepsand.webslc.com/" target="_blank" rel="noopener">Deepsand</a></h2>
+            <p>
+              Deepsand provided the sandboxed development environment used to build,
+              run, and test the editor, runtime, Lili integration, and this website.
+            </p>
+          </article>
+          <article class="card">
+            <h2><a href="https://en.wikipedia.org/wiki/DeepSeek_(AI)" target="_blank" rel="noopener">DeepSeek Flash</a></h2>
+            <p>
+              DeepSeek Flash was the AI model used for code generation, debugging,
+              documentation, and website implementation.
+            </p>
+          </article>
+        </div>
+      </section>
+
+      <section class="section" aria-label="Review notice">
+        <div class="callout">
+          AI-assisted changes were reviewed and published by the repository maintainer.
+          Setpiece is an independent project and is not affiliated with Inkscape.
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <span>Setpiece</span>
+    <span class="footer-links">
+      <a href="/app/scene.html">Scene Editor</a>
+      <span class="footer-sep" aria-hidden="true">·</span>
+      <a href="/play">Play Demo</a>
+      <span class="footer-sep" aria-hidden="true">·</span>
+      <a href="https://github.com/L1lith/Setpiece" target="_blank" rel="noopener">GitHub</a>
+      <span class="footer-sep" aria-hidden="true">·</span>
+      <a href="/ai-disclosure/" aria-current="page">AI Disclosure</a>
+    </span>
+  </footer>
+</body>
+</html>

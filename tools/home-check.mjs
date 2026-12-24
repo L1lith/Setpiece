@@ -75,6 +75,15 @@ for (const file of previewFiles) {
 }
 check('Pages artifact carries the preview screenshots', previewBytes > 120_000 && previewBytes < 400_000,
   `${(previewBytes / 1024).toFixed(1)} KB`);
+const builtDisclosure = await readFile(join(siteDir, 'ai-disclosure', 'index.html'), 'utf8').catch(() => '');
+check('Pages artifact carries the Setpiece AI Disclosure page',
+  builtDisclosure.includes('<h1>AI Disclosure</h1>')
+  && builtDisclosure.includes('Setpiece was made using')
+  && builtDisclosure.includes('https://deepsand.webslc.com/')
+  && builtDisclosure.includes('DeepSeek Flash')
+  && !/Remote Play Enhanced|Cult of the Lamb|Massive Monster|Devolver Digital/i.test(builtDisclosure));
+check('homepage footer links to AI Disclosure',
+  builtHome.includes('href="/ai-disclosure/"') && builtHome.includes('>AI Disclosure</a>'));
 for (const route of ['play', 'demo']) {
   const redirect = await readFile(join(siteDir, route, 'index.html'), 'utf8').catch(() => '');
   check(`Pages ${route} route still redirects`, redirect.includes('location.replace'));
@@ -96,6 +105,10 @@ try {
   const appRedirect = await fetch(`http://localhost:${port}/app`, { redirect: 'manual' });
   check('/app redirects to the scene editor', appRedirect.status === 302
     && appRedirect.headers.get('location') === '/app/scene.html');
+  const disclosureResponse = await fetch(`http://localhost:${port}/ai-disclosure/`);
+  const disclosureBody = await disclosureResponse.text();
+  check('/ai-disclosure/ serves the disclosure page',
+    disclosureResponse.status === 200 && disclosureBody.includes('<h1>AI Disclosure</h1>'));
 
   browser = await puppeteer.launch({
     headless: true,
@@ -126,6 +139,7 @@ try {
       title: card.querySelector('strong')?.textContent,
     })),
     navLinks: [...document.querySelectorAll('.nav a')].map((link) => link.getAttribute('href')),
+    footerLinks: [...document.querySelectorAll('.footer-links a')].map((link) => link.getAttribute('href')),
     image: (() => {
       const image = document.getElementById('preview-image');
       return { width: image.naturalWidth, height: image.naturalHeight, src: image.getAttribute('src') };
@@ -143,6 +157,7 @@ try {
   check('homepage links to all tools and GitHub',
     ['/app/scene.html', '/play', '/app/3d.html', '/app/index.html'].every((href) => desktop.navLinks.includes(href))
     && desktop.navLinks.includes('https://github.com/L1lith/Setpiece'));
+  check('homepage footer exposes AI Disclosure', desktop.footerLinks.includes('/ai-disclosure/'));
   check('initial preview image loads at full resolution',
     desktop.image.width === 1440 && desktop.image.height === 900
     && desktop.image.src.endsWith('/app/home/scene-editor.webp'));
@@ -206,6 +221,59 @@ try {
     && mobile.heroWidth <= 390);
   check('mobile navigation keeps GitHub visible',
     mobile.githubRight <= mobile.viewport - 10, `${Math.round(mobile.githubRight)}px of ${mobile.viewport}px`);
+
+  // 6. The footer link navigates to the AI Disclosure page.
+  await Promise.all([
+    page.waitForNavigation({ waitUntil: 'networkidle0', timeout: 20_000 }),
+    page.click('.footer-links a[href="/ai-disclosure/"]'),
+  ]);
+  await page.screenshot({ path: join(OUT, 'ai-disclosure-mobile.png'), fullPage: true, timeout: 20_000 });
+  const disclosure = await page.evaluate(() => ({
+    title: document.title,
+    h1: document.querySelector('h1')?.textContent,
+    leadLinks: [...document.querySelectorAll('.lead a')].map((link) => link.href),
+    cards: [...document.querySelectorAll('.card')].map((card) => ({
+      title: card.querySelector('h2')?.textContent,
+      text: card.querySelector('p')?.textContent.trim(),
+    })),
+    callout: document.querySelector('.callout')?.textContent.trim() || '',
+    current: document.querySelector('.footer-links a[aria-current="page"]')?.textContent,
+    brandHref: document.querySelector('.brand')?.getAttribute('href'),
+    navLinks: [...document.querySelectorAll('.nav a')].map((link) => link.getAttribute('href')),
+    overflow: document.documentElement.scrollWidth - window.innerWidth,
+    columns: getComputedStyle(document.querySelector('.cards')).gridTemplateColumns.split(' ').length,
+    text: document.body.innerText,
+  }));
+  check('footer link opens the AI Disclosure page',
+    disclosure.title === 'AI Disclosure — Setpiece' && disclosure.h1 === 'AI Disclosure');
+  check('AI Disclosure page credits Deepsand and DeepSeek Flash',
+    disclosure.leadLinks.includes('https://deepsand.webslc.com/')
+    && disclosure.leadLinks.includes('https://en.wikipedia.org/wiki/DeepSeek_(AI)')
+    && disclosure.cards.length === 2
+    && disclosure.cards[0].title === 'Deepsand'
+    && disclosure.cards[1].title === 'DeepSeek Flash'
+    && disclosure.callout.includes('reviewed and published')
+    && disclosure.callout.includes('not affiliated with Inkscape')
+    && !/Remote Play Enhanced|Cult of the Lamb|Massive Monster|Devolver Digital/i.test(disclosure.text));
+  check('AI Disclosure page shares the site header and footer',
+    disclosure.brandHref === '/'
+    && ['/app/scene.html', '/play', '/app/3d.html', '/app/index.html'].every((href) => disclosure.navLinks.includes(href))
+    && disclosure.current === 'AI Disclosure');
+  check('AI Disclosure mobile layout stacks cards without overflow',
+    disclosure.overflow === 0 && disclosure.columns === 1);
+
+  await page.setViewport({ width: 1440, height: 900, deviceScaleFactor: 1 });
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  await page.screenshot({ path: join(OUT, 'ai-disclosure.png'), timeout: 20_000 });
+  const disclosureDesktop = await page.evaluate(() => ({
+    overflow: document.documentElement.scrollWidth - window.innerWidth,
+    columns: getComputedStyle(document.querySelector('.cards')).gridTemplateColumns.split(' ').length,
+    pageLeft: document.querySelector('.page').getBoundingClientRect().left,
+    brandLeft: document.querySelector('.brand').getBoundingClientRect().left,
+  }));
+  check('AI Disclosure desktop layout fits two cards',
+    disclosureDesktop.overflow === 0 && disclosureDesktop.columns === 2
+    && Math.abs(disclosureDesktop.pageLeft - disclosureDesktop.brandLeft) < 1);
 
   check('no failed requests', failed.length === 0, failed.slice(0, 4).join(', '));
   check('no page errors', errors.length === 0, errors.slice(0, 4).join(', '));

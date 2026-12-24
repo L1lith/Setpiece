@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const outDir = resolve(process.argv[2] || join(root, '_site'));
-const SITE_DIRS = ['app', 'backends', 'corpus', 'demos', 'engine', 'integrations', 'runtime'];
+const SITE_DIRS = ['ai-disclosure', 'app', 'backends', 'corpus', 'demos', 'engine', 'integrations', 'runtime'];
 const DEFAULT_DOMAIN = 'setpiece.webslc.com';
 
 if (outDir === root || outDir === resolve('/') || outDir === resolve('/workspace')) {
