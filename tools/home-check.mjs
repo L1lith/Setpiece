@@ -140,6 +140,7 @@ try {
     })),
     navLinks: [...document.querySelectorAll('.nav a')].map((link) => link.getAttribute('href')),
     footerLinks: [...document.querySelectorAll('.footer-links a')].map((link) => link.getAttribute('href')),
+    facts: [...document.querySelectorAll('.hero-facts li')].map((item) => item.textContent.replace(/\s+/g, ' ').trim()),
     image: (() => {
       const image = document.getElementById('preview-image');
       return { width: image.naturalWidth, height: image.naturalHeight, src: image.getAttribute('src') };
@@ -158,6 +159,15 @@ try {
     ['/app/scene.html', '/play', '/app/3d.html', '/app/index.html'].every((href) => desktop.navLinks.includes(href))
     && desktop.navLinks.includes('https://github.com/L1lith/Setpiece'));
   check('homepage footer exposes AI Disclosure', desktop.footerLinks.includes('/ai-disclosure/'));
+  check('homepage highlights Inkscape/Blender, browser 60+ FPS and voxels',
+    desktop.facts.length === 3
+    && desktop.facts[0].includes('Inkscape-compatible') && desktop.facts[0].includes('Blender-inspired')
+    && desktop.facts[0].includes('not a clone of either program')
+    && desktop.facts[1].includes('Runs entirely in the browser')
+    && desktop.facts[1].includes('60+ FPS')
+    && desktop.facts[2].includes('Voxels')
+    && desktop.facts[2].includes('palette painting')
+    && desktop.facts[2].includes('cube/slab/slope blocks'));
   check('initial preview image loads at full resolution',
     desktop.image.width === 1440 && desktop.image.height === 900
     && desktop.image.src.endsWith('/app/home/scene-editor.webp'));

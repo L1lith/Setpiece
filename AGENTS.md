@@ -2841,7 +2841,12 @@ Each of these was a real bug. Do not reintroduce them.
      the scene editor and `/play`/`/demo` keep their redirects. The page uses
      the editor's dark palette (`#0d0e10` background, `#141518` panels, `#5b8cff`
      accent), links directly to the Scene Editor, Play Demo, Part Editor, 2D
-     Viewer and GitHub, and shows a tabbed preview panel built from real
+     Viewer and GitHub, and lists three concise highlights under the hero
+     actions: Inkscape-compatible/Blender-inspired with its own workflow (not a
+     clone of either program), entirely in the browser with GPU-backed editing
+     targeting 60+ FPS, and Voxel Studio (pixel-art import, palette painting,
+     cube/slab/slope blocks, per-face boundaries). It shows a tabbed preview
+     panel built from real
      screenshots in `app/home/` (`scene-editor.webp`, `play-demo.webp`,
      `part-editor.webp`, `2d-viewer.webp`, 1440x900, 206 KB total). The preview
      tabs swap the image and the Open target, support Arrow/Home/End keyboard
@@ -2850,7 +2855,7 @@ Each of these was a real bug. Do not reintroduce them.
      the header navigation and keep all links visible on one row at 390 px
      without horizontal overflow, and stack the cards to one column. The page
      uses only inline CSS/JS and no new runtime dependency. `tools/home-check.mjs`
-     (31 assertions) runs the Pages build, verifies the copied root, both
+     (32 assertions) runs the Pages build, verifies the copied root, both
      redirects and preview files, starts `tools/serve.mjs` on an ephemeral port,
      checks `/` and `/app`, drives all four preview tabs and keyboard switching,
      validates desktop/mobile layout geometry, and captures
@@ -2871,7 +2876,7 @@ Each of these was a real bug. Do not reintroduce them.
      `ai-disclosure` directory, and `tools/serve.mjs` maps both `/ai-disclosure`
      and `/ai-disclosure/` to its `index.html`. The footer link appears on the
      homepage and disclosure page, with `aria-current="page"` on the latter.
-     `tools/home-check.mjs` (31 assertions) verifies the copied page, credits,
+     `tools/home-check.mjs` (32 assertions) verifies the copied page, credits,
      absence of reference-site copy, footer navigation from the homepage,
      shared header/footer, two-column desktop cards and one-column mobile
      layout; screenshots are `out/home-check/ai-disclosure.png` and
@@ -4836,13 +4841,14 @@ interpretable.
   `out/files-script-check/files-viewer.png`, `files-script.png`,
   `files-context.png` and `files-rename.png`.
 
-- Homepage checks: `node tools/home-check.mjs` (31 assertions) verifies that
+- Homepage checks: `node tools/home-check.mjs` (32 assertions) verifies that
   `tools/build-pages.mjs` copies the root `index.html`, all four preview WebPs
   and the `ai-disclosure` page, keeps the `/play` and `/demo` redirects, and
   that `tools/serve.mjs` serves the homepage at `/`, redirects `/app`, and
   serves `/ai-disclosure/`. It drives the four preview tabs and keyboard arrow
-  switching, checks the tool and footer links, loads the 1440x900 image,
-  asserts no horizontal overflow and that GitHub remains visible at 390 px,
+  switching, checks the tool/footer links and the three required highlights,
+  loads the 1440x900 image, asserts no horizontal overflow and that GitHub
+  remains visible at 390 px,
   clicks the footer AI Disclosure link, checks the Setpiece-specific credits,
   cards, callout and shared navigation, and records `out/home-check/home.png`,
   `home-mobile.png`, `ai-disclosure.png` and `ai-disclosure-mobile.png`.
