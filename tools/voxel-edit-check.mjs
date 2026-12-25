@@ -492,13 +492,17 @@ try {
   await page.mouse.click(entryPoint.x, entryPoint.y);
   await new Promise((resolve) => setTimeout(resolve, 450));
 
-  let studio = await page.evaluate(() => ({
-    state: window.__scene3d.voxelStudioState(),
+  let studio = await page.evaluate(() => {
+    const studioState = window.__scene3d.voxelStudioState();
+    return ({
+    state: studioState,
     bodyClass: document.body.classList.contains('voxel-studio-active'),
     rootHidden: document.getElementById('voxel-studio').hidden,
     tabs: [...document.querySelectorAll('[data-voxel-tool]')].map((button) => button.dataset.voxelTool),
     swatches: document.querySelectorAll('.voxel-swatch').length,
     brushPlacementOptions: [...document.querySelectorAll('#voxel-brush-placement option')].map((option) => option.value),
+    brushShapeOptions: [...document.querySelectorAll('#voxel-brush-shape option')].map((option) => option.value),
+    defaultBrush: studioState.brush,
     brushSpeed: (() => {
       const slider = document.getElementById('voxel-brush-speed');
       const input = document.getElementById('voxel-brush-speed-input');
@@ -516,7 +520,8 @@ try {
     renderer: window.__scene3d.measure().renderer?.effective,
     retained: Boolean(window.__scene3d.measure().render?.retained),
     blockOptions: [...document.querySelectorAll('#voxel-block-kind option')].map((option) => option.value),
-  }));
+  });
+  });
   check(studio.state.active && studio.state.objectId === 'railing', 'Edit tool click enters Voxel Studio on the railing');
   check(studio.bodyClass && !studio.rootHidden, 'Voxel Studio shell is visible');
   check(studio.entries.length === 1 && studio.entries[0] === 'railing',
@@ -524,13 +529,17 @@ try {
   check(studio.tabs.join('|') === 'brush|shape|select|paint' && studio.swatches >= 2,
     `toolbox has Brush/Shapes/Select/Paint and palette, with no redundant Sculpt tab (${studio.tabs.join(', ')})`);
   check(!studio.hasSculptPanel, 'Sculpt tool and panel are removed');
-  check(studio.brushPlacementOptions.join('|') === 'auto|single' && studio.shapeOriginOptions.join('|') === 'corner|center'
+  check(studio.brushPlacementOptions.join('|') === 'auto|moving' && studio.shapeOriginOptions.join('|') === 'corner|center'
     && !studio.hasRemovedShapeSize,
-  'brush placement and shape origin controls replace the old fixed shape size inputs');
+  'brush placement offers Automatic and Only while moving; shape origin replaces fixed size inputs');
+  check(studio.brushShapeOptions.join('|') === 'cube|sphere|cylinder|diamond'
+    && studio.defaultBrush.shape === 'cube' && studio.defaultBrush.radius === 0
+    && studio.defaultBrush.placement === 'auto',
+  `single cell is the default Cube at size 0, not a separate shape mode (${JSON.stringify(studio.defaultBrush)})`);
   check(studio.brushSpeed && studio.brushSpeed.min <= 20 && studio.brushSpeed.min === 5
     && studio.brushSpeed.max >= 100 && studio.brushSpeed.step === 5 && studio.brushSpeed.value === 100
-    && studio.brushSpeed.inputMin <= 1 && studio.brushSpeed.inputMax >= 200,
-  `speed slider bottoms at 5% with a wide numeric input (${JSON.stringify(studio.brushSpeed)})`);
+    && studio.brushSpeed.inputMin <= 1 && studio.brushSpeed.inputMax >= 10000,
+  `speed slider bottoms at 5% with a wide numeric input up to 10000% (${JSON.stringify(studio.brushSpeed)})`);
   check(studio.hasSizeInputs && studio.hasBoundsSettings,
     'brush/paint size inputs and the Bounds settings button/popover exist');
   check(studio.blockOptions.includes('slab') && studio.blockOptions.includes('slab_top') && studio.blockOptions.includes('slope'),
@@ -553,7 +562,7 @@ try {
     const ed = window.__scene3d;
     ed.voxelStudioSetTool('brush');
     ed.voxelStudioSetShape('cube');
-    ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'single', brushRadius: 0 });
+    ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'cube', brushRadius: 0, brushPlacement: 'auto', brushSpeed: 10000 });
   });
   const beforeStroke = await getDocObject();
   const strokePoint = await projectPoint();
@@ -574,33 +583,53 @@ try {
     && strokeUndone.voxel.dimensions.join('x') === beforeStroke.voxel.dimensions.join('x'),
   'one undo restores an entire brush drag stroke');
 
-  // Brush placement speed: Single stamps once per click even across a drag.
-  await page.select('#voxel-brush-placement', 'single');
-  const singleBefore = await getDocObject();
-  await page.mouse.move(strokePoint.x - 55, strokePoint.y);
+  // Placement modes: Only while moving does nothing while held still and
+  // stamps along movement; Automatic keeps stamping while held down.
+  await page.select('#voxel-brush-placement', 'moving');
+  await page.$eval('#voxel-brush-speed-input', (el) => { el.value = '10000'; el.dispatchEvent(new Event('input', { bubbles: true })); });
+  const movingBefore = await getDocObject();
+  await page.mouse.move(strokePoint.x - 40, strokePoint.y);
   await page.mouse.down();
-  await page.mouse.move(strokePoint.x + 55, strokePoint.y, { steps: 10 });
-  await new Promise((resolve) => setTimeout(resolve, 250));
-  const singleDragState = await page.evaluate(() => {
-    const state = window.__scene3d.voxelStudioState();
-    return { speed: state.brush.placement, previewCells: state.previewCells };
-  });
+  await new Promise((resolve) => setTimeout(resolve, 260));
+  const movingHeld = await getDocObject();
+  check(movingHeld.voxel.cells.length === movingBefore.voxel.cells.length,
+    `Only while moving places nothing while held stationary (${movingHeld.voxel.cells.length} cells)`);
+  await page.mouse.move(strokePoint.x + 40, strokePoint.y, { steps: 8 });
+  await new Promise((resolve) => setTimeout(resolve, 180));
   await page.mouse.up();
-  await new Promise((resolve) => setTimeout(resolve, 300));
-  const singleAfter = await getDocObject();
-  check(singleDragState.speed === 'single' && singleDragState.previewCells === 1
-    && singleAfter.voxel.cells.length === singleBefore.voxel.cells.length + 1,
-  `Single brush speed stamps once per click even while dragging (${singleBefore.voxel.cells.length} -> ${singleAfter.voxel.cells.length})`);
+  await new Promise((resolve) => setTimeout(resolve, 280));
+  const movingAfter = await getDocObject();
+  check(movingAfter.voxel.cells.length > movingBefore.voxel.cells.length,
+    `Only while moving places cells once the pointer moves (${movingBefore.voxel.cells.length} -> ${movingAfter.voxel.cells.length})`);
   await page.keyboard.down('Control');
   await page.keyboard.press('KeyZ');
   await page.keyboard.up('Control');
-  await new Promise((resolve) => setTimeout(resolve, 250));
-  const singleUndone = await getDocObject();
-  check(singleUndone.voxel.cells.length === singleBefore.voxel.cells.length,
-    'undo restores the single-placement brush stamp');
+  await new Promise((resolve) => setTimeout(resolve, 240));
+  const movingUndone = await getDocObject();
+  check(movingUndone.voxel.cells.length === movingBefore.voxel.cells.length,
+    'one undo restores the Only while moving stroke');
+
   await page.select('#voxel-brush-placement', 'auto');
+  await page.$eval('#voxel-brush-speed-input', (el) => { el.value = '1000'; el.dispatchEvent(new Event('input', { bubbles: true })); });
+  const autoHoldPoint = await projectPoint();
+  const autoBefore = await getDocObject();
+  await page.mouse.move(autoHoldPoint.x, autoHoldPoint.y);
+  await page.mouse.down();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const autoHeld = await getDocObject();
+  await page.mouse.up();
+  await new Promise((resolve) => setTimeout(resolve, 240));
+  check(autoHeld.voxel.cells.length > autoBefore.voxel.cells.length + 2,
+    `Automatic keeps placing while the mouse is held down (${autoBefore.voxel.cells.length} -> ${autoHeld.voxel.cells.length})`);
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 240));
+  const autoUndone = await getDocObject();
+  check(autoUndone.voxel.cells.length === autoBefore.voxel.cells.length,
+    'one undo restores the continuous Automatic hold');
   const brushAutoState = await page.evaluate(() => window.__scene3d.voxelStudioState().brush.placement);
-  check(brushAutoState === 'auto', 'brush placement switches back to automatic');
+  check(brushAutoState === 'auto', 'brush placement remains automatic');
 
   // Speed slider + arbitrary value input, and numeric brush/paint size inputs.
   await page.$eval('#voxel-brush-speed-input', (el) => { el.value = '37.5'; el.dispatchEvent(new Event('input', { bubbles: true })); });
@@ -612,13 +641,13 @@ try {
   check(arbitrarySpeed.speed === 37.5 && arbitrarySpeed.input === 37.5
     && Math.abs(arbitrarySpeed.slider - 37.5) <= 2.5,
   `speed input accepts values between slider steps (${JSON.stringify(arbitrarySpeed)})`);
-  await page.$eval('#voxel-brush-speed-input', (el) => { el.value = '250'; el.dispatchEvent(new Event('input', { bubbles: true })); });
+  await page.$eval('#voxel-brush-speed-input', (el) => { el.value = '10000'; el.dispatchEvent(new Event('input', { bubbles: true })); });
   const beyondSpeed = await page.evaluate(() => ({
     speed: window.__scene3d.voxelStudioState().brush.speed,
     slider: Number(document.getElementById('voxel-brush-speed').value),
   }));
-  check(beyondSpeed.speed === 250 && beyondSpeed.slider === 200,
-    `speed input accepts values beyond the slider maximum (${JSON.stringify(beyondSpeed)})`);
+  check(beyondSpeed.speed === 10000 && beyondSpeed.slider === 200,
+    `speed input accepts the old fast 10000% rate beyond the slider maximum (${JSON.stringify(beyondSpeed)})`);
   await page.$eval('#voxel-brush-speed', (el) => { el.value = '5'; el.dispatchEvent(new Event('input', { bubbles: true })); });
   const lowSpeed = await page.evaluate(() => ({
     speed: window.__scene3d.voxelStudioState().brush.speed,
@@ -648,25 +677,24 @@ try {
   await page.evaluate(() => {
     const ed = window.__scene3d;
     ed.voxelStudioSetTool('brush');
-    ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'single', brushRadius: 0, brushPlacement: 'auto' });
+    ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'cube', brushRadius: 0, brushPlacement: 'auto' });
   });
 
-  // Automatic stroke rate actually follows the speed percentage.
-  const dragStrokeAtSpeed = async (speed) => {
+  // 100% speed is the old 1% baseline: holding Automatic still stamps at the
+  // configured rate, and 1000% is proportionally faster.
+  const holdStrokeAtSpeed = async (speed, duration = 300) => {
+    await page.select('#voxel-brush-placement', 'auto');
     await page.$eval('#voxel-brush-speed-input', (el, value) => {
       el.value = String(value);
       el.dispatchEvent(new Event('input', { bubbles: true }));
     }, speed);
+    const point = await projectPoint();
     const before = (await getDocObject()).voxel.cells.length;
-    await page.mouse.move(strokePoint.x - 120, strokePoint.y);
+    await page.mouse.move(point.x, point.y);
     await page.mouse.down();
-    for (let i = 1; i <= 5; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 15));
-      await page.mouse.move(strokePoint.x - 120 + 240 * (i / 5), strokePoint.y);
-    }
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await new Promise((resolve) => setTimeout(resolve, duration));
     await page.mouse.up();
-    await new Promise((resolve) => setTimeout(resolve, 280));
+    await new Promise((resolve) => setTimeout(resolve, 240));
     const after = (await getDocObject()).voxel.cells.length;
     await page.keyboard.down('Control');
     await page.keyboard.press('KeyZ');
@@ -674,17 +702,17 @@ try {
     await new Promise((resolve) => setTimeout(resolve, 220));
     return after - before;
   };
-  const slowStrokeCells = await dragStrokeAtSpeed(5);
-  const fastStrokeCells = await dragStrokeAtSpeed(100);
-  check(slowStrokeCells > 0 && fastStrokeCells > slowStrokeCells,
-    `automatic stroke rate scales with speed (${slowStrokeCells} cells at 5% vs ${fastStrokeCells} at 100%)`);
+  const slowHoldCells = await holdStrokeAtSpeed(100, 300);
+  const fastHoldCells = await holdStrokeAtSpeed(1000, 300);
+  check(slowHoldCells >= 1 && fastHoldCells > slowHoldCells + 2,
+    `100% uses the old 1% baseline and speed scales continuous placement (${slowHoldCells} cells at 100% vs ${fastHoldCells} at 1000%)`);
   await page.$eval('#voxel-brush-speed', (el) => { el.value = '100'; el.dispatchEvent(new Event('input', { bubbles: true })); });
 
   // Bounds settings: popover values, fixed size (no outside cells), auto-grow toggle.
   await page.evaluate(() => {
     const ed = window.__scene3d;
     ed.voxelStudioSetTool('brush');
-    ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'single', brushRadius: 0, brushPlacement: 'single' });
+    ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'cube', brushRadius: 0, brushPlacement: 'auto', brushSpeed: 100 });
   });
   const beforeBounds = await getDocObject();
   const boundsDims = beforeBounds.voxel.dimensions.slice();
@@ -753,7 +781,7 @@ try {
   const beforeCells = beforeDoc.voxel.cells.length;
   await page.select('#voxel-block-kind', 'slab');
   await page.select('#voxel-brush-mode', 'place');
-  await page.select('#voxel-brush-shape', 'single');
+  await page.select('#voxel-brush-shape', 'cube');
   const center = await projectPoint();
   await page.mouse.move(center.x, center.y);
   await new Promise((resolve) => setTimeout(resolve, 120));
@@ -823,7 +851,7 @@ try {
     const ed = window.__scene3d;
     ed.voxelStudioSetTool('brush');
     ed.voxelStudioSetShape('slope:-x:2');
-    ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'single' });
+    ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'cube' });
   });
   const slopePoint = await projectPoint();
   await page.mouse.move(slopePoint.x, slopePoint.y);
@@ -923,7 +951,7 @@ try {
     const ed = window.__scene3d;
     ed.voxelStudioSetTool('brush');
     ed.voxelStudioSetShape('cube');
-    ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'single', brushRadius: 0, mirror: { x: true, y: false, z: false } });
+    ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'cube', brushRadius: 0, mirror: { x: true, y: false, z: false } });
   });
   const beforeMirror = await getDocObject();
   const mirrorPoint = await projectPoint();
@@ -1044,7 +1072,7 @@ try {
   await page.evaluate(() => {
     const ed = window.__scene3d;
     ed.voxelStudioSetTool('brush');
-    ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'sphere', brushRadius: 1, brushPlacement: 'single' });
+    ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'sphere', brushRadius: 1, brushPlacement: 'auto', brushSpeed: 10000 });
   });
   const beforeSphereBrush = await getDocObject();
   const sphereBrushPoint = await projectPoint();
@@ -1056,7 +1084,7 @@ try {
   const raisedDoc = await getDocObject();
   check(raisedDoc.voxel.cells.length > beforeSphereBrush.voxel.cells.length + 1,
     `sphere brush places a volume of cells (${beforeSphereBrush.voxel.cells.length} -> ${raisedDoc.voxel.cells.length})`);
-  await page.evaluate(() => window.__scene3d.voxelStudioSetOptions({ brushMode: 'erase', brushShape: 'sphere', brushRadius: 1, brushPlacement: 'single' }));
+  await page.evaluate(() => window.__scene3d.voxelStudioSetOptions({ brushMode: 'erase', brushShape: 'sphere', brushRadius: 1, brushPlacement: 'auto', brushSpeed: 10000 }));
   const lowerPoint = await projectPoint();
   await page.mouse.move(lowerPoint.x, lowerPoint.y);
   await new Promise((resolve) => setTimeout(resolve, 120));
@@ -1138,7 +1166,7 @@ try {
     const ed = window.__scene3d;
     ed.voxelStudioSetTool('brush');
     ed.voxelStudioSetShape('slab');
-    ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'single', brushRadius: 0 });
+    ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'cube', brushRadius: 0 });
   });
   const slabFinalPoint = await projectPoint();
   await page.mouse.move(slabFinalPoint.x - 80, slabFinalPoint.y + 10);
@@ -1478,7 +1506,7 @@ try {
     ed.voxelStudioAction('clearSelection');
     ed.voxelStudioSetTool('brush');
     ed.voxelStudioSetShape('cube');
-    ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'single' });
+    ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'cube' });
     await new Promise((resolve) => setTimeout(resolve, 150));
     const canvas = document.getElementById('view');
     const downStart = performance.now();

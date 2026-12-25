@@ -2135,7 +2135,7 @@
   .voxel-slider-pair { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; }
   .voxel-slider-pair input[type="range"] { flex: 1 1 auto; min-width: 0; accent-color: var(--accent); }
   .voxel-slider-pair input[type="number"] {
-    flex: 0 0 58px; width: 58px; max-width: 58px; min-width: 0;
+    flex: 0 0 64px; width: 64px; max-width: 64px; min-width: 0;
     background: #1b1d21; color: var(--text); border: 1px solid var(--line);
     border-radius: 5px; padding: 4px 5px; font: inherit; font-size: 11px; outline: none;
   }
@@ -3088,7 +3088,6 @@
         </div>
         <div class="voxel-field"><span>Brush</span>
           <select id="voxel-brush-shape">
-            <option value="single">Single cell</option>
             <option value="cube">Cube</option>
             <option value="sphere">Sphere</option>
             <option value="cylinder">Cylinder</option>
@@ -3097,26 +3096,26 @@
         </div>
         <div class="voxel-field"><span>Size</span>
           <div class="voxel-slider-pair">
-            <input type="range" id="voxel-brush-size" min="0" max="16" value="1" aria-label="Brush size">
-            <input type="number" id="voxel-brush-size-input" min="0" max="32" step="1" value="1" aria-label="Brush size value">
+            <input type="range" id="voxel-brush-size" min="0" max="16" value="0" aria-label="Brush size">
+            <input type="number" id="voxel-brush-size-input" min="0" max="32" step="1" value="0" aria-label="Brush size value">
           </div>
         </div>
         <div class="voxel-field"><span>Placement</span>
           <select id="voxel-brush-placement" aria-label="Brush placement mode">
             <option value="auto">Automatic</option>
-            <option value="single">Single per click</option>
+            <option value="moving">Only while moving</option>
           </select>
         </div>
         <div class="voxel-field"><span>Speed</span>
           <div class="voxel-slider-pair">
             <input type="range" id="voxel-brush-speed" min="5" max="200" step="5" value="100" aria-label="Brush speed percent">
-            <input type="number" id="voxel-brush-speed-input" min="0.1" max="1000" step="1" value="100" aria-label="Brush speed percent value">
+            <input type="number" id="voxel-brush-speed-input" min="0.1" max="10000" step="1" value="100" aria-label="Brush speed percent value">
           </div>
         </div>
         <div class="voxel-field" id="voxel-brush-axis-row" hidden><span>Axis</span>
           <select id="voxel-brush-axis"><option value="y">Y</option><option value="x">X</option><option value="z">Z</option></select>
         </div>
-        <div class="voxel-hint">100% speed matches a fast drag; lower is slower, higher is faster. Single stamps once per click. Shift erases. Right-drag orbits.</div>
+        <div class="voxel-hint">Automatic keeps placing while held at the Speed rate; Only while moving places just while dragging. Cube at size 0 is a single cell. Shift erases. Right-drag orbits.</div>
       </div>
 
       <div class="voxel-tool-panel" data-voxel-panel="shape" hidden>
