@@ -2678,7 +2678,7 @@ Each of these was a real bug. Do not reintroduce them.
      the engine raycast stay exact. The browser check has 134 assertions and
      covers this Add flow, blank placement, inspector re-entry and the earlier
      railing/shape/clipboard/undo suite.
-     `tools/voxel-edit-check.mjs` has 256 assertions including the world-AABB
+     `tools/voxel-edit-check.mjs` has 270 assertions including the world-AABB
      compensation, one-step brush-drag undo, slab/slope placement, mirror,
      shapes, sphere brush raise/erase, eyedropper, clipboard/stack, retained WebGL2 isolation and
      scene snapshot round-trip; a 4,368-cell mixed volume meshes in ~30 ms.
@@ -2704,7 +2704,7 @@ Each of these was a real bug. Do not reintroduce them.
      289.5 ms to 73.1 ms; shared-cell numeric sparse edits avoid the previous
      string-Map clone/sort, brush moves coalesce to one interpolated edit per
      rAF, palette DOM only rebuilds when palette content changes, and stats
-     skip per-move work. `tools/voxel-edit-check.mjs` has 256 assertions
+     skip per-move work. `tools/voxel-edit-check.mjs` has 270 assertions
      including the context menu, wall fills and 16³ edit timing; remaining
      limit is whole-volume (not yet chunked) remesh on 100k+ face volumes.
 
@@ -2737,7 +2737,7 @@ Each of these was a real bug. Do not reintroduce them.
      upload method, and the dev server sends no-store cache headers. Measured
      on the 67,629-cell operator test level under SwiftShader WebGL2: 60 FPS
      continuous and 59.5 FPS orbit (was 30.7 FPS), studio edit frame ~35 ms
-     (was ~129 ms). `tools/voxel-edit-check.mjs` has 256 assertions covering the
+     (was ~129 ms). `tools/voxel-edit-check.mjs` has 270 assertions covering the
      world/camera menus, empty-space bounds picking, chunk signatures/metadata,
      9-chunk single-draw rendering and incremental rebuild count; limits are
      mixed-shape full rebuilds, combined-buffer re-upload on edit and
@@ -2761,7 +2761,7 @@ Each of these was a real bug. Do not reintroduce them.
      `boundaryWallsFirst` are normalized in scene-schema, stored per voxel object
      in `scene.json` (legacy projects default to inside/off), included in the
      undo snapshot key, and restored when loading a project or re-entering the
-     studio. `tools/voxel-edit-check.mjs` (256 assertions) verifies ~3 inside
+     studio. `tools/voxel-edit-check.mjs` (270 assertions) verifies ~3 inside
      faces and inside placement without dimension growth, outside placement with
      one-axis growth and position compensation, None blocking boundary hits while
      occupied faces still select, Walls first overriding a block hit and turning
@@ -2889,9 +2889,9 @@ Each of these was a real bug. Do not reintroduce them.
    multi-selection, and configured bounds.** The five-tab toolbox became four:
    Brush, Shapes, Select, Paint. The Sculpt tab/panel/state/API were removed
    because the sphere brush with Place/Erase already covers raise/lower. Brush
-   has separate Placement (`Automatic` / `Only while moving`) and Speed
-   controls; the redundant Single-cell brush shape is gone, so Cube at size 0
-   is the default single-cell brush. The Speed slider runs from 5% to 200%
+   has separate Placement (`Automatic` / `Only while moving` /
+   `Single per click`) and Speed controls; the redundant Single-cell brush
+   shape is gone, so Cube at size 0 is the default single-cell brush. The Speed slider runs from 5% to 200%
    (lowest setting is 5% of baseline, under the requested 20% ceiling) and sits
    beside a number input accepting arbitrary 0.1–10000% values, including
    values between or beyond slider steps. 100% is the old build's 1% speed:
@@ -2901,7 +2901,9 @@ Each of these was a real bug. Do not reintroduce them.
    the brush under the current ray (building outward or digging deeper).
    Only while moving suppresses stationary placements and stamps solely as the
    pointer traverses cells, including no initial stamp on a stationary click.
-   Both modes use a frame-delta budget scaled linearly by the speed percentage
+   Single per click stamps once on pointerdown and never adds cells while
+   dragging, while still showing the moving preview. All modes use a
+   frame-delta budget scaled linearly by the speed percentage
    and capped against tab-switch jumps; 10000% restores the former 600 cells/s
    fast rate. Both Brush Size and Paint Size sliders have numeric inputs
    accepting 0–32 while the slider stays 0–16, so exact sizes beyond the
@@ -2929,18 +2931,41 @@ Each of these was a real bug. Do not reintroduce them.
    and Trim are disabled, brush/shape/paste previews and edits clip through
    `clipVoxelCellsToBounds`, stack/transform refuse out-of-bounds results, and
    scene3d's `applyVoxelVolumeResult` rejects dimension growth unless the
-   operation is an explicit resize. `autoGrow` (default true) and
-   `minDimensions` (default `[1,1,1]`) are normalized in scene-schema, saved on
+   operation is an explicit resize. Manual resizing also has per-axis
+   `Keep side fixed` anchors (`-X` / `Center` / `+X`, and Y/Z equivalents):
+   `-X` keeps the negative plane fixed while the positive side grows or shrinks
+   (`shift 0`, matrix compensated by `(new-old)/2`), `+X` keeps the positive
+   plane fixed (`shift new-old`, matrix compensated by `(old-new)/2`), and
+   Center moves both sides equally. Empty volumes compensate the matrix too so
+   the chosen fixed plane stays in world space, and an anchored shrink that
+   would cut off content on the fixed side is refused. `autoGrow` (default
+   true), `minDimensions` (default `[1,1,1]`) and `boundsAnchors` (default
+   `['center','center','center']`) are normalized in scene-schema, saved on
    voxel object records in `scene.json`, included in the history snapshot key,
    measured, and restored by undo/redo. Undo/redo shortcuts still run while a
    panel select/slider/input has focus. `tools/voxel-edit-check.mjs` has 256
    assertions and passes, covering all eight shape/origin drag combos,
-   Automatic hold/Only-while-moving placement, 100%-baseline speed scaling,
-   speed slider/input and brush/paint size inputs, fixed-bounds clipping,
-   manual bounds resize/minimum/undo/redo, schema defaults, multi-select
-   add/subtract, sphere brush shape, and screenshots
-   `out/voxel-edit-check/shape-drag.png`, `brush-preview.png`, `multi-select.png`,
-   `bounds-settings.png` and `studio.png`.
+   Automatic hold/Only-while-moving/Single-per-click placement,
+   100%-baseline speed scaling, speed slider/input and brush/paint size inputs,
+   fixed-bounds clipping, manual bounds resize/minimum/anchors/undo/redo,
+   schema defaults, multi-select add/subtract, sphere brush shape, and
+   screenshots `out/voxel-edit-check/shape-drag.png`, `brush-preview.png`,
+   `placement-single.png`, `multi-select.png`, `bounds-settings.png`,
+   `bounds-anchors.png` and `studio.png`.
+
+210. **Voxel Studio owns the viewport's framing shortcuts while active.**
+    The scene-level keyboard handler let unhandled keys fall through: `Home`
+    ran `fitScene()` on the whole scene and `G`/`R`/`S` started modal transforms
+    on hidden artwork, while double-clicking to place reset the orbit target to
+    the origin and fit the whole scene, leaving the edited voxel a tiny speck
+    that the 12x zoom ceiling could not bring back. While `voxelStudio.active()`
+    the global handler now calls the studio handler and returns regardless of
+    whether it consumed the key, except `Home` which calls
+    `frameVoxelStudioObject` on the active volume; the canvas `dblclick` does the
+    same reframe instead of `fitScene()`. Wheel zoom, orbit and pan remain live.
+    `tools/voxel-edit-check.mjs` asserts wheel zoom still changes zoom, `G` does
+    not create a modal, `Home` restores the studio camera's target/distance/zoom,
+    and double-click reframes the voxel rather than the scene.
 
 ## Retained textured-plane runtime
 
@@ -4455,11 +4480,13 @@ The toolbox uses tool approximations rather than text commands:
 
 - **Brush:** cube / sphere / cylinder / diamond shapes (Cube at size 0 is the
   default single-cell brush); Size slider 0..16 plus a 0..32 numeric input;
-  modes Place / Erase / Paint / Apply block; Placement Automatic or Only while
-  moving; Speed slider 5..200% plus a 0.1..10000% numeric input. 100% equals six
+  modes Place / Erase / Paint / Apply block; Placement Automatic, Only while
+  moving or Single per click; Speed slider 5..200% plus a 0.1..10000% numeric
+  input. 100% equals six
   stamps/s (the old 1% baseline); Automatic keeps stamping while held down,
   even stationary, and follows the pointer path while moving; Only while
-  moving stamps solely during pointer movement. Shift temporarily swaps Place
+  moving stamps solely during pointer movement; Single per click stamps once on
+  pointerdown and ignores drag movement. Shift temporarily swaps Place
   and Erase, one stroke is one undo entry. Right-drag orbits;
   Alt/middle/Shift navigation matches the editor.
 - **Shapes:** box (solid / hollow / walls), sphere/ellipsoid, cylinder (X/Y/Z
@@ -4485,8 +4512,10 @@ The toolbox uses tool approximations rather than text commands:
 - **Paint:** voxel paint (sphere brush with the same 0..16 slider + 0..32
   numeric size input, keeps block shape), face paint (writes a per-cell face
   colour override) and eyedropper.
-- **Bounds:** a topbar `Bounds…` button opens Size XYZ, Minimum size XYZ and
-  Auto-grow settings. Fixed bounds (Auto-grow off) clip edits/previews and
+- **Bounds:** a topbar `Bounds…` button opens Size XYZ, Minimum size XYZ,
+  per-axis Keep side fixed anchors (`-X/Center/+X`, etc.) and Auto-grow
+  settings. Anchors keep the chosen plane fixed in world space when resizing
+  the opposite side. Fixed bounds (Auto-grow off) clip edits/previews and
   disable Outside boundary and Trim; minimum size clamps manual resizing and
   Trim. Bounds settings undo/redo and persist in scene.json.
 - **Preview:** hover and drag previews draw a depth-sorted translucent ghost
@@ -4668,7 +4697,7 @@ than hidden behind a preview resolution drop:
   than using per-chunk `bufferSubData`; very sparse 100k+ face volumes still
   pay exposed-face O(n) work.
 
-Measured by `tools/voxel-edit-check.mjs` (256 assertions): cube mesh
+Measured by `tools/voxel-edit-check.mjs` (270 assertions): cube mesh
 6 faces/12 triangles/36 vertices; slab 6/12; wedge 5/8/24; mixed cube+slab
 culling gives 11 faces; a 4,368-cell mixed volume (4,697 faces, 9,364
 triangles) builds its full mesh in ~30 ms; browser studio entry isolates the
@@ -4679,7 +4708,8 @@ center origins with live previews, runs mirror, face paint, box/multi-region
 selection, copy/paste/rotate, sphere brush raise/erase, eyedropper, magic wand,
 stack, palette add/recolour, Automatic continuous hold and Only-while-moving
 placement, 100%-baseline speed scaling, fixed-bounds clipping, manual bounds
-resize/minimum/undo/redo, one-step drag-stroke undo, right-drag
+resize/minimum/anchors/undo/redo, studio framing shortcuts, one-step
+drag-stroke undo, right-drag
 orbit without edits, restores the camera/6 entries on Done, and round-trips
 slab/slope shapes through scene snapshots. It also checks the redesigned Add
 row (single Add button, Image option, Voxel category with From file/Blank, no
@@ -4888,7 +4918,7 @@ interpretable.
   distance, default Select mode, the Extrude label, placeholder selection and
   the sliding highlight's mid-transition position.
 
-- Voxel Studio checks: `node tools/voxel-edit-check.mjs` (256 assertions) covers
+- Voxel Studio checks: `node tools/voxel-edit-check.mjs` (270 assertions) covers
   block shape geometry (cubes, bottom/top slabs, all 16 slope direction/height
   combinations), mixed-shape face culling, partial-shape raycasts and slab
   collision height, auto-grow world-position compensation and Trim, brushes and
@@ -4897,13 +4927,14 @@ interpretable.
   copy/rotate/flip/paste/stack, palette add/recolour, face overrides, history
   digest and migration round-trip; browser: Edit-tool entry isolation,
   retained WebGL2, slab/slope placement, drag undo, paint undo, Automatic
-  continuous hold and Only-while-moving placement, default Cube size 0,
-  100%-baseline speed scaling, speed slider/input and brush/paint size numeric
-  inputs, drag shapes in corner and center origins with live ghost
+  continuous hold, Only-while-moving and Single-per-click placement, default
+  Cube size 0, 100%-baseline speed scaling, speed slider/input and brush/paint
+  size numeric inputs, drag shapes in corner and center origins with live ghost
   previews, removal of the redundant Sculpt tab, mirror, face paint,
   Shift-add/Alt-subtract multi-selection, sphere brush raise/erase, eyedropper,
-  wand, stack, bounds popover manual resize/minimum/auto-grow, fixed-size
-  clipping, bounds undo/redo and right-drag
+  wand, stack, bounds popover manual resize/minimum/auto-grow and per-axis
+  fixed-side anchors, fixed-size clipping, bounds undo/redo, studio-owned
+  Home/double-click framing and blocked G shortcut, and right-drag
   orbit, Done restoration, final 6-object scene, the redesigned Add dropdown
   and blank-voxel flow, inspector and context-menu Edit Voxel re-entry,
   Duplicate/Delete/Rename/visibility across voxel and non-voxel rows,
@@ -5745,7 +5776,7 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
     (brushes with Automatic/Only-while-moving placement and 5–200% speed slider/input, drag-sized
     box/sphere/cylinder/line shapes with corner/center origins, multi-region
     selection/clipboard, paint/face paint/eyedropper, mirror, palette, slabs
-    and slopes at 1/4..1, and persisted bounds size/minimum/auto-grow settings
+    and slopes at 1/4..1, and persisted bounds size/minimum/anchors/auto-grow settings
     heights) with immutable volumes and auto-grow compensation. Object rows
     have a right-click Edit Voxel/Duplicate/Delete menu, and Studio Fill
     supports solid, all-wall and chosen-wall modes. Performance is now numeric

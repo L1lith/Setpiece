@@ -233,9 +233,14 @@ export function clipVoxelCellsToBounds(cells, dimensions) {
  * must fit the resulting dimensions. Returns the same shift contract as
  * growVoxelVolume so selections move with the re-indexed cells.
  */
-export function resizeVoxelVolume(volume, dimensions, { minDimensions = [1, 1, 1] } = {}) {
+export function resizeVoxelVolume(volume, dimensions, { minDimensions = [1, 1, 1], anchors = null } = {}) {
   const oldDims = (volume.dimensions || [1, 1, 1]).slice();
   const floor = normalizedMinDimensions(minDimensions);
+  const anchorSource = Array.isArray(anchors) ? anchors : (anchors && typeof anchors === 'object' ? [anchors.x, anchors.y, anchors.z] : []);
+  const anchorModes = [0, 1, 2].map((axis) => {
+    const raw = anchorSource[axis];
+    return raw === 'min' || raw === 'max' || raw === 'center' ? raw : 'center';
+  });
   const target = [0, 1, 2].map((axis) => {
     const requested = Math.trunc(Number(Array.isArray(dimensions) ? dimensions[axis] : NaN));
     const base = Number.isFinite(requested) ? requested : oldDims[axis];
@@ -249,10 +254,25 @@ export function resizeVoxelVolume(volume, dimensions, { minDimensions = [1, 1, 1
       if (content > target[axis]) {
         throw new Error(`voxel content needs ${content} cells along ${'xyz'[axis]} (requested ${target[axis]})`);
       }
+      const anchor = anchorModes[axis];
       const desired = Math.floor((target[axis] - oldDims[axis]) / 2);
       const lower = -bounds.min[axis];
       const upper = target[axis] - 1 - bounds.max[axis];
-      shift[axis] = Math.max(lower, Math.min(upper, desired));
+      if (anchor === 'min') {
+        // The negative side stays where it is; any growth or shrink happens
+        // at the positive side (shift 0 leaves cell indices untouched).
+        shift[axis] = 0;
+      } else if (anchor === 'max') {
+        // The positive side stays where it is; expansion adds at the negative
+        // side and shrinkage consumes empty cells there.
+        shift[axis] = target[axis] - oldDims[axis];
+      } else {
+        shift[axis] = Math.max(lower, Math.min(upper, desired));
+      }
+      if (shift[axis] < lower || shift[axis] > upper) {
+        const side = anchor === 'min' ? `-${'xyz'[axis]}` : `+${'xyz'[axis]}`;
+        throw new Error(`voxel content does not fit ${target[axis]} cells along ${'xyz'[axis]} with ${side} fixed`);
+      }
     }
   }
   if (target.every((value, axis) => value === oldDims[axis]) && shift.every((value) => value === 0)) {
@@ -261,7 +281,11 @@ export function resizeVoxelVolume(volume, dimensions, { minDimensions = [1, 1, 1
   const cellSize = Math.max(1e-6, Number(volume.cellSize) || 1);
   const localOffset = bounds
     ? [0, 1, 2].map((axis) => -(shift[axis] + (oldDims[axis] - target[axis]) / 2) * cellSize)
-    : [0, 0, 0];
+    : [0, 1, 2].map((axis) => {
+      if (anchorModes[axis] === 'min') return (target[axis] - oldDims[axis]) / 2 * cellSize;
+      if (anchorModes[axis] === 'max') return (oldDims[axis] - target[axis]) / 2 * cellSize;
+      return 0;
+    });
   const cells = (volume.cells || []).map((cell) => {
     const next = cloneCell(cell);
     next.x += shift[0];

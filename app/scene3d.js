@@ -73,6 +73,7 @@ import {
   normalizeVoxelBoundaryWallsFirst,
   normalizeVoxelAutoGrow,
   normalizeVoxelMinDimensions,
+  normalizeVoxelBoundsAnchors,
   objectToDocument,
   normalizeOptionalSections,
   migrateSceneDocument,
@@ -1270,6 +1271,7 @@ function restoreHistorySnapshot(snapshot) {
     ...object,
     matrix: object.matrix.slice(),
     minDimensions: Array.isArray(object.minDimensions) ? object.minDimensions.slice() : object.minDimensions,
+    boundsAnchors: Array.isArray(object.boundsAnchors) ? object.boundsAnchors.slice() : object.boundsAnchors,
     partTransforms: object.partTransforms
       ? JSON.parse(JSON.stringify(object.partTransforms))
       : undefined,
@@ -4094,6 +4096,13 @@ function frameVoxelStudioObject(object) {
   state.view.orthoHeight = radius * 2.4;
 }
 
+function reframeActiveVoxelStudio() {
+  const objectId = voxelStudio?.api?.()?.objectId;
+  const object = objectId ? state.objects.find((entry) => entry.id === objectId) : null;
+  if (object?.kind === 'voxel') frameVoxelStudioObject(object);
+  requestFullRender();
+}
+
 function applyVoxelVolumeResult(objectId, result, { history = false, before = null } = {}) {
   const object = state.objects.find((entry) => entry.id === objectId);
   if (!object || object.kind !== 'voxel' || !result?.volume) return false;
@@ -4183,12 +4192,17 @@ function initVoxelStudio() {
       }
       const nextAutoGrow = normalizeVoxelAutoGrow(settings.autoGrow);
       const nextMin = normalizeVoxelMinDimensions(settings.minDimensions);
+      const nextAnchors = normalizeVoxelBoundsAnchors(settings.boundsAnchors ?? object.boundsAnchors);
       if (object.autoGrow !== nextAutoGrow) {
         object.autoGrow = nextAutoGrow;
         changed = true;
       }
       if ((object.minDimensions || [1, 1, 1]).join(',') !== nextMin.join(',')) {
         object.minDimensions = nextMin;
+        changed = true;
+      }
+      if ((object.boundsAnchors || ['center', 'center', 'center']).join(',') !== nextAnchors.join(',')) {
+        object.boundsAnchors = nextAnchors;
         changed = true;
       }
       if (!nextAutoGrow && normalizeVoxelBoundaryMode(object.boundaryMode) === 'outside') {
@@ -4322,6 +4336,7 @@ function addVoxelVolumeObject(volume, options = {}) {
     boundaryWallsFirst: false,
     autoGrow: true,
     minDimensions: [1, 1, 1],
+    boundsAnchors: ['center', 'center', 'center'],
   };
   insertNewObject(object, { historyBefore, select: true });
   requestRender(1);
@@ -21536,6 +21551,7 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
     base.boundaryWallsFirst = normalizeVoxelBoundaryWallsFirst(entry.boundaryWallsFirst);
     base.autoGrow = normalizeVoxelAutoGrow(entry.autoGrow);
     base.minDimensions = normalizeVoxelMinDimensions(entry.minDimensions);
+    base.boundsAnchors = normalizeVoxelBoundsAnchors(entry.boundsAnchors);
   }
   if (kind === 'voxel' && entry.voxel) base.voxel = entry.voxel;
 
@@ -23104,7 +23120,16 @@ window.addEventListener('keydown', (event) => {
     closeObjectContextMenu();
     return;
   }
-  if (voxelStudio?.active() && voxelStudio.handleKeyDown(event)) return;
+  if (voxelStudio?.active()) {
+    if (voxelStudio.handleKeyDown(event)) return;
+    // Scene shortcuts must not leak into the studio: Home used to fit the whole
+    // scene and G/R/S transformed the hidden artwork while editing voxels.
+    if (event.key === 'Home') {
+      event.preventDefault();
+      reframeActiveVoxelStudio();
+    }
+    return;
+  }
   if (state.playback?.active) return;
   if (!exportBackdrop.hidden) return;
   if (filesDialogEl && !filesDialogEl.hidden) return;
@@ -23227,6 +23252,12 @@ window.addEventListener('keydown', (event) => {
 });
 
 canvas.addEventListener('dblclick', () => {
+  if (voxelStudio?.active()) {
+    // Double-clicking to place must not reset the orbit to the whole scene and
+    // leave the edited voxel as a tiny speck; reframe the active volume instead.
+    reframeActiveVoxelStudio();
+    return;
+  }
   if (state.view.mode === 'orbit') {
     state.view.target = [0, 0, 0];
     state.view.zoom = 1;
@@ -24784,6 +24815,7 @@ window.__scene3d = {
         boundaryWallsFirst: object.kind === 'voxel' ? object.boundaryWallsFirst === true : null,
         autoGrow: object.kind === 'voxel' ? normalizeVoxelAutoGrow(object.autoGrow) : null,
         minDimensions: object.kind === 'voxel' ? normalizeVoxelMinDimensions(object.minDimensions) : null,
+        boundsAnchors: object.kind === 'voxel' ? normalizeVoxelBoundsAnchors(object.boundsAnchors) : null,
         voxel: (() => {
           if (object.kind !== 'voxel' || !object.voxel) return null;
           const stats = voxelMeshStats(object.voxel);

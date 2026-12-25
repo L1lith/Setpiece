@@ -2108,6 +2108,11 @@
     background: #1b1d21; color: var(--text); border: 1px solid var(--line);
     border-radius: 5px; padding: 4px 5px; font: inherit; font-size: 11px; outline: none;
   }
+  .voxel-bounds-anchors { display: flex; flex-direction: column; gap: 5px; }
+  .voxel-bounds-anchor-row { display: grid; grid-template-columns: 14px minmax(0, 1fr); align-items: center; gap: 6px; color: var(--faint); font-size: 10.5px; }
+  .voxel-bounds-seg { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+  .voxel-bounds-seg button { padding: 4px 0; font-size: 10.5px; }
+  .voxel-bounds-seg button[aria-pressed="true"] { background: #2b3a57; border-color: #4d6fa9; color: #fff; }
   .voxel-bounds-toggle { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 11.5px; cursor: pointer; }
   .voxel-bounds-toggle input { accent-color: var(--accent); }
   .voxel-bounds-actions { display: flex; justify-content: flex-end; gap: 6px; }
@@ -3036,6 +3041,26 @@
           <label><span>Z</span><input type="number" id="voxel-bounds-min-z" min="1" max="512" step="1" value="1"></label>
         </div>
       </div>
+      <div class="voxel-bounds-field">
+        <span class="voxel-bounds-label">Keep side fixed</span>
+        <div class="voxel-bounds-anchors">
+          <div class="voxel-bounds-anchor-row"><span>X</span><div class="voxel-bounds-seg">
+            <button type="button" data-bounds-anchor-axis="x" data-bounds-anchor="min" aria-pressed="false" title="Keep the -X side fixed; the +X side grows or shrinks">-X</button>
+            <button type="button" data-bounds-anchor-axis="x" data-bounds-anchor="center" aria-pressed="true" title="Both X sides move equally">Center</button>
+            <button type="button" data-bounds-anchor-axis="x" data-bounds-anchor="max" aria-pressed="false" title="Keep the +X side fixed; the -X side grows or shrinks">+X</button>
+          </div></div>
+          <div class="voxel-bounds-anchor-row"><span>Y</span><div class="voxel-bounds-seg">
+            <button type="button" data-bounds-anchor-axis="y" data-bounds-anchor="min" aria-pressed="false" title="Keep the -Y side fixed; the +Y side grows or shrinks">-Y</button>
+            <button type="button" data-bounds-anchor-axis="y" data-bounds-anchor="center" aria-pressed="true" title="Both Y sides move equally">Center</button>
+            <button type="button" data-bounds-anchor-axis="y" data-bounds-anchor="max" aria-pressed="false" title="Keep the +Y side fixed; the -Y side grows or shrinks">+Y</button>
+          </div></div>
+          <div class="voxel-bounds-anchor-row"><span>Z</span><div class="voxel-bounds-seg">
+            <button type="button" data-bounds-anchor-axis="z" data-bounds-anchor="min" aria-pressed="false" title="Keep the -Z side fixed; the +Z side grows or shrinks">-Z</button>
+            <button type="button" data-bounds-anchor-axis="z" data-bounds-anchor="center" aria-pressed="true" title="Both Z sides move equally">Center</button>
+            <button type="button" data-bounds-anchor-axis="z" data-bounds-anchor="max" aria-pressed="false" title="Keep the +Z side fixed; the -Z side grows or shrinks">+Z</button>
+          </div></div>
+        </div>
+      </div>
       <label class="voxel-bounds-toggle">
         <input type="checkbox" id="voxel-bounds-auto-grow" checked>
         Auto-grow
@@ -3104,6 +3129,7 @@
           <select id="voxel-brush-placement" aria-label="Brush placement mode">
             <option value="auto">Automatic</option>
             <option value="moving">Only while moving</option>
+            <option value="single">Single per click</option>
           </select>
         </div>
         <div class="voxel-field"><span>Speed</span>
@@ -3115,7 +3141,7 @@
         <div class="voxel-field" id="voxel-brush-axis-row" hidden><span>Axis</span>
           <select id="voxel-brush-axis"><option value="y">Y</option><option value="x">X</option><option value="z">Z</option></select>
         </div>
-        <div class="voxel-hint">Automatic keeps placing while held at the Speed rate; Only while moving places just while dragging. Cube at size 0 is a single cell. Shift erases. Right-drag orbits.</div>
+        <div class="voxel-hint">Automatic keeps placing while held at the Speed rate; Only while moving places just while dragging; Single stamps once per click. Cube at size 0 is a single cell. Shift erases. Right-drag orbits.</div>
       </div>
 
       <div class="voxel-tool-panel" data-voxel-panel="shape" hidden>

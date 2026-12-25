@@ -57,6 +57,7 @@ import {
   normalizeVoxelAutoGrow,
   normalizeVoxelBoundaryMode,
   normalizeVoxelBoundaryWallsFirst,
+  normalizeVoxelBoundsAnchors,
   normalizeVoxelMinDimensions,
   objectToDocument,
   VOXEL_BOUNDARY_MODES,
@@ -296,8 +297,49 @@ check(minTrim.resized && minTrim.volume.dimensions.join('x') === '4x4x4',
   'Trim respects the minimum bounds size');
 check(normalizeVoxelAutoGrow(undefined) === true && normalizeVoxelAutoGrow(false) === false
   && normalizeVoxelMinDimensions([3, 0, '7']).join(',') === '3,1,7'
-  && normalizeVoxelMinDimensions(undefined).join(',') === '1,1,1',
-'bounds schema normalizers default auto-grow on and minimum size to 1');
+  && normalizeVoxelMinDimensions(undefined).join(',') === '1,1,1'
+  && normalizeVoxelBoundsAnchors({ x: 'min', y: 'MAX', z: 'bogus' }).join(',') === 'min,max,center'
+  && normalizeVoxelBoundsAnchors(undefined).join(',') === 'center,center,center',
+'bounds schema normalizers default auto-grow on, minimum size to 1 and anchors to center');
+
+// Per-side anchors: keep the chosen plane fixed in world space while the
+// opposite side grows or shrinks.
+const anchoredSource = {
+  dimensions: [8, 8, 8],
+  palette: ['#ffffff'],
+  cellSize: 1,
+  cells: [{ x: 2, y: 2, z: 2, c: 0 }],
+};
+const anchorMin = resizeVoxelVolume(anchoredSource, [12, 8, 8], { anchors: ['min', 'center', 'center'] });
+const anchorMinWorld = [anchorMin.volume.cells[0].x - 6 + 0.5 + anchorMin.localOffset[0]];
+const anchorMinOldWorld = [anchoredSource.cells[0].x - 4 + 0.5];
+check(anchorMin.shift[0] === 0 && near(anchorMin.localOffset[0], 2)
+  && near(anchorMinWorld[0], anchorMinOldWorld[0]),
+'min anchor keeps the -X side and voxel world position fixed while +X grows');
+const anchorMax = resizeVoxelVolume(anchoredSource, [12, 8, 8], { anchors: ['max', 'center', 'center'] });
+const anchorMaxWorld = [anchorMax.volume.cells[0].x - 6 + 0.5 + anchorMax.localOffset[0]];
+check(anchorMax.shift[0] === 4 && near(anchorMax.localOffset[0], -2)
+  && near(anchorMaxWorld[0], anchorMinOldWorld[0]),
+'max anchor keeps the +X side and voxel world position fixed while -X grows');
+let minAnchorRejected = false;
+try {
+  resizeVoxelVolume({
+    dimensions: [8, 1, 1], palette: ['#fff'], cellSize: 1, cells: [{ x: 7, y: 0, z: 0, c: 0 }],
+  }, [4, 1, 1], { anchors: ['min', 'center', 'center'] });
+} catch { minAnchorRejected = true; }
+const maxAnchorShrink = resizeVoxelVolume({
+  dimensions: [8, 1, 1], palette: ['#fff'], cellSize: 1, cells: [{ x: 7, y: 0, z: 0, c: 0 }],
+}, [4, 1, 1], { anchors: ['max', 'center', 'center'] });
+check(minAnchorRejected && maxAnchorShrink.volume.cells[0].x === 3,
+  'anchored resize refuses a fixed side whose content overflows and allows the other side');
+const emptyAnchorMin = resizeVoxelVolume({
+  dimensions: [8, 8, 8], palette: ['#fff'], cellSize: 1, cells: [],
+}, [10, 8, 8], { anchors: ['min', 'center', 'center'] });
+const emptyAnchorMax = resizeVoxelVolume({
+  dimensions: [8, 8, 8], palette: ['#fff'], cellSize: 1, cells: [],
+}, [10, 8, 8], { anchors: ['max', 'center', 'center'] });
+check(near(emptyAnchorMin.localOffset[0], 1) && near(emptyAnchorMax.localOffset[0], -1),
+  'empty volume resize keeps the chosen fixed side in world space too');
 
 // Selection fill helpers: solid, all six walls and named wall subsets.
 const fillSolid = selectionFillCells([0, 0, 0], [2, 2, 2], { mode: 'solid' });
@@ -529,9 +571,9 @@ try {
   check(studio.tabs.join('|') === 'brush|shape|select|paint' && studio.swatches >= 2,
     `toolbox has Brush/Shapes/Select/Paint and palette, with no redundant Sculpt tab (${studio.tabs.join(', ')})`);
   check(!studio.hasSculptPanel, 'Sculpt tool and panel are removed');
-  check(studio.brushPlacementOptions.join('|') === 'auto|moving' && studio.shapeOriginOptions.join('|') === 'corner|center'
+  check(studio.brushPlacementOptions.join('|') === 'auto|moving|single' && studio.shapeOriginOptions.join('|') === 'corner|center'
     && !studio.hasRemovedShapeSize,
-  'brush placement offers Automatic and Only while moving; shape origin replaces fixed size inputs');
+  'brush placement offers Automatic, Only while moving and Single per click; shape origin replaces fixed size inputs');
   check(studio.brushShapeOptions.join('|') === 'cube|sphere|cylinder|diamond'
     && studio.defaultBrush.shape === 'cube' && studio.defaultBrush.radius === 0
     && studio.defaultBrush.placement === 'auto',
@@ -628,8 +670,75 @@ try {
   const autoUndone = await getDocObject();
   check(autoUndone.voxel.cells.length === autoBefore.voxel.cells.length,
     'one undo restores the continuous Automatic hold');
+  // Single per click stamps once on press; dragging only moves the preview.
+  await page.select('#voxel-brush-placement', 'single');
+  const singleBefore = await getDocObject();
+  await page.mouse.move(strokePoint.x - 45, strokePoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await page.screenshot({ path: join(OUT, 'placement-single.png'), timeout: 20_000 });
+  await page.mouse.down();
+  await page.mouse.move(strokePoint.x + 45, strokePoint.y, { steps: 8 });
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  const singleState = await page.evaluate(() => {
+    const state = window.__scene3d.voxelStudioState();
+    return { placement: state.brush.placement, previewCells: state.previewCells };
+  });
+  await page.mouse.up();
+  await new Promise((resolve) => setTimeout(resolve, 280));
+  const singleAfter = await getDocObject();
+  check(singleState.placement === 'single' && singleState.previewCells === 1
+    && singleAfter.voxel.cells.length === singleBefore.voxel.cells.length + 1,
+  `Single per click stamps once even while dragging (${singleBefore.voxel.cells.length} -> ${singleAfter.voxel.cells.length})`);
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 240));
+  check((await getDocObject()).voxel.cells.length === singleBefore.voxel.cells.length,
+    'undo restores the Single per click stamp');
+  await page.select('#voxel-brush-placement', 'auto');
   const brushAutoState = await page.evaluate(() => window.__scene3d.voxelStudioState().brush.placement);
-  check(brushAutoState === 'auto', 'brush placement remains automatic');
+  check(brushAutoState === 'auto', 'brush placement switches back to automatic');
+
+  // Scene shortcuts cannot leak into Voxel Studio: Home/double-click reframe the
+  // active voxel instead of fitting the whole scene, and G/R/S do not start a
+  // modal transform on the hidden artwork.
+  const studioCamera = await page.evaluate(() => JSON.parse(JSON.stringify(window.__scene3d.measure().view)));
+  await page.evaluate(() => {
+    const canvas = document.getElementById('view');
+    canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: 720, bubbles: true, cancelable: true }));
+  });
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  const zoomedStudio = await page.evaluate(() => window.__scene3d.measure().view.zoom);
+  check(zoomedStudio < studioCamera.zoom, `wheel zoom still works in Voxel Studio (${zoomedStudio})`);
+  await page.evaluate(() => {
+    const canvas = document.getElementById('view');
+    canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: 420, shiftKey: true, bubbles: true, cancelable: true }));
+  });
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  await page.keyboard.press('KeyG');
+  await new Promise((resolve) => setTimeout(resolve, 140));
+  const studioModal = await page.evaluate(() => window.__scene3d.measure().modal);
+  check(studioModal === null, 'scene grab shortcut does not start while Voxel Studio is active');
+  await page.keyboard.press('Home');
+  await new Promise((resolve) => setTimeout(resolve, 260));
+  const homeStudio = await page.evaluate(() => JSON.parse(JSON.stringify(window.__scene3d.measure().view)));
+  const homeTargetMatches = homeStudio.target.every((value, axis) => Math.abs(value - studioCamera.target[axis]) < 1e-3);
+  check(homeStudio.zoom === 1 && homeTargetMatches
+    && Math.abs(homeStudio.distance - studioCamera.distance) < 1e-3,
+  `Home reframes the active voxel instead of fitting the whole scene (${JSON.stringify({ homeStudio, studioCamera })})`);
+  await page.evaluate(() => {
+    const canvas = document.getElementById('view');
+    canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: 600, bubbles: true, cancelable: true }));
+  });
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  await page.evaluate(() => {
+    document.getElementById('view').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+  });
+  await new Promise((resolve) => setTimeout(resolve, 240));
+  const dblStudio = await page.evaluate(() => JSON.parse(JSON.stringify(window.__scene3d.measure().view)));
+  const dblTargetMatches = dblStudio.target.every((value, axis) => Math.abs(value - studioCamera.target[axis]) < 1e-3);
+  check(dblStudio.zoom === 1 && dblTargetMatches,
+    'double-clicking in Voxel Studio reframes the active voxel rather than resetting to the whole scene');
 
   // Speed slider + arbitrary value input, and numeric brush/paint size inputs.
   await page.$eval('#voxel-brush-speed-input', (el) => { el.value = '37.5'; el.dispatchEvent(new Event('input', { bubbles: true })); });
@@ -724,11 +833,15 @@ try {
     depth: Number(document.getElementById('voxel-bounds-depth').value),
     min: ['x', 'y', 'z'].map((axis) => Number(document.getElementById(`voxel-bounds-min-${axis}`).value)),
     autoGrow: document.getElementById('voxel-bounds-auto-grow').checked,
+    anchorButtons: document.querySelectorAll('[data-bounds-anchor-axis]').length,
+    anchors: ['x', 'y', 'z'].map((axis) => document.querySelector(`[data-bounds-anchor-axis="${axis}"][aria-pressed="true"]`)?.dataset.boundsAnchor),
     state: window.__scene3d.voxelStudioState().bounds,
   }));
   check(boundsUi.width === boundsDims[0] && boundsUi.height === boundsDims[1] && boundsUi.depth === boundsDims[2]
-    && boundsUi.min.join(',') === '1,1,1' && boundsUi.autoGrow === true && boundsUi.state.open === true,
-  `Bounds popover opens with the current size, minimum and auto-grow (${JSON.stringify(boundsUi)})`);
+    && boundsUi.min.join(',') === '1,1,1' && boundsUi.autoGrow === true && boundsUi.state.open === true
+    && boundsUi.anchorButtons === 9 && boundsUi.anchors.join(',') === 'center,center,center'
+    && boundsUi.state.anchors.join(',') === 'center,center,center',
+  `Bounds popover opens with size, minimum, fixed-side anchors and auto-grow (${JSON.stringify(boundsUi)})`);
   await page.screenshot({ path: join(OUT, 'bounds-settings.png'), timeout: 20_000 });
   await page.$eval('#voxel-bounds-auto-grow', (el) => { el.checked = false; el.dispatchEvent(new Event('change', { bubbles: true })); });
   const fixedHint = await page.evaluate(() => document.getElementById('voxel-bounds-hint').textContent);
@@ -1371,7 +1484,13 @@ try {
     await page.click('#voxel-bounds-settings');
     await page.waitForFunction(() => !document.getElementById('voxel-bounds-popover').hidden, { timeout: 5_000 });
   };
-  const applyBoundsPopover = async ({ size, min, autoGrow } = {}) => {
+  const applyBoundsPopover = async ({ size, min, autoGrow, anchors, screenshot } = {}) => {
+    if (anchors) {
+      for (let i = 0; i < 3; i++) {
+        const axis = 'xyz'[i];
+        await page.click(`[data-bounds-anchor-axis="${axis}"][data-bounds-anchor="${anchors[i]}"]`);
+      }
+    }
     if (size) {
       const ids = ['voxel-bounds-width', 'voxel-bounds-height', 'voxel-bounds-depth'];
       for (let i = 0; i < 3; i++) await page.$eval(`#${ids[i]}`, (el, value) => { el.value = String(value); }, size[i]);
@@ -1381,6 +1500,7 @@ try {
       for (let i = 0; i < 3; i++) await page.$eval(`#${ids[i]}`, (el, value) => { el.value = String(value); }, min[i]);
     }
     if (autoGrow != null) await page.$eval('#voxel-bounds-auto-grow', (el, checked) => { el.checked = checked; el.dispatchEvent(new Event('change', { bubbles: true })); }, autoGrow);
+    if (screenshot) await page.screenshot({ path: join(OUT, screenshot), timeout: 20_000 });
     await page.click('#voxel-bounds-apply');
     await page.waitForFunction(() => document.getElementById('voxel-bounds-popover').hidden, { timeout: 5_000 });
   };
@@ -1394,7 +1514,26 @@ try {
       state,
       docAutoGrow: object?.autoGrow,
       docMin: object?.minDimensions,
+      docAnchors: object?.boundsAnchors,
       dims: object?.voxel?.dimensions,
+    };
+  });
+  const boundsWorld = async () => page.evaluate(async () => {
+    const ed = window.__scene3d;
+    const snap = await ed.sceneSnapshot();
+    const doc = snap.doc || snap.scene || snap;
+    const object = doc.objects.find((entry) => entry.id === ed.voxelStudioState().objectId);
+    const matrix = object?.matrix || [];
+    const translation = [matrix[12] || 0, matrix[13] || 0, matrix[14] || 0];
+    const dims = (object?.voxel?.dimensions || [1, 1, 1]).slice();
+    const cell = Number(object?.voxel?.cellSize) || 1;
+    return {
+      dims,
+      anchors: object?.boundsAnchors,
+      bounds: [0, 1, 2].map((axis) => ({
+        min: translation[axis] - dims[axis] * cell / 2,
+        max: translation[axis] + dims[axis] * cell / 2,
+      })),
     };
   });
   await openBoundsPopover();
@@ -1440,6 +1579,49 @@ try {
     && restoredBlank.state.minDimensions.join(',') === '1,1,1'
     && restoredBlank.state.autoGrow === true,
   'bounds settings restore the 8x8x8 growable blank volume');
+
+  // Per-side anchors: resizing with -X fixed keeps the world-space min side
+  // in place while +X grows; +X fixed then keeps that max side in place when
+  // shrinking back. Anchors round-trip through scene.json and undo/redo.
+  const anchorBase = await boundsWorld();
+  await openBoundsPopover();
+  await applyBoundsPopover({
+    size: [12, 8, 8],
+    anchors: ['min', 'center', 'center'],
+    screenshot: 'bounds-anchors.png',
+  });
+  const anchorMinWorld = await boundsWorld();
+  check(anchorMinWorld.dims.join('x') === '12x8x8'
+    && anchorMinWorld.anchors?.join(',') === 'min,center,center'
+    && Math.abs(anchorMinWorld.bounds[0].min - anchorBase.bounds[0].min) < 1e-4
+    && Math.abs(anchorMinWorld.bounds[0].max - (anchorBase.bounds[0].max + 4)) < 1e-4
+    && Math.abs(anchorMinWorld.bounds[1].min - anchorBase.bounds[1].min) < 1e-4
+    && Math.abs(anchorMinWorld.bounds[2].max - anchorBase.bounds[2].max) < 1e-4,
+  `-X fixed grows only the +X side and persists boundsAnchors (${JSON.stringify({ anchorBase, anchorMinWorld })})`);
+  await openBoundsPopover();
+  await applyBoundsPopover({ size: [8, 8, 8], anchors: ['max', 'center', 'center'] });
+  const anchorMaxWorld = await boundsWorld();
+  check(anchorMaxWorld.dims.join('x') === '8x8x8'
+    && anchorMaxWorld.anchors?.join(',') === 'max,center,center'
+    && Math.abs(anchorMaxWorld.bounds[0].max - anchorMinWorld.bounds[0].max) < 1e-4
+    && Math.abs(anchorMaxWorld.bounds[0].min - (anchorMinWorld.bounds[0].min + 4)) < 1e-4,
+  `+X fixed shrinks only the -X side (${JSON.stringify(anchorMaxWorld)})`);
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 240));
+  const anchorUndone = await boundsWorld();
+  check(anchorUndone.dims.join('x') === '12x8x8' && anchorUndone.anchors?.join(',') === 'min,center,center'
+    && Math.abs(anchorUndone.bounds[0].min - anchorBase.bounds[0].min) < 1e-4,
+  'undo restores the anchored bounds and fixed side');
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 240));
+  const anchorBaseRestored = await boundsWorld();
+  check(anchorBaseRestored.dims.join('x') === '8x8x8'
+    && anchorBaseRestored.anchors?.join(',') === 'center,center,center',
+  'second undo restores center anchors and the original size');
   await page.click('#voxel-done');
   await new Promise((resolve) => setTimeout(resolve, 400));
 
