@@ -2954,7 +2954,6 @@
         <button type="button" data-voxel-tool="shape" aria-pressed="false" title="Shapes">Shapes</button>
         <button type="button" data-voxel-tool="select" aria-pressed="false" title="Select and clipboard">Select</button>
         <button type="button" data-voxel-tool="paint" aria-pressed="false" title="Paint and eyedropper">Paint</button>
-        <button type="button" data-voxel-tool="sculpt" aria-pressed="false" title="Terrain sculpt">Sculpt</button>
       </div>
       <span class="voxel-top-spacer"></span>
       <div class="voxel-mirror" role="group" aria-label="Mirror axes">
@@ -3029,10 +3028,16 @@
           <input type="range" id="voxel-brush-size" min="0" max="16" value="1">
           <b id="voxel-brush-size-value">1</b>
         </div>
+        <div class="voxel-field"><span>Speed</span>
+          <select id="voxel-brush-speed" aria-label="Brush placement speed">
+            <option value="auto">Automatic</option>
+            <option value="single">Single per click</option>
+          </select>
+        </div>
         <div class="voxel-field" id="voxel-brush-axis-row" hidden><span>Axis</span>
           <select id="voxel-brush-axis"><option value="y">Y</option><option value="x">X</option><option value="z">Z</option></select>
         </div>
-        <div class="voxel-hint">Left-drag places the current block. Shift erases. Right-drag orbits.</div>
+        <div class="voxel-hint">Automatic places continuously while dragging; Single stamps once per click. Shift erases. Right-drag orbits.</div>
       </div>
 
       <div class="voxel-tool-panel" data-voxel-panel="shape" hidden>
@@ -3044,6 +3049,12 @@
             <option value="line">Line</option>
           </select>
         </div>
+        <div class="voxel-field"><span>From</span>
+          <select id="voxel-shape-origin" aria-label="Shape origin">
+            <option value="corner">Corners</option>
+            <option value="center">Center</option>
+          </select>
+        </div>
         <div class="voxel-field" id="voxel-box-mode-row"><span>Fill</span>
           <select id="voxel-box-mode">
             <option value="fill">Solid</option>
@@ -3051,16 +3062,10 @@
             <option value="walls">Walls</option>
           </select>
         </div>
-        <div class="voxel-field" id="voxel-shape-radius-row" hidden><span>Radius</span>
-          <input type="number" id="voxel-shape-radius" min="1" max="32" value="2">
-        </div>
-        <div class="voxel-field" id="voxel-shape-height-row" hidden><span>Height</span>
-          <input type="number" id="voxel-shape-height" min="1" max="512" value="3">
-        </div>
         <div class="voxel-field" id="voxel-shape-axis-row" hidden><span>Axis</span>
           <select id="voxel-shape-axis"><option value="y">Y</option><option value="x">X</option><option value="z">Z</option></select>
         </div>
-        <div class="voxel-hint">Click the start cell, then the end cell. Cylinder places on one click from its base. Esc cancels the anchor.</div>
+        <div class="voxel-hint">Drag to size the shape and release to place. Corners starts at one corner; Center stretches symmetrically from the clicked cell. Esc or right-click cancels.</div>
       </div>
 
       <div class="voxel-tool-panel" data-voxel-panel="select" hidden>
@@ -3108,6 +3113,7 @@
           <button type="button" id="voxel-flip-z" title="Mirror selection in Z">Flip Z</button>
         </div>
         <div class="voxel-info" id="voxel-selection-info">No selection</div>
+        <div class="voxel-hint">Drag a box or click with Magic wand. Shift adds to the selection; Alt removes.</div>
       </div>
 
       <div class="voxel-tool-panel" data-voxel-panel="paint" hidden>
@@ -3125,19 +3131,6 @@
         <div class="voxel-hint">Voxel paint recolours cells and keeps their block shape. Face paint overrides one face. Eyedropper copies a voxel colour into the palette colour.</div>
       </div>
 
-      <div class="voxel-tool-panel" data-voxel-panel="sculpt" hidden>
-        <div class="voxel-field"><span>Mode</span>
-          <select id="voxel-sculpt-mode">
-            <option value="raise">Raise</option>
-            <option value="lower">Lower</option>
-          </select>
-        </div>
-        <div class="voxel-field"><span>Size</span>
-          <input type="range" id="voxel-sculpt-size" min="1" max="16" value="1">
-          <b id="voxel-sculpt-size-value">1</b>
-        </div>
-        <div class="voxel-hint">Raise places the current block in a sphere brush; Lower removes a sphere of cells.</div>
-      </div>
     </div>
 
     <div class="voxel-palette-panel">

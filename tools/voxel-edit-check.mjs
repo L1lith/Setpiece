@@ -21,6 +21,7 @@ import {
   brushCells,
   boxShapeCells,
   copyVoxelSelection,
+  cylinderBoundsCells,
   cylinderShapeCells,
   eraseVoxelCells,
   growVoxelVolume,
@@ -31,6 +32,7 @@ import {
   replaceVoxelColor,
   selectionBounds,
   selectionFillCells,
+  sphereBoundsCells,
   sphereShapeCells,
   stackVoxelClipboard,
   transformVoxelClipboard,
@@ -231,6 +233,18 @@ check(boxShapeCells([0, 0, 0], [1, 1, 1], 'fill').length === 8
   && boxShapeCells([0, 0, 0], [2, 2, 2], 'walls').length === 24, 'box shape modes');
 check(sphereShapeCells([0, 0, 0], 1).length === 19, 'sphere shape radius 1');
 check(cylinderShapeCells([0, 0, 0], 1, 3, 'y').length === 27, 'cylinder shape radius 1 height 3');
+const sphere3 = sphereBoundsCells([0, 0, 0], [2, 2, 2]);
+const sphere1 = sphereBoundsCells([4, 4, 4], [4, 4, 4]);
+check(sphere3.length === 19 && sphere1.length === 1
+  && sphere3.every((cell) => cell.x >= 0 && cell.x <= 2 && cell.y >= 0 && cell.y <= 2 && cell.z >= 0 && cell.z <= 2),
+'sphere bounds fill a 3³ cube as 19 cells and a single cell as 1');
+const cylinder3 = cylinderBoundsCells([0, 0, 0], [2, 2, 2], 'y');
+const cylinderFlat = cylinderBoundsCells([0, 0, 0], [4, 0, 0], 'x');
+const cylinderLong = cylinderBoundsCells([0, 0, 0], [4, 2, 4], 'x');
+check(cylinder3.length === 27 && cylinderFlat.length === 5
+  && cylinderLong.length === 55
+  && cylinderLong.every((cell) => cell.x >= 0 && cell.x <= 4 && cell.y >= 0 && cell.y <= 2 && cell.z >= 0 && cell.z <= 4),
+'cylinder bounds follow their axis and cross-section ellipse');
 const line = lineCells([0, 0, 0], [4, 0, 0]);
 check(line.length === 5 && line[0].x === 0 && line[4].x === 4, 'line shape cells');
 
@@ -431,8 +445,12 @@ try {
     state: window.__scene3d.voxelStudioState(),
     bodyClass: document.body.classList.contains('voxel-studio-active'),
     rootHidden: document.getElementById('voxel-studio').hidden,
-    tabs: document.querySelectorAll('[data-voxel-tool]').length,
+    tabs: [...document.querySelectorAll('[data-voxel-tool]')].map((button) => button.dataset.voxelTool),
     swatches: document.querySelectorAll('.voxel-swatch').length,
+    brushSpeedOptions: [...document.querySelectorAll('#voxel-brush-speed option')].map((option) => option.value),
+    shapeOriginOptions: [...document.querySelectorAll('#voxel-shape-origin option')].map((option) => option.value),
+    hasRemovedShapeSize: Boolean(document.querySelector('#voxel-shape-radius') || document.querySelector('#voxel-shape-height')),
+    hasSculptPanel: Boolean(document.querySelector('[data-voxel-tool="sculpt"]') || document.querySelector('[data-voxel-panel="sculpt"]')),
     entries: window.__scene3d.measure().render?.entries || [],
     renderer: window.__scene3d.measure().renderer?.effective,
     retained: Boolean(window.__scene3d.measure().render?.retained),
@@ -442,7 +460,12 @@ try {
   check(studio.bodyClass && !studio.rootHidden, 'Voxel Studio shell is visible');
   check(studio.entries.length === 1 && studio.entries[0] === 'railing',
     `Voxel Studio hides every other object (${JSON.stringify(studio.entries)})`);
-  check(studio.tabs === 5 && studio.swatches >= 2, 'toolbox tabs and palette render');
+  check(studio.tabs.join('|') === 'brush|shape|select|paint' && studio.swatches >= 2,
+    `toolbox has Brush/Shapes/Select/Paint and palette, with no redundant Sculpt tab (${studio.tabs.join(', ')})`);
+  check(!studio.hasSculptPanel, 'Sculpt tool and panel are removed');
+  check(studio.brushSpeedOptions.join('|') === 'auto|single' && studio.shapeOriginOptions.join('|') === 'corner|center'
+    && !studio.hasRemovedShapeSize,
+  'brush speed and shape origin controls replace the old fixed shape size inputs');
   check(studio.blockOptions.includes('slab') && studio.blockOptions.includes('slab_top') && studio.blockOptions.includes('slope'),
     `block shape selector offers slabs and slopes (${JSON.stringify(studio.blockOptions)})`);
   check(studio.retained && studio.renderer === 'webgl2', `studio stays on retained WebGL2 (${JSON.stringify(studio)})`);
@@ -483,6 +506,34 @@ try {
   check(strokeUndone.voxel.cells.length === beforeStroke.voxel.cells.length
     && strokeUndone.voxel.dimensions.join('x') === beforeStroke.voxel.dimensions.join('x'),
   'one undo restores an entire brush drag stroke');
+
+  // Brush placement speed: Single stamps once per click even across a drag.
+  await page.select('#voxel-brush-speed', 'single');
+  const singleBefore = await getDocObject();
+  await page.mouse.move(strokePoint.x - 55, strokePoint.y);
+  await page.mouse.down();
+  await page.mouse.move(strokePoint.x + 55, strokePoint.y, { steps: 10 });
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const singleDragState = await page.evaluate(() => {
+    const state = window.__scene3d.voxelStudioState();
+    return { speed: state.brush.speed, previewCells: state.previewCells };
+  });
+  await page.mouse.up();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const singleAfter = await getDocObject();
+  check(singleDragState.speed === 'single' && singleDragState.previewCells === 1
+    && singleAfter.voxel.cells.length === singleBefore.voxel.cells.length + 1,
+  `Single brush speed stamps once per click even while dragging (${singleBefore.voxel.cells.length} -> ${singleAfter.voxel.cells.length})`);
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const singleUndone = await getDocObject();
+  check(singleUndone.voxel.cells.length === singleBefore.voxel.cells.length,
+    'undo restores the single-placement brush stamp');
+  await page.select('#voxel-brush-speed', 'auto');
+  const brushAutoState = await page.evaluate(() => window.__scene3d.voxelStudioState().brush.speed);
+  check(brushAutoState === 'auto', 'brush speed switches back to automatic');
 
   // Slab place via UI controls: grows the volume at the clicked face and keeps
   // the old world AABB on every untouched side.
@@ -574,40 +625,87 @@ try {
   const studioSlope = await getMeasureObject();
   check(studioSlope.voxel?.faces > studioSlope.voxel?.cells, 'slope mesh rebuilds with faces');
 
-  // Shapes tool: cylinder one-click, then box two-click.
+  // Shapes tool: every shape uses the same drag interaction, in either
+  // corner-to-corner or center-and-stretch origins, with a live ghost preview.
   await page.click('[data-voxel-tool="shape"]');
+  const shapePanel = await page.evaluate(() => ({
+    hasOrigin: Boolean(document.getElementById('voxel-shape-origin')),
+    hasRadius: Boolean(document.getElementById('voxel-shape-radius')),
+    hasHeight: Boolean(document.getElementById('voxel-shape-height')),
+    hasAxis: Boolean(document.getElementById('voxel-shape-axis')),
+  }));
+  check(shapePanel.hasOrigin && shapePanel.hasAxis && !shapePanel.hasRadius && !shapePanel.hasHeight,
+    `shape panel uses drag sizing instead of fixed radius/height inputs (${JSON.stringify(shapePanel)})`);
+  const shapeAnchor = await projectPoint();
+  const dragShape = async (kind, origin) => {
+    await page.select('#voxel-shape-kind', kind);
+    await page.select('#voxel-shape-origin', origin);
+    if (kind === 'cylinder') await page.select('#voxel-shape-axis', 'y');
+    if (kind === 'box') await page.select('#voxel-box-mode', 'fill');
+    const beforeDoc = await getDocObject();
+    const p1 = { x: shapeAnchor.x - 32, y: shapeAnchor.y - 20 };
+    const p2 = { x: shapeAnchor.x + 32, y: shapeAnchor.y + 20 };
+    await page.mouse.move(p1.x, p1.y);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await page.mouse.down();
+    await page.mouse.move(p2.x, p2.y, { steps: 7 });
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    const during = await page.evaluate(() => {
+      const state = window.__scene3d.voxelStudioState();
+      return {
+        dragging: state.shape.dragging,
+        preview: state.previewCells,
+        kind: state.shape.kind,
+        origin: state.shape.origin,
+      };
+    });
+    if (kind === 'box' && origin === 'corner') {
+      await page.screenshot({ path: join(OUT, 'shape-drag.png'), timeout: 20_000 });
+    }
+    await page.mouse.up();
+    await new Promise((resolve) => setTimeout(resolve, 280));
+    const afterDoc = await getDocObject();
+    const changed = afterDoc.voxel.cells.length > beforeDoc.voxel.cells.length;
+    await page.keyboard.down('Control');
+    await page.keyboard.press('KeyZ');
+    await page.keyboard.up('Control');
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const undoneDoc = await getDocObject();
+    return {
+      during,
+      changed,
+      restored: undoneDoc.voxel.cells.length === beforeDoc.voxel.cells.length
+        && undoneDoc.voxel.dimensions.join('x') === beforeDoc.voxel.dimensions.join('x'),
+      before: beforeDoc.voxel.cells.length,
+      after: afterDoc.voxel.cells.length,
+    };
+  };
+  const shapeResults = {};
+  for (const kind of ['box', 'sphere', 'cylinder', 'line']) {
+    shapeResults[kind] = {};
+    for (const origin of ['corner', 'center']) {
+      const result = await dragShape(kind, origin);
+      shapeResults[kind][origin] = result;
+      check(result.during.dragging && result.during.kind === kind && result.during.origin === origin
+        && result.during.preview > 0 && result.changed && result.restored,
+      `${kind} ${origin} drags with live preview and commits (${result.before} -> ${result.after}, preview ${result.during.preview})`);
+    }
+    check(shapeResults[kind].center.during.preview > shapeResults[kind].corner.during.preview,
+      `${kind} center origin stretches symmetrically beyond the corner preview (${shapeResults[kind].corner.during.preview} vs ${shapeResults[kind].center.during.preview})`);
+  }
   await page.select('#voxel-shape-kind', 'cylinder');
-  await page.select('#voxel-shape-axis', 'y');
-  await page.$eval('#voxel-shape-radius', (el) => { el.value = '1'; el.dispatchEvent(new Event('input', { bubbles: true })); });
-  await page.$eval('#voxel-shape-height', (el) => { el.value = '2'; el.dispatchEvent(new Event('input', { bubbles: true })); });
-  const beforeCylinder = await getDocObject();
-  const cylinderPoint = await projectPoint();
-  await page.mouse.move(cylinderPoint.x, cylinderPoint.y);
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  await page.mouse.click(cylinderPoint.x, cylinderPoint.y);
-  await new Promise((resolve) => setTimeout(resolve, 300));
-  const cylinderDoc = await getDocObject();
-  check(cylinderDoc.voxel.cells.length > beforeCylinder.voxel.cells.length + 3, 'cylinder shape places a volume of cells');
-  await page.keyboard.down('Control');
-  await page.keyboard.press('KeyZ');
-  await page.keyboard.up('Control');
-  await new Promise((resolve) => setTimeout(resolve, 200));
-
+  const shapeVisibility = await page.evaluate(() => ({
+    boxRowHidden: document.getElementById('voxel-box-mode-row').hidden,
+    axisRowHidden: document.getElementById('voxel-shape-axis-row').hidden,
+  }));
   await page.select('#voxel-shape-kind', 'box');
-  await page.select('#voxel-box-mode', 'fill');
-  const beforeBox = await getDocObject();
-  const boxPoint = await projectPoint();
-  const p1 = { x: boxPoint.x - 24, y: boxPoint.y - 20 };
-  const p2 = { x: boxPoint.x + 24, y: boxPoint.y + 20 };
-  await page.mouse.move(p1.x, p1.y);
-  await page.mouse.click(p1.x, p1.y);
-  await new Promise((resolve) => setTimeout(resolve, 120));
-  await page.mouse.move(p2.x, p2.y);
-  await new Promise((resolve) => setTimeout(resolve, 120));
-  await page.mouse.click(p2.x, p2.y);
-  await new Promise((resolve) => setTimeout(resolve, 300));
-  const boxDoc = await getDocObject();
-  check(boxDoc.voxel.cells.length > beforeBox.voxel.cells.length, 'box shape fills between two clicks');
+  const boxVisibility = await page.evaluate(() => ({
+    boxRowHidden: document.getElementById('voxel-box-mode-row').hidden,
+    axisRowHidden: document.getElementById('voxel-shape-axis-row').hidden,
+  }));
+  check(shapeVisibility.boxRowHidden && !shapeVisibility.axisRowHidden
+    && !boxVisibility.boxRowHidden && boxVisibility.axisRowHidden,
+  'box fill and cylinder axis controls appear only for their shape kinds');
 
   // Mirror: single brush with X mirror adds two mirrored cells.
   await page.evaluate(() => {
@@ -651,21 +749,46 @@ try {
   await page.keyboard.up('Control');
   await new Promise((resolve) => setTimeout(resolve, 200));
 
-  // Selection + clipboard copy/paste/rotate and undo.
+  // Selection + clipboard copy/paste/rotate and undo. Box selection is a live
+  // drag; Shift adds another region, Alt subtracts.
   await page.evaluate(() => window.__scene3d.voxelStudioSetTool('select'));
   await page.click('#voxel-select-box');
   const selPoint = await projectPoint();
-  const s1 = { x: selPoint.x - 18, y: selPoint.y - 18 };
-  const s2 = { x: selPoint.x + 18, y: selPoint.y + 18 };
-  await page.mouse.move(s1.x, s1.y);
-  await page.mouse.click(s1.x, s1.y);
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  await page.mouse.move(s2.x, s2.y);
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  await page.mouse.click(s2.x, s2.y);
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  const dragSelect = async (x1, y1, x2, y2, modifiers = []) => {
+    for (const key of modifiers) await page.keyboard.down(key);
+    await page.mouse.move(x1, y1);
+    await page.mouse.down();
+    await page.mouse.move(x2, y2, { steps: 6 });
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    const during = await page.evaluate(() => {
+      const state = window.__scene3d.voxelStudioState();
+      return { dragging: state.selectDragging, preview: state.previewCells };
+    });
+    await page.mouse.up();
+    for (const key of modifiers) await page.keyboard.up(key);
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    return during;
+  };
+  const firstSelectDrag = await dragSelect(selPoint.x - 42, selPoint.y - 22, selPoint.x + 6, selPoint.y + 22);
   const selectionState = await page.evaluate(() => window.__scene3d.voxelStudioState().selection);
-  check(selectionState && selectionState.kind === 'box', 'box select records a selection');
+  check(firstSelectDrag.dragging && firstSelectDrag.preview > 0
+    && selectionState && selectionState.kind === 'box' && selectionState.cells > 0,
+  `box select drags with live preview and records a selection (${JSON.stringify(selectionState)})`);
+  const firstSelectionCells = selectionState?.cells || 0;
+  await dragSelect(selPoint.x + 38, selPoint.y - 22, selPoint.x + 86, selPoint.y + 22, ['Shift']);
+  const multiState = await page.evaluate(() => window.__scene3d.voxelStudioState().selection);
+  check(multiState && multiState.kind === 'multi' && multiState.regions === 2
+    && multiState.boxes === 2 && multiState.cells > firstSelectionCells,
+  `Shift-drag adds a second box region to the selection (${JSON.stringify(multiState)})`);
+  await page.screenshot({ path: join(OUT, 'multi-select.png'), timeout: 20_000 });
+  await dragSelect(selPoint.x - 42, selPoint.y - 22, selPoint.x - 12, selPoint.y + 22, ['Alt']);
+  const subtractedState = await page.evaluate(() => window.__scene3d.voxelStudioState().selection);
+  check(!subtractedState || subtractedState.cells < multiState.cells,
+    `Alt-drag subtracts from the multi-selection (${JSON.stringify(subtractedState)})`);
+  await page.click('#voxel-select-clear');
+  await dragSelect(selPoint.x - 18, selPoint.y - 18, selPoint.x + 18, selPoint.y + 18);
+  const copySelectionState = await page.evaluate(() => window.__scene3d.voxelStudioState().selection);
+  check(copySelectionState && copySelectionState.cells > 0, 'a box selection is active before clipboard operations');
   const beforeCopy = await getDocObject();
   await page.click('#voxel-copy');
   await page.click('#voxel-paste');
@@ -706,28 +829,30 @@ try {
   check(Math.abs(afterOrbitView.yaw - beforeOrbitView.yaw) > 2, 'right-drag orbits the studio camera');
   check(JSON.stringify(afterOrbitDoc.voxel.cells) === JSON.stringify(beforeOrbitDoc.voxel.cells), 'orbit does not edit voxels');
 
-  // Sculpt raise/lower, eyedropper, magic wand and stack commands.
+  // The sphere brush covers the former Sculpt raise/lower gesture.
   await page.evaluate(() => {
     const ed = window.__scene3d;
-    ed.voxelStudioSetTool('sculpt');
-    ed.voxelStudioSetOptions({ sculptMode: 'raise', sculptRadius: 1 });
+    ed.voxelStudioSetTool('brush');
+    ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'sphere', brushRadius: 1, brushSpeed: 'single' });
   });
-  const beforeSculpt = await getDocObject();
-  const sculptPoint = await projectPoint();
-  await page.mouse.move(sculptPoint.x, sculptPoint.y);
-  await new Promise((resolve) => setTimeout(resolve, 120));
-  await page.mouse.click(sculptPoint.x, sculptPoint.y);
+  const beforeSphereBrush = await getDocObject();
+  const sphereBrushPoint = await projectPoint();
+  await page.mouse.move(sphereBrushPoint.x, sphereBrushPoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  await page.screenshot({ path: join(OUT, 'brush-preview.png'), timeout: 20_000 });
+  await page.mouse.click(sphereBrushPoint.x, sphereBrushPoint.y);
   await new Promise((resolve) => setTimeout(resolve, 300));
-  const sculptedDoc = await getDocObject();
-  check(sculptedDoc.voxel.cells.length > beforeSculpt.voxel.cells.length, 'Sculpt raise adds cells');
-  await page.evaluate(() => window.__scene3d.voxelStudioSetOptions({ sculptMode: 'lower', sculptRadius: 1 }));
+  const raisedDoc = await getDocObject();
+  check(raisedDoc.voxel.cells.length > beforeSphereBrush.voxel.cells.length + 1,
+    `sphere brush places a volume of cells (${beforeSphereBrush.voxel.cells.length} -> ${raisedDoc.voxel.cells.length})`);
+  await page.evaluate(() => window.__scene3d.voxelStudioSetOptions({ brushMode: 'erase', brushShape: 'sphere', brushRadius: 1, brushSpeed: 'single' }));
   const lowerPoint = await projectPoint();
   await page.mouse.move(lowerPoint.x, lowerPoint.y);
   await new Promise((resolve) => setTimeout(resolve, 120));
   await page.mouse.click(lowerPoint.x, lowerPoint.y);
   await new Promise((resolve) => setTimeout(resolve, 300));
   const loweredDoc = await getDocObject();
-  check(loweredDoc.voxel.cells.length < sculptedDoc.voxel.cells.length, 'Sculpt lower removes cells');
+  check(loweredDoc.voxel.cells.length < raisedDoc.voxel.cells.length, 'sphere brush erase removes cells');
   await page.keyboard.down('Control');
   await page.keyboard.press('KeyZ');
   await page.keyboard.press('KeyZ');
@@ -762,17 +887,11 @@ try {
   // Stack a small copied selection, then undo.
   await page.click('#voxel-select-box');
   const stPoint = await projectPoint();
-  await page.mouse.move(stPoint.x - 18, stPoint.y - 18);
-  await page.mouse.click(stPoint.x - 18, stPoint.y - 18);
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  await page.mouse.move(stPoint.x + 18, stPoint.y + 18);
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  await page.mouse.click(stPoint.x + 18, stPoint.y + 18);
-  await new Promise((resolve) => setTimeout(resolve, 150));
+  await dragSelect(stPoint.x - 18, stPoint.y - 18, stPoint.x + 18, stPoint.y + 18);
   await page.click('#voxel-copy');
   const beforeStack = await getDocObject();
   await page.$eval('#voxel-stack-axis', (el) => { el.value = 'y'; el.dispatchEvent(new Event('change', { bubbles: true })); });
-  await page.$eval('#voxel-stack-count', (el) => { el.value = '2'; el.dispatchEvent(new Event('input', { bubbles: true })); });
+  await page.$eval('#voxel-stack-count', (el) => { el.value = '16'; el.dispatchEvent(new Event('input', { bubbles: true })); });
   await page.click('#voxel-stack');
   await new Promise((resolve) => setTimeout(resolve, 300));
   const stackedDoc = await getDocObject();

@@ -2666,8 +2666,9 @@ Each of these was a real bug. Do not reintroduce them.
      Trim preserves it while shrinking). The scene editor's Edit mouse tool
      enters `app/editor/voxel-studio.js` on a voxel hit (or via the inspector's
      Edit Voxel button): isolation hides all other objects and scene guides,
-     five toolbox tabs own brush/shape/select/paint/sculpt gestures, right-drag
-     orbits, overlays draw bounds/cells/selection/mirror planes, and Done/Esc
+     four toolbox tabs own brush/shape/select/paint gestures (the redundant
+     sphere-brush Sculpt tab was removed), right-drag orbits, overlays draw
+     bounds/cells/selection/mirror planes, and Done/Esc
      restores the prior camera/selection plus inspector dismissal state. The
      sidebar Add row is one dropdown plus one Add button: `Image…` is an option
      and `Voxel` is a category containing `From file…` and `Blank`; Blank
@@ -2677,9 +2678,9 @@ Each of these was a real bug. Do not reintroduce them.
      the engine raycast stay exact. The browser check has 134 assertions and
      covers this Add flow, blank placement, inspector re-entry and the earlier
      railing/shape/clipboard/undo suite.
-     `tools/voxel-edit-check.mjs` has 204 assertions including the world-AABB
+     `tools/voxel-edit-check.mjs` has 226 assertions including the world-AABB
      compensation, one-step brush-drag undo, slab/slope placement, mirror,
-     shapes, sculpt, eyedropper, clipboard/stack, retained WebGL2 isolation and
+     shapes, sphere brush raise/erase, eyedropper, clipboard/stack, retained WebGL2 isolation and
      scene snapshot round-trip; a 4,368-cell mixed volume meshes in ~30 ms.
      Limitation: mesh rebuild is full-volume (no dirty chunks yet), cells hold
      one block shape each, and text commands are intentionally replaced by
@@ -2703,7 +2704,7 @@ Each of these was a real bug. Do not reintroduce them.
      289.5 ms to 73.1 ms; shared-cell numeric sparse edits avoid the previous
      string-Map clone/sort, brush moves coalesce to one interpolated edit per
      rAF, palette DOM only rebuilds when palette content changes, and stats
-     skip per-move work. `tools/voxel-edit-check.mjs` has 204 assertions
+     skip per-move work. `tools/voxel-edit-check.mjs` has 226 assertions
      including the context menu, wall fills and 16³ edit timing; remaining
      limit is whole-volume (not yet chunked) remesh on 100k+ face volumes.
 
@@ -2736,7 +2737,7 @@ Each of these was a real bug. Do not reintroduce them.
      upload method, and the dev server sends no-store cache headers. Measured
      on the 67,629-cell operator test level under SwiftShader WebGL2: 60 FPS
      continuous and 59.5 FPS orbit (was 30.7 FPS), studio edit frame ~35 ms
-     (was ~129 ms). `tools/voxel-edit-check.mjs` has 204 assertions covering the
+     (was ~129 ms). `tools/voxel-edit-check.mjs` has 226 assertions covering the
      world/camera menus, empty-space bounds picking, chunk signatures/metadata,
      9-chunk single-draw rendering and incremental rebuild count; limits are
      mixed-shape full rebuilds, combined-buffer re-upload on edit and
@@ -2760,7 +2761,7 @@ Each of these was a real bug. Do not reintroduce them.
      `boundaryWallsFirst` are normalized in scene-schema, stored per voxel object
      in `scene.json` (legacy projects default to inside/off), included in the
      undo snapshot key, and restored when loading a project or re-entering the
-     studio. `tools/voxel-edit-check.mjs` (204 assertions) verifies ~3 inside
+     studio. `tools/voxel-edit-check.mjs` (226 assertions) verifies ~3 inside
      faces and inside placement without dimension growth, outside placement with
      one-axis growth and position compensation, None blocking boundary hits while
      occupied faces still select, Walls first overriding a block hit and turning
@@ -2881,6 +2882,36 @@ Each of these was a real bug. Do not reintroduce them.
      shared header/footer, two-column desktop cards and one-column mobile
      layout; screenshots are `out/home-check/ai-disclosure.png` and
      `ai-disclosure-mobile.png`.
+
+209. **Voxel Studio has one consistent tool model: no redundant Sculpt tab,
+   drag-sized shapes with corners or center origins, automatic or single-click
+   brush speed, working live ghost previews, and additive/subtractive
+   multi-selection.** The five-tab toolbox became four: Brush, Shapes, Select,
+   Paint. The Sculpt tab/panel/state/API were removed because the sphere brush
+   with Place/Erase already covers raise/lower. Brush gained a Speed control
+   (`#voxel-brush-speed`, state `brush.speed`): Automatic keeps the existing
+   interpolated rAF stroke; Single per click stamps once on pointerdown and
+   never places while dragging, while still moving the hover preview. Shapes no
+   longer mix click-click boxes with one-click cylinders or fixed radius/height
+   inputs: every shape (box, sphere, cylinder, line) is a press-drag-release
+   gesture, and a From selector chooses Corners (two opposite corners) or
+   Center (stretch symmetrically from the clicked cell). Box solid/hollow/walls
+   and cylinder X/Y/Z axis controls remain shape-specific. `sphereBoundsCells`
+   and `cylinderBoundsCells` fill the inclusive drag bounds; line centers mirror
+   the dragged endpoint around the clicked cell. The overlay preview was
+   rewritten from per-cell wireframes capped at 160 to a depth-sorted
+   translucent ghost solid built from exposed faces (falling back to the drag
+   bounds above 1024 cells), with live updates during shape/select drags and
+   scene3d exposing view-depth projection for face ordering. Selection box
+   drags are live; Shift/Ctrl adds a box or wand region and Alt subtracts; a
+   multi selection stores `kind: 'multi'` with a `regions` array and all
+   selection/clipboard/fill/transform commands operate on the union, drawing
+   every region on the overlay. Undo/redo shortcuts now still run while a
+   panel select/slider has focus. `tools/voxel-edit-check.mjs` has 226
+   assertions and passes, covering all eight shape/origin drag combinations,
+   brush speeds, multi-select add/subtract, sphere brush shape, and screenshots
+   `out/voxel-edit-check/shape-drag.png`, `brush-preview.png`, `multi-select.png`
+   and `studio.png`.
 
 ## Retained textured-plane runtime
 
@@ -4394,26 +4425,37 @@ be stopped before entering.
 The toolbox uses tool approximations rather than text commands:
 
 - **Brush:** single / cube / sphere / cylinder / diamond shapes, radius 0..16,
-  modes Place / Erase / Paint / Apply block. Shift temporarily swaps Place and
-  Erase, drag strokes interpolate cells with no gaps, and one stroke is one
+  modes Place / Erase / Paint / Apply block, and Speed Automatic / Single per
+  click. Automatic interpolates placements continuously while dragging; Single
+  stamps exactly once per click even if the pointer moves, showing the moving
+  brush preview. Shift temporarily swaps Place and Erase, one stroke is one
   undo entry. Right-drag orbits; Alt/middle/Shift navigation matches the editor.
-- **Shapes:** box (solid / hollow / walls), sphere/ellipsoid, cylinder (radius,
-  height, X/Y/Z axis; one click from the hit surface) and 3D voxelised line
-  (two clicks).
-- **Select:** two-click box selection or Magic wand (connected same-colour
-  cells), Select all / Clear, Fill (current block shape + colour), Replace
-  colour, Delete, Copy / Cut / Paste (click a surface to place the clipboard),
-  Stack clipboard along X/Y/Z with a count, Rotate 90° around Y, Flip X/Z.
-  Fill has three modes: Solid (interior), All walls (six bounding faces), or
-  Selected walls with six toggle buttons (−X/+X/−Y/+Y/−Z/+Z) so a box corner,
-  edge or single face can be filled without filling the rest. The wall mode
-  uses the selection box (or the bounds of a Magic-wand selection); the pure
-  helper `selectionFillCells` deduplicates wall unions and refuses operations
-  above 262,144 cells. Selection bounds and the active shape anchor are drawn
-  on the overlay.
+- **Shapes:** box (solid / hollow / walls), sphere/ellipsoid, cylinder (X/Y/Z
+  axis) and 3D voxelised line. Every shape uses the same press-drag-release
+  gesture in either Corners origin (two opposite corners) or Center origin
+  (stretch symmetrically from the clicked centre); release places, Escape or
+  right-click cancels. Box and cylinder sizing come from the drag bounds rather
+  than fixed radius/height inputs. Sphere and cylinder generators fill the
+  inclusive bounds (`sphereBoundsCells`, `cylinderBoundsCells`).
+- **Select:** live drag box selection or Magic wand (connected same-colour
+  cells). Shift-drag / Shift-click adds another region; Alt-drag / Alt-click
+  subtracts. Multi-selection is `kind: 'multi'` with a `regions` list, and
+  Select all / Clear, Fill (current block shape + colour), Replace colour,
+  Delete, Copy / Cut / Paste (click a surface to place the clipboard), Stack
+  clipboard along X/Y/Z with a count, Rotate 90° around Y and Flip X/Z operate
+  on the union. Fill has three modes: Solid (interior), All walls (six bounding
+  faces), or Selected walls with six toggle buttons (−X/+X/−Y/+Y/−Z/+Z) so a
+  box corner, edge or single face can be filled without filling the rest. The
+  wall mode uses each selected box (or the bounds of a Magic-wand selection);
+  the pure helper `selectionFillCells` deduplicates wall unions and refuses
+  operations above 262,144 cells. Every selection region box and the active
+  drag anchor are drawn on the overlay.
 - **Paint:** voxel paint (sphere brush, keeps block shape), face paint (writes
   a per-cell face colour override) and eyedropper.
-- **Sculpt:** Raise/Lower sphere terrain brush.
+- **Preview:** hover and drag previews draw a depth-sorted translucent ghost
+  solid from exposed preview-cell faces (selection drags draw dashed region
+  boxes); the sphere brush covers the former dedicated Sculpt raise/lower
+  gesture, so the redundant Sculpt tab and panel are gone.
 - **Block shape:** Cube, Slab (bottom), Slab (top), and Slope with height
   1/4, 1/2, 3/4 or 1 and rise direction +X / −X / +Z / −Z. Slopes are wedge
   prisms; slabs are bottom/top half blocks. `voxel-shapes.js` defines canonical
@@ -4589,15 +4631,17 @@ than hidden behind a preview resolution drop:
   than using per-chunk `bufferSubData`; very sparse 100k+ face volumes still
   pay exposed-face O(n) work.
 
-Measured by `tools/voxel-edit-check.mjs` (204 assertions): cube mesh
+Measured by `tools/voxel-edit-check.mjs` (226 assertions): cube mesh
 6 faces/12 triangles/36 vertices; slab 6/12; wedge 5/8/24; mixed cube+slab
 culling gives 11 faces; a 4,368-cell mixed volume (4,697 faces, 9,364
 triangles) builds its full mesh in ~30 ms; browser studio entry isolates the
 railing (render entries `['railing']`), stays on retained WebGL2, places a
 slab with auto-grow, undoes/redoes it, paints a same-cell-count colour edit and
-undoes by digest, places a `slope:-x:2` cell, runs cylinder/box shapes, mirror,
-face paint, box selection/copy/paste/rotate, sculpt raise/lower, eyedropper,
-magic wand, stack, palette add/recolour, one-step drag-stroke undo, right-drag
+undoes by digest, places a `slope:-x:2` cell, drags every shape in corner and
+center origins with live previews, runs mirror, face paint, box/multi-region
+selection, copy/paste/rotate, sphere brush raise/erase, eyedropper, magic wand,
+stack, palette add/recolour, single-click brush speed, one-step drag-stroke
+undo, right-drag
 orbit without edits, restores the camera/6 entries on Done, and round-trips
 slab/slope shapes through scene snapshots. It also checks the redesigned Add
 row (single Add button, Image option, Voxel category with From file/Blank, no
@@ -4806,15 +4850,19 @@ interpretable.
   distance, default Select mode, the Extrude label, placeholder selection and
   the sliding highlight's mid-transition position.
 
-- Voxel Studio checks: `node tools/voxel-edit-check.mjs` (204 assertions) covers
+- Voxel Studio checks: `node tools/voxel-edit-check.mjs` (226 assertions) covers
   block shape geometry (cubes, bottom/top slabs, all 16 slope direction/height
   combinations), mixed-shape face culling, partial-shape raycasts and slab
   collision height, auto-grow world-position compensation and Trim, brushes and
-  stroke interpolation, box/sphere/cylinder/line shapes, wand/box selection,
-  clipboard copy/rotate/flip/paste/stack, palette add/recolour, face overrides,
-  history digest and migration round-trip; browser: Edit-tool entry isolation,
-  retained WebGL2, slab/slope placement, drag undo, paint undo, shape/cylinder/
-  box tools, mirror, face paint, sculpt, eyedropper, wand, stack, right-drag
+  stroke interpolation, bounds sphere/cylinder helpers, box/sphere/cylinder/line
+  shapes, wand/box/multi-region selection, clipboard
+  copy/rotate/flip/paste/stack, palette add/recolour, face overrides, history
+  digest and migration round-trip; browser: Edit-tool entry isolation,
+  retained WebGL2, slab/slope placement, drag undo, paint undo, automatic and
+  single-per-click brush speeds, drag shapes in corner and center origins with
+  live ghost previews, removal of the redundant Sculpt tab, mirror, face paint,
+  Shift-add/Alt-subtract multi-selection, sphere brush raise/erase, eyedropper,
+  wand, stack, right-drag
   orbit, Done restoration, final 6-object scene, the redesigned Add dropdown
   and blank-voxel flow, inspector and context-menu Edit Voxel re-entry,
   Duplicate/Delete/Rename/visibility across voxel and non-voxel rows,
@@ -5452,7 +5500,7 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
 
 **B4. Voxel studio.**
 - Initial Voxel Studio is in (`app/editor/voxel-studio.js`): isolated entry
-  from the Edit tool, brushes, shapes, selections/clipboard, palette, sculpt,
+  from the Edit tool, brushes, shapes, multi-selection/clipboard, palette,
   slabs/slopes, undo/redo, auto-grow. Remaining: full-screen paint/carve/slice
   workspace, greedy/chunked meshing and detailed voxel props.
 - Full painting workspace as a full-screen mode of the existing app (same document, undo and
@@ -5653,8 +5701,9 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
     WebGPU still rejects every `faces` object and falls back to the legacy CPU
     compositor (item 131).
 25. Voxel editing now has a Voxel Studio toolbox inside the scene editor
-    (brushes, box/sphere/cylinder/line shapes, selection/clipboard, paint/face
-    paint/eyedropper, sculpt, mirror, palette, slabs and slopes at 1/4..1
+    (brushes with automatic/single speed, drag-sized box/sphere/cylinder/line
+    shapes with corner/center origins, multi-region selection/clipboard,
+    paint/face paint/eyedropper, mirror, palette, slabs and slopes at 1/4..1
     heights) with immutable volumes and auto-grow compensation. Object rows
     have a right-click Edit Voxel/Duplicate/Delete menu, and Studio Fill
     supports solid, all-wall and chosen-wall modes. Performance is now numeric

@@ -758,6 +758,73 @@ export function selectionFillCells(a, b, { mode = 'solid', walls = null, maxCell
   return cells;
 }
 
+function shapeBoundsFromPair(a, b) {
+  const x0 = Math.min(Math.trunc(a[0]), Math.trunc(b[0]));
+  const y0 = Math.min(Math.trunc(a[1]), Math.trunc(b[1]));
+  const z0 = Math.min(Math.trunc(a[2]), Math.trunc(b[2]));
+  const x1 = Math.max(Math.trunc(a[0]), Math.trunc(b[0]));
+  const y1 = Math.max(Math.trunc(a[1]), Math.trunc(b[1]));
+  const z1 = Math.max(Math.trunc(a[2]), Math.trunc(b[2]));
+  const size = [x1 - x0 + 1, y1 - y0 + 1, z1 - z0 + 1];
+  if (size[0] * size[1] * size[2] > 65536) {
+    throw new Error('shape region is larger than 65k cells');
+  }
+  return {
+    min: [x0, y0, z0],
+    max: [x1, y1, z1],
+    size,
+    center: [x0 + (size[0] - 1) / 2, y0 + (size[1] - 1) / 2, z0 + (size[2] - 1) / 2],
+    radii: [size[0] / 2, size[1] / 2, size[2] / 2],
+  };
+}
+
+/** Sphere/ellipsoid cells filling the inclusive corner bounds. */
+export function sphereBoundsCells(a, b) {
+  const bounds = shapeBoundsFromPair(a, b);
+  const { min, max, center, radii } = bounds;
+  const cells = [];
+  const limit = 1 + 1e-9;
+  for (let z = min[2]; z <= max[2]; z++) {
+    const nz = (z - center[2]) / radii[2];
+    for (let y = min[1]; y <= max[1]; y++) {
+      const ny = (y - center[1]) / radii[1];
+      for (let x = min[0]; x <= max[0]; x++) {
+        const nx = (x - center[0]) / radii[0];
+        if (nx * nx + ny * ny + nz * nz <= limit) cells.push({ x, y, z });
+      }
+    }
+  }
+  return cells;
+}
+
+/** Cylinder cells filling the inclusive corner bounds along `axis`. */
+export function cylinderBoundsCells(a, b, axis = 'y') {
+  const bounds = shapeBoundsFromPair(a, b);
+  const { min, max, center, radii } = bounds;
+  const cells = [];
+  const limit = 1 + 1e-9;
+  for (let z = min[2]; z <= max[2]; z++) {
+    for (let y = min[1]; y <= max[1]; y++) {
+      for (let x = min[0]; x <= max[0]; x++) {
+        let n1;
+        let n2;
+        if (axis === 'x') {
+          n1 = (y - center[1]) / radii[1];
+          n2 = (z - center[2]) / radii[2];
+        } else if (axis === 'z') {
+          n1 = (x - center[0]) / radii[0];
+          n2 = (y - center[1]) / radii[1];
+        } else {
+          n1 = (x - center[0]) / radii[0];
+          n2 = (z - center[2]) / radii[2];
+        }
+        if (n1 * n1 + n2 * n2 <= limit) cells.push({ x, y, z });
+      }
+    }
+  }
+  return cells;
+}
+
 /** Sphere/ellipsoid cells around an integer centre. */
 export function sphereShapeCells(center, radius) {
   const r = Math.max(0, Math.min(MAX_BRUSH_RADIUS, Math.ceil(Number(radius) || 0)));

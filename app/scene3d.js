@@ -3993,6 +3993,17 @@ function voxelHitAtEvent(event, object) {
   return hit;
 }
 
+/** View-space depth for preview face sorting (positive Z is farther forward). */
+function voxelProjectLocalBatchDepth(object, points) {
+  const camera = state.lastCamera;
+  if (!camera) return points.map(() => null);
+  const root = objectDisplayMatrix(object, camera);
+  const m = M4.multiply(camera.view, root);
+  return points.map((point) => (
+    m[2] * point[0] + m[6] * point[1] + m[10] * point[2] + m[14]
+  ));
+}
+
 /** Project mesh-local points of an object to backing-canvas overlay pixels. */
 function voxelProjectLocalBatch(object, points) {
   const camera = state.lastCamera;
@@ -4186,6 +4197,9 @@ function initVoxelStudio() {
     },
     projectLocalBatch(object, points) {
       return voxelProjectLocalBatch(object, points);
+    },
+    projectLocalBatchDepth(object, points) {
+      return voxelProjectLocalBatchDepth(object, points);
     },
     requestRender(quality = 1) {
       requestRender(quality);
