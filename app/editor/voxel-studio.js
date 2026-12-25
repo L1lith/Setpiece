@@ -10,6 +10,7 @@ import {
   addVoxelPaletteColor,
   boxShapeCells,
   brushCells,
+  clipVoxelCellsToBounds,
   copyVoxelSelection,
   cylinderBoundsCells,
   eraseVoxelCells,
@@ -20,6 +21,7 @@ import {
   pasteVoxelClipboard,
   placeVoxelCells,
   replaceVoxelColor,
+  resizeVoxelVolume,
   selectionBounds,
   selectionFillCells,
   sphereBoundsCells,
@@ -32,8 +34,10 @@ import {
   normalizeVoxelShape,
 } from '../../engine/src/voxel-shapes.js';
 import {
+  normalizeVoxelAutoGrow,
   normalizeVoxelBoundaryMode,
   normalizeVoxelBoundaryWallsFirst,
+  normalizeVoxelMinDimensions,
 } from '../../engine/src/scene-schema.js';
 
 function byId(id) {
@@ -48,6 +52,11 @@ function asCell(cell) {
   if (Array.isArray(cell)) return { x: cell[0], y: cell[1], z: cell[2] };
   return { x: cell.x, y: cell.y, z: cell.z };
 }
+
+// At 100% speed an automatic stroke advances up to ten cells per 60 Hz frame
+// (600 cells/s). The speed control scales this rate continuously; the slider
+// bottoms out at 5% while the number input accepts any value up to 1000%.
+const MAX_STROKE_CELLS_PER_SECOND = 600;
 
 function uniqueCells(cells) {
   const seen = new Set();
@@ -95,6 +104,19 @@ export function createVoxelStudio(host) {
     mirrorButtons: [...document.querySelectorAll('[data-voxel-mirror]')],
     boundaryButtons: [...document.querySelectorAll('[data-voxel-boundary]')],
     boundaryWallsFirst: byId('voxel-boundary-walls-first'),
+    boundsSettings: byId('voxel-bounds-settings'),
+    boundsPopover: byId('voxel-bounds-popover'),
+    boundsClose: byId('voxel-bounds-close'),
+    boundsCancel: byId('voxel-bounds-cancel'),
+    boundsApply: byId('voxel-bounds-apply'),
+    boundsWidth: byId('voxel-bounds-width'),
+    boundsHeight: byId('voxel-bounds-height'),
+    boundsDepth: byId('voxel-bounds-depth'),
+    boundsMinX: byId('voxel-bounds-min-x'),
+    boundsMinY: byId('voxel-bounds-min-y'),
+    boundsMinZ: byId('voxel-bounds-min-z'),
+    boundsAutoGrow: byId('voxel-bounds-auto-grow'),
+    boundsHint: byId('voxel-bounds-hint'),
     trim: byId('voxel-trim'),
     undo: byId('voxel-undo'),
     redo: byId('voxel-redo'),
@@ -105,8 +127,10 @@ export function createVoxelStudio(host) {
     brushMode: byId('voxel-brush-mode'),
     brushShape: byId('voxel-brush-shape'),
     brushSize: byId('voxel-brush-size'),
-    brushSizeValue: byId('voxel-brush-size-value'),
+    brushSizeInput: byId('voxel-brush-size-input'),
+    brushPlacement: byId('voxel-brush-placement'),
     brushSpeed: byId('voxel-brush-speed'),
+    brushSpeedInput: byId('voxel-brush-speed-input'),
     brushAxis: byId('voxel-brush-axis'),
     brushAxisRow: byId('voxel-brush-axis-row'),
     shapeKind: byId('voxel-shape-kind'),
@@ -137,7 +161,7 @@ export function createVoxelStudio(host) {
     selectionInfo: byId('voxel-selection-info'),
     paintMode: byId('voxel-paint-mode'),
     paintSize: byId('voxel-paint-size'),
-    paintSizeValue: byId('voxel-paint-size-value'),
+    paintSizeInput: byId('voxel-paint-size-input'),
     paintSizeRow: byId('voxel-paint-size-row'),
     palette: byId('voxel-palette'),
     colorInput: byId('voxel-color-input'),
@@ -157,7 +181,8 @@ export function createVoxelStudio(host) {
     brushMode: 'place',
     brushShape: 'single',
     brushRadius: 1,
-    brushSpeed: 'auto',
+    brushPlacement: 'auto',
+    brushSpeed: 100,
     brushAxis: 'y',
     shapeKind: 'box',
     shapeOrigin: 'corner',
@@ -171,6 +196,9 @@ export function createVoxelStudio(host) {
     mirror: { x: false, y: false, z: false },
     boundaryMode: 'inside',
     boundaryWallsFirst: false,
+    autoGrow: true,
+    minDimensions: [1, 1, 1],
+    boundsOpen: false,
     hover: null,
     previewCells: [],
     previewKind: 'brush',
@@ -201,6 +229,11 @@ export function createVoxelStudio(host) {
 
   function dims() {
     return volume()?.dimensions || [0, 0, 0];
+  }
+
+  function restrictCells(cells) {
+    if (state.autoGrow !== false) return cells;
+    return clipVoxelCellsToBounds(cells, dims());
   }
 
   function blockShapeCode() {
@@ -318,10 +351,12 @@ export function createVoxelStudio(host) {
     if (!region) return;
     if (mode === 'replace') {
       state.selection = selectionFromRegions([region]);
+      if (state.autoGrow === false) clampSelectionToVolume();
       return;
     }
     if (mode === 'add') {
       state.selection = selectionFromRegions([...selectionRegions(), region]);
+      if (state.autoGrow === false) clampSelectionToVolume();
       return;
     }
     // Subtract removes the intersecting occupied cells from the current
@@ -338,6 +373,7 @@ export function createVoxelStudio(host) {
     if (!remove.size) return;
     const remaining = before.filter((cell) => !remove.has(cellKey(cell)));
     state.selection = remaining.length ? selectionFromRegions([cellsRegion(remaining)]) : null;
+    if (state.autoGrow === false) clampSelectionToVolume();
   }
 
   function clampSelectionToVolume() {
@@ -386,7 +422,7 @@ export function createVoxelStudio(host) {
   }
 
   function cellBrush(center, { shape, radius, axis }) {
-    return mirrorCells(brushCells(center, { shape, radius, axis }));
+    return restrictCells(mirrorCells(brushCells(center, { shape, radius, axis })));
   }
 
   function syncPaletteSelection() {
@@ -462,16 +498,17 @@ export function createVoxelStudio(host) {
   function hintFor() {
     if (state.pastePending) return 'Click a surface to place the clipboard · Esc cancels';
     if (state.tool === 'brush') {
-      if (state.brushSpeed === 'single') {
+      if (state.brushPlacement === 'single') {
         if (state.brushMode === 'erase') return 'Click to erase one stamp · Shift places · RMB orbit';
         if (state.brushMode === 'paint') return 'Click to paint one stamp · RMB orbit';
         if (state.brushMode === 'reshape') return 'Click to apply the block to one stamp · RMB orbit';
         return 'Click to place one stamp · Shift erases · RMB orbit';
       }
-      if (state.brushMode === 'erase') return 'Left-drag erase brush · Shift places · RMB orbit';
-      if (state.brushMode === 'paint') return 'Left-drag paint brush · RMB orbit';
-      if (state.brushMode === 'reshape') return 'Left-drag apply block shape · RMB orbit';
-      return 'Left-drag place brush · Shift erases · RMB orbit';
+      const speed = `${Math.round(state.brushSpeed * 10) / 10}%`;
+      if (state.brushMode === 'erase') return `Left-drag erase brush at ${speed} · Shift places · RMB orbit`;
+      if (state.brushMode === 'paint') return `Left-drag paint brush at ${speed} · RMB orbit`;
+      if (state.brushMode === 'reshape') return `Left-drag apply block shape at ${speed} · RMB orbit`;
+      return `Left-drag place brush at ${speed} · Shift erases · RMB orbit`;
     }
     if (state.tool === 'shape') {
       if (state.shapeDrag) return `Release to place ${state.shapeKind} · Esc or right-click cancels`;
@@ -497,12 +534,13 @@ export function createVoxelStudio(host) {
     const hit = state.hover;
     const coords = hit?.cell ? `cell ${hit.cell[0]},${hit.cell[1]},${hit.cell[2]}` : 'no hit';
     const mode = state.tool === 'brush'
-      ? `${state.brushShape} ${state.brushRadius} · ${state.brushMode} · ${state.brushSpeed}`
+      ? `${state.brushShape} ${state.brushRadius} · ${state.brushMode} · ${state.brushPlacement === 'single' ? 'single' : `${Math.round(state.brushSpeed * 10) / 10}%`}`
       : (state.tool === 'shape'
         ? `${state.shapeKind} · ${state.shapeOrigin}`
         : (state.tool === 'paint' ? state.paintMode : state.tool));
     const shape = blockShapeCode() === 'cube' ? 'cube' : blockShapeCode();
-    dom.hud.textContent = `${hintFor()}  ·  ${mode}  ·  ${shape}  ·  boundary ${state.boundaryMode}${state.boundaryWallsFirst ? ' (walls first)' : ''}  ·  ${coords}`;
+    const boundsInfo = `${dims().join('×')}${state.autoGrow === false ? ' fixed' : ''}`;
+    dom.hud.textContent = `${hintFor()}  ·  ${mode}  ·  ${shape}  ·  boundary ${state.boundaryMode}${state.boundaryWallsFirst ? ' (walls first)' : ''}  ·  ${boundsInfo}  ·  ${coords}`;
   }
 
   function syncControls() {
@@ -512,9 +550,11 @@ export function createVoxelStudio(host) {
     if (dom.slopeRow) dom.slopeRow.hidden = state.blockKind !== 'slope';
     if (dom.brushMode) dom.brushMode.value = state.brushMode;
     if (dom.brushShape) dom.brushShape.value = state.brushShape;
-    if (dom.brushSize) dom.brushSize.value = String(state.brushRadius);
-    if (dom.brushSizeValue) dom.brushSizeValue.textContent = String(state.brushRadius);
-    if (dom.brushSpeed) dom.brushSpeed.value = state.brushSpeed;
+    if (dom.brushSize) dom.brushSize.value = String(Math.min(16, state.brushRadius));
+    if (dom.brushSizeInput) dom.brushSizeInput.value = String(state.brushRadius);
+    if (dom.brushPlacement) dom.brushPlacement.value = state.brushPlacement;
+    if (dom.brushSpeed) dom.brushSpeed.value = String(Math.max(5, Math.min(200, state.brushSpeed)));
+    if (dom.brushSpeedInput) dom.brushSpeedInput.value = String(state.brushSpeed);
     if (dom.brushAxis) dom.brushAxis.value = state.brushAxis;
     if (dom.brushAxisRow) dom.brushAxisRow.hidden = state.brushShape !== 'cylinder';
     if (dom.shapeKind) dom.shapeKind.value = state.shapeKind;
@@ -524,8 +564,8 @@ export function createVoxelStudio(host) {
     if (dom.shapeAxis) dom.shapeAxis.value = state.shapeAxis;
     if (dom.shapeAxisRow) dom.shapeAxisRow.hidden = state.shapeKind !== 'cylinder';
     if (dom.paintMode) dom.paintMode.value = state.paintMode;
-    if (dom.paintSize) dom.paintSize.value = String(state.paintRadius);
-    if (dom.paintSizeValue) dom.paintSizeValue.textContent = String(state.paintRadius);
+    if (dom.paintSize) dom.paintSize.value = String(Math.min(16, state.paintRadius));
+    if (dom.paintSizeInput) dom.paintSizeInput.value = String(state.paintRadius);
     if (dom.paintSizeRow) dom.paintSizeRow.hidden = state.paintMode !== 'paint';
     for (const button of dom.toolButtons) {
       button.setAttribute('aria-pressed', String(button.dataset.voxelTool === state.tool));
@@ -539,10 +579,18 @@ export function createVoxelStudio(host) {
     }
     for (const button of dom.boundaryButtons) {
       button.setAttribute('aria-pressed', String(button.dataset.voxelBoundary === state.boundaryMode));
+      if (button.dataset.voxelBoundary === 'outside') button.disabled = state.autoGrow === false;
     }
     if (dom.boundaryWallsFirst) {
       dom.boundaryWallsFirst.setAttribute('aria-pressed', String(state.boundaryWallsFirst === true));
     }
+    if (dom.trim) {
+      dom.trim.disabled = state.autoGrow === false;
+      dom.trim.title = state.autoGrow === false
+        ? 'Bounds are fixed; change them in Bounds settings'
+        : 'Trim empty border cells';
+    }
+    dom.boundsSettings?.setAttribute('aria-expanded', String(state.boundsOpen === true));
     if (dom.selectBox) dom.selectBox.classList.toggle('active', state.selectionMode === 'box');
     if (dom.selectWand) dom.selectWand.classList.toggle('active', state.selectionMode === 'wand');
     if (dom.fillMode) dom.fillMode.value = state.fillMode;
@@ -604,6 +652,120 @@ export function createVoxelStudio(host) {
     return true;
   }
 
+  function readBoundsValue(input, fallback) {
+    const value = Number(input?.value);
+    return Number.isFinite(value) ? Math.max(1, Math.min(512, Math.trunc(value))) : fallback;
+  }
+
+  function updateBoundsHint() {
+    if (!dom.boundsHint) return;
+    const autoGrow = dom.boundsAutoGrow ? Boolean(dom.boundsAutoGrow.checked) : true;
+    dom.boundsHint.textContent = autoGrow
+      ? 'Auto-grow expands the bounds when placing outside. Minimum stops manual resizing and Trim from going smaller.'
+      : 'Fixed size: edits outside are clipped and cannot grow the volume. Minimum stops manual resizing going smaller.';
+  }
+
+  function syncBoundsPopover() {
+    const d = dims();
+    const minDims = normalizeVoxelMinDimensions(state.minDimensions);
+    if (dom.boundsWidth) dom.boundsWidth.value = String(d[0] || 1);
+    if (dom.boundsHeight) dom.boundsHeight.value = String(d[1] || 1);
+    if (dom.boundsDepth) dom.boundsDepth.value = String(d[2] || 1);
+    if (dom.boundsMinX) dom.boundsMinX.value = String(minDims[0]);
+    if (dom.boundsMinY) dom.boundsMinY.value = String(minDims[1]);
+    if (dom.boundsMinZ) dom.boundsMinZ.value = String(minDims[2]);
+    if (dom.boundsAutoGrow) dom.boundsAutoGrow.checked = state.autoGrow !== false;
+    updateBoundsHint();
+  }
+
+  function openBoundsPopover() {
+    if (!state.active) return false;
+    state.boundsOpen = true;
+    syncBoundsPopover();
+    if (dom.boundsPopover) dom.boundsPopover.hidden = false;
+    dom.boundsSettings?.setAttribute('aria-expanded', 'true');
+    return true;
+  }
+
+  function closeBoundsPopover() {
+    state.boundsOpen = false;
+    if (dom.boundsPopover) dom.boundsPopover.hidden = true;
+    dom.boundsSettings?.setAttribute('aria-expanded', 'false');
+  }
+
+  function toggleBoundsPopover() {
+    if (state.boundsOpen) {
+      closeBoundsPopover();
+      return false;
+    }
+    return openBoundsPopover();
+  }
+
+  function applyBoundsSettings(settings = {}) {
+    if (!state.active) return false;
+    const v = volume();
+    if (!v) return false;
+    const current = (v.dimensions || [1, 1, 1]).slice();
+    const requested = Array.isArray(settings.dimensions) ? settings.dimensions : current;
+    const minDims = normalizeVoxelMinDimensions(settings.minDimensions ?? state.minDimensions);
+    const autoGrow = settings.autoGrow == null
+      ? state.autoGrow !== false
+      : normalizeVoxelAutoGrow(settings.autoGrow);
+    const target = [0, 1, 2].map((axis) => {
+      const value = Number(requested[axis]);
+      const size = Number.isFinite(value) ? Math.max(1, Math.min(512, Math.trunc(value))) : current[axis];
+      return Math.max(size, minDims[axis]);
+    });
+    let result;
+    try {
+      result = resizeVoxelVolume(v, target, { minDimensions: minDims });
+    } catch (error) {
+      host.notify?.(error?.message || String(error));
+      return false;
+    }
+    const volumeResult = result?.changed ? { ...result, resizeBounds: true } : null;
+    host.setBoundsSettings?.(state.objectId, { volumeResult, autoGrow, minDimensions: minDims });
+    if (result?.changed) shiftSelectionForResult(result);
+    const currentObject = object();
+    if (currentObject) {
+      state.autoGrow = normalizeVoxelAutoGrow(currentObject.autoGrow);
+      state.minDimensions = normalizeVoxelMinDimensions(currentObject.minDimensions);
+      state.boundaryMode = normalizeVoxelBoundaryMode(currentObject.boundaryMode);
+      state.boundaryWallsFirst = normalizeVoxelBoundaryWallsFirst(currentObject.boundaryWallsFirst);
+    } else {
+      state.autoGrow = autoGrow;
+      state.minDimensions = minDims;
+    }
+    clampSelectionToVolume();
+    state.shapeDrag = null;
+    state.selectDrag = null;
+    state.anchor = null;
+    updateStats();
+    syncControls();
+    refreshPreview();
+    host.requestRender(1);
+    return true;
+  }
+
+  function applyBoundsPopover() {
+    const current = dims();
+    const ok = applyBoundsSettings({
+      dimensions: [
+        readBoundsValue(dom.boundsWidth, current[0]),
+        readBoundsValue(dom.boundsHeight, current[1]),
+        readBoundsValue(dom.boundsDepth, current[2]),
+      ],
+      minDimensions: [
+        readBoundsValue(dom.boundsMinX, 1),
+        readBoundsValue(dom.boundsMinY, 1),
+        readBoundsValue(dom.boundsMinZ, 1),
+      ],
+      autoGrow: dom.boundsAutoGrow ? Boolean(dom.boundsAutoGrow.checked) : true,
+    });
+    if (ok) closeBoundsPopover();
+    return ok;
+  }
+
   function clearPreviewTransient() {
     state.anchor = null;
     state.pastePending = false;
@@ -629,9 +791,9 @@ export function createVoxelStudio(host) {
           start[1] * 2 - target[1],
           start[2] * 2 - target[2],
         ];
-        return mirrorCells(lineCells(opposite, target));
+        return restrictCells(mirrorCells(lineCells(opposite, target)));
       }
-      return mirrorCells(lineCells(start, target));
+      return restrictCells(mirrorCells(lineCells(start, target)));
     }
     let min;
     let max;
@@ -648,7 +810,7 @@ export function createVoxelStudio(host) {
     else if (settings.kind === 'sphere') cells = sphereBoundsCells(min, max);
     else if (settings.kind === 'cylinder') cells = cylinderBoundsCells(min, max, settings.axis);
     else return [];
-    return mirrorCells(cells);
+    return restrictCells(mirrorCells(cells));
   }
 
   function computePreviewCells(hit) {
@@ -657,11 +819,12 @@ export function createVoxelStudio(host) {
     if (state.pastePending && state.clipboard) {
       const target = placementCell(hit);
       if (!target) return [];
-      return state.clipboard.cells.map((entry) => ({
+      const cells = state.clipboard.cells.map((entry) => ({
         x: target[0] + entry.dx,
         y: target[1] + entry.dy,
         z: target[2] + entry.dz,
       }));
+      return restrictCells(cells);
     }
     if (hit.empty) {
       if (state.tool === 'brush' && state.brushMode !== 'place') return [];
@@ -832,7 +995,8 @@ export function createVoxelStudio(host) {
     for (const center of centers) {
       cells.push(...brushCells([center.x, center.y, center.z], { shape, radius, axis }));
     }
-    cells = mirrorCells(cells);
+    cells = restrictCells(mirrorCells(cells));
+    if (!cells.length) return false;
     let result;
     if (mode === 'erase') result = eraseVoxelCells(v, cells);
     else if (mode === 'paint') result = paintVoxelCells(v, cells, { color: colorHex() });
@@ -859,7 +1023,10 @@ export function createVoxelStudio(host) {
       last: strokeCell,
       changed: false,
       tool: state.tool,
-      speed: state.tool === 'brush' ? state.brushSpeed : 'auto',
+      placement: state.tool === 'brush' ? state.brushPlacement : 'auto',
+      speed: state.tool === 'brush' ? state.brushSpeed : 100,
+      speedBudget: 0,
+      lastTime: performance.now(),
       shape: settings.shape,
       radius: settings.radius,
       axis: settings.axis,
@@ -885,7 +1052,7 @@ export function createVoxelStudio(host) {
       cancelAnimationFrame(state.stroke.frame);
       state.stroke.frame = 0;
     }
-    flushStrokePending();
+    flushStrokePending({ final: true, time: performance.now() });
     const stroke = state.stroke;
     state.stroke = null;
     if (stroke.changed) host.pushHistory(stroke.before);
@@ -924,8 +1091,22 @@ export function createVoxelStudio(host) {
     if (state.pastePending && state.clipboard) {
       const target = placementCell(hit);
       if (target) {
-        const result = pasteVoxelClipboard(volume(), state.clipboard, target, { replace: true });
-        if (result.changed) applyResult(result);
+        let clipboard = state.clipboard;
+        if (state.autoGrow === false) {
+          const d = dims();
+          const cells = clipboard.cells.filter((entry) => {
+            const x = target[0] + entry.dx;
+            const y = target[1] + entry.dy;
+            const z = target[2] + entry.dz;
+            return x >= 0 && y >= 0 && z >= 0 && x < d[0] && y < d[1] && z < d[2];
+          });
+          if (!cells.length) host.notify?.('clipboard falls outside the fixed bounds');
+          else if (cells.length !== clipboard.cells.length) clipboard = { ...clipboard, cells };
+        }
+        if (clipboard?.cells?.length) {
+          const result = pasteVoxelClipboard(volume(), clipboard, target, { replace: true });
+          if (result.changed) applyResult(result);
+        }
       }
       state.pastePending = false;
       refreshPreview();
@@ -1019,14 +1200,45 @@ export function createVoxelStudio(host) {
     return true;
   }
 
-  function flushStrokePending() {
+  function flushStrokePending({ final = false, time = null } = {}) {
     const stroke = state.stroke;
     if (!stroke || !stroke.pending) return;
+    if (stroke.placement === 'single') {
+      stroke.pending = null;
+      return;
+    }
     const next = stroke.pending;
-    stroke.pending = null;
     const last = stroke.last;
-    if (!last || (last[0] === next[0] && last[1] === next[1] && last[2] === next[2])) return;
-    const changed = applyBrushStrokeSegment(last, next, {
+    if (!last || (last[0] === next[0] && last[1] === next[1] && last[2] === next[2])) {
+      stroke.pending = null;
+      return;
+    }
+    const now = Number.isFinite(time) ? time : performance.now();
+    const previousTime = Number.isFinite(stroke.lastTime) ? stroke.lastTime : now;
+    const dt = Math.max(4, Math.min(250, now - previousTime));
+    stroke.lastTime = now;
+    const speed = Math.max(0.1, Math.min(1000, Number(stroke.speed) || 100));
+    const cellsPerSecond = MAX_STROKE_CELLS_PER_SECOND * (speed / 100);
+    stroke.speedBudget = Math.min(60, (stroke.speedBudget || 0) + cellsPerSecond * (dt / 1000));
+    const path = interpolateStrokeCells(last, next);
+    const distance = path.length - 1;
+    if (distance <= 0) {
+      stroke.pending = null;
+      return;
+    }
+    const steps = Math.min(distance, Math.floor(stroke.speedBudget));
+    if (steps <= 0) {
+      if (!final) scheduleStrokeFlush();
+      return;
+    }
+    stroke.speedBudget -= steps;
+    const pathCell = path[steps];
+    const target = [
+      Math.trunc(pathCell.x ?? pathCell[0]),
+      Math.trunc(pathCell.y ?? pathCell[1]),
+      Math.trunc(pathCell.z ?? pathCell[2]),
+    ];
+    const changed = applyBrushStrokeSegment(last, target, {
       mode: stroke.mode,
       shape: stroke.shape,
       radius: stroke.radius,
@@ -1034,18 +1246,20 @@ export function createVoxelStudio(host) {
       before: stroke.before,
     });
     stroke.changed = stroke.changed || changed;
-    stroke.last = next;
+    stroke.last = target;
+    if (steps >= distance) stroke.pending = null;
     afterMutation({ refreshPalette: false, stats: false });
     host.requestRender(1);
+    if (stroke.pending && !final && state.stroke === stroke) scheduleStrokeFlush();
   }
 
   function scheduleStrokeFlush() {
     const stroke = state.stroke;
     if (!stroke || stroke.frame) return;
-    const frame = requestAnimationFrame(() => {
+    const frame = requestAnimationFrame((timestamp) => {
       if (!state.stroke || state.stroke.frame !== frame) return;
       state.stroke.frame = 0;
-      flushStrokePending();
+      flushStrokePending({ time: timestamp });
     });
     stroke.frame = frame;
   }
@@ -1057,28 +1271,27 @@ export function createVoxelStudio(host) {
     const hit = host.voxelHitAt(event, obj);
     state.hover = hit;
     if (state.stroke && hit) {
-      if (state.stroke.speed === 'single') {
-        state.previewCells = computePreviewCells(hit);
-        state.previewKind = previewKindForMode();
-        updateHud();
-        host.requestRender(1);
-        return true;
+      if (state.stroke.placement !== 'single') {
+        const next = state.stroke.mode === 'place'
+          ? placementCell(hit)
+          : [hit.cell[0], hit.cell[1], hit.cell[2]];
+        if (next) {
+          // Pointermove can fire far faster than a frame when a large volume
+          // edit is expensive. Coalesce moves and advance at the configured
+          // stroke speed; pointerup stops without catching up to the cursor.
+          state.stroke.pending = next;
+          scheduleStrokeFlush();
+        }
       }
-      const next = state.stroke.mode === 'place'
-        ? placementCell(hit)
-        : [hit.cell[0], hit.cell[1], hit.cell[2]];
-      if (next) {
-        // Pointermove can fire far faster than a frame when a large volume edit
-        // is expensive. Coalesce moves and apply one interpolated segment per
-        // animation frame; pointerup flushes the final position synchronously.
-        state.stroke.pending = next;
-        scheduleStrokeFlush();
-      }
-    } else {
       state.previewCells = computePreviewCells(hit);
       state.previewKind = previewKindForMode();
       updateHud();
+      host.requestRender(1);
+      return true;
     }
+    state.previewCells = computePreviewCells(hit);
+    state.previewKind = previewKindForMode();
+    updateHud();
     host.requestRender(1);
     return true;
   }
@@ -1091,11 +1304,6 @@ export function createVoxelStudio(host) {
       if (hit) state.hover = hit;
     }
     if (state.stroke) {
-      if (state.stroke.frame) {
-        cancelAnimationFrame(state.stroke.frame);
-        state.stroke.frame = 0;
-      }
-      flushStrokePending();
       finishStroke();
       return true;
     }
@@ -1112,6 +1320,8 @@ export function createVoxelStudio(host) {
         }
       } else if (state.lastShapeError) {
         host.notify?.(state.lastShapeError);
+      } else if (state.autoGrow === false) {
+        host.notify?.('shape falls outside the fixed bounds');
       }
       state.lastShapeError = null;
       refreshPreview();
@@ -1196,8 +1406,9 @@ export function createVoxelStudio(host) {
         return;
       }
     }
-    if (!out.length) return;
-    const result = placeVoxelCells(volume(), out, { color: colorHex(), shape: blockShapeCode(), replace: true });
+    const allowed = restrictCells(out);
+    if (!allowed.length) return;
+    const result = placeVoxelCells(volume(), allowed, { color: colorHex(), shape: blockShapeCode(), replace: true });
     if (result.changed) applyResult(result);
   }
 
@@ -1249,6 +1460,27 @@ export function createVoxelStudio(host) {
     const axis = dom.stackAxis?.value || 'x';
     const count = Math.max(2, Math.min(64, Math.trunc(Number(dom.stackCount?.value) || 2)));
     const offset = state.clipboardOrigin || [0, 0, 0];
+    if (state.autoGrow === false) {
+      const d = dims();
+      const axisIndex = axis === 'x' ? 0 : (axis === 'y' ? 1 : 2);
+      const stride = state.clipboard.size[axisIndex];
+      let fits = true;
+      outer: for (let index = 0; index < count; index++) {
+        for (const entry of state.clipboard.cells) {
+          const x = Math.trunc(offset[0]) + entry.dx + (axisIndex === 0 ? stride * index : 0);
+          const y = Math.trunc(offset[1]) + entry.dy + (axisIndex === 1 ? stride * index : 0);
+          const z = Math.trunc(offset[2]) + entry.dz + (axisIndex === 2 ? stride * index : 0);
+          if (x < 0 || y < 0 || z < 0 || x >= d[0] || y >= d[1] || z >= d[2]) {
+            fits = false;
+            break outer;
+          }
+        }
+      }
+      if (!fits) {
+        host.notify?.('stack would extend outside the fixed bounds');
+        return;
+      }
+    }
     const result = stackVoxelClipboard(volume(), state.clipboard, { axis, count, offset });
     if (result.changed) applyResult(result);
   }
@@ -1260,9 +1492,22 @@ export function createVoxelStudio(host) {
     const clip = copyVoxelSelection(v, cells);
     const bounds = selectionBounds(cells);
     if (!clip || !bounds) return;
+    const transformed = transformVoxelClipboard(clip, { rotateY, flipX, flipZ });
+    if (state.autoGrow === false) {
+      const d = v.dimensions || [1, 1, 1];
+      const nextMax = [
+        bounds.min[0] + transformed.size[0] - 1,
+        bounds.min[1] + transformed.size[1] - 1,
+        bounds.min[2] + transformed.size[2] - 1,
+      ];
+      if (bounds.min.some((value) => value < 0)
+        || nextMax.some((value, axis) => value >= d[axis])) {
+        host.notify?.('transform would extend outside the fixed bounds');
+        return;
+      }
+    }
     const before = host.captureHistory();
     let working = eraseVoxelCells(v, cells);
-    const transformed = transformVoxelClipboard(clip, { rotateY, flipX, flipZ });
     const pasted = pasteVoxelClipboard(working.volume, transformed, bounds.min, { replace: true });
     const localOffset = [0, 1, 2].map((axis) => working.localOffset[axis] + pasted.localOffset[axis]);
     if (!working.changed && !pasted.changed) return;
@@ -1292,7 +1537,11 @@ export function createVoxelStudio(host) {
   }
 
   function trimVolume() {
-    const result = trimVoxelVolume(volume());
+    if (state.autoGrow === false) {
+      host.notify?.('bounds are fixed; resize them in Bounds settings');
+      return;
+    }
+    const result = trimVoxelVolume(volume(), { minDimensions: state.minDimensions });
     if (!result.resized) {
       host.notify?.('No empty border to trim');
       return;
@@ -1354,6 +1603,19 @@ export function createVoxelStudio(host) {
       button.addEventListener('click', () => setBoundaryMode(button.dataset.voxelBoundary));
     }
     dom.boundaryWallsFirst?.addEventListener('click', () => setBoundaryWallsFirst(!state.boundaryWallsFirst));
+    dom.boundsSettings?.addEventListener('click', (event) => {
+      event.stopPropagation();
+      toggleBoundsPopover();
+    });
+    dom.boundsClose?.addEventListener('click', closeBoundsPopover);
+    dom.boundsCancel?.addEventListener('click', closeBoundsPopover);
+    dom.boundsApply?.addEventListener('click', applyBoundsPopover);
+    dom.boundsAutoGrow?.addEventListener('change', updateBoundsHint);
+    document.addEventListener('pointerdown', (event) => {
+      if (!state.active || !state.boundsOpen) return;
+      if (dom.boundsPopover?.contains(event.target) || dom.boundsSettings?.contains(event.target)) return;
+      closeBoundsPopover();
+    }, true);
     dom.undo?.addEventListener('click', () => { host.undo(); refreshFromHistory(); });
     dom.redo?.addEventListener('click', () => { host.redo(); refreshFromHistory(); });
     dom.trim?.addEventListener('click', trimVolume);
@@ -1362,13 +1624,59 @@ export function createVoxelStudio(host) {
     dom.slopeDir?.addEventListener('change', () => { state.slopeDir = dom.slopeDir.value; refreshPreview(); });
     dom.brushMode?.addEventListener('change', () => { state.brushMode = dom.brushMode.value; syncControls(); refreshPreview(); });
     dom.brushShape?.addEventListener('change', () => { state.brushShape = dom.brushShape.value; syncControls(); refreshPreview(); });
-    dom.brushSize?.addEventListener('input', () => { state.brushRadius = Math.max(0, Math.min(32, Math.trunc(Number(dom.brushSize.value) || 0))); syncControls(); refreshPreview(); host.requestRender(1); });
-    dom.brushSpeed?.addEventListener('change', () => {
-      state.brushSpeed = dom.brushSpeed.value === 'single' ? 'single' : 'auto';
+    dom.brushSize?.addEventListener('input', () => {
+      state.brushRadius = Math.max(0, Math.min(32, Math.trunc(Number(dom.brushSize.value) || 0)));
       syncControls();
       refreshPreview();
       host.requestRender(1);
     });
+    dom.brushSizeInput?.addEventListener('input', () => {
+      if (dom.brushSizeInput.value === '') return;
+      const value = Number(dom.brushSizeInput.value);
+      if (!Number.isFinite(value)) return;
+      state.brushRadius = Math.max(0, Math.min(32, Math.trunc(value)));
+      if (dom.brushSize) dom.brushSize.value = String(Math.min(16, state.brushRadius));
+      refreshPreview();
+      updateHud();
+      host.requestRender(1);
+    });
+    dom.brushSizeInput?.addEventListener('change', () => { syncControls(); });
+    dom.brushPlacement?.addEventListener('change', () => {
+      state.brushPlacement = dom.brushPlacement.value === 'single' ? 'single' : 'auto';
+      syncControls();
+      refreshPreview();
+      host.requestRender(1);
+    });
+    const applyBrushSpeedInput = (raw) => {
+      if (raw === '' || raw == null) return false;
+      const value = Number(raw);
+      if (!Number.isFinite(value)) return false;
+      state.brushSpeed = Math.max(0.1, Math.min(1000, Math.round(value * 10) / 10));
+      if (dom.brushSpeed) dom.brushSpeed.value = String(Math.max(5, Math.min(200, state.brushSpeed)));
+      return true;
+    };
+    dom.brushSpeed?.addEventListener('input', () => {
+      if (applyBrushSpeedInput(dom.brushSpeed.value)) {
+        if (dom.brushSpeedInput) dom.brushSpeedInput.value = String(state.brushSpeed);
+        updateHud();
+        host.requestRender(1);
+      }
+    });
+    dom.brushSpeedInput?.addEventListener('input', () => {
+      if (applyBrushSpeedInput(dom.brushSpeedInput.value)) updateHud();
+    });
+    dom.brushSpeedInput?.addEventListener('change', () => { syncControls(); });
+    dom.paintSizeInput?.addEventListener('input', () => {
+      if (dom.paintSizeInput.value === '') return;
+      const value = Number(dom.paintSizeInput.value);
+      if (!Number.isFinite(value)) return;
+      state.paintRadius = Math.max(0, Math.min(32, Math.trunc(value)));
+      if (dom.paintSize) dom.paintSize.value = String(Math.min(16, state.paintRadius));
+      refreshPreview();
+      updateHud();
+      host.requestRender(1);
+    });
+    dom.paintSizeInput?.addEventListener('change', () => { syncControls(); });
     dom.brushAxis?.addEventListener('change', () => { state.brushAxis = dom.brushAxis.value; refreshPreview(); });
     dom.shapeKind?.addEventListener('change', () => { state.shapeKind = dom.shapeKind.value; state.shapeDrag = null; state.anchor = null; syncControls(); refreshPreview(); });
     dom.shapeOrigin?.addEventListener('change', () => { state.shapeOrigin = dom.shapeOrigin.value === 'center' ? 'center' : 'corner'; refreshPreview(); });
@@ -1440,7 +1748,11 @@ export function createVoxelStudio(host) {
     if (currentObject) {
       state.boundaryMode = normalizeVoxelBoundaryMode(currentObject.boundaryMode);
       state.boundaryWallsFirst = normalizeVoxelBoundaryWallsFirst(currentObject.boundaryWallsFirst);
+      state.autoGrow = normalizeVoxelAutoGrow(currentObject.autoGrow);
+      state.minDimensions = normalizeVoxelMinDimensions(currentObject.minDimensions);
     }
+    if (state.boundsOpen) syncBoundsPopover();
+    else closeBoundsPopover();
     renderPalette();
     updateStats();
     syncControls();
@@ -1470,13 +1782,19 @@ export function createVoxelStudio(host) {
     state.mirror = { x: false, y: false, z: false };
     state.boundaryMode = normalizeVoxelBoundaryMode(obj.boundaryMode);
     state.boundaryWallsFirst = normalizeVoxelBoundaryWallsFirst(obj.boundaryWallsFirst);
+    state.autoGrow = normalizeVoxelAutoGrow(obj.autoGrow);
+    state.minDimensions = normalizeVoxelMinDimensions(obj.minDimensions);
+    state.boundsOpen = false;
+    if (dom.boundsPopover) dom.boundsPopover.hidden = true;
+    dom.boundsSettings?.setAttribute('aria-expanded', 'false');
     state.blockKind = 'cube';
     state.slopeHeight = 2;
     state.slopeDir = '+x';
     state.brushMode = 'place';
     state.brushShape = 'single';
     state.brushRadius = 1;
-    state.brushSpeed = 'auto';
+    state.brushPlacement = 'auto';
+    state.brushSpeed = 100;
     state.brushAxis = 'y';
     state.shapeKind = 'box';
     state.shapeOrigin = 'corner';
@@ -1518,6 +1836,7 @@ export function createVoxelStudio(host) {
     state.shapeDrag = null;
     state.selectDrag = null;
     state.anchor = null;
+    closeBoundsPopover();
     if (dom.root) dom.root.hidden = true;
     host.onExit?.();
     return true;
@@ -1538,6 +1857,11 @@ export function createVoxelStudio(host) {
       event.preventDefault();
       host.redo();
       refreshFromHistory();
+      return true;
+    }
+    if (event.key === 'Escape' && state.boundsOpen) {
+      event.preventDefault();
+      closeBoundsPopover();
       return true;
     }
     if (target && (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
@@ -1891,6 +2215,7 @@ export function createVoxelStudio(host) {
           shape: state.brushShape,
           mode: state.brushMode,
           radius: state.brushRadius,
+          placement: state.brushPlacement,
           speed: state.brushSpeed,
           axis: state.brushAxis,
         },
@@ -1905,6 +2230,12 @@ export function createVoxelStudio(host) {
         mirror: { ...state.mirror },
         boundaryMode: state.boundaryMode,
         boundaryWallsFirst: state.boundaryWallsFirst === true,
+        bounds: {
+          autoGrow: state.autoGrow !== false,
+          minDimensions: normalizeVoxelMinDimensions(state.minDimensions),
+          dimensions: dims().slice(),
+          open: state.boundsOpen === true,
+        },
         color: colorHex(),
         selection: state.selection
           ? (() => {
@@ -1932,6 +2263,7 @@ export function createVoxelStudio(host) {
     setTool,
     setBoundaryMode,
     setBoundaryWallsFirst,
+    setBounds: applyBoundsSettings,
     setBlockShape(shape) {
       const code = normalizeVoxelShape(shape);
       if (code === 'cube') state.blockKind = 'cube';
@@ -1960,7 +2292,15 @@ export function createVoxelStudio(host) {
       if (patch.brushMode) state.brushMode = patch.brushMode;
       if (patch.brushShape) state.brushShape = patch.brushShape;
       if (patch.brushRadius != null) state.brushRadius = Math.max(0, Math.min(32, Math.trunc(patch.brushRadius)));
-      if (patch.brushSpeed) state.brushSpeed = patch.brushSpeed === 'single' ? 'single' : 'auto';
+      if (patch.brushPlacement) state.brushPlacement = patch.brushPlacement === 'single' ? 'single' : 'auto';
+      if (patch.brushSpeed != null) {
+        if (typeof patch.brushSpeed === 'string') {
+          state.brushPlacement = patch.brushSpeed === 'single' ? 'single' : 'auto';
+        } else {
+          const speed = Number(patch.brushSpeed);
+          if (Number.isFinite(speed)) state.brushSpeed = Math.max(0.1, Math.min(1000, Math.round(speed * 10) / 10));
+        }
+      }
       if (patch.brushAxis) state.brushAxis = patch.brushAxis;
       if (patch.paintMode) state.paintMode = patch.paintMode;
       if (patch.paintRadius != null) state.paintRadius = Math.max(0, Math.min(32, Math.trunc(patch.paintRadius)));
@@ -2005,6 +2345,9 @@ export function createVoxelStudio(host) {
       trim: trimVolume,
       setBoundaryMode,
       setBoundaryWallsFirst,
+      setBounds: applyBoundsSettings,
+      openBounds: openBoundsPopover,
+      closeBounds: closeBoundsPopover,
       addColor,
       recolorSwatch,
     },

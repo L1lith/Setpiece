@@ -268,7 +268,7 @@ export function historySnapshotKey(snapshot) {
         object.visible === false ? 0 : 1, object.groupId || '', object.order ?? 0,
         object.materialId || '', object.level || '',
         object.kind === 'voxel'
-          ? `${object.boundaryMode || 'inside'}|${object.boundaryWallsFirst === true ? 1 : 0}|${object.voxel ? voxelVolumeDigest(object.voxel) : ''}`
+          ? `${object.boundaryMode || 'inside'}|${object.boundaryWallsFirst === true ? 1 : 0}|${object.autoGrow === false ? 0 : 1}|${(object.minDimensions || [1, 1, 1]).join(',')}|${object.voxel ? voxelVolumeDigest(object.voxel) : ''}`
           : null,
         object.partTransforms
           ? Object.entries(object.partTransforms)

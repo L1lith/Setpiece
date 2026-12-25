@@ -202,16 +202,106 @@ export function growVoxelVolume(volume, coordinates = []) {
   return { volume: out, localOffset, resized: true, shift };
 }
 
+function normalizedMinDimensions(value) {
+  const source = Array.isArray(value) ? value : [];
+  return [0, 1, 2].map((axis) => {
+    const number = Number(source[axis]);
+    return Number.isFinite(number) ? Math.max(1, Math.min(MAX_EDIT_DIMENSION, Math.trunc(number))) : 1;
+  });
+}
+
+/** Keep only cells whose coordinates lie inside [0, dimensions). */
+export function clipVoxelCellsToBounds(cells, dimensions) {
+  const d = [0, 1, 2].map((axis) => {
+    const number = Number(Array.isArray(dimensions) ? dimensions[axis] : 1);
+    return Number.isFinite(number) ? Math.max(1, Math.min(MAX_EDIT_DIMENSION, Math.trunc(number))) : 1;
+  });
+  const out = [];
+  for (const cell of cells || []) {
+    const x = Math.trunc(Number(Array.isArray(cell) ? cell[0] : cell.x) || 0);
+    const y = Math.trunc(Number(Array.isArray(cell) ? cell[1] : cell.y) || 0);
+    const z = Math.trunc(Number(Array.isArray(cell) ? cell[2] : cell.z) || 0);
+    if (x < 0 || y < 0 || z < 0 || x >= d[0] || y >= d[1] || z >= d[2]) continue;
+    out.push({ x, y, z });
+  }
+  return out;
+}
+
+/**
+ * Manually resize the grid while keeping every existing voxel at its world
+ * position. `minDimensions` is a floor for the requested size; existing cells
+ * must fit the resulting dimensions. Returns the same shift contract as
+ * growVoxelVolume so selections move with the re-indexed cells.
+ */
+export function resizeVoxelVolume(volume, dimensions, { minDimensions = [1, 1, 1] } = {}) {
+  const oldDims = (volume.dimensions || [1, 1, 1]).slice();
+  const floor = normalizedMinDimensions(minDimensions);
+  const target = [0, 1, 2].map((axis) => {
+    const requested = Math.trunc(Number(Array.isArray(dimensions) ? dimensions[axis] : NaN));
+    const base = Number.isFinite(requested) ? requested : oldDims[axis];
+    return Math.max(1, Math.min(MAX_EDIT_DIMENSION, Math.max(base, floor[axis])));
+  });
+  const bounds = volumeBoundsOfCells(volume.cells || []);
+  const shift = [0, 0, 0];
+  if (bounds) {
+    for (let axis = 0; axis < 3; axis++) {
+      const content = bounds.max[axis] - bounds.min[axis] + 1;
+      if (content > target[axis]) {
+        throw new Error(`voxel content needs ${content} cells along ${'xyz'[axis]} (requested ${target[axis]})`);
+      }
+      const desired = Math.floor((target[axis] - oldDims[axis]) / 2);
+      const lower = -bounds.min[axis];
+      const upper = target[axis] - 1 - bounds.max[axis];
+      shift[axis] = Math.max(lower, Math.min(upper, desired));
+    }
+  }
+  if (target.every((value, axis) => value === oldDims[axis]) && shift.every((value) => value === 0)) {
+    return { volume, localOffset: [0, 0, 0], shift, resized: false, changed: false };
+  }
+  const cellSize = Math.max(1e-6, Number(volume.cellSize) || 1);
+  const localOffset = bounds
+    ? [0, 1, 2].map((axis) => -(shift[axis] + (oldDims[axis] - target[axis]) / 2) * cellSize)
+    : [0, 0, 0];
+  const cells = (volume.cells || []).map((cell) => {
+    const next = cloneCell(cell);
+    next.x += shift[0];
+    next.y += shift[1];
+    next.z += shift[2];
+    return next;
+  });
+  const nextFaces = volume.faces && typeof volume.faces === 'object'
+    ? JSON.parse(JSON.stringify(volume.faces))
+    : volume.faces;
+  if (nextFaces && shift.some((value) => value !== 0)) {
+    for (const key of Object.keys(nextFaces)) {
+      if (!key.includes(',')) continue;
+      const [x, y, z] = key.split(',').map(Number);
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+      const value = nextFaces[key];
+      delete nextFaces[key];
+      nextFaces[cellKey(x + shift[0], y + shift[1], z + shift[2])] = value;
+    }
+  }
+  const out = {
+    ...volume,
+    dimensions: target,
+    cells,
+  };
+  if (nextFaces) out.faces = nextFaces;
+  recordEditInfo(out, volume, { all: true });
+  return { volume: out, localOffset, shift, resized: true, changed: true };
+}
+
 /** Shrink empty border cells while keeping every voxel fixed in world space. */
-export function trimVoxelVolume(volume) {
+export function trimVoxelVolume(volume, { minDimensions = [1, 1, 1] } = {}) {
   const bounds = volumeBoundsOfCells(volume.cells || []);
   if (!bounds) return { volume, localOffset: [0, 0, 0], resized: false };
   const oldDims = (volume.dimensions || [0, 0, 0]).slice();
-  const newDims = [
-    bounds.max[0] - bounds.min[0] + 1,
-    bounds.max[1] - bounds.min[1] + 1,
-    bounds.max[2] - bounds.min[2] + 1,
-  ];
+  const floor = normalizedMinDimensions(minDimensions);
+  const newDims = [0, 1, 2].map((axis) => Math.max(
+    bounds.max[axis] - bounds.min[axis] + 1,
+    floor[axis],
+  ));
   if (newDims.every((value, axis) => value === oldDims[axis])) {
     return { volume, localOffset: [0, 0, 0], resized: false };
   }

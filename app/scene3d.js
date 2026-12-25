@@ -71,6 +71,8 @@ import {
   faceCameraFromDocument,
   normalizeVoxelBoundaryMode,
   normalizeVoxelBoundaryWallsFirst,
+  normalizeVoxelAutoGrow,
+  normalizeVoxelMinDimensions,
   objectToDocument,
   normalizeOptionalSections,
   migrateSceneDocument,
@@ -1267,6 +1269,7 @@ function restoreHistorySnapshot(snapshot) {
   state.objects = snapshot.objects.map((object) => ({
     ...object,
     matrix: object.matrix.slice(),
+    minDimensions: Array.isArray(object.minDimensions) ? object.minDimensions.slice() : object.minDimensions,
     partTransforms: object.partTransforms
       ? JSON.parse(JSON.stringify(object.partTransforms))
       : undefined,
@@ -4094,6 +4097,14 @@ function frameVoxelStudioObject(object) {
 function applyVoxelVolumeResult(objectId, result, { history = false, before = null } = {}) {
   const object = state.objects.find((entry) => entry.id === objectId);
   if (!object || object.kind !== 'voxel' || !result?.volume) return false;
+  if (object.autoGrow === false && !result.resizeBounds) {
+    const oldDims = object.voxel?.dimensions || [];
+    const nextDims = result.volume.dimensions || [];
+    if (oldDims.length === 3 && (nextDims.length !== 3
+      || nextDims.some((value, axis) => value !== oldDims[axis]))) {
+      return false;
+    }
+  }
   const historyBefore = history ? captureHistorySnapshot() : before;
   let changed = false;
   if (object.voxel !== result.volume) {
@@ -4158,6 +4169,37 @@ function initVoxelStudio() {
     },
     applyVolumeResult(objectId, result, options = {}) {
       return applyVoxelVolumeResult(objectId, result, options);
+    },
+    setBoundsSettings(objectId, settings = {}) {
+      const object = state.objects.find((entry) => entry.id === objectId);
+      if (!object || object.kind !== 'voxel') return false;
+      const historyBefore = captureHistorySnapshot();
+      let changed = false;
+      if (settings.volumeResult?.volume) {
+        changed = applyVoxelVolumeResult(objectId, settings.volumeResult, {
+          history: false,
+          before: historyBefore,
+        }) || changed;
+      }
+      const nextAutoGrow = normalizeVoxelAutoGrow(settings.autoGrow);
+      const nextMin = normalizeVoxelMinDimensions(settings.minDimensions);
+      if (object.autoGrow !== nextAutoGrow) {
+        object.autoGrow = nextAutoGrow;
+        changed = true;
+      }
+      if ((object.minDimensions || [1, 1, 1]).join(',') !== nextMin.join(',')) {
+        object.minDimensions = nextMin;
+        changed = true;
+      }
+      if (!nextAutoGrow && normalizeVoxelBoundaryMode(object.boundaryMode) === 'outside') {
+        object.boundaryMode = 'inside';
+        changed = true;
+      }
+      if (!changed) return false;
+      pushHistory(historyBefore);
+      markProjectDirty();
+      requestRender(1);
+      return true;
     },
     setBoundaryMode(objectId, mode) {
       const object = state.objects.find((entry) => entry.id === objectId);
@@ -4278,6 +4320,8 @@ function addVoxelVolumeObject(volume, options = {}) {
     kindLabel: 'VOXEL',
     boundaryMode: 'inside',
     boundaryWallsFirst: false,
+    autoGrow: true,
+    minDimensions: [1, 1, 1],
   };
   insertNewObject(object, { historyBefore, select: true });
   requestRender(1);
@@ -21490,6 +21534,8 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
   if (kind === 'voxel') {
     base.boundaryMode = normalizeVoxelBoundaryMode(entry.boundaryMode);
     base.boundaryWallsFirst = normalizeVoxelBoundaryWallsFirst(entry.boundaryWallsFirst);
+    base.autoGrow = normalizeVoxelAutoGrow(entry.autoGrow);
+    base.minDimensions = normalizeVoxelMinDimensions(entry.minDimensions);
   }
   if (kind === 'voxel' && entry.voxel) base.voxel = entry.voxel;
 
@@ -23845,6 +23891,10 @@ window.__scene3d = {
     voxelStudio?.setBoundaryWallsFirst(flag);
     return voxelStudio?.api() || null;
   },
+  voxelStudioSetBounds(settings = {}) {
+    const result = voxelStudio?.setBounds?.(settings);
+    return { changed: Boolean(result), state: voxelStudio?.api() || null };
+  },
   voxelStudioAction(name, ...args) {
     if (!voxelStudio) return null;
     if (voxelStudio.actions && typeof voxelStudio.actions[name] === 'function') {
@@ -24732,6 +24782,8 @@ window.__scene3d = {
         } : null,
         boundaryMode: object.kind === 'voxel' ? normalizeVoxelBoundaryMode(object.boundaryMode) : null,
         boundaryWallsFirst: object.kind === 'voxel' ? object.boundaryWallsFirst === true : null,
+        autoGrow: object.kind === 'voxel' ? normalizeVoxelAutoGrow(object.autoGrow) : null,
+        minDimensions: object.kind === 'voxel' ? normalizeVoxelMinDimensions(object.minDimensions) : null,
         voxel: (() => {
           if (object.kind !== 'voxel' || !object.voxel) return null;
           const stats = voxelMeshStats(object.voxel);

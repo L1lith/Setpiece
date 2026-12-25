@@ -27,6 +27,16 @@ export function normalizeVoxelBoundaryMode(value) {
 export function normalizeVoxelBoundaryWallsFirst(value) {
   return value === true;
 }
+export function normalizeVoxelAutoGrow(value) {
+  return value !== false;
+}
+export function normalizeVoxelMinDimensions(value) {
+  const source = Array.isArray(value) ? value : [];
+  return [0, 1, 2].map((axis) => {
+    const number = Number(source[axis]);
+    return Number.isFinite(number) ? Math.max(1, Math.min(512, Math.trunc(number))) : 1;
+  });
+}
 
 // Optional sections every v2 document may carry. Absent sections normalize to
 // their defaults, which keeps a plain visual scene small and v1 files readable.
@@ -472,6 +482,8 @@ function normalizeObject(entry) {
     if (typeof entry.asset === 'string') out.asset = entry.asset;
     out.boundaryMode = normalizeVoxelBoundaryMode(entry.boundaryMode);
     out.boundaryWallsFirst = normalizeVoxelBoundaryWallsFirst(entry.boundaryWallsFirst);
+    out.autoGrow = normalizeVoxelAutoGrow(entry.autoGrow);
+    out.minDimensions = normalizeVoxelMinDimensions(entry.minDimensions);
   }
   // Authored extras that belong to the object rather than a section: material
   // binding, level membership, and the material graph (kept for compatibility
@@ -1083,6 +1095,8 @@ export function objectToDocument(object) {
     if (object.voxelAsset) entry.asset = object.voxelAsset;
     entry.boundaryMode = normalizeVoxelBoundaryMode(object.boundaryMode);
     entry.boundaryWallsFirst = normalizeVoxelBoundaryWallsFirst(object.boundaryWallsFirst);
+    entry.autoGrow = normalizeVoxelAutoGrow(object.autoGrow);
+    entry.minDimensions = normalizeVoxelMinDimensions(object.minDimensions);
   }
   if (object.partTransforms && typeof object.partTransforms === 'object'
     && !Array.isArray(object.partTransforms)) {
