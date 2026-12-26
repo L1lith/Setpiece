@@ -37,6 +37,9 @@ export function normalizeVoxelMinDimensions(value) {
     return Number.isFinite(number) ? Math.max(1, Math.min(512, Math.trunc(number))) : 1;
   });
 }
+export function normalizeVoxelInfiniteWalls(value) {
+  return value !== false;
+}
 export function normalizeVoxelBoundsAnchors(value) {
   const source = Array.isArray(value)
     ? value
@@ -494,6 +497,7 @@ function normalizeObject(entry) {
     out.autoGrow = normalizeVoxelAutoGrow(entry.autoGrow);
     out.minDimensions = normalizeVoxelMinDimensions(entry.minDimensions);
     out.boundsAnchors = normalizeVoxelBoundsAnchors(entry.boundsAnchors);
+    out.infiniteWalls = normalizeVoxelInfiniteWalls(entry.infiniteWalls);
   }
   // Authored extras that belong to the object rather than a section: material
   // binding, level membership, and the material graph (kept for compatibility
@@ -1108,6 +1112,7 @@ export function objectToDocument(object) {
     entry.autoGrow = normalizeVoxelAutoGrow(object.autoGrow);
     entry.minDimensions = normalizeVoxelMinDimensions(object.minDimensions);
     entry.boundsAnchors = normalizeVoxelBoundsAnchors(object.boundsAnchors);
+    entry.infiniteWalls = normalizeVoxelInfiniteWalls(object.infiniteWalls);
   }
   if (object.partTransforms && typeof object.partTransforms === 'object'
     && !Array.isArray(object.partTransforms)) {

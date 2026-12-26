@@ -58,6 +58,7 @@ import {
   normalizeVoxelBoundaryMode,
   normalizeVoxelBoundaryWallsFirst,
   normalizeVoxelBoundsAnchors,
+  normalizeVoxelInfiniteWalls,
   normalizeVoxelMinDimensions,
   objectToDocument,
   VOXEL_BOUNDARY_MODES,
@@ -299,8 +300,9 @@ check(normalizeVoxelAutoGrow(undefined) === true && normalizeVoxelAutoGrow(false
   && normalizeVoxelMinDimensions([3, 0, '7']).join(',') === '3,1,7'
   && normalizeVoxelMinDimensions(undefined).join(',') === '1,1,1'
   && normalizeVoxelBoundsAnchors({ x: 'min', y: 'MAX', z: 'bogus' }).join(',') === 'min,max,center'
-  && normalizeVoxelBoundsAnchors(undefined).join(',') === 'center,center,center',
-'bounds schema normalizers default auto-grow on, minimum size to 1 and anchors to center');
+  && normalizeVoxelBoundsAnchors(undefined).join(',') === 'center,center,center'
+  && normalizeVoxelInfiniteWalls(undefined) === true && normalizeVoxelInfiniteWalls(false) === false,
+'bounds schema normalizers default auto-grow on, minimum size to 1, anchors to center and infinite walls on');
 
 // Per-side anchors: keep the chosen plane fixed in world space while the
 // opposite side grows or shrinks.
@@ -645,8 +647,13 @@ try {
   await page.mouse.down();
   await new Promise((resolve) => setTimeout(resolve, 260));
   const movingHeld = await getDocObject();
-  check(movingHeld.voxel.cells.length === movingBefore.voxel.cells.length,
-    `Only while moving places nothing while held stationary (${movingHeld.voxel.cells.length} cells)`);
+  check(movingHeld.voxel.cells.length === movingBefore.voxel.cells.length + 1,
+    `a stationary Only-while-moving click places exactly one block at the click (${movingBefore.voxel.cells.length} -> ${movingHeld.voxel.cells.length})`);
+  await page.mouse.move(strokePoint.x - 79, strokePoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const movingJitter = await getDocObject();
+  check(movingJitter.voxel.cells.length === movingHeld.voxel.cells.length,
+    'sub-threshold pointer jitter does not add extra blocks on a click');
   // One pointer move spanning several faces must stamp every face on that
   // move immediately, even though Speed is at its 5% floor.
   await page.mouse.move(strokePoint.x + 80, strokePoint.y);
@@ -858,12 +865,14 @@ try {
     depth: Number(document.getElementById('voxel-bounds-depth').value),
     min: ['x', 'y', 'z'].map((axis) => Number(document.getElementById(`voxel-bounds-min-${axis}`).value)),
     autoGrow: document.getElementById('voxel-bounds-auto-grow').checked,
+    infiniteWalls: document.getElementById('voxel-bounds-infinite-walls').checked,
     anchorButtons: document.querySelectorAll('[data-bounds-anchor-axis]').length,
     anchors: ['x', 'y', 'z'].map((axis) => document.querySelector(`[data-bounds-anchor-axis="${axis}"][aria-pressed="true"]`)?.dataset.boundsAnchor),
     state: window.__scene3d.voxelStudioState().bounds,
   }));
   check(boundsUi.width === boundsDims[0] && boundsUi.height === boundsDims[1] && boundsUi.depth === boundsDims[2]
-    && boundsUi.min.join(',') === '1,1,1' && boundsUi.autoGrow === true && boundsUi.state.open === true
+    && boundsUi.min.join(',') === '1,1,1' && boundsUi.autoGrow === true && boundsUi.infiniteWalls === true
+    && boundsUi.state.open === true && boundsUi.state.infiniteWalls === true
     && boundsUi.anchorButtons === 9 && boundsUi.anchors.join(',') === 'center,center,center'
     && boundsUi.state.anchors.join(',') === 'center,center,center',
   `Bounds popover opens with size, minimum, fixed-side anchors and auto-grow (${JSON.stringify(boundsUi)})`);
@@ -1509,7 +1518,8 @@ try {
     await page.click('#voxel-bounds-settings');
     await page.waitForFunction(() => !document.getElementById('voxel-bounds-popover').hidden, { timeout: 5_000 });
   };
-  const applyBoundsPopover = async ({ size, min, autoGrow, anchors, screenshot } = {}) => {
+  const applyBoundsPopover = async ({ size, min, autoGrow, anchors, infiniteWalls, screenshot } = {}) => {
+    if (infiniteWalls != null) await page.$eval('#voxel-bounds-infinite-walls', (el, checked) => { el.checked = checked; }, infiniteWalls);
     if (anchors) {
       for (let i = 0; i < 3; i++) {
         const axis = 'xyz'[i];
@@ -1540,9 +1550,30 @@ try {
       docAutoGrow: object?.autoGrow,
       docMin: object?.minDimensions,
       docAnchors: object?.boundsAnchors,
+      docInfiniteWalls: object?.infiniteWalls,
+      studioBoundary: ed.voxelStudioState().boundaryMode,
       dims: object?.voxel?.dimensions,
     };
   });
+  const projectVoxelLocal = async (point) => page.evaluate(async (local) => {
+    const ed = window.__scene3d;
+    const objectId = ed.voxelStudioState().objectId;
+    const snap = await ed.sceneSnapshot();
+    const doc = snap.doc || snap.scene || snap;
+    const object = doc.objects.find((entry) => entry.id === objectId);
+    const m = object.matrix;
+    const wx = m[0] * local[0] + m[4] * local[1] + m[8] * local[2] + m[12];
+    const wy = m[1] * local[0] + m[5] * local[1] + m[9] * local[2] + m[13];
+    const wz = m[2] * local[0] + m[6] * local[1] + m[10] * local[2] + m[14];
+    const rect = document.getElementById('view').getBoundingClientRect();
+    const measure = ed.measure();
+    const projected = ed.project(wx, wy, wz);
+    if (!projected) return null;
+    return {
+      x: rect.left + projected[0] * rect.width / measure.render.width,
+      y: rect.top + projected[1] * rect.height / measure.render.height,
+    };
+  }, point);
   const boundsWorld = async () => page.evaluate(async () => {
     const ed = window.__scene3d;
     const snap = await ed.sceneSnapshot();
@@ -1647,6 +1678,139 @@ try {
   check(anchorBaseRestored.dims.join('x') === '8x8x8'
     && anchorBaseRestored.anchors?.join(',') === 'center,center,center',
   'second undo restores center anchors and the original size');
+
+  // Infinite boundary walls: start a stroke on the inside wall, then drag to a
+  // point whose local ray lands outside the original box on that same plane.
+  // The locked wall keeps the face axis fixed while lateral dimensions grow.
+  const setupInfiniteBrush = async () => {
+    await page.evaluate(() => {
+      const ed = window.__scene3d;
+      ed.voxelStudioSetTool('brush');
+      ed.voxelStudioSetShape('cube');
+      ed.voxelStudioSetOptions({
+        brushMode: 'place',
+        brushShape: 'cube',
+        brushRadius: 0,
+        brushPlacement: 'moving',
+        brushSpeed: 5,
+      });
+    });
+  };
+  const chooseWallDrag = async () => {
+    const center = await projectVoxelLocal([0, 0, 0]);
+    await page.mouse.move(center.x, center.y);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const hover = await page.evaluate(() => window.__scene3d.voxelStudioState().hover);
+    if (!hover?.boundaryFace) return null;
+    const { axis, outward } = hover.boundaryFace;
+    const dims = await page.evaluate(() => window.__scene3d.voxelStudioState().bounds.dimensions);
+    const plane = outward > 0 ? dims[axis] / 2 : -dims[axis] / 2;
+    const startLocal = [0, 0, 0];
+    startLocal[axis] = plane;
+    const others = [0, 1, 2].filter((entry) => entry !== axis);
+    let endLocal = null;
+    let endScreen = null;
+    for (const otherAxis of others) {
+      for (const sign of [1, -1]) {
+        const candidate = [0, 0, 0];
+        candidate[axis] = plane;
+        candidate[otherAxis] = sign * (dims[otherAxis] / 2 + 2);
+        const screen = await projectVoxelLocal(candidate);
+        if (screen && screen.x > 80 && screen.x < 1200 && screen.y > 120 && screen.y < 720) {
+          endLocal = candidate;
+          endScreen = screen;
+          break;
+        }
+      }
+      if (endScreen) break;
+    }
+    const startScreen = await projectVoxelLocal(startLocal);
+    return { axis, outward, dims, startLocal, endLocal, startScreen, endScreen };
+  };
+  await setupInfiniteBrush();
+  await page.evaluate(() => window.__scene3d.voxelStudioSetBoundaryMode('inside'));
+  const insideDrag = await chooseWallDrag();
+  check(Boolean(insideDrag?.endScreen),
+    `inside-mode infinite wall probe finds a visible out-of-bounds point (${JSON.stringify(insideDrag)})`);
+  if (insideDrag?.endScreen) {
+    await page.mouse.move(insideDrag.startScreen.x, insideDrag.startScreen.y);
+    await page.mouse.down();
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    await page.mouse.move(insideDrag.endScreen.x, insideDrag.endScreen.y);
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    await page.mouse.up();
+    await new Promise((resolve) => setTimeout(resolve, 240));
+    const infiniteInside = await boundsState();
+    const lateralAxis = [0, 1, 2].find((axis) => axis !== insideDrag.axis);
+    await page.screenshot({ path: join(OUT, 'infinite-walls.png'), timeout: 20_000 });
+    check(infiniteInside.dims[lateralAxis] > insideDrag.dims[lateralAxis]
+      && infiniteInside.dims[insideDrag.axis] === insideDrag.dims[insideDrag.axis]
+      && infiniteInside.docInfiniteWalls === true
+      && infiniteInside.state.infiniteWalls === true,
+    `infinite inside wall grows laterally on the started plane (${JSON.stringify({ before: insideDrag.dims, after: infiniteInside.dims })})`);
+    await page.keyboard.down('Control');
+    await page.keyboard.press('KeyZ');
+    await page.keyboard.up('Control');
+    await new Promise((resolve) => setTimeout(resolve, 240));
+    const insideUndone = await boundsState();
+    check(insideUndone.dims.join('x') === '8x8x8' && insideUndone.docInfiniteWalls === true,
+      'one undo restores the blank volume after the infinite-wall stroke');
+
+    // Toggle infinite walls off: finite walls stop the same out-of-bounds drag
+    // without growing the volume.
+    await openBoundsPopover();
+    await applyBoundsPopover({ infiniteWalls: false });
+    const offBounds = await boundsState();
+    check(offBounds.state.infiniteWalls === false && offBounds.docInfiniteWalls === false,
+      'Infinite walls toggle persists off in bounds settings and scene.json');
+    const finiteDrag = await chooseWallDrag();
+    if (finiteDrag?.endScreen) {
+      await page.mouse.move(finiteDrag.startScreen.x, finiteDrag.startScreen.y);
+      await page.mouse.down();
+      await page.mouse.move(finiteDrag.endScreen.x, finiteDrag.endScreen.y);
+      await new Promise((resolve) => setTimeout(resolve, 140));
+      await page.mouse.up();
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      const finiteResult = await boundsState();
+      check(finiteResult.dims.join('x') === '8x8x8',
+        `with Infinite walls off the same drag cannot leave the finite volume (${finiteResult.dims.join('x')})`);
+      await page.keyboard.down('Control');
+      await page.keyboard.press('KeyZ');
+      await page.keyboard.up('Control');
+      await new Promise((resolve) => setTimeout(resolve, 220));
+    }
+    await page.keyboard.down('Control');
+    await page.keyboard.press('KeyZ');
+    await page.keyboard.up('Control');
+    await new Promise((resolve) => setTimeout(resolve, 240));
+    const toggleUndone = await boundsState();
+    check(toggleUndone.state.infiniteWalls === true && toggleUndone.docInfiniteWalls === true,
+      'undo restores Infinite walls after toggling it off');
+
+    // Outside boundary mode uses the same locked-plane rule from the outside
+    // wall layer while still growing out of bounds.
+    await page.evaluate(() => window.__scene3d.voxelStudioSetBoundaryMode('outside'));
+    const outsideDrag = await chooseWallDrag();
+    check(Boolean(outsideDrag?.endScreen),
+      `outside-mode infinite wall probe finds a visible out-of-bounds point`);
+    if (outsideDrag?.endScreen) {
+      await page.mouse.move(outsideDrag.startScreen.x, outsideDrag.startScreen.y);
+      await page.mouse.down();
+      await page.mouse.move(outsideDrag.endScreen.x, outsideDrag.endScreen.y);
+      await new Promise((resolve) => setTimeout(resolve, 160));
+      await page.mouse.up();
+      await new Promise((resolve) => setTimeout(resolve, 240));
+      const infiniteOutside = await boundsState();
+      check(infiniteOutside.dims.some((value) => value > 8)
+        && infiniteOutside.studioBoundary === 'outside',
+      `infinite outside wall also grows past the original box (${infiniteOutside.dims.join('x')})`);
+      await page.keyboard.down('Control');
+      await page.keyboard.press('KeyZ');
+      await page.keyboard.up('Control');
+      await new Promise((resolve) => setTimeout(resolve, 220));
+    }
+    await page.evaluate(() => window.__scene3d.voxelStudioSetBoundaryMode('inside'));
+  }
   await page.click('#voxel-done');
   await new Promise((resolve) => setTimeout(resolve, 400));
 

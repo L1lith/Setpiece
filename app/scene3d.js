@@ -74,6 +74,7 @@ import {
   normalizeVoxelAutoGrow,
   normalizeVoxelMinDimensions,
   normalizeVoxelBoundsAnchors,
+  normalizeVoxelInfiniteWalls,
   objectToDocument,
   normalizeOptionalSections,
   migrateSceneDocument,
@@ -3978,6 +3979,116 @@ function voxelGridHitAtRay(object, ray) {
   };
 }
 
+// Lock the plane of the face a stroke starts on. The stored anchor is in world
+// space so auto-growing the grid during the stroke cannot drag the drawing
+// plane along with it; transforming back through the current object matrix
+// keeps the same physical floor/wall under the cursor even after re-indexing.
+function voxelPlaneAnchorAt(hit, object) {
+  if (!hit?.point || !hit?.normal || !object?.voxel || !state.lastCamera) return null;
+  const nonzero = [0, 1, 2].filter((axis) => Math.abs(hit.normal[axis]) > 1e-6);
+  const isBoundary = Boolean(hit.empty && hit.boundaryFace);
+  if (!isBoundary && nonzero.length !== 1) return null;
+  const axis = isBoundary ? hit.boundaryFace.axis : nonzero[0];
+  const outward = isBoundary
+    ? (hit.boundaryFace.outward > 0 ? 1 : -1)
+    : (hit.normal[axis] > 0 ? 1 : -1);
+  const root = objectDisplayMatrix(object, state.lastCamera);
+  const worldPoint = M4.transformPoint(root, hit.point[0], hit.point[1], hit.point[2]);
+  const n = hit.normal;
+  const dx = root[0] * n[0] + root[4] * n[1] + root[8] * n[2];
+  const dy = root[1] * n[0] + root[5] * n[1] + root[9] * n[2];
+  const dz = root[2] * n[0] + root[6] * n[1] + root[10] * n[2];
+  const len = Math.hypot(dx, dy, dz);
+  if (!(len > 1e-12)) return null;
+  return {
+    point: worldPoint,
+    normal: [dx / len, dy / len, dz / len],
+    axis,
+    outward,
+    kind: isBoundary ? 'boundary' : 'solid',
+    mode: isBoundary ? normalizeVoxelBoundaryMode(hit.boundaryMode) : null,
+  };
+}
+
+// Intersect the pointer ray with the locked infinite plane. This deliberately
+// ignores occupied voxels and the other boundary walls so a stroke started on
+// the floor keeps drawing on the floor's invisible extension instead of
+// jumping to whichever wall happens to be nearer.
+function voxelInfinitePlaneHitAtEvent(event, object, anchor, strokeMode = 'place') {
+  if (!anchor?.point || !anchor.normal || !object?.voxel) return null;
+  const ray = voxelLocalRayAtEvent(event, object);
+  if (!ray) return null;
+  const root = objectDisplayMatrix(object, state.lastCamera);
+  const inverse = M4.invert(root);
+  if (!inverse) return null;
+  const pLocal = M4.transformPoint(inverse, anchor.point[0], anchor.point[1], anchor.point[2]);
+  const p2Local = M4.transformPoint(
+    inverse,
+    anchor.point[0] + anchor.normal[0],
+    anchor.point[1] + anchor.normal[1],
+    anchor.point[2] + anchor.normal[2],
+  );
+  const nLocal = [p2Local[0] - pLocal[0], p2Local[1] - pLocal[1], p2Local[2] - pLocal[2]];
+  const denom = ray.direction[0] * nLocal[0]
+    + ray.direction[1] * nLocal[1]
+    + ray.direction[2] * nLocal[2];
+  if (Math.abs(denom) < 1e-9) return null;
+  const t = (
+    (pLocal[0] - ray.origin[0]) * nLocal[0]
+    + (pLocal[1] - ray.origin[1]) * nLocal[1]
+    + (pLocal[2] - ray.origin[2]) * nLocal[2]
+  ) / denom;
+  if (!(t > 1e-4)) return null;
+  const point = [
+    ray.origin[0] + ray.direction[0] * t,
+    ray.origin[1] + ray.direction[1] * t,
+    ray.origin[2] + ray.direction[2] * t,
+  ];
+  const v = object.voxel;
+  const dims = (Array.isArray(v.dimensions) ? v.dimensions : [8, 8, 8]).slice(0, 3)
+    .map((value) => Math.max(1, Math.round(Number(value) || 1)));
+  while (dims.length < 3) dims.push(8);
+  const cs = Math.max(1e-6, Number(v.cellSize) || 1);
+  const half = [dims[0] * cs / 2, dims[1] * cs / 2, dims[2] * cs / 2];
+  const gridPoint = [0, 1, 2].map((axis) => (point[axis] + half[axis]) / cs);
+  const axis = anchor.axis;
+  const outward = anchor.outward;
+  const line = Math.round(gridPoint[axis]);
+  let layer;
+  if (anchor.kind === 'boundary') {
+    const mode = anchor.mode === 'outside' ? 'outside' : 'inside';
+    layer = mode === 'inside'
+      ? line - (outward > 0 ? 1 : 0)
+      : (outward > 0 ? line : line - 1);
+  } else if (strokeMode === 'place') {
+    layer = outward > 0 ? line : line - 1;
+  } else {
+    layer = line - (outward > 0 ? 1 : 0);
+  }
+  const cell = [0, 0, 0];
+  for (let i = 0; i < 3; i++) {
+    cell[i] = i === axis ? layer : Math.floor(gridPoint[i]);
+  }
+  const normal = [0, 0, 0];
+  const boundaryInside = anchor.kind === 'boundary' && anchor.mode !== 'outside';
+  normal[axis] = boundaryInside ? -outward : outward;
+  return {
+    hit: true,
+    cell,
+    normal,
+    shape: 'empty',
+    empty: true,
+    infinite: true,
+    boundaryMode: anchor.kind === 'boundary'
+      ? anchor.mode
+      : normalizeVoxelBoundaryMode(object.boundaryMode),
+    boundaryFace: { axis, outward },
+    colour: v.palette?.[0] || '#ff9f43',
+    point,
+    distance: t,
+  };
+}
+
 function voxelHitAtEvent(event, object) {
   const ray = voxelLocalRayAtEvent(event, object);
   if (!ray) return null;
@@ -4193,6 +4304,9 @@ function initVoxelStudio() {
       const nextAutoGrow = normalizeVoxelAutoGrow(settings.autoGrow);
       const nextMin = normalizeVoxelMinDimensions(settings.minDimensions);
       const nextAnchors = normalizeVoxelBoundsAnchors(settings.boundsAnchors ?? object.boundsAnchors);
+      const nextInfiniteWalls = settings.infiniteWalls == null
+        ? normalizeVoxelInfiniteWalls(object.infiniteWalls)
+        : normalizeVoxelInfiniteWalls(settings.infiniteWalls);
       if (object.autoGrow !== nextAutoGrow) {
         object.autoGrow = nextAutoGrow;
         changed = true;
@@ -4203,6 +4317,10 @@ function initVoxelStudio() {
       }
       if ((object.boundsAnchors || ['center', 'center', 'center']).join(',') !== nextAnchors.join(',')) {
         object.boundsAnchors = nextAnchors;
+        changed = true;
+      }
+      if (normalizeVoxelInfiniteWalls(object.infiniteWalls) !== nextInfiniteWalls) {
+        object.infiniteWalls = nextInfiniteWalls;
         changed = true;
       }
       if (!nextAutoGrow && normalizeVoxelBoundaryMode(object.boundaryMode) === 'outside') {
@@ -4247,6 +4365,12 @@ function initVoxelStudio() {
     },
     voxelHitAt(event, object) {
       return voxelHitAtEvent(event, object);
+    },
+    voxelPlaneAnchor(hit, object) {
+      return voxelPlaneAnchorAt(hit, object);
+    },
+    voxelInfinitePlaneHit(event, object, anchor, strokeMode) {
+      return voxelInfinitePlaneHitAtEvent(event, object, anchor, strokeMode);
     },
     voxelStats(object) {
       return voxelStudioStatsForObject(object);
@@ -4337,6 +4461,7 @@ function addVoxelVolumeObject(volume, options = {}) {
     autoGrow: true,
     minDimensions: [1, 1, 1],
     boundsAnchors: ['center', 'center', 'center'],
+    infiniteWalls: true,
   };
   insertNewObject(object, { historyBefore, select: true });
   requestRender(1);
@@ -21552,6 +21677,7 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
     base.autoGrow = normalizeVoxelAutoGrow(entry.autoGrow);
     base.minDimensions = normalizeVoxelMinDimensions(entry.minDimensions);
     base.boundsAnchors = normalizeVoxelBoundsAnchors(entry.boundsAnchors);
+    base.infiniteWalls = normalizeVoxelInfiniteWalls(entry.infiniteWalls);
   }
   if (kind === 'voxel' && entry.voxel) base.voxel = entry.voxel;
 
@@ -24816,6 +24942,7 @@ window.__scene3d = {
         autoGrow: object.kind === 'voxel' ? normalizeVoxelAutoGrow(object.autoGrow) : null,
         minDimensions: object.kind === 'voxel' ? normalizeVoxelMinDimensions(object.minDimensions) : null,
         boundsAnchors: object.kind === 'voxel' ? normalizeVoxelBoundsAnchors(object.boundsAnchors) : null,
+        infiniteWalls: object.kind === 'voxel' ? normalizeVoxelInfiniteWalls(object.infiniteWalls) : null,
         voxel: (() => {
           if (object.kind !== 'voxel' || !object.voxel) return null;
           const stats = voxelMeshStats(object.voxel);

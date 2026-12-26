@@ -38,6 +38,7 @@ import {
   normalizeVoxelBoundaryMode,
   normalizeVoxelBoundaryWallsFirst,
   normalizeVoxelBoundsAnchors,
+  normalizeVoxelInfiniteWalls,
   normalizeVoxelMinDimensions,
 } from '../../engine/src/scene-schema.js';
 
@@ -119,6 +120,7 @@ export function createVoxelStudio(host) {
     boundsMinY: byId('voxel-bounds-min-y'),
     boundsMinZ: byId('voxel-bounds-min-z'),
     boundsAutoGrow: byId('voxel-bounds-auto-grow'),
+    boundsInfiniteWalls: byId('voxel-bounds-infinite-walls'),
     boundsAnchors: [...document.querySelectorAll('[data-bounds-anchor-axis]')],
     boundsHint: byId('voxel-bounds-hint'),
     trim: byId('voxel-trim'),
@@ -203,6 +205,7 @@ export function createVoxelStudio(host) {
     autoGrow: true,
     minDimensions: [1, 1, 1],
     boundsAnchors: ['center', 'center', 'center'],
+    infiniteWalls: true,
     boundsOpen: false,
     hover: null,
     previewCells: [],
@@ -699,11 +702,16 @@ export function createVoxelStudio(host) {
   function updateBoundsHint() {
     if (!dom.boundsHint) return;
     const autoGrow = dom.boundsAutoGrow ? Boolean(dom.boundsAutoGrow.checked) : true;
+    const infiniteWalls = dom.boundsInfiniteWalls ? Boolean(dom.boundsInfiniteWalls.checked) : state.infiniteWalls !== false;
     const anchors = dom.boundsAnchors?.length ? anchorsFromBoundsUi() : state.boundsAnchors;
+    const wallText = infiniteWalls
+      ? ' Infinite walls continues strokes on the wall or face they started on, past the bounds and other walls.'
+      : ' Infinite walls off: strokes stop at the finite walls.';
     const anchorText = ` Size anchors: ${describeAnchors(anchors)}.`;
     dom.boundsHint.textContent = (autoGrow
       ? 'Auto-grow expands the bounds when placing outside. Minimum stops manual resizing and Trim from going smaller.'
-      : 'Fixed size: edits outside are clipped and cannot grow the volume. Minimum stops manual resizing going smaller.') + anchorText;
+      : 'Fixed size: edits outside are clipped and cannot grow the volume. Minimum stops manual resizing going smaller.')
+      + wallText + anchorText;
   }
 
   function syncBoundsPopover() {
@@ -717,6 +725,7 @@ export function createVoxelStudio(host) {
     if (dom.boundsMinY) dom.boundsMinY.value = String(minDims[1]);
     if (dom.boundsMinZ) dom.boundsMinZ.value = String(minDims[2]);
     if (dom.boundsAutoGrow) dom.boundsAutoGrow.checked = state.autoGrow !== false;
+    if (dom.boundsInfiniteWalls) dom.boundsInfiniteWalls.checked = state.infiniteWalls !== false;
     for (const button of dom.boundsAnchors || []) {
       const axis = 'xyz'.indexOf(button.dataset.boundsAnchorAxis);
       button.setAttribute('aria-pressed', String(axis >= 0 && anchors[axis] === button.dataset.boundsAnchor));
@@ -758,6 +767,9 @@ export function createVoxelStudio(host) {
     const autoGrow = settings.autoGrow == null
       ? state.autoGrow !== false
       : normalizeVoxelAutoGrow(settings.autoGrow);
+    const infiniteWalls = settings.infiniteWalls == null
+      ? state.infiniteWalls !== false
+      : normalizeVoxelInfiniteWalls(settings.infiniteWalls);
     const target = [0, 1, 2].map((axis) => {
       const value = Number(requested[axis]);
       const size = Number.isFinite(value) ? Math.max(1, Math.min(512, Math.trunc(value))) : current[axis];
@@ -776,6 +788,7 @@ export function createVoxelStudio(host) {
       autoGrow,
       minDimensions: minDims,
       boundsAnchors: anchors,
+      infiniteWalls,
     });
     if (result?.changed) shiftSelectionForResult(result);
     const currentObject = object();
@@ -783,12 +796,14 @@ export function createVoxelStudio(host) {
       state.autoGrow = normalizeVoxelAutoGrow(currentObject.autoGrow);
       state.minDimensions = normalizeVoxelMinDimensions(currentObject.minDimensions);
       state.boundsAnchors = normalizeVoxelBoundsAnchors(currentObject.boundsAnchors);
+      state.infiniteWalls = normalizeVoxelInfiniteWalls(currentObject.infiniteWalls);
       state.boundaryMode = normalizeVoxelBoundaryMode(currentObject.boundaryMode);
       state.boundaryWallsFirst = normalizeVoxelBoundaryWallsFirst(currentObject.boundaryWallsFirst);
     } else {
       state.autoGrow = autoGrow;
       state.minDimensions = minDims;
       state.boundsAnchors = anchors;
+      state.infiniteWalls = infiniteWalls;
     }
     clampSelectionToVolume();
     state.shapeDrag = null;
@@ -815,6 +830,7 @@ export function createVoxelStudio(host) {
         readBoundsValue(dom.boundsMinZ, 1),
       ],
       autoGrow: dom.boundsAutoGrow ? Boolean(dom.boundsAutoGrow.checked) : true,
+      infiniteWalls: dom.boundsInfiniteWalls ? Boolean(dom.boundsInfiniteWalls.checked) : true,
       anchors: anchorsFromBoundsUi(),
     });
     if (ok) closeBoundsPopover();
@@ -1074,14 +1090,24 @@ export function createVoxelStudio(host) {
     return { shape: state.brushShape, radius: state.brushRadius, axis: state.brushAxis };
   }
 
-  function resolveStrokeTarget(stroke) {
+  function strokeHitAt(stroke, event, obj) {
+    if (stroke?.planeAnchor && host.voxelInfinitePlaneHit) {
+      return host.voxelInfinitePlaneHit(event, obj, stroke.planeAnchor, stroke.mode);
+    }
+    return host.voxelHitAt(event, obj);
+  }
+
+  function resolveStrokeTarget(stroke, { lockPlane = true } = {}) {
     const obj = object();
     if (!obj || !stroke?.pointer) return null;
-    const hit = host.voxelHitAt({
+    const pointerEvent = {
       clientX: stroke.pointer.x,
       clientY: stroke.pointer.y,
       shiftKey: Boolean(stroke.shiftKey),
-    }, obj);
+    };
+    const hit = lockPlane
+      ? strokeHitAt(stroke, pointerEvent, obj)
+      : host.voxelHitAt(pointerEvent, obj);
     if (!hit) return null;
     state.hover = hit;
     const target = stroke.mode === 'place'
@@ -1099,6 +1125,10 @@ export function createVoxelStudio(host) {
     const placement = state.tool === 'brush' ? state.brushPlacement : 'auto';
     const speed = state.tool === 'brush' ? state.brushSpeed : MAX_STROKE_SPEED;
     const pointer = { x: Number(event?.clientX) || 0, y: Number(event?.clientY) || 0 };
+    const activeObject = object();
+    const planeAnchor = state.infiniteWalls !== false && activeObject && host.voxelPlaneAnchor
+      ? host.voxelPlaneAnchor(hit, activeObject)
+      : null;
     state.stroke = {
       pointerId: event?.pointerId ?? null,
       pointer,
@@ -1106,6 +1136,7 @@ export function createVoxelStudio(host) {
       shiftKey: Boolean(event?.shiftKey),
       mode,
       before,
+      planeAnchor,
       last: strokeCell ? strokeCell.slice() : null,
       changed: false,
       stampStarted: false,
@@ -1119,7 +1150,9 @@ export function createVoxelStudio(host) {
       axis: settings.axis,
       frame: 0,
     };
-    if (placement !== 'moving' && strokeCell) {
+    // A click always stamps exactly one block at the clicked face in every
+    // placement mode; Only while moving and Single simply stop there.
+    if (strokeCell) {
       applyBrushCenters([strokeCell], state.stroke);
       state.stroke.stampStarted = true;
     }
@@ -1324,33 +1357,34 @@ export function createVoxelStudio(host) {
     const dx = currentPointer.x - previousPointer.x;
     const dy = currentPointer.y - previousPointer.y;
     const pixelDistance = Math.hypot(dx, dy);
-    if (pixelDistance < 0.01) return false;
+    // Ignore sub-1.5 px hand jitter around a click; wait until the accumulated
+    // move crosses the threshold so a stationary click stays a single stamp.
+    if (pixelDistance < 1.5) return false;
     const samples = Math.max(1, Math.min(128, Math.ceil(pixelDistance / 3)));
+    const sameCell = (a, b) => Boolean(a && b
+      && a[0] === b[0] && a[1] === b[1] && a[2] === b[2]);
     const targets = [];
     let lastHit = null;
     for (let i = 1; i <= samples; i++) {
       const t = i / samples;
-      const hit = host.voxelHitAt({
+      const sampleEvent = {
         clientX: previousPointer.x + dx * t,
         clientY: previousPointer.y + dy * t,
         shiftKey: Boolean(stroke.shiftKey),
-      }, obj);
+      };
+      const hit = strokeHitAt(stroke, sampleEvent, obj);
       if (!hit) continue;
       lastHit = hit;
       const target = stroke.mode === 'place'
         ? placementCell(hit)
         : [hit.cell[0], hit.cell[1], hit.cell[2]];
       if (!target) continue;
-      const previousTarget = targets[targets.length - 1];
-      if (previousTarget
-        && previousTarget[0] === target[0]
-        && previousTarget[1] === target[1]
-        && previousTarget[2] === target[2]) continue;
+      if (sameCell(target, stroke.last) || sameCell(target, targets[targets.length - 1])) continue;
       targets.push(target.slice());
     }
     stroke.prevPointer = { ...currentPointer };
     if (lastHit) state.hover = lastHit;
-    if (!targets.length) return false;
+    if (!targets.length) return true;
     stroke.last = targets[targets.length - 1].slice();
     stroke.stampStarted = true;
     const changed = applyBrushCenters(targets, stroke);
@@ -1358,7 +1392,7 @@ export function createVoxelStudio(host) {
       afterMutation({ refreshPalette: false, stats: false });
       host.requestRender(1);
     }
-    return changed;
+    return true;
   }
 
   function automaticStrokeTick(time = null) {
@@ -1375,7 +1409,9 @@ export function createVoxelStudio(host) {
     stroke.speedBudget = Math.min(120, (stroke.speedBudget || 0) + cellsPerSecond * (dt / 1000));
     let changedAny = false;
     while (stroke.speedBudget >= 1 && state.stroke === stroke) {
-      const resolved = resolveStrokeTarget(stroke);
+      // Stationary Automatic keeps pouring against live geometry (building
+      // outward or digging deeper) rather than repeating the locked plane cell.
+      const resolved = resolveStrokeTarget(stroke, { lockPlane: false });
       if (!resolved) {
         stroke.speedBudget = 0;
         break;
@@ -1417,23 +1453,23 @@ export function createVoxelStudio(host) {
     if (!state.active) return false;
     const obj = object();
     if (!obj) return false;
-    const hit = host.voxelHitAt(event, obj);
-    state.hover = hit;
+    let hit = host.voxelHitAt(event, obj);
     if (state.stroke) {
       state.stroke.pointer = { x: Number(event.clientX) || 0, y: Number(event.clientY) || 0 };
       state.stroke.shiftKey = Boolean(event.shiftKey);
       if (state.stroke.placement !== 'single') {
         const moved = placeStrokeMovement();
-        if (state.stroke) {
+        if (state.stroke && moved) {
           state.stroke.speedBudget = 0;
           state.stroke.lastTime = performance.now();
-          if (moved) {
-            const fresh = host.voxelHitAt(event, obj);
-            if (fresh) state.hover = fresh;
-          }
         }
       }
+      if (state.stroke?.planeAnchor) {
+        const locked = strokeHitAt(state.stroke, event, obj);
+        if (locked) hit = locked;
+      }
     }
+    state.hover = hit;
     state.previewCells = computePreviewCells(state.hover);
     state.previewKind = previewKindForMode();
     updateHud();
@@ -1756,6 +1792,7 @@ export function createVoxelStudio(host) {
     dom.boundsCancel?.addEventListener('click', closeBoundsPopover);
     dom.boundsApply?.addEventListener('click', applyBoundsPopover);
     dom.boundsAutoGrow?.addEventListener('change', updateBoundsHint);
+    dom.boundsInfiniteWalls?.addEventListener('change', updateBoundsHint);
     for (const button of dom.boundsAnchors || []) {
       button.addEventListener('click', () => {
         const axis = button.dataset.boundsAnchorAxis;
@@ -1909,6 +1946,7 @@ export function createVoxelStudio(host) {
       state.autoGrow = normalizeVoxelAutoGrow(currentObject.autoGrow);
       state.minDimensions = normalizeVoxelMinDimensions(currentObject.minDimensions);
       state.boundsAnchors = normalizeVoxelBoundsAnchors(currentObject.boundsAnchors);
+      state.infiniteWalls = normalizeVoxelInfiniteWalls(currentObject.infiniteWalls);
     }
     if (state.boundsOpen) syncBoundsPopover();
     else closeBoundsPopover();
@@ -1944,6 +1982,7 @@ export function createVoxelStudio(host) {
     state.autoGrow = normalizeVoxelAutoGrow(obj.autoGrow);
     state.minDimensions = normalizeVoxelMinDimensions(obj.minDimensions);
     state.boundsAnchors = normalizeVoxelBoundsAnchors(obj.boundsAnchors);
+    state.infiniteWalls = normalizeVoxelInfiniteWalls(obj.infiniteWalls);
     state.boundsOpen = false;
     if (dom.boundsPopover) dom.boundsPopover.hidden = true;
     dom.boundsSettings?.setAttribute('aria-expanded', 'false');
@@ -2394,6 +2433,7 @@ export function createVoxelStudio(host) {
           autoGrow: state.autoGrow !== false,
           minDimensions: normalizeVoxelMinDimensions(state.minDimensions),
           anchors: normalizeVoxelBoundsAnchors(state.boundsAnchors),
+          infiniteWalls: state.infiniteWalls !== false,
           dimensions: dims().slice(),
           open: state.boundsOpen === true,
         },
