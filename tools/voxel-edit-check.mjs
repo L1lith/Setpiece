@@ -65,6 +65,7 @@ import {
   VOXEL_BOUNDARY_MODES,
 } from '../engine/src/scene-schema.js';
 import { createPhysicsWorld } from '../engine/src/collision.js';
+import { decodePNG } from '../engine/src/png-decode.js';
 import { startWorkspaceServer, launchWebGLBrowser } from './gpu-harness.mjs';
 
 const OUT = 'out/voxel-edit-check';
@@ -122,6 +123,33 @@ const cubeVolume = unit({ x: 0, y: 0, z: 0, c: 0 }, [1, 1, 1]);
 const cubeMesh = voxelMesh(cubeVolume);
 check(cubeMesh.faces === 6 && cubeMesh.triangleCount === 12 && cubeMesh.vertexCount === 36,
   `cube mesh counts ${cubeMesh.faces}/${cubeMesh.triangleCount}/${cubeMesh.vertexCount}`);
+check(cubeMesh.uvs?.length === cubeMesh.vertexCount * 2
+  && cubeMesh.edgeMasks?.length === cubeMesh.vertexCount
+  && nearVec(cubeMesh.halfExtent, [0.5, 0.5, 0.5])
+  && cubeMesh.edgeMasks.every((mask) => (mask & 64) && (mask & 2048)),
+'voxel mesh carries barycentric UVs, outline masks and half-extent metadata for cube faces');
+const solid4Cells = [];
+for (let z = 0; z < 4; z++) for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) solid4Cells.push({ x, y, z, c: 0 });
+const solid4 = { dimensions: [4, 4, 4], palette: ['#4a96eb'], cellSize: 1, cells: solid4Cells };
+const solid4Mesh = voxelMesh(solid4);
+let solid4FaceCells = 0;
+let solid4BoundarySides = 0;
+for (let v = 0; v < solid4Mesh.vertexCount; v += 6) {
+  const mask = solid4Mesh.edgeMasks[v];
+  if ((mask & 64) && (mask & 2048)) solid4FaceCells += 1;
+  for (const bit of [128, 256, 512, 1024]) if (mask & bit) solid4BoundarySides += 1;
+}
+check(solid4Mesh.faces === 96 && solid4FaceCells === 96 && solid4BoundarySides === 96,
+  `a 4x4x4 cube marks only its 96 outer plane-edge face sides, not interior cell edges (${solid4FaceCells}/${solid4BoundarySides})`);
+const solid4Packed = voxelMeshPacked(solid4);
+let outlineLayoutMatches = true;
+for (let v = 0; v < solid4Mesh.vertexCount; v++) {
+  const base = v * 12;
+  if (solid4Packed.data[base + 11] !== solid4Mesh.edgeMasks[v]) outlineLayoutMatches = false;
+  if (!near(solid4Packed.data[base + 6], solid4Mesh.uvs[v * 2], 1e-6)
+    || !near(solid4Packed.data[base + 7], solid4Mesh.uvs[v * 2 + 1], 1e-6)) outlineLayoutMatches = false;
+}
+check(outlineLayoutMatches, 'packed voxel mesh stores outline masks in color alpha and barycentric UVs');
 
 const slabVolume = unit({ x: 0, y: 0, z: 0, c: 0, s: 'slab' });
 const slabMesh = voxelMesh(slabVolume);
@@ -133,6 +161,8 @@ const slopeVolume = unit({ x: 0, y: 0, z: 0, c: 1, s: 'slope:+x:2' });
 const slopeMesh = voxelMesh(slopeVolume);
 check(slopeMesh.faces === 5 && slopeMesh.triangleCount === 8 && slopeMesh.vertexCount === 24,
   `slope mesh counts ${slopeMesh.faces}/${slopeMesh.triangleCount}/${slopeMesh.vertexCount}`);
+check(slopeMesh.edgeMasks.every((mask) => (mask & 1) && (mask & 8) && !(mask & 64) && !(mask & 2048)),
+  'partial block shapes outline their triangle perimeters without cube grid flags');
 check(shapeBoxes('slope:+x:2').length === 4, 'slope collision uses four stair strips');
 const slopeFaces = shapeFaces('slope:+x:2');
 const sloped = slopeFaces.find((face) => face.name === 'slope');
@@ -501,6 +531,31 @@ check(mixedChunk.changed && voxelVolumeEditInfo(mixedChunk.volume)?.mixed === tr
 const trimmedChunk = trimVoxelVolume(placedChunk.volume);
 check(trimmedChunk.resized && voxelVolumeEditInfo(trimmedChunk.volume)?.all === true, 'Trim marks all chunks for rebuild');
 
+// Greedy meshing keeps flat-plane semantics regardless of colours: a uniform
+// 12x12x12 cube contributes four side edges per face; a checkerboard of the
+// same shape still outlines only the 12 cube edges (12 segments x 2 faces).
+const largeCube = (alternate) => {
+  const cells = [];
+  for (let z = 0; z < 12; z++) for (let y = 0; y < 12; y++) for (let x = 0; x < 12; x++) {
+    cells.push({ x, y, z, c: alternate ? ((x + y + z) % 2) : 0 });
+  }
+  return { dimensions: [12, 12, 12], palette: ['#4a96eb', '#333333'], cellSize: 1, cells };
+};
+const edgeBitCount = (mesh) => {
+  let bits = 0;
+  for (let v = 0; v < mesh.vertexCount; v += 3) {
+    const mask = mesh.edgeMasks[v];
+    for (const bit of [8, 16, 32]) if (mask & bit) bits += 1;
+  }
+  return bits;
+};
+const uniformGreedy = voxelMesh(largeCube(false));
+const checkerGreedy = voxelMesh(largeCube(true));
+check(uniformGreedy.faces === 6 && edgeBitCount(uniformGreedy) === 24,
+  `uniform greedy cube outlines six face perimeters (${uniformGreedy.faces}/${edgeBitCount(uniformGreedy)})`);
+check(checkerGreedy.faces > 700 && edgeBitCount(checkerGreedy) === 288,
+  `checkerboard greedy cube outlines only cube edges, not every colour border (${checkerGreedy.faces}/${edgeBitCount(checkerGreedy)})`);
+
 // --- Browser: Edit tool entry, isolation, toolbox, undo/redo, exit ----------
 const worldVolumeAabb = (object) => {
   const volume = object.voxel;
@@ -577,6 +632,11 @@ try {
     })(),
     hasSizeInputs: Boolean(document.getElementById('voxel-brush-size-input') && document.getElementById('voxel-paint-size-input')),
     hasBoundsSettings: Boolean(document.getElementById('voxel-bounds-settings') && document.getElementById('voxel-bounds-popover')),
+    outlineOptions: [...document.querySelectorAll('#voxel-outline-mode option')].map((option) => option.value),
+    outlineDefault: document.getElementById('voxel-outline-mode')?.value || null,
+    outlineState: window.__scene3d.measure().voxelOutline,
+    outlineSelect: Boolean(document.getElementById('voxel-outline-mode')),
+    outlineInspector: Boolean(document.getElementById('voxel-outline-mode-inspector')),
     infiniteToggle: (() => {
       const button = document.getElementById('voxel-infinite-walls');
       return button ? { pressed: button.getAttribute('aria-pressed') } : null;
@@ -610,6 +670,10 @@ try {
   `speed slider bottoms at 5% with a wide numeric input up to 10000% (${JSON.stringify(studio.brushSpeed)})`);
   check(studio.hasSizeInputs && studio.hasBoundsSettings && studio.infiniteToggle?.pressed === 'true',
     'brush/paint size inputs, Bounds settings and the topbar Infinite toggle exist');
+  check(studio.outlineOptions.join('|') === 'off|blocks|edges' && studio.outlineDefault === 'edges'
+    && studio.outlineState?.mode === 'edges' && studio.outlineState?.visible === true
+    && studio.outlineSelect && studio.outlineInspector,
+  `voxel outlines default to plane edges with Off / Every block / Plane edges options (${JSON.stringify({ options: studio.outlineOptions, value: studio.outlineDefault, state: studio.outlineState })})`);
   check(studio.blockOptions.includes('slab') && studio.blockOptions.includes('slab_top') && studio.blockOptions.includes('slope'),
     `block shape selector offers slabs and slopes (${JSON.stringify(studio.blockOptions)})`);
   check(studio.retained && studio.renderer === 'webgl2', `studio stays on retained WebGL2 (${JSON.stringify(studio)})`);
@@ -2485,6 +2549,125 @@ try {
     `paint on a 73k-cell volume rebuilds only dirty chunks (${JSON.stringify(metrics.chunkedEdit)})`);
   check(chunkEdit.palette.includes('#00ff00') && chunkEdit.cells === 96 * 96 * 8,
     `incremental chunk paint changes colour without changing cell count (${chunkEdit.cells})`);
+
+  // Voxel outline modes: continuous screen-space strokes on a clean 4x4x4 cube,
+  // driven through the real selects. Plane edges outline only the twelve outer
+  // cube edges; Every block draws the 4x4 grid; Off is unchanged; Rendered mode
+  // hides the strokes; the CPU oracle mirrors the WebGL2 output.
+  const shotDiff = (a, b) => {
+    let changed = 0;
+    const length = Math.min(a.data.length, b.data.length);
+    for (let i = 0; i < length; i += 4) {
+      if (Math.max(Math.abs(a.data[i] - b.data[i]),
+        Math.abs(a.data[i + 1] - b.data[i + 1]),
+        Math.abs(a.data[i + 2] - b.data[i + 2])) > 24) changed += 1;
+    }
+    return changed;
+  };
+  const captureOutline = async (name) => {
+    const clip = { x: 320, y: 80, width: 640, height: 650 };
+    await page.screenshot({ path: join(OUT, name), clip, timeout: 20_000 });
+    return decodePNG(readFileSync(join(OUT, name)));
+  };
+  await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    ed.newProject();
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    ed.setRendererMode('webgl2');
+    ed.setRenderMode('editor');
+    const data = new Uint8ClampedArray(4 * 4 * 4);
+    for (let i = 0; i < 16; i++) {
+      data[i * 4] = 70;
+      data[i * 4 + 1] = 150;
+      data[i * 4 + 2] = 235;
+      data[i * 4 + 3] = 255;
+    }
+    const cube = await ed.addVoxel({ width: 4, height: 4, data }, { depth: 4, name: 'Outline cube' });
+    ed.enterVoxelStudio(cube.id);
+    await new Promise((resolve) => setTimeout(resolve, 550));
+    window.__outlineCubeId = cube.id;
+  });
+  await page.select('#voxel-outline-mode', 'off');
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const outlinedOff = await captureOutline('outline-off.png');
+  await page.select('#voxel-outline-mode', 'edges');
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const outlinedEdges = await captureOutline('outline-edges.png');
+  await page.select('#voxel-outline-mode', 'blocks');
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const outlinedBlocks = await captureOutline('outline-blocks.png');
+  const studioOutline = await page.evaluate(() => ({
+    mode: window.__scene3d.voxelStudioState().outlineMode,
+    state: window.__scene3d.voxelOutlineState(),
+    stored: localStorage.getItem('setpiece-voxel-outline-mode'),
+  }));
+  const edgeDiff = shotDiff(outlinedOff, outlinedEdges);
+  const blockDiff = shotDiff(outlinedOff, outlinedBlocks);
+  const edgeVsBlock = shotDiff(outlinedEdges, outlinedBlocks);
+  check(edgeDiff > 150 && blockDiff > edgeDiff * 1.5 && edgeVsBlock > 150,
+    `plane-edge outlines draw fewer pixels than every-block outlines (${JSON.stringify({ edgeDiff, blockDiff, edgeVsBlock })})`);
+  check(studioOutline.mode === 'blocks' && studioOutline.state.visible === true
+    && studioOutline.state.studio === true && studioOutline.stored === 'blocks',
+  `outline mode select updates studio state and persists the preference (${JSON.stringify(studioOutline)})`);
+
+  // CPU oracle renders the same outline modes when WebGL2 is not selected.
+  await page.evaluate(async () => {
+    window.__scene3d.setRendererMode('cpu');
+    await new Promise((resolve) => setTimeout(resolve, 450));
+  });
+  await page.select('#voxel-outline-mode', 'off');
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const cpuOff = await captureOutline('outline-cpu-off.png');
+  await page.select('#voxel-outline-mode', 'edges');
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const cpuEdges = await captureOutline('outline-cpu-edges.png');
+  const cpuDiff = shotDiff(cpuOff, cpuEdges);
+  check(cpuDiff > 100, `CPU fallback draws plane-edge outlines too (${cpuDiff} changed pixels)`);
+
+  // Leaving Voxel Studio enters scene Editor mode; Rendered mode hides outlines.
+  await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    ed.setRendererMode('webgl2');
+    ed.exitVoxelStudio();
+    ed.select(window.__outlineCubeId);
+    ed.home();
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  });
+  await page.select('#voxel-outline-mode-inspector', 'off');
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const editorOff = await captureOutline('outline-editor-off.png');
+  await page.select('#voxel-outline-mode-inspector', 'blocks');
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const editorState = await page.evaluate(() => ({
+    state: window.__scene3d.voxelOutlineState(),
+    select: document.getElementById('voxel-outline-mode-inspector').value,
+    rowVisible: !document.getElementById('voxel-outline-row').hidden,
+  }));
+  const editorBlocks = await captureOutline('outline-editor-blocks.png');
+  await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    ed.setRenderMode('rendered');
+    await new Promise((resolve) => setTimeout(resolve, 400));
+  });
+  const renderedState = await page.evaluate(() => window.__scene3d.voxelOutlineState());
+  const renderedBlocks = await captureOutline('outline-rendered-blocks.png');
+  await page.select('#voxel-outline-mode-inspector', 'off');
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const renderedOff = await captureOutline('outline-rendered-off.png');
+  const editorDiff = shotDiff(editorOff, editorBlocks);
+  const renderedDiff = shotDiff(renderedBlocks, renderedOff);
+  check(editorDiff > 150 && editorState.state.visible === true
+    && editorState.state.studio === false && editorState.state.renderMode === 'editor'
+    && editorState.select === 'blocks' && editorState.rowVisible
+    && renderedState.visible === false && renderedState.renderMode === 'rendered'
+    && renderedDiff < 20,
+  `outlines show in scene Editor mode and disappear in Rendered mode (${JSON.stringify({ editorDiff, renderedDiff, editorState, renderedState })})`);
+  await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    ed.setRenderMode('editor');
+    ed.setVoxelOutlineMode('edges');
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  });
 
   await page.close();
 } finally {

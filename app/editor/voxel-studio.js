@@ -110,6 +110,7 @@ export function createVoxelStudio(host) {
     boundaryButtons: [...document.querySelectorAll('[data-voxel-boundary]')],
     boundaryWallsFirst: byId('voxel-boundary-walls-first'),
     infiniteWallsToggle: byId('voxel-infinite-walls'),
+    outlineMode: byId('voxel-outline-mode'),
     boundsSettings: byId('voxel-bounds-settings'),
     boundsPopover: byId('voxel-bounds-popover'),
     boundsClose: byId('voxel-bounds-close'),
@@ -565,6 +566,7 @@ export function createVoxelStudio(host) {
   }
 
   function syncControls() {
+    if (dom.outlineMode) dom.outlineMode.value = host.getVoxelOutlineMode?.() || 'edges';
     if (dom.blockKind) dom.blockKind.value = state.blockKind;
     if (dom.slopeHeight) dom.slopeHeight.value = String(state.slopeHeight);
     if (dom.slopeDir) dom.slopeDir.value = state.slopeDir;
@@ -1809,6 +1811,9 @@ export function createVoxelStudio(host) {
     }
     dom.boundaryWallsFirst?.addEventListener('click', () => setBoundaryWallsFirst(!state.boundaryWallsFirst));
     dom.infiniteWallsToggle?.addEventListener('click', () => setInfiniteWalls(!state.infiniteWalls));
+    dom.outlineMode?.addEventListener('change', () => {
+      host.setVoxelOutlineMode?.(dom.outlineMode.value);
+    });
     dom.boundsSettings?.addEventListener('click', (event) => {
       event.stopPropagation();
       toggleBoundsPopover();
@@ -2435,6 +2440,7 @@ export function createVoxelStudio(host) {
         objectId: state.objectId,
         tool: state.tool,
         blockShape: blockShapeCode(),
+        outlineMode: host.getVoxelOutlineMode?.() || 'edges',
         brush: {
           shape: state.brushShape,
           mode: state.brushMode,

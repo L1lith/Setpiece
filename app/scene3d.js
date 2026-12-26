@@ -536,6 +536,9 @@ const imageFileInput = document.getElementById('image-file');
 const voxelFileInput = document.getElementById('voxel-file');
 const voxelEditRow = document.getElementById('voxel-edit-row');
 const voxelEditButton = document.getElementById('voxel-edit-button');
+const voxelOutlineRow = document.getElementById('voxel-outline-row');
+const voxelOutlineSelect = document.getElementById('voxel-outline-mode');
+const voxelOutlineInspectorSelect = document.getElementById('voxel-outline-mode-inspector');
 const dropOverlay = document.getElementById('drop-overlay');
 const objectContextMenu = document.getElementById('object-context-menu');
 const viewportEl = canvas.closest('main') || canvas.parentElement;
@@ -607,6 +610,7 @@ state.selectedPart = null; // primary/only virtual SVG component selection
 state.selectedParts = []; // ordered { objectId, part } multi-part selection
 state.vectorExpanded = new Set();
 state.vectorPartCollapsed = new Set();
+state.voxelOutlineMode = 'edges';
 state.exportOverride = null;
 
 
@@ -4292,6 +4296,12 @@ function initVoxelStudio() {
   voxelStudio = createVoxelStudio({
     getObject(id) {
       return state.objects.find((entry) => entry.id === id) || null;
+    },
+    getVoxelOutlineMode() {
+      return state.voxelOutlineMode;
+    },
+    setVoxelOutlineMode(mode) {
+      return setVoxelOutlineMode(mode);
     },
     captureHistory() {
       return captureHistorySnapshot();
@@ -8155,6 +8165,7 @@ const AUTO_RENDERER_KEY = 'setpiece-renderer-auto';
 const AUTO_STYLE_KEY = 'setpiece-render-style-auto';
 const CONTINUOUS_PREF_KEY = 'setpiece-continuous-render';
 const XRAY_OUTLINES_PREF_KEY = 'setpiece-xray-outlines';
+const VOXEL_OUTLINE_PREF_KEY = 'setpiece-voxel-outline-mode';
 const AUTO_CHOICE_MAX_AGE = 7 * 24 * 60 * 60 * 1000;
 
 function persistPreference(key, value) {
@@ -8647,6 +8658,10 @@ function loadRendererPreferences() {
     state.autoStyleDefault = readAutoChoice(AUTO_STYLE_KEY, ['editor', 'rendered']);
     state.continuousRender = localStorage.getItem(CONTINUOUS_PREF_KEY) === 'on';
     state.xrayOutlines = localStorage.getItem(XRAY_OUTLINES_PREF_KEY) !== 'off';
+    const storedVoxelOutline = localStorage.getItem(VOXEL_OUTLINE_PREF_KEY);
+    if (storedVoxelOutline === 'off' || storedVoxelOutline === 'blocks' || storedVoxelOutline === 'edges') {
+      state.voxelOutlineMode = storedVoxelOutline;
+    }
   } catch {}
   // Screenshot and regression harnesses run headless and read pixels from the
   // 2D canvas. Keep their reference deterministic; the interactive app still
@@ -8659,6 +8674,7 @@ function loadRendererPreferences() {
   if (renderStyleModeSelect) renderStyleModeSelect.value = state.renderStyleMode;
   if (continuousRenderToggle) continuousRenderToggle.checked = state.continuousRender;
   if (xrayOutlinesToggle) xrayOutlinesToggle.checked = state.xrayOutlines !== false;
+  syncVoxelOutlineControls();
 }
 
 function applyRenderMode(mode, { request = true } = {}) {
@@ -13362,6 +13378,8 @@ function updateInspector() {
   priorityRow.hidden = camera;
   priorityInput.value = String(object ? (object.renderPriority || 0) : 0);
   if (voxelEditRow) voxelEditRow.hidden = !object || object.kind !== 'voxel';
+  if (voxelOutlineRow) voxelOutlineRow.hidden = !object || object.kind !== 'voxel';
+  syncVoxelOutlineControls();
   sideColorRow.hidden = !object || object.kind !== 'extrusion';
   sideColorButtons.forEach((button) => {
     button.setAttribute('aria-pressed', String((object?.sideColorMode || 'exact') === button.dataset.sideColor));
@@ -14034,6 +14052,61 @@ function setXrayOutlines(enabled) {
   requestRender(1);
 }
 
+const VOXEL_OUTLINE_WIDTH = 1.3;
+function normalizeVoxelOutlineMode(value) {
+  return value === 'off' || value === 'blocks' ? value : 'edges';
+}
+
+/** Outlines are an editing aid: shown in Voxel Studio or scene Editor style,
+ * never in Rendered mode, Play or exported output. */
+function voxelOutlineVisibleNow() {
+  if (voxelStudio?.active()) return true;
+  if (state.playback?.active) return false;
+  return state.renderMode === 'editor';
+}
+
+function voxelOutlineModeForObject(object) {
+  if (!object || object.kind !== 'voxel' || !object.voxel) return null;
+  if (!voxelOutlineVisibleNow()) return null;
+  const mode = normalizeVoxelOutlineMode(state.voxelOutlineMode);
+  return mode === 'off' ? null : mode;
+}
+
+function syncVoxelOutlineControls() {
+  if (voxelOutlineSelect) voxelOutlineSelect.value = state.voxelOutlineMode;
+  if (voxelOutlineInspectorSelect) voxelOutlineInspectorSelect.value = state.voxelOutlineMode;
+}
+
+function setVoxelOutlineMode(mode) {
+  const next = normalizeVoxelOutlineMode(mode);
+  if (state.voxelOutlineMode !== next) {
+    state.voxelOutlineMode = next;
+    persistPreference(VOXEL_OUTLINE_PREF_KEY, next);
+    syncVoxelOutlineControls();
+    requestRender(1);
+  } else {
+    syncVoxelOutlineControls();
+  }
+  return state.voxelOutlineMode;
+}
+
+function voxelOutlineOptionsForEntry(entry) {
+  if (!entry?.voxelOutline || entry.object?.kind !== 'voxel' || !entry.object.voxel) return null;
+  const volume = entry.object.voxel;
+  const dims = volume.dimensions || [0, 0, 0];
+  const cellSize = Math.max(1e-6, Number(volume.cellSize) || 1);
+  return {
+    mode: entry.voxelOutline,
+    width: VOXEL_OUTLINE_WIDTH,
+    cellSize,
+    halfExtent: [
+      (Number(dims[0]) || 0) * 0.5 * cellSize,
+      (Number(dims[1]) || 0) * 0.5 * cellSize,
+      (Number(dims[2]) || 0) * 0.5 * cellSize,
+    ],
+  };
+}
+
 function setContinuousRendering(enabled) {
   state.continuousRender = Boolean(enabled);
   if (continuousRenderToggle) continuousRenderToggle.checked = state.continuousRender;
@@ -14127,7 +14200,7 @@ function requestRender(quality = 1) {
   requestFrameRender(state, quality, render);
 }
 
-function sceneEntriesForCamera(camera) {
+function sceneEntriesForCamera(camera, { outlines = true } = {}) {
   const studioId = state.voxelStudioObjectId;
   return state.objects
     .filter(objectVisible)
@@ -14160,6 +14233,7 @@ function sceneEntriesForCamera(camera) {
           priority: Number(object.renderPriority) || 0,
           root: base,
           voxelMesh: true,
+          voxelOutline: outlines ? voxelOutlineModeForObject(object) : null,
         }];
       }
       if (object.kind === 'cube' && mapMaterial) {
@@ -14840,7 +14914,7 @@ function renderLegacy(quality) {
       : '';
     const partStyleKey = JSON.stringify([authoredPartVisibility(entry.object), authoredPartOpacity(entry.object)]);
     const voxelKey = entry.object.kind === 'voxel' && entry.object.voxel
-      ? `|vox:${voxelVolumeDigest(entry.object.voxel)}`
+      ? `|vox:${voxelVolumeDigest(entry.object.voxel)}|voutline:${entry.voxelOutline || 'off'}`
       : '';
     const cacheKey = cacheable
       ? `${state.renderMode}|${width}x${height}|${lensKey}|${camera.view.join(',')}|${entry.object.matrix.join(',')}|${entry.root.join(',')}|${entry.side || ''}|${entry.object.sideColorMode || 'exact'}|${entry.object.sideSolidColor || ''}|${entry.object.materialSideVersion || 0}|parts:${authoredKey}|partstyle:${partStyleKey}${materialKey}|light:${lightingKey}${voxelKey}`
@@ -15008,6 +15082,7 @@ function renderLegacy(quality) {
         height,
         background: null,
         lighting,
+        voxelOutline: voxelOutlineOptionsForEntry(entry),
       });
       off = document.createElement('canvas');
       off.width = width;
@@ -15957,7 +16032,7 @@ async function createGpuExportSession({ style = 'editor', width, height, camera 
       }
     },
     renderFrame(frameCamera, background = 'transparent') {
-      const sorted = sceneEntriesForCamera(frameCamera);
+      const sorted = sceneEntriesForCamera(frameCamera, { outlines: false });
       if (sorted.length > 1 && compositeProblemRects(sorted, width, height, frameCamera, { forRetained: true }).length) {
         return { ok: false, reason: 'intersect' };
       }
@@ -16052,7 +16127,7 @@ function renderExportCanvas({
   const images = [];
   let compileMs = 0;
   let rasterMs = 0;
-  for (const entry of sceneEntriesForCamera(camera)) {
+  for (const entry of sceneEntriesForCamera(camera, { outlines: false })) {
     // The export compositor must choose the same scene the viewport compositor
     // chooses (render()), or a graph-driven material exports differently from
     // what the editor shows. In particular a water material has a
@@ -16094,6 +16169,7 @@ function renderExportCanvas({
         height: h,
         background: null,
         lighting,
+        voxelOutline: voxelOutlineOptionsForEntry(entry),
       });
       off.getContext('2d').putImageData(new ImageData(result.data, w, h), 0, 0);
       entryDraws = 1;
@@ -24054,6 +24130,17 @@ window.__scene3d = {
   setRenderMode(mode) {
     setRenderMode(mode);
   },
+  setVoxelOutlineMode(mode) {
+    return setVoxelOutlineMode(mode);
+  },
+  voxelOutlineState() {
+    return {
+      mode: normalizeVoxelOutlineMode(state.voxelOutlineMode),
+      visible: voxelOutlineVisibleNow(),
+      studio: Boolean(voxelStudio?.active()),
+      renderMode: state.renderMode,
+    };
+  },
   setContinuousRendering(enabled) {
     setContinuousRendering(enabled);
   },
@@ -24067,7 +24154,8 @@ window.__scene3d = {
     return exitVoxelStudio();
   },
   voxelStudioState() {
-    return voxelStudio?.api() || { active: false };
+    const api = voxelStudio?.api();
+    return api ? { ...api, outlineMode: state.voxelOutlineMode } : { active: false, outlineMode: state.voxelOutlineMode };
   },
   voxelStudioSetTool(tool) {
     voxelStudio?.setTool(tool);
@@ -24914,6 +25002,12 @@ window.__scene3d = {
         webgl: getWebGL2Info(),
       },
       sidebarCollapsed: state.sidebarCollapsed,
+      voxelOutline: {
+        mode: normalizeVoxelOutlineMode(state.voxelOutlineMode),
+        visible: voxelOutlineVisibleNow(),
+        studio: Boolean(voxelStudio?.active()),
+        renderMode: state.renderMode,
+      },
       mouseMode: state.mouseMode,
       cameraInSelection: state.cameraInSelection,
       alignAsGroup: state.alignAsGroup,
@@ -25401,6 +25495,8 @@ settingsOpenButton?.addEventListener('click', (event) => {
 fpsToggle?.addEventListener('change', () => setFpsMeterVisible(fpsToggle.checked));
 continuousRenderToggle?.addEventListener('change', () => setContinuousRendering(continuousRenderToggle.checked));
 xrayOutlinesToggle?.addEventListener('change', () => setXrayOutlines(xrayOutlinesToggle.checked));
+voxelOutlineSelect?.addEventListener('change', () => setVoxelOutlineMode(voxelOutlineSelect.value));
+voxelOutlineInspectorSelect?.addEventListener('change', () => setVoxelOutlineMode(voxelOutlineInspectorSelect.value));
 document.addEventListener('pointerdown', (event) => {
   if (!settingsPopover || settingsPopover.hidden) return;
   if (settingsPopover.contains(event.target) || settingsOpenButton?.contains(event.target)) return;

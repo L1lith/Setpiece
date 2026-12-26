@@ -1105,6 +1105,7 @@
   }
   .field-row input:focus, .field-row select:focus { border-color: #34446a; }
   .priority-row { grid-template-columns: 84px 1fr; }
+  #voxel-outline-row { grid-template-columns: 48px 1fr; }
   .slider-row { grid-template-columns: 54px 1fr 64px; }
   .slider-row input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; }
   .slider-row output { text-align: right; color: var(--text); font-variant-numeric: tabular-nums; font-size: 11px; }
@@ -2708,6 +2709,14 @@
         <button type="button" id="voxel-edit-button" class="face-mode" title="Open Voxel Studio">Edit Voxel</button>
       </div>
     </div>
+    <div class="field-row" id="voxel-outline-row" hidden>
+      <span>Outlines</span>
+      <select id="voxel-outline-mode-inspector" title="Off: plain blocks. Every block: outline each block in a contrasting colour. Plane edges: outline only edges of flat planes.">
+        <option value="off">Off</option>
+        <option value="blocks">Every block</option>
+        <option value="edges" selected>Plane edges</option>
+      </select>
+    </div>
     <div class="field-row side-color-row" id="side-color-row" hidden>
       <span>Side colors</span>
       <div class="face-buttons">
@@ -3160,6 +3169,13 @@
               <option value="-z">−Z</option>
             </select>
           </div>
+        </div>
+        <div class="voxel-field"><span>Outlines</span>
+          <select id="voxel-outline-mode" aria-label="Voxel outlines" title="Off: plain blocks. Every block: outline each block in a contrasting colour. Plane edges: outline only edges of flat planes.">
+            <option value="off">Off</option>
+            <option value="blocks">Every block</option>
+            <option value="edges" selected>Plane edges</option>
+          </select>
         </div>
       </div>
 

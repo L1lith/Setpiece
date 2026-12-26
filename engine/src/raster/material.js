@@ -54,6 +54,7 @@ export function renderMaterialMesh(mesh, {
   height,
   background = null,
   lighting = null,
+  voxelOutline = null,
 }) {
   const w = Math.max(1, Math.round(width));
   const h = Math.max(1, Math.round(height));
@@ -81,9 +82,20 @@ export function renderMaterialMesh(mesh, {
   const positions = mesh.positions;
   const normals = mesh.normals || new Float32Array(positions.length);
   const vertexCount = Math.floor(positions.length / 3);
+  const outline = voxelOutline && mesh.uvs && mesh.edgeMasks
+    && (voxelOutline.mode === 'blocks' || voxelOutline.mode === 'edges')
+    ? voxelOutline
+    : null;
+  const outlineMode = outline ? (outline.mode === 'blocks' ? 1 : 2) : 0;
+  const outlineWidth = Math.max(0.1, Number(outline?.width) || 1.3);
+  const outlineCell = Math.max(1e-4, Number(outline?.cellSize) || 1);
+  const outlineHalf = Array.isArray(outline?.halfExtent) && outline.halfExtent.length === 3
+    ? outline.halfExtent
+    : [0, 0, 0];
   const transformed = [];
   for (let index = 0; index < vertexCount; index++) {
     const local = [positions[index * 3], positions[index * 3 + 1], positions[index * 3 + 2]];
+    const localNormal = [normals[index * 3], normals[index * 3 + 1], normals[index * 3 + 2]];
     const worldPoint = M4.transformPoint(worldMatrix, local[0], local[1], local[2]);
     const view = M4.transformPoint(modelView, local[0], local[1], local[2]);
     const normal = M4.transformPoint(
@@ -91,12 +103,21 @@ export function renderMaterialMesh(mesh, {
         worldMatrix[4], worldMatrix[5], worldMatrix[6], 0,
         worldMatrix[8], worldMatrix[9], worldMatrix[10], 0,
         0, 0, 0, 1],
-      normals[index * 3], normals[index * 3 + 1], normals[index * 3 + 2],
+      localNormal[0], localNormal[1], localNormal[2],
     );
     const vertexColour = mesh.colors
       ? [mesh.colors[index * 4], mesh.colors[index * 4 + 1], mesh.colors[index * 4 + 2]]
       : null;
-    transformed.push({ world: worldPoint, normal, view, colour: vertexColour });
+    transformed.push({
+      world: worldPoint,
+      normal,
+      view,
+      colour: vertexColour,
+      local,
+      localNormal,
+      uv: mesh.uvs ? [mesh.uvs[index * 2], mesh.uvs[index * 2 + 1]] : [0, 0],
+      edgeMask: mesh.edgeMasks ? mesh.edgeMasks[index] : 0,
+    });
   }
   const indices = mesh.indices || new Uint16Array(
     Array.from({ length: vertexCount / 3 }, (_, triangle) => triangle * 3)
@@ -136,7 +157,31 @@ export function renderMaterialMesh(mesh, {
       const invDen = 1 / denominator;
       const dw0dx = (by - cy) * invDen;
       const dw1dx = (cy - ay) * invDen;
+      const dw0dy = (cx - bx) * invDen;
+      const dw1dy = (ax - cx) * invDen;
+      const dw2dx = -(dw0dx + dw1dx);
+      const dw2dy = -(dw0dy + dw1dy);
       const v0 = triangle[0], v1 = triangle[1], v2 = triangle[2];
+      const outlineMask = outline ? (v0.edgeMask || 0) : 0;
+      const outlineGrad = outline && outlineMask ? [
+        Math.max(1e-5, Math.abs(dw0dx) + Math.abs(dw0dy)),
+        Math.max(1e-5, Math.abs(dw1dx) + Math.abs(dw1dy)),
+        Math.max(1e-5, Math.abs(dw2dx) + Math.abs(dw2dy)),
+      ] : null;
+      let outlineGridAxes = null;
+      if (outline && (
+        (outlineMode === 1 && (outlineMask & 64))
+        || (outlineMode === 2 && (outlineMask & 2048))
+      )) {
+        const an = v0.localNormal.map((value) => Math.abs(value));
+        if (an[0] >= an[1] && an[0] >= an[2]) outlineGridAxes = [1, 2];
+        else if (an[1] >= an[0] && an[1] >= an[2]) outlineGridAxes = [0, 2];
+        else outlineGridAxes = [0, 1];
+      }
+      const outlineQ = outline && outlineGridAxes ? {
+        q0x: dw0dx / az, q1x: dw1dx / bz, q2x: dw2dx / cz,
+        q0y: dw0dy / az, q1y: dw1dy / bz, q2y: dw2dy / cz,
+      } : null;
       const w0x = v0.world[0], w0y = v0.world[1], w0z = v0.world[2];
       const w1x = v1.world[0], w1y = v1.world[1], w1z = v1.world[2];
       const w2x = v2.world[0], w2y = v2.world[1], w2z = v2.world[2];
@@ -184,6 +229,73 @@ export function renderMaterialMesh(mesh, {
             r = c0[0] * wa + c1[0] * wb + c2[0] * wc;
             g = c0[1] * wa + c1[1] * wb + c2[1] * wc;
             bl = c0[2] * wa + c1[2] * wb + c2[2] * wc;
+          }
+          if (outline && outlineMask) {
+            let edgeDist = 1e9;
+            let cellU = 0;
+            let cellV = 0;
+            let cellGu = 1;
+            let cellGv = 1;
+            if (outlineGridAxes && outlineQ) {
+              const l0 = v0.local, l1 = v1.local, l2 = v2.local;
+              const lx = (l0[0] * iz0 + l1[0] * iz1 + l2[0] * iz2) * invTotal;
+              const ly = (l0[1] * iz0 + l1[1] * iz1 + l2[1] * iz2) * invTotal;
+              const lz = (l0[2] * iz0 + l1[2] * iz1 + l2[2] * iz2) * invTotal;
+              const dInvZdx = outlineQ.q0x + outlineQ.q1x + outlineQ.q2x;
+              const dInvZdy = outlineQ.q0y + outlineQ.q1y + outlineQ.q2y;
+              const localAt = [lx, ly, lz];
+              const dLocDx = [
+                ((l0[0] * outlineQ.q0x + l1[0] * outlineQ.q1x + l2[0] * outlineQ.q2x) - lx * dInvZdx) * invTotal,
+                ((l0[1] * outlineQ.q0x + l1[1] * outlineQ.q1x + l2[1] * outlineQ.q2x) - ly * dInvZdx) * invTotal,
+                ((l0[2] * outlineQ.q0x + l1[2] * outlineQ.q1x + l2[2] * outlineQ.q2x) - lz * dInvZdx) * invTotal,
+              ];
+              const dLocDy = [
+                ((l0[0] * outlineQ.q0y + l1[0] * outlineQ.q1y + l2[0] * outlineQ.q2y) - lx * dInvZdy) * invTotal,
+                ((l0[1] * outlineQ.q0y + l1[1] * outlineQ.q1y + l2[1] * outlineQ.q2y) - ly * dInvZdy) * invTotal,
+                ((l0[2] * outlineQ.q0y + l1[2] * outlineQ.q1y + l2[2] * outlineQ.q2y) - lz * dInvZdy) * invTotal,
+              ];
+              const axisU = outlineGridAxes[0];
+              const axisV = outlineGridAxes[1];
+              cellU = (localAt[axisU] + outlineHalf[axisU]) / outlineCell;
+              cellV = (localAt[axisV] + outlineHalf[axisV]) / outlineCell;
+              cellGu = Math.max(1e-5,
+                Math.abs(dLocDx[axisU]) / outlineCell + Math.abs(dLocDy[axisU]) / outlineCell);
+              cellGv = Math.max(1e-5,
+                Math.abs(dLocDx[axisV]) / outlineCell + Math.abs(dLocDy[axisV]) / outlineCell);
+            }
+            if (outlineMode === 1) {
+              if (outlineGridAxes) {
+                const du = Math.abs(cellU - Math.round(cellU)) / cellGu;
+                const dv = Math.abs(cellV - Math.round(cellV)) / cellGv;
+                edgeDist = Math.min(du, dv) * 2;
+              } else {
+                if (outlineMask & 1) edgeDist = Math.min(edgeDist, w0 / outlineGrad[0]);
+                if (outlineMask & 2) edgeDist = Math.min(edgeDist, w1 / outlineGrad[1]);
+                if (outlineMask & 4) edgeDist = Math.min(edgeDist, w2 / outlineGrad[2]);
+              }
+            } else if (outlineGridAxes) {
+              const fu = cellU - Math.floor(cellU);
+              const fv = cellV - Math.floor(cellV);
+              if (outlineMask & 128) edgeDist = Math.min(edgeDist, fu / cellGu);
+              if (outlineMask & 256) edgeDist = Math.min(edgeDist, (1 - fu) / cellGu);
+              if (outlineMask & 512) edgeDist = Math.min(edgeDist, fv / cellGv);
+              if (outlineMask & 1024) edgeDist = Math.min(edgeDist, (1 - fv) / cellGv);
+            } else {
+              if (outlineMask & 8) edgeDist = Math.min(edgeDist, w0 / outlineGrad[0]);
+              if (outlineMask & 16) edgeDist = Math.min(edgeDist, w1 / outlineGrad[1]);
+              if (outlineMask & 32) edgeDist = Math.min(edgeDist, w2 / outlineGrad[2]);
+            }
+            const strength = Math.max(0, Math.min(1, outlineWidth + 0.5 - edgeDist));
+            if (strength > 0) {
+              const lum = 0.299 * r + 0.587 * g + 0.114 * bl;
+              const dark = lum > 0.42;
+              const or = dark ? 0.025 : 0.96;
+              const og = dark ? 0.03 : 0.97;
+              const ob = dark ? 0.035 : 0.98;
+              r += (or - r) * strength;
+              g += (og - g) * strength;
+              bl += (ob - bl) * strength;
+            }
           }
           if (lighting?.enabled) {
             const linear = [

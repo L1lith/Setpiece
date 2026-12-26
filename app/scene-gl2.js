@@ -38,6 +38,9 @@ import {
 } from '../engine/src/animation-bounds.js';
 
 const BAKE_TARGET = 1024;
+// Screen-space voxel outline stroke width in pixels (the shader threshold is
+// width + 0.5 so the antialiased stroke covers about this many pixels).
+const VOXEL_OUTLINE_WIDTH = 1.3;
 // Same neutral as scene3d.js EXTRUSION_SIDE_FILL: an unreadable side sample
 // must not turn into transparent black, which would punch a hole in the band.
 const DEFAULT_SIDE = [78, 140, 170];
@@ -1011,6 +1014,9 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       }
       if (entry.voxelMesh && entry.object.kind === 'voxel') {
         const mesh = voxelMeshResource(entry.object);
+        const volume = entry.object.voxel || {};
+        const dims = volume.dimensions || [0, 0, 0];
+        const cellSize = Math.max(1e-6, Number(volume.cellSize) || 1);
         const shared = {
           objectId: entry.object.id,
           model: entry.root,
@@ -1019,6 +1025,14 @@ export function createSceneGL2Renderer(canvas, options = {}) {
           lighting: objectLighting(entry.object),
           priority: Number(entry.priority) || 0,
           entry,
+          voxelOutlineMode: entry.voxelOutline === 'blocks' ? 1 : (entry.voxelOutline === 'edges' ? 2 : 0),
+          voxelOutlineWidth: VOXEL_OUTLINE_WIDTH,
+          voxelCellSize: cellSize,
+          voxelHalfExtent: [
+            (Number(dims[0]) || 0) * 0.5 * cellSize,
+            (Number(dims[1]) || 0) * 0.5 * cellSize,
+            (Number(dims[2]) || 0) * 0.5 * cellSize,
+          ],
         };
         objects.push({ ...shared, mesh: mesh.resource, record: mesh });
         continue;

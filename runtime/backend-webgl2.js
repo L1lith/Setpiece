@@ -160,6 +160,8 @@ const MESH_VERTEX_SOURCE = `#version 300 es
   out vec2 v_uv;
   out vec2 v_matuv;
   out vec4 v_color;
+  out vec3 v_local;
+  out vec3 v_local_normal;
 
   void main() {
     vec4 world = u_model * vec4(a_position, 1.0);
@@ -187,6 +189,8 @@ const MESH_VERTEX_SOURCE = `#version 300 es
     v_normal = mat3(u_model) * a_normal;
     v_uv = a_uv;
     v_color = a_color;
+    v_local = a_position;
+    v_local_normal = a_normal;
     // World-space material coordinates are linear in world position and the
     // dominant world-normal axis is constant on a flat face, so the checker/grid
     // plane projection can be done per vertex and interpolated perspective-
@@ -225,6 +229,8 @@ const MESH_LIT_VERTEX_SOURCE = `#version 300 es
   out vec2 v_uv;
   out vec2 v_matuv;
   out vec4 v_color;
+  out vec3 v_local;
+  out vec3 v_local_normal;
   out vec3 v_light;
   ${LIGHTING_UNIFORMS_GLSL}
   ${LIGHTING_FUNCTIONS_GLSL}
@@ -255,6 +261,8 @@ const MESH_LIT_VERTEX_SOURCE = `#version 300 es
     v_normal = mat3(u_model) * a_normal;
     v_uv = a_uv;
     v_color = a_color;
+    v_local = a_position;
+    v_local_normal = a_normal;
     vec3 worldNormal = normalize(mat3(u_model) * a_normal);
     vec3 viewDir = normalize(u_camera_pos - world.xyz);
     v_light = lightingFactor(world.xyz, worldNormal, viewDir, u_roughness, u_metallic);
@@ -282,6 +290,12 @@ function meshFragmentSource(mode, lit = false) {
   uniform vec3 u_color_b;
   uniform vec3 u_color_accent;
   uniform vec3 u_emission;
+  uniform float u_voxel_outline_mode;
+  uniform float u_voxel_outline_width;
+  uniform float u_voxel_cell_size;
+  uniform vec3 u_voxel_half_extent;
+  in vec3 v_local;
+  in vec3 v_local_normal;
   in vec3 v_world;
   in vec3 v_normal;
   in vec2 v_uv;
@@ -307,6 +321,12 @@ function meshFragmentSource(mode, lit = false) {
   uniform vec3 u_color_a;
   uniform vec3 u_color_b;
   uniform vec3 u_color_accent;
+  uniform float u_voxel_outline_mode;
+  uniform float u_voxel_outline_width;
+  uniform float u_voxel_cell_size;
+  uniform vec3 u_voxel_half_extent;
+  in vec3 v_local;
+  in vec3 v_local_normal;
   in vec3 v_world;
   in vec3 v_normal;
   in vec2 v_uv;
@@ -319,8 +339,55 @@ function meshFragmentSource(mode, lit = false) {
 `;
   if (mode === 'color') {
     return `${common}
+  vec2 voxelFaceCoord() {
+    vec3 an = abs(v_local_normal);
+    if (an.x >= an.y && an.x >= an.z) return (v_local.yz + u_voxel_half_extent.yz) / max(u_voxel_cell_size, 1e-4);
+    if (an.y >= an.x && an.y >= an.z) return (v_local.xz + u_voxel_half_extent.xz) / max(u_voxel_cell_size, 1e-4);
+    return (v_local.xy + u_voxel_half_extent.xy) / max(u_voxel_cell_size, 1e-4);
+  }
   void main() {
-    outColor = finishMeshColor(v_color.rgb, v_color.a * u_opacity);
+    vec3 colour = v_color.rgb;
+    float alpha = v_color.a * u_opacity;
+    if (u_voxel_outline_mode > 0.5) {
+      float mask = floor(v_color.a + 0.5);
+      float edgeDist = 1e9;
+      if (u_voxel_outline_mode < 1.5) {
+        if (mod(floor(mask / 64.0), 2.0) > 0.5) {
+          vec2 coord = voxelFaceCoord();
+          vec2 fw = max(fwidth(coord), vec2(1e-5));
+          vec2 d = abs(fract(coord + 0.5) - 0.5) / fw;
+          edgeDist = min(d.x, d.y) * 2.0;
+        } else {
+          vec3 bary = vec3(v_uv.x, v_uv.y, 1.0 - v_uv.x - v_uv.y);
+          vec3 dist = bary / max(fwidth(bary), vec3(1e-5));
+          if (mod(mask, 2.0) > 0.5) edgeDist = min(edgeDist, dist.x);
+          if (mod(floor(mask / 2.0), 2.0) > 0.5) edgeDist = min(edgeDist, dist.y);
+          if (mod(floor(mask / 4.0), 2.0) > 0.5) edgeDist = min(edgeDist, dist.z);
+        }
+      } else if (mod(floor(mask / 2048.0), 2.0) > 0.5) {
+        vec2 coord = voxelFaceCoord();
+        vec2 fw = max(fwidth(coord), vec2(1e-5));
+        vec2 frac = fract(coord);
+        if (mod(floor(mask / 128.0), 2.0) > 0.5) edgeDist = min(edgeDist, frac.x / fw.x);
+        if (mod(floor(mask / 256.0), 2.0) > 0.5) edgeDist = min(edgeDist, (1.0 - frac.x) / fw.x);
+        if (mod(floor(mask / 512.0), 2.0) > 0.5) edgeDist = min(edgeDist, frac.y / fw.y);
+        if (mod(floor(mask / 1024.0), 2.0) > 0.5) edgeDist = min(edgeDist, (1.0 - frac.y) / fw.y);
+      } else {
+        vec3 bary = vec3(v_uv.x, v_uv.y, 1.0 - v_uv.x - v_uv.y);
+        vec3 dist = bary / max(fwidth(bary), vec3(1e-5));
+        if (mod(floor(mask / 8.0), 2.0) > 0.5) edgeDist = min(edgeDist, dist.x);
+        if (mod(floor(mask / 16.0), 2.0) > 0.5) edgeDist = min(edgeDist, dist.y);
+        if (mod(floor(mask / 32.0), 2.0) > 0.5) edgeDist = min(edgeDist, dist.z);
+      }
+      float strength = clamp(u_voxel_outline_width + 0.5 - edgeDist, 0.0, 1.0);
+      if (strength > 0.0) {
+        float lum = dot(colour, vec3(0.299, 0.587, 0.114));
+        vec3 outlineColour = lum > 0.42 ? vec3(0.025, 0.03, 0.035) : vec3(0.96, 0.97, 0.98);
+        colour = mix(colour, outlineColour, strength);
+      }
+      alpha = u_opacity;
+    }
+    outColor = finishMeshColor(colour, alpha);
   }`;
   }
   if (mode === 'checker') {
@@ -438,6 +505,10 @@ export function createWebGL2Backend(canvas, options = {}) {
       roughness: gl.getUniformLocation(program, 'u_roughness'),
       metallic: gl.getUniformLocation(program, 'u_metallic'),
       emission: gl.getUniformLocation(program, 'u_emission'),
+      voxelOutlineMode: gl.getUniformLocation(program, 'u_voxel_outline_mode'),
+      voxelOutlineWidth: gl.getUniformLocation(program, 'u_voxel_outline_width'),
+      voxelCellSize: gl.getUniformLocation(program, 'u_voxel_cell_size'),
+      voxelHalfExtent: gl.getUniformLocation(program, 'u_voxel_half_extent'),
     };
   }
 
@@ -796,6 +867,10 @@ export function createWebGL2Backend(canvas, options = {}) {
         if (meshUniforms.roughness != null) gl.uniform1f(meshUniforms.roughness, object.lighting?.roughness ?? 0.55);
         if (meshUniforms.metallic != null) gl.uniform1f(meshUniforms.metallic, object.lighting?.metallic ?? 0);
         if (meshUniforms.emission != null) gl.uniform3fv(meshUniforms.emission, object.lighting?.emission || [0, 0, 0]);
+        if (meshUniforms.voxelOutlineMode != null) gl.uniform1f(meshUniforms.voxelOutlineMode, Number(object.voxelOutlineMode) || 0);
+        if (meshUniforms.voxelOutlineWidth != null) gl.uniform1f(meshUniforms.voxelOutlineWidth, Number(object.voxelOutlineWidth) || 1.3);
+        if (meshUniforms.voxelCellSize != null) gl.uniform1f(meshUniforms.voxelCellSize, Math.max(1e-4, Number(object.voxelCellSize) || 1));
+        if (meshUniforms.voxelHalfExtent != null) gl.uniform3fv(meshUniforms.voxelHalfExtent, object.voxelHalfExtent || [0, 0, 0]);
         if (object.material) {
           const colours = materialColors(object.material);
           const angle = (Number(object.material.rotation) || 0) * Math.PI / 180;

@@ -2686,7 +2686,7 @@ Each of these was a real bug. Do not reintroduce them.
      the engine raycast stay exact. The browser check has 134 assertions and
      covers this Add flow, blank placement, inspector re-entry and the earlier
      railing/shape/clipboard/undo suite.
-     `tools/voxel-edit-check.mjs` has 286 assertions including the world-AABB
+     `tools/voxel-edit-check.mjs` has 297 assertions including the world-AABB
      compensation, one-step brush-drag undo, slab/slope placement, mirror,
      shapes, sphere brush raise/erase, eyedropper, clipboard/stack, retained WebGL2 isolation and
      scene snapshot round-trip; a 4,368-cell mixed volume meshes in ~30 ms.
@@ -2712,7 +2712,7 @@ Each of these was a real bug. Do not reintroduce them.
      289.5 ms to 73.1 ms; shared-cell numeric sparse edits avoid the previous
      string-Map clone/sort, brush moves coalesce to one interpolated edit per
      rAF, palette DOM only rebuilds when palette content changes, and stats
-     skip per-move work. `tools/voxel-edit-check.mjs` has 286 assertions
+     skip per-move work. `tools/voxel-edit-check.mjs` has 297 assertions
      including the context menu, wall fills and 16³ edit timing; remaining
      limit is whole-volume (not yet chunked) remesh on 100k+ face volumes.
 
@@ -2745,7 +2745,7 @@ Each of these was a real bug. Do not reintroduce them.
      upload method, and the dev server sends no-store cache headers. Measured
      on the 67,629-cell operator test level under SwiftShader WebGL2: 60 FPS
      continuous and 59.5 FPS orbit (was 30.7 FPS), studio edit frame ~35 ms
-     (was ~129 ms). `tools/voxel-edit-check.mjs` has 286 assertions covering the
+     (was ~129 ms). `tools/voxel-edit-check.mjs` has 297 assertions covering the
      world/camera menus, empty-space bounds picking, chunk signatures/metadata,
      9-chunk single-draw rendering and incremental rebuild count; limits are
      mixed-shape full rebuilds, combined-buffer re-upload on edit and
@@ -2769,7 +2769,7 @@ Each of these was a real bug. Do not reintroduce them.
      `boundaryWallsFirst` are normalized in scene-schema, stored per voxel object
      in `scene.json` (legacy projects default to inside/off), included in the
      undo snapshot key, and restored when loading a project or re-entering the
-     studio. `tools/voxel-edit-check.mjs` (286 assertions) verifies ~3 inside
+     studio. `tools/voxel-edit-check.mjs` (297 assertions) verifies ~3 inside
      faces and inside placement without dimension growth, outside placement with
      one-axis growth and position compensation, None blocking boundary hits while
      occupied faces still select, Walls first overriding a block hit and turning
@@ -3091,6 +3091,43 @@ Each of these was a real bug. Do not reintroduce them.
     the `.world-layers` isolation/overflow wrapper, `#view` pointer-events
     auto, and the hidden boot banner, while `video-check` still passes after the
     WebM muxer rewrite.
+
+216. **Voxel outlines are an editor-only screen-space mask with three modes.**
+     `Outlines` in the Voxel Studio shared panel (and the voxel inspector's
+     Outline row) offers `off`, `blocks` ("Every block") and `edges` ("Plane
+     edges", the default, persisted as `setpiece-voxel-outline-mode`).
+     - Voxel geometry writes barycentric UVs and a per-triangle outline mask;
+       cube faces carry a grid bit plus local cell coordinates, non-greedy cube
+       faces carry the four local cell-side flags, partial shapes carry triangle
+       perimeter masks, and greedy quads compute their four side flags from
+       occupancy so coplanar colour changes do not become outlines. A uniform
+       4x4x4 cube marks exactly 96 outer face sides (12 cube edges, 4 cells
+       each, 2 adjacent faces); a 12^3 uniform greedy cube has 6 quads and 24
+       edge bits, while a 12^3 checkerboard greedy cube has 864 quads but still
+       only 288 edge bits (12 edges x 12 segments x 2 faces). The packed WebGL2
+       mesh stores the mask in color alpha (attribute meshes keep alpha=1 for
+       the Lili runtime and carry `edgeMasks` separately).
+     - The color mesh fragment shader computes pixel distance to the selected
+       edges with `fwidth`: `blocks` draws every cell boundary via the
+       continuous local coordinate, `edges` draws only plane boundaries (and
+       uses the continuous cell-side flags for cube faces so adjacent cell
+       quads do not produce derivative glitches). The outline colour switches
+       between near-black and near-white by the face's sRGB luminance
+       (`0.42` threshold), so it contrasts with the block colour on both dark
+       and light palettes. `engine/src/raster/material.js` mirrors the same
+       masks, cell coordinates and contrast rule for the CPU oracle; the
+       browser check compares CPU on/off screenshots as well as WebGL2.
+     - Visibility is gated in `sceneEntriesForCamera`: outlines show while
+       Voxel Studio is active or in the scene editor's `Editor` style, and are
+       suppressed in `Rendered` style, Play and every export path. Changing the
+       mode requests a render and the CPU cache key includes the outline mode;
+       the retained WebGL2 mesh itself stays cached and only uniforms change.
+       `tools/voxel-edit-check.mjs` (297 assertions) drives the real selects,
+       asserts default `edges`, option order `off|blocks|edges`, screenshot
+       pixel differences (`outline-off/edges/blocks.png`,
+       `outline-cpu-off/edges.png`, `outline-editor-off/blocks.png`,
+       `outline-rendered-blocks/off.png`), the saved preference and the
+       Rendered-mode hide behaviour.
 
 ## Retained textured-plane runtime
 
@@ -4827,7 +4864,7 @@ than hidden behind a preview resolution drop:
   than using per-chunk `bufferSubData`; very sparse 100k+ face volumes still
   pay exposed-face O(n) work.
 
-Measured by `tools/voxel-edit-check.mjs` (286 assertions): cube mesh
+Measured by `tools/voxel-edit-check.mjs` (297 assertions): cube mesh
 6 faces/12 triangles/36 vertices; slab 6/12; wedge 5/8/24; mixed cube+slab
 culling gives 11 faces; a 4,368-cell mixed volume (4,697 faces, 9,364
 triangles) builds its full mesh in ~30 ms; browser studio entry isolates the
@@ -5049,7 +5086,10 @@ interpretable.
   distance, default Select mode, the Extrude label, placeholder selection and
   the sliding highlight's mid-transition position.
 
-- Voxel Studio checks: `node tools/voxel-edit-check.mjs` (286 assertions) covers
+- Voxel Studio checks: `node tools/voxel-edit-check.mjs` (297 assertions) covers
+  voxel outline modes (Off / Every block / Plane edges) on a 4x4x4 cube,
+  greedy flat-plane masks, CPU and WebGL2 screenshots, editor-only visibility,
+  preference persistence,
   block shape geometry (cubes, bottom/top slabs, all 16 slope direction/height
   combinations), mixed-shape face culling, partial-shape raycasts and slab
   collision height, auto-grow world-position compensation and Trim, brushes and
