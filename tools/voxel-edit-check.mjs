@@ -599,12 +599,13 @@ try {
     return { voxel: object.voxel, transform: object.transform, render: m.render };
   });
 
-  // Brush drag interpolates cells continuously and commits as one undo step.
+  // Brush drag places along every selected face immediately, even at the
+  // lowest Speed setting; Speed must not throttle pointer movement.
   await page.evaluate(() => {
     const ed = window.__scene3d;
     ed.voxelStudioSetTool('brush');
     ed.voxelStudioSetShape('cube');
-    ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'cube', brushRadius: 0, brushPlacement: 'auto', brushSpeed: 10000 });
+    ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'cube', brushRadius: 0, brushPlacement: 'auto', brushSpeed: 5 });
   });
   const beforeStroke = await getDocObject();
   const strokePoint = await projectPoint();
@@ -615,7 +616,7 @@ try {
   await new Promise((resolve) => setTimeout(resolve, 350));
   const afterStroke = await getDocObject();
   check(afterStroke.voxel.cells.length >= beforeStroke.voxel.cells.length + 3,
-    `brush drag interpolates a stroke (${beforeStroke.voxel.cells.length} -> ${afterStroke.voxel.cells.length})`);
+    `brush drag places along movement immediately at 5% speed (${beforeStroke.voxel.cells.length} -> ${afterStroke.voxel.cells.length})`);
   await page.keyboard.down('Control');
   await page.keyboard.press('KeyZ');
   await page.keyboard.up('Control');
@@ -628,21 +629,34 @@ try {
   // Placement modes: Only while moving does nothing while held still and
   // stamps along movement; Automatic keeps stamping while held down.
   await page.select('#voxel-brush-placement', 'moving');
-  await page.$eval('#voxel-brush-speed-input', (el) => { el.value = '10000'; el.dispatchEvent(new Event('input', { bubbles: true })); });
+  const movingSpeedUi = await page.evaluate(() => {
+    const slider = document.getElementById('voxel-brush-speed');
+    const input = document.getElementById('voxel-brush-speed-input');
+    return {
+      speed: window.__scene3d.voxelStudioState().brush.speed,
+      sliderDisabled: slider.disabled,
+      inputDisabled: input.disabled,
+    };
+  });
+  check(movingSpeedUi.speed === 5 && movingSpeedUi.sliderDisabled && movingSpeedUi.inputDisabled,
+    `Only while moving disables Speed because movement is not throttled (${JSON.stringify(movingSpeedUi)})`);
   const movingBefore = await getDocObject();
-  await page.mouse.move(strokePoint.x - 40, strokePoint.y);
+  await page.mouse.move(strokePoint.x - 80, strokePoint.y);
   await page.mouse.down();
   await new Promise((resolve) => setTimeout(resolve, 260));
   const movingHeld = await getDocObject();
   check(movingHeld.voxel.cells.length === movingBefore.voxel.cells.length,
     `Only while moving places nothing while held stationary (${movingHeld.voxel.cells.length} cells)`);
-  await page.mouse.move(strokePoint.x + 40, strokePoint.y, { steps: 8 });
+  // One pointer move spanning several faces must stamp every face on that
+  // move immediately, even though Speed is at its 5% floor.
+  await page.mouse.move(strokePoint.x + 80, strokePoint.y);
   await new Promise((resolve) => setTimeout(resolve, 180));
   await page.mouse.up();
   await new Promise((resolve) => setTimeout(resolve, 280));
   const movingAfter = await getDocObject();
-  check(movingAfter.voxel.cells.length > movingBefore.voxel.cells.length,
-    `Only while moving places cells once the pointer moves (${movingBefore.voxel.cells.length} -> ${movingAfter.voxel.cells.length})`);
+  await page.screenshot({ path: join(OUT, 'placement-moving.png'), timeout: 20_000 });
+  check(movingAfter.voxel.cells.length >= movingBefore.voxel.cells.length + 3,
+    `Only while moving stamps every new face in one fast move at 5% speed (${movingBefore.voxel.cells.length} -> ${movingAfter.voxel.cells.length})`);
   await page.keyboard.down('Control');
   await page.keyboard.press('KeyZ');
   await page.keyboard.up('Control');
@@ -652,6 +666,12 @@ try {
     'one undo restores the Only while moving stroke');
 
   await page.select('#voxel-brush-placement', 'auto');
+  const autoSpeedUi = await page.evaluate(() => ({
+    sliderDisabled: document.getElementById('voxel-brush-speed').disabled,
+    inputDisabled: document.getElementById('voxel-brush-speed-input').disabled,
+  }));
+  check(!autoSpeedUi.sliderDisabled && !autoSpeedUi.inputDisabled,
+    'Speed is enabled only for Automatic stationary pouring');
   await page.$eval('#voxel-brush-speed-input', (el) => { el.value = '1000'; el.dispatchEvent(new Event('input', { bubbles: true })); });
   const autoHoldPoint = await projectPoint();
   const autoBefore = await getDocObject();
@@ -672,6 +692,11 @@ try {
     'one undo restores the continuous Automatic hold');
   // Single per click stamps once on press; dragging only moves the preview.
   await page.select('#voxel-brush-placement', 'single');
+  const singleSpeedDisabled = await page.evaluate(() => (
+    document.getElementById('voxel-brush-speed').disabled
+    && document.getElementById('voxel-brush-speed-input').disabled
+  ));
+  check(singleSpeedDisabled, 'Single per click also disables the unused Speed control');
   const singleBefore = await getDocObject();
   await page.mouse.move(strokePoint.x - 45, strokePoint.y);
   await new Promise((resolve) => setTimeout(resolve, 100));
@@ -789,8 +814,8 @@ try {
     ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'cube', brushRadius: 0, brushPlacement: 'auto' });
   });
 
-  // 100% speed is the old 1% baseline: holding Automatic still stamps at the
-  // configured rate, and 1000% is proportionally faster.
+  // 100% is now 12 stationary stamps/s (double the earlier 6/s baseline), and
+  // 1000% is proportionally faster; movement itself is never speed-limited.
   const holdStrokeAtSpeed = async (speed, duration = 300) => {
     await page.select('#voxel-brush-placement', 'auto');
     await page.$eval('#voxel-brush-speed-input', (el, value) => {
@@ -813,8 +838,8 @@ try {
   };
   const slowHoldCells = await holdStrokeAtSpeed(100, 300);
   const fastHoldCells = await holdStrokeAtSpeed(1000, 300);
-  check(slowHoldCells >= 1 && fastHoldCells > slowHoldCells + 2,
-    `100% uses the old 1% baseline and speed scales continuous placement (${slowHoldCells} cells at 100% vs ${fastHoldCells} at 1000%)`);
+  check(slowHoldCells >= 2 && fastHoldCells > slowHoldCells + 2,
+    `speed scales stationary Automatic placement at the doubled baseline (${slowHoldCells} cells at 100% vs ${fastHoldCells} at 1000%)`);
   await page.$eval('#voxel-brush-speed', (el) => { el.value = '100'; el.dispatchEvent(new Event('input', { bubbles: true })); });
 
   // Bounds settings: popover values, fixed size (no outside cells), auto-grow toggle.

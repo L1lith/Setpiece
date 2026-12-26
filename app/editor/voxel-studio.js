@@ -54,10 +54,11 @@ function asCell(cell) {
   return { x: cell.x, y: cell.y, z: cell.z };
 }
 
-// 100% speed equals the previous build's 1% baseline: six stamps per second.
-// The Speed slider spans 5..200% while the number input accepts 0.1..10000%
-// so both very slow precise placement and the old fast 600 cells/s are reachable.
-const BASE_STROKE_CELLS_PER_SECOND = 6;
+// Speed only controls how fast Automatic keeps stamping while the mouse is
+// held still. 100% is twelve stamps per second (double the earlier 6/s
+// baseline). The slider spans 5..200% while the number input accepts
+// 0.1..10000% (1200 stamps/s) for very fast stationary pours.
+const BASE_STROKE_CELLS_PER_SECOND = 12;
 const MAX_STROKE_SPEED = 10000;
 
 function uniqueCells(cells) {
@@ -510,10 +511,10 @@ export function createVoxelStudio(host) {
         return 'Click to place one stamp · Shift erases · RMB orbit';
       }
       if (state.brushPlacement === 'moving') {
-        if (state.brushMode === 'erase') return `Erase brush only while moving at ${speed} · Shift places · RMB orbit`;
-        if (state.brushMode === 'paint') return `Paint brush only while moving at ${speed} · RMB orbit`;
-        if (state.brushMode === 'reshape') return `Apply block only while moving at ${speed} · RMB orbit`;
-        return `Place brush only while moving at ${speed} · Shift erases · RMB orbit`;
+        if (state.brushMode === 'erase') return 'Erase brush only while moving · Shift places · RMB orbit';
+        if (state.brushMode === 'paint') return 'Paint brush only while moving · RMB orbit';
+        if (state.brushMode === 'reshape') return 'Apply block only while moving · RMB orbit';
+        return 'Place brush only while moving · Shift erases · RMB orbit';
       }
       if (state.brushMode === 'erase') return `Hold to erase continuously at ${speed} · Shift places · RMB orbit`;
       if (state.brushMode === 'paint') return `Hold to paint continuously at ${speed} · RMB orbit`;
@@ -545,7 +546,9 @@ export function createVoxelStudio(host) {
     const coords = hit?.cell ? `cell ${hit.cell[0]},${hit.cell[1]},${hit.cell[2]}` : 'no hit';
     const placementLabel = state.brushPlacement === 'single'
       ? 'single'
-      : `${state.brushPlacement === 'moving' ? 'moving' : 'auto'} ${Math.round(state.brushSpeed * 10) / 10}%`;
+      : (state.brushPlacement === 'moving'
+        ? 'moving'
+        : `auto ${Math.round(state.brushSpeed * 10) / 10}%`);
     const mode = state.tool === 'brush'
       ? `${state.brushShape} ${state.brushRadius} · ${state.brushMode} · ${placementLabel}`
       : (state.tool === 'shape'
@@ -568,6 +571,9 @@ export function createVoxelStudio(host) {
     if (dom.brushPlacement) dom.brushPlacement.value = state.brushPlacement;
     if (dom.brushSpeed) dom.brushSpeed.value = String(Math.max(5, Math.min(200, state.brushSpeed)));
     if (dom.brushSpeedInput) dom.brushSpeedInput.value = String(state.brushSpeed);
+    const speedApplies = state.tool === 'brush' && state.brushPlacement === 'auto';
+    if (dom.brushSpeed) dom.brushSpeed.disabled = !speedApplies;
+    if (dom.brushSpeedInput) dom.brushSpeedInput.disabled = !speedApplies;
     if (dom.brushAxis) dom.brushAxis.value = state.brushAxis;
     if (dom.brushAxisRow) dom.brushAxisRow.hidden = state.brushShape !== 'cylinder';
     if (dom.shapeKind) dom.shapeKind.value = state.shapeKind;
@@ -1092,9 +1098,11 @@ export function createVoxelStudio(host) {
     const strokeCell = mode === 'place' ? placementCell(hit) : [hit.cell[0], hit.cell[1], hit.cell[2]];
     const placement = state.tool === 'brush' ? state.brushPlacement : 'auto';
     const speed = state.tool === 'brush' ? state.brushSpeed : MAX_STROKE_SPEED;
+    const pointer = { x: Number(event?.clientX) || 0, y: Number(event?.clientY) || 0 };
     state.stroke = {
       pointerId: event?.pointerId ?? null,
-      pointer: { x: Number(event?.clientX) || 0, y: Number(event?.clientY) || 0 },
+      pointer,
+      prevPointer: { ...pointer },
       shiftKey: Boolean(event?.shiftKey),
       mode,
       before,
@@ -1272,6 +1280,87 @@ export function createVoxelStudio(host) {
     return true;
   }
 
+  function applyStrokePath(stroke, target, maxCells = Infinity) {
+    if (!target) return { changed: false, used: 0 };
+    const last = stroke.last;
+    if (!last) {
+      stroke.last = target.slice();
+      return { changed: false, used: 0 };
+    }
+    const sameCell = last[0] === target[0] && last[1] === target[1] && last[2] === target[2];
+    const limit = Number.isFinite(maxCells) ? Math.max(0, Math.floor(maxCells)) : Infinity;
+    if (sameCell) {
+      if (stroke.stampStarted || limit < 1) return { changed: false, used: 0 };
+      stroke.stampStarted = true;
+      return { changed: applyBrushCenters([target], stroke), used: 1 };
+    }
+    const path = interpolateStrokeCells(last, target);
+    const distance = path.length - 1;
+    const fromIndex = stroke.stampStarted ? 1 : 0;
+    const available = distance - fromIndex + 1;
+    const count = Math.min(available, limit);
+    if (count <= 0) return { changed: false, used: 0 };
+    const centers = [];
+    for (let i = fromIndex; i < fromIndex + count; i++) {
+      centers.push([path[i].x, path[i].y, path[i].z]);
+    }
+    const end = path[fromIndex + count - 1];
+    stroke.last = [end.x, end.y, end.z];
+    stroke.stampStarted = true;
+    const changed = applyBrushCenters(centers, stroke);
+    return { changed, used: count };
+  }
+
+  // Pointer movement resamples the actual screen ray between the previous and
+  // current pointer positions, so even one fast mouse move stamps a block on
+  // every face the cursor crossed. Speed never throttles movement.
+  function placeStrokeMovement() {
+    const stroke = state.stroke;
+    if (!stroke || stroke.placement === 'single') return false;
+    const obj = object();
+    if (!obj) return false;
+    const currentPointer = stroke.pointer;
+    const previousPointer = stroke.prevPointer || currentPointer;
+    const dx = currentPointer.x - previousPointer.x;
+    const dy = currentPointer.y - previousPointer.y;
+    const pixelDistance = Math.hypot(dx, dy);
+    if (pixelDistance < 0.01) return false;
+    const samples = Math.max(1, Math.min(128, Math.ceil(pixelDistance / 3)));
+    const targets = [];
+    let lastHit = null;
+    for (let i = 1; i <= samples; i++) {
+      const t = i / samples;
+      const hit = host.voxelHitAt({
+        clientX: previousPointer.x + dx * t,
+        clientY: previousPointer.y + dy * t,
+        shiftKey: Boolean(stroke.shiftKey),
+      }, obj);
+      if (!hit) continue;
+      lastHit = hit;
+      const target = stroke.mode === 'place'
+        ? placementCell(hit)
+        : [hit.cell[0], hit.cell[1], hit.cell[2]];
+      if (!target) continue;
+      const previousTarget = targets[targets.length - 1];
+      if (previousTarget
+        && previousTarget[0] === target[0]
+        && previousTarget[1] === target[1]
+        && previousTarget[2] === target[2]) continue;
+      targets.push(target.slice());
+    }
+    stroke.prevPointer = { ...currentPointer };
+    if (lastHit) state.hover = lastHit;
+    if (!targets.length) return false;
+    stroke.last = targets[targets.length - 1].slice();
+    stroke.stampStarted = true;
+    const changed = applyBrushCenters(targets, stroke);
+    if (changed) {
+      afterMutation({ refreshPalette: false, stats: false });
+      host.requestRender(1);
+    }
+    return changed;
+  }
+
   function automaticStrokeTick(time = null) {
     const stroke = state.stroke;
     if (!stroke || stroke.placement !== 'auto') return;
@@ -1281,6 +1370,8 @@ export function createVoxelStudio(host) {
     stroke.lastTime = now;
     const speed = Math.max(0.1, Math.min(MAX_STROKE_SPEED, Number(stroke.speed) || 100));
     const cellsPerSecond = BASE_STROKE_CELLS_PER_SECOND * (speed / 100);
+    // Movement resets the budget in handlePointerMove, so this accumulator only
+    // advances while the pointer is held still.
     stroke.speedBudget = Math.min(120, (stroke.speedBudget || 0) + cellsPerSecond * (dt / 1000));
     let changedAny = false;
     while (stroke.speedBudget >= 1 && state.stroke === stroke) {
@@ -1289,32 +1380,18 @@ export function createVoxelStudio(host) {
         stroke.speedBudget = 0;
         break;
       }
-      const target = resolved.target;
-      const last = stroke.last;
-      const sameCell = last
-        && last[0] === target[0] && last[1] === target[1] && last[2] === target[2];
-      if (last && !sameCell) {
-        const path = interpolateStrokeCells(last, target);
-        const distance = path.length - 1;
-        const steps = Math.min(distance, Math.floor(stroke.speedBudget));
-        if (steps <= 0) break;
-        stroke.speedBudget -= steps;
-        const centers = [];
-        for (let i = 1; i <= steps; i++) centers.push([path[i].x, path[i].y, path[i].z]);
-        const end = path[steps];
-        stroke.last = [end.x, end.y, end.z];
-        if (applyBrushCenters(centers, stroke)) {
-          changedAny = true;
-          stroke.stampStarted = true;
-        }
-        continue;
+      const result = applyStrokePath(stroke, resolved.target, 1);
+      if (result.used <= 0) {
+        stroke.speedBudget = 0;
+        break;
       }
-      stroke.speedBudget -= 1;
-      if (applyBrushCenters([target], stroke)) {
+      stroke.speedBudget -= result.used;
+      if (result.changed) {
         changedAny = true;
-        stroke.stampStarted = true;
-      } else if (sameCell && (stroke.mode === 'paint' || stroke.mode === 'reshape')) {
-        // Re-stamping an unchanged paint/reshape target cannot make progress.
+      } else {
+        // A stationary stamp that changes nothing (paint same colour, or a
+        // placement clipped by fixed bounds) cannot make progress by repeating.
+        stroke.speedBudget = 0;
         break;
       }
     }
@@ -1323,43 +1400,6 @@ export function createVoxelStudio(host) {
       host.requestRender(1);
     }
     if (state.stroke === stroke) scheduleStrokeFlush();
-  }
-
-  function flushMovingStroke(time = null) {
-    const stroke = state.stroke;
-    if (!stroke || stroke.placement !== 'moving') return;
-    const now = Number.isFinite(time) ? time : performance.now();
-    const previous = Number.isFinite(stroke.lastTime) ? stroke.lastTime : now;
-    const dt = Math.max(4, Math.min(100, now - previous));
-    stroke.lastTime = now;
-    const speed = Math.max(0.1, Math.min(MAX_STROKE_SPEED, Number(stroke.speed) || 100));
-    const cellsPerSecond = BASE_STROKE_CELLS_PER_SECOND * (speed / 100);
-    stroke.speedBudget = Math.min(120, (stroke.speedBudget || 0) + cellsPerSecond * (dt / 1000));
-    const resolved = resolveStrokeTarget(stroke);
-    if (!resolved) return;
-    const target = resolved.target;
-    if (!stroke.last) {
-      stroke.last = target.slice();
-      return;
-    }
-    const path = interpolateStrokeCells(stroke.last, target);
-    const distance = path.length - 1;
-    if (distance <= 0) return;
-    const fromIndex = stroke.stampStarted ? 1 : 0;
-    const available = distance - fromIndex + 1;
-    const count = Math.min(available, Math.floor(stroke.speedBudget));
-    if (count <= 0) return;
-    stroke.speedBudget -= count;
-    const centers = [];
-    for (let i = fromIndex; i < fromIndex + count; i++) {
-      centers.push([path[i].x, path[i].y, path[i].z]);
-    }
-    const end = path[fromIndex + count - 1];
-    stroke.last = [end.x, end.y, end.z];
-    stroke.stampStarted = true;
-    const changed = applyBrushCenters(centers, stroke);
-    if (changed) afterMutation({ refreshPalette: false, stats: false });
-    host.requestRender(1);
   }
 
   function scheduleStrokeFlush() {
@@ -1382,9 +1422,19 @@ export function createVoxelStudio(host) {
     if (state.stroke) {
       state.stroke.pointer = { x: Number(event.clientX) || 0, y: Number(event.clientY) || 0 };
       state.stroke.shiftKey = Boolean(event.shiftKey);
-      if (state.stroke.placement === 'moving' && hit) flushMovingStroke(performance.now());
+      if (state.stroke.placement !== 'single') {
+        const moved = placeStrokeMovement();
+        if (state.stroke) {
+          state.stroke.speedBudget = 0;
+          state.stroke.lastTime = performance.now();
+          if (moved) {
+            const fresh = host.voxelHitAt(event, obj);
+            if (fresh) state.hover = fresh;
+          }
+        }
+      }
     }
-    state.previewCells = computePreviewCells(hit);
+    state.previewCells = computePreviewCells(state.hover);
     state.previewKind = previewKindForMode();
     updateHud();
     host.requestRender(1);
