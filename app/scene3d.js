@@ -4301,8 +4301,12 @@ function initVoxelStudio() {
           before: historyBefore,
         }) || changed;
       }
-      const nextAutoGrow = normalizeVoxelAutoGrow(settings.autoGrow);
-      const nextMin = normalizeVoxelMinDimensions(settings.minDimensions);
+      const nextAutoGrow = settings.autoGrow == null
+        ? normalizeVoxelAutoGrow(object.autoGrow)
+        : normalizeVoxelAutoGrow(settings.autoGrow);
+      const nextMin = settings.minDimensions == null
+        ? normalizeVoxelMinDimensions(object.minDimensions)
+        : normalizeVoxelMinDimensions(settings.minDimensions);
       const nextAnchors = normalizeVoxelBoundsAnchors(settings.boundsAnchors ?? object.boundsAnchors);
       const nextInfiniteWalls = settings.infiniteWalls == null
         ? normalizeVoxelInfiniteWalls(object.infiniteWalls)

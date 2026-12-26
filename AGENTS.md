@@ -2678,7 +2678,7 @@ Each of these was a real bug. Do not reintroduce them.
      the engine raycast stay exact. The browser check has 134 assertions and
      covers this Add flow, blank placement, inspector re-entry and the earlier
      railing/shape/clipboard/undo suite.
-     `tools/voxel-edit-check.mjs` has 282 assertions including the world-AABB
+     `tools/voxel-edit-check.mjs` has 284 assertions including the world-AABB
      compensation, one-step brush-drag undo, slab/slope placement, mirror,
      shapes, sphere brush raise/erase, eyedropper, clipboard/stack, retained WebGL2 isolation and
      scene snapshot round-trip; a 4,368-cell mixed volume meshes in ~30 ms.
@@ -2704,7 +2704,7 @@ Each of these was a real bug. Do not reintroduce them.
      289.5 ms to 73.1 ms; shared-cell numeric sparse edits avoid the previous
      string-Map clone/sort, brush moves coalesce to one interpolated edit per
      rAF, palette DOM only rebuilds when palette content changes, and stats
-     skip per-move work. `tools/voxel-edit-check.mjs` has 282 assertions
+     skip per-move work. `tools/voxel-edit-check.mjs` has 284 assertions
      including the context menu, wall fills and 16³ edit timing; remaining
      limit is whole-volume (not yet chunked) remesh on 100k+ face volumes.
 
@@ -2737,7 +2737,7 @@ Each of these was a real bug. Do not reintroduce them.
      upload method, and the dev server sends no-store cache headers. Measured
      on the 67,629-cell operator test level under SwiftShader WebGL2: 60 FPS
      continuous and 59.5 FPS orbit (was 30.7 FPS), studio edit frame ~35 ms
-     (was ~129 ms). `tools/voxel-edit-check.mjs` has 282 assertions covering the
+     (was ~129 ms). `tools/voxel-edit-check.mjs` has 284 assertions covering the
      world/camera menus, empty-space bounds picking, chunk signatures/metadata,
      9-chunk single-draw rendering and incremental rebuild count; limits are
      mixed-shape full rebuilds, combined-buffer re-upload on edit and
@@ -2761,7 +2761,7 @@ Each of these was a real bug. Do not reintroduce them.
      `boundaryWallsFirst` are normalized in scene-schema, stored per voxel object
      in `scene.json` (legacy projects default to inside/off), included in the
      undo snapshot key, and restored when loading a project or re-entering the
-     studio. `tools/voxel-edit-check.mjs` (282 assertions) verifies ~3 inside
+     studio. `tools/voxel-edit-check.mjs` (284 assertions) verifies ~3 inside
      faces and inside placement without dimension growth, outside placement with
      one-axis growth and position compensation, None blocking boundary hits while
      occupied faces still select, Walls first overriding a block hit and turning
@@ -2949,7 +2949,7 @@ Each of these was a real bug. Do not reintroduce them.
    `['center','center','center']`) are normalized in scene-schema, saved on
    voxel object records in `scene.json`, included in the history snapshot key,
    measured, and restored by undo/redo. Undo/redo shortcuts still run while a
-   panel select/slider/input has focus. `tools/voxel-edit-check.mjs` has 282
+   panel select/slider/input has focus. `tools/voxel-edit-check.mjs` has 284
    assertions and passes, covering all eight shape/origin drag combos,
    Automatic hold/Only-while-moving/Single-per-click placement, exactly-one
    click placement with jitter filtering, unthrottled multi-face movement at 5%
@@ -2979,9 +2979,13 @@ Each of these was a real bug. Do not reintroduce them.
 
 211. **Infinite walls keep a stroke on the face it started on, past the bounds
    and behind other walls.** Bounds settings has an `Infinite walls` checkbox
-   (`#voxel-bounds-infinite-walls`, default on, persisted as `infiniteWalls` on
-   the voxel object, normalized in scene-schema, included in the history digest,
-   measured and restored by undo/redo). When it is on, a stroke captures the
+   (`#voxel-bounds-infinite-walls`) and the topbar has a synced `Infinite`
+   quick toggle (`#voxel-infinite-walls`), both default on, persisted as
+   `infiniteWalls` on the voxel object, normalized in scene-schema, included in
+   the history digest, measured and restored by undo/redo. Toggling only
+   Infinite preserves Auto-grow, Minimum and anchors because
+   `setBoundsSettings` now treats omitted fields as unchanged instead of
+   rebuilding their defaults. When it is on, a stroke captures the
    starting face's plane in world space through `voxelPlaneAnchorAt`:
    `{ point, normal, axis, outward, kind: 'boundary'|'solid', mode }`. The
    anchor is world-space so auto-grow's matrix compensation cannot drag the
@@ -3002,7 +3006,19 @@ Each of these was a real bug. Do not reintroduce them.
    returns. `tools/voxel-edit-check.mjs` proves inside and outside strokes grow
    laterally while the started face axis stays fixed, that switching Infinite
    walls off stops the same drag from leaving the finite volume, that undo
-   restores the toggle, and captures `out/voxel-edit-check/infinite-walls.png`.
+   restores the toggle, syncs both toggles both ways, and captures
+   `out/voxel-edit-check/infinite-walls.png`.
+
+212. **GitHub Pages deploys version every relative module URL.** Pages serves
+   static files with `Cache-Control: max-age=600`, and ES modules are cached by
+   URL independently of the HTML entry point. A deploy could therefore keep
+   serving an old `scene3d.js` or `voxel-studio.js` for up to ten minutes even
+   after the page was reloaded, which made a just-deployed Voxel Studio feature
+   look absent. `tools/build-pages.mjs` now appends `?v=<GITHUB_SHA>` (first ten
+   characters; timestamp fallback for local builds) to every relative JS
+   `import`/`from` specifier and every HTML module `<script src>`. Only the
+   copied `_site` artifact is rewritten; the zero-build server and tests load
+   the unversioned sources.
 
 ## Retained textured-plane runtime
 
@@ -4739,7 +4755,7 @@ than hidden behind a preview resolution drop:
   than using per-chunk `bufferSubData`; very sparse 100k+ face volumes still
   pay exposed-face O(n) work.
 
-Measured by `tools/voxel-edit-check.mjs` (282 assertions): cube mesh
+Measured by `tools/voxel-edit-check.mjs` (284 assertions): cube mesh
 6 faces/12 triangles/36 vertices; slab 6/12; wedge 5/8/24; mixed cube+slab
 culling gives 11 faces; a 4,368-cell mixed volume (4,697 faces, 9,364
 triangles) builds its full mesh in ~30 ms; browser studio entry isolates the
@@ -4961,7 +4977,7 @@ interpretable.
   distance, default Select mode, the Extrude label, placeholder selection and
   the sliding highlight's mid-transition position.
 
-- Voxel Studio checks: `node tools/voxel-edit-check.mjs` (282 assertions) covers
+- Voxel Studio checks: `node tools/voxel-edit-check.mjs` (284 assertions) covers
   block shape geometry (cubes, bottom/top slabs, all 16 slope direction/height
   combinations), mixed-shape face culling, partial-shape raycasts and slab
   collision height, auto-grow world-position compensation and Trim, brushes and

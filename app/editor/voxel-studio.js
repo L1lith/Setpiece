@@ -108,6 +108,7 @@ export function createVoxelStudio(host) {
     mirrorButtons: [...document.querySelectorAll('[data-voxel-mirror]')],
     boundaryButtons: [...document.querySelectorAll('[data-voxel-boundary]')],
     boundaryWallsFirst: byId('voxel-boundary-walls-first'),
+    infiniteWallsToggle: byId('voxel-infinite-walls'),
     boundsSettings: byId('voxel-bounds-settings'),
     boundsPopover: byId('voxel-bounds-popover'),
     boundsClose: byId('voxel-bounds-close'),
@@ -606,6 +607,9 @@ export function createVoxelStudio(host) {
     if (dom.boundaryWallsFirst) {
       dom.boundaryWallsFirst.setAttribute('aria-pressed', String(state.boundaryWallsFirst === true));
     }
+    if (dom.infiniteWallsToggle) {
+      dom.infiniteWallsToggle.setAttribute('aria-pressed', String(state.infiniteWalls !== false));
+    }
     if (dom.trim) {
       dom.trim.disabled = state.autoGrow === false;
       dom.trim.title = state.autoGrow === false
@@ -651,6 +655,20 @@ export function createVoxelStudio(host) {
     state.hover = null;
     state.previewCells = [];
     host.setBoundaryMode?.(state.objectId, next);
+    syncControls();
+    refreshPreview();
+    host.requestRender(1);
+    return true;
+  }
+
+  function setInfiniteWalls(flag) {
+    const next = normalizeVoxelInfiniteWalls(flag);
+    if (next === (state.infiniteWalls !== false)) return false;
+    state.infiniteWalls = next;
+    host.setBoundsSettings?.(state.objectId, { infiniteWalls: next });
+    const currentObject = object();
+    if (currentObject) state.infiniteWalls = normalizeVoxelInfiniteWalls(currentObject.infiniteWalls);
+    if (state.boundsOpen) syncBoundsPopover();
     syncControls();
     refreshPreview();
     host.requestRender(1);
@@ -1784,6 +1802,7 @@ export function createVoxelStudio(host) {
       button.addEventListener('click', () => setBoundaryMode(button.dataset.voxelBoundary));
     }
     dom.boundaryWallsFirst?.addEventListener('click', () => setBoundaryWallsFirst(!state.boundaryWallsFirst));
+    dom.infiniteWallsToggle?.addEventListener('click', () => setInfiniteWalls(!state.infiniteWalls));
     dom.boundsSettings?.addEventListener('click', (event) => {
       event.stopPropagation();
       toggleBoundsPopover();
@@ -2465,6 +2484,7 @@ export function createVoxelStudio(host) {
     setBoundaryMode,
     setBoundaryWallsFirst,
     setBounds: applyBoundsSettings,
+    setInfiniteWalls,
     setBlockShape(shape) {
       const code = normalizeVoxelShape(shape);
       if (code === 'cube') state.blockKind = 'cube';

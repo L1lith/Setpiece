@@ -82,6 +82,40 @@ for (const [route, target] of [
   await writeFile(join(dir, 'index.html'), redirectHtml(target), 'utf8');
 }
 
+// GitHub Pages serves every static file with Cache-Control: max-age=600, and
+// module graphs are cached by URL. Appending one build token to every relative
+// module import and HTML module script makes a deploy take effect on the next
+// load instead of waiting out a stale cached dependency.
+const buildVersion = (process.env.GITHUB_SHA || process.env.GITHUB_RUN_ID || Date.now().toString(36))
+  .slice(0, 10);
+const JS_MODULE_IMPORT = /(\b(?:from|import)\s*\(?\s*)(["'])(\.{1,2}\/[^"'\s?#]+?\.js)(?:[?#][^"']*)?\2/g;
+const HTML_SCRIPT_SRC = /(<script\b[^>]*\bsrc=)(["'])([^"']+?\.js)(?:[?#][^"']*)?\2/g;
+
+async function versionModules(dir) {
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      await versionModules(full);
+      continue;
+    }
+    if (entry.name.endsWith('.js')) {
+      const source = await readFile(full, 'utf8');
+      const next = source.replace(JS_MODULE_IMPORT, (_match, lead, quote, spec) => (
+        `${lead}${quote}${spec}?v=${buildVersion}${quote}`
+      ));
+      if (next !== source) await writeFile(full, next, 'utf8');
+    } else if (entry.name.endsWith('.html')) {
+      const source = await readFile(full, 'utf8');
+      const next = source.replace(HTML_SCRIPT_SRC, (match, lead, quote, spec) => {
+        if (/^(?:https?:|data:|\/\/)/.test(spec)) return match;
+        return `${lead}${quote}${spec}?v=${buildVersion}${quote}`;
+      });
+      if (next !== source) await writeFile(full, next, 'utf8');
+    }
+  }
+}
+
+await versionModules(outDir);
 const stats = await treeStats(outDir);
 console.log(`GitHub Pages site: ${relative(root, outDir) || outDir}`);
 console.log(`Domain: ${cname}`);

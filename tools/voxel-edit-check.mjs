@@ -557,6 +557,10 @@ try {
     })(),
     hasSizeInputs: Boolean(document.getElementById('voxel-brush-size-input') && document.getElementById('voxel-paint-size-input')),
     hasBoundsSettings: Boolean(document.getElementById('voxel-bounds-settings') && document.getElementById('voxel-bounds-popover')),
+    infiniteToggle: (() => {
+      const button = document.getElementById('voxel-infinite-walls');
+      return button ? { pressed: button.getAttribute('aria-pressed') } : null;
+    })(),
     shapeOriginOptions: [...document.querySelectorAll('#voxel-shape-origin option')].map((option) => option.value),
     hasRemovedShapeSize: Boolean(document.querySelector('#voxel-shape-radius') || document.querySelector('#voxel-shape-height')),
     hasSculptPanel: Boolean(document.querySelector('[data-voxel-tool="sculpt"]') || document.querySelector('[data-voxel-panel="sculpt"]')),
@@ -584,8 +588,8 @@ try {
     && studio.brushSpeed.max >= 100 && studio.brushSpeed.step === 5 && studio.brushSpeed.value === 100
     && studio.brushSpeed.inputMin <= 1 && studio.brushSpeed.inputMax >= 10000,
   `speed slider bottoms at 5% with a wide numeric input up to 10000% (${JSON.stringify(studio.brushSpeed)})`);
-  check(studio.hasSizeInputs && studio.hasBoundsSettings,
-    'brush/paint size inputs and the Bounds settings button/popover exist');
+  check(studio.hasSizeInputs && studio.hasBoundsSettings && studio.infiniteToggle?.pressed === 'true',
+    'brush/paint size inputs, Bounds settings and the topbar Infinite toggle exist');
   check(studio.blockOptions.includes('slab') && studio.blockOptions.includes('slab_top') && studio.blockOptions.includes('slope'),
     `block shape selector offers slabs and slopes (${JSON.stringify(studio.blockOptions)})`);
   check(studio.retained && studio.renderer === 'webgl2', `studio stays on retained WebGL2 (${JSON.stringify(studio)})`);
@@ -1756,13 +1760,22 @@ try {
     check(insideUndone.dims.join('x') === '8x8x8' && insideUndone.docInfiniteWalls === true,
       'one undo restores the blank volume after the infinite-wall stroke');
 
-    // Toggle infinite walls off: finite walls stop the same out-of-bounds drag
-    // without growing the volume.
-    await openBoundsPopover();
-    await applyBoundsPopover({ infiniteWalls: false });
+    // Toggle infinite walls off from the topbar: finite walls stop the same
+    // out-of-bounds drag without growing the volume, and the bounds checkbox
+    // reflects the same state.
+    await page.click('#voxel-infinite-walls');
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    const offTogglePressed = await page.evaluate(() => document.getElementById('voxel-infinite-walls').getAttribute('aria-pressed'));
     const offBounds = await boundsState();
-    check(offBounds.state.infiniteWalls === false && offBounds.docInfiniteWalls === false,
-      'Infinite walls toggle persists off in bounds settings and scene.json');
+    check(offTogglePressed === 'false'
+      && offBounds.state.infiniteWalls === false && offBounds.docInfiniteWalls === false
+      && offBounds.state.autoGrow === true && offBounds.state.minDimensions.join(',') === '1,1,1'
+      && offBounds.state.anchors.join(',') === 'center,center,center',
+    `topbar Infinite toggle persists off without disturbing other bounds fields (${JSON.stringify(offBounds.state)})`);
+    await openBoundsPopover();
+    const offCheckbox = await page.evaluate(() => document.getElementById('voxel-bounds-infinite-walls').checked);
+    check(offCheckbox === false, 'Bounds checkbox reflects the topbar Infinite toggle');
+    await page.click('#voxel-bounds-cancel');
     const finiteDrag = await chooseWallDrag();
     if (finiteDrag?.endScreen) {
       await page.mouse.move(finiteDrag.startScreen.x, finiteDrag.startScreen.y);
@@ -1786,6 +1799,15 @@ try {
     const toggleUndone = await boundsState();
     check(toggleUndone.state.infiniteWalls === true && toggleUndone.docInfiniteWalls === true,
       'undo restores Infinite walls after toggling it off');
+    // The Bounds checkbox path also applies through Apply and syncs the topbar.
+    await openBoundsPopover();
+    await applyBoundsPopover({ infiniteWalls: false });
+    const boundsOffPressed = await page.evaluate(() => document.getElementById('voxel-infinite-walls').getAttribute('aria-pressed'));
+    check(boundsOffPressed === 'false', 'Bounds Apply syncs the topbar Infinite toggle');
+    await page.keyboard.down('Control');
+    await page.keyboard.press('KeyZ');
+    await page.keyboard.up('Control');
+    await new Promise((resolve) => setTimeout(resolve, 220));
 
     // Outside boundary mode uses the same locked-plane rule from the outside
     // wall layer while still growing out of bounds.
