@@ -3053,6 +3053,37 @@ Each of these was a real bug. Do not reintroduce them.
     while retained WebGL2 and `#overlay-view` are both visible; its
     `webgl2.png` shows the inspector glass panel above the scene.
 
+215. **Safari compatibility: one isolated world-layer wrapper, prefixed
+    backdrop filters and no BigInt literals in the static module graph.** A
+    Safari user reported the left panel and other controls completely
+    unresponsive. Three Safari-specific causes were removed:
+    - The five world canvases now live inside `.world-layers`
+      (`position:absolute; inset:0` with explicit top/right/bottom/left,
+      `overflow:hidden`, `isolation:isolate`, `translateZ(0)`), while `main` is
+      also `isolation:isolate`. This keeps composited WebGL/WebGPU canvases and
+      their pointer hit testing inside the viewport box on WebKit; the wrapper
+      inherits `viewportEl` drag/drop via `canvas.closest('main')`.
+    - `engine/src/webm.js` used BigInt literals (`1n`, `0xffn`) and numeric
+      separators, which make Safari below 14 fail to parse `scene3d.js`'s whole
+      static module graph (leaving static HTML panels visible but dead). The
+      EBML size/vint writer now uses safe Number arithmetic, and numeric
+      separators were removed from static engine/app modules. Safari WebKit also
+      gets the plain `{alpha:false}` 2D context instead of `desynchronized:true`,
+      falls back to a plain context if options fail, prefers WebGL2 for Auto
+      instead of its young WebGPU implementation, and keeps `-webkit-user-drag:
+      none` on inputs plus `draggable=false` on rename inputs and outliner
+      eye/disclosure controls inside draggable rows.
+    - Every `backdrop-filter` has a matching `-webkit-backdrop-filter`; the
+      sidebar is a flex column with `.sidebar-content { flex:1 1 auto; min-height:0 }`
+      instead of a percentage height inside a flex item; the canvas stack uses
+      explicit top/right/bottom/left alongside `inset`.
+    A dismissible `#boot-error` banner plus `nomodule` fallback is shown when a
+    script fails to load or throws before startup, so an older browser reports
+    the problem instead of appearing frozen. `tools/renderer-check.mjs` asserts
+    the `.world-layers` isolation/overflow wrapper, `#view` pointer-events
+    auto, and the hidden boot banner, while `video-check` still passes after the
+    WebM muxer rewrite.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
@@ -5204,8 +5235,9 @@ interpretable.
   (full quality when fast, adaptive down toward 0.2 only on a slow host), and
   that every HTML GUI layer sits above the world canvases (max canvas z2 vs
   drop-overlay/axis-gizmo/workbench/zoom/FPS/badge/modal-hud/inspector/settings/
-  voxel-studio/toolbar/mouse-modes). The stacked canvases are also what the
-  existing camera/pick checks read in headless mode.
+  voxel-studio/toolbar/mouse-modes), that `.world-layers` isolates and clips the
+  canvases, and that the boot-error banner stays hidden. The stacked canvases
+  are also what the existing camera/pick checks read in headless mode.
 
 - Retained-vector performance: `node tools/vector-perf-check.mjs` builds a
   16-object vector grid, drags it on WebGPU and WebGL2, and reports draw calls,

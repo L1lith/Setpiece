@@ -287,8 +287,26 @@ const sidebar = document.getElementById('sidebar');
 const sidebarToggle = document.getElementById('sidebar-toggle');
 const mouseModeButtons = [...document.querySelectorAll('[data-mouse-mode]')];
 const mouseModeIndicator = document.getElementById('mouse-mode-indicator');
-const underlayCtx = canvas.getContext('2d', { alpha: false, desynchronized: true });
-const overlayCtx = overlayCanvas.getContext('2d', { alpha: true });
+const IS_SAFARI = (() => {
+  const ua = navigator.userAgent || '';
+  const vendor = navigator.vendor || '';
+  return (vendor === 'Apple Computer, Inc.' && !/CriOS|FxiOS|EdgiOS|OPiOS|Chrome|Chromium|Android/i.test(ua))
+    || /^((?!chrome|chromium|android|crios|fxios|edg).)*safari/i.test(ua);
+})();
+function create2dContext(target, options) {
+  try {
+    const context = target.getContext('2d', options);
+    if (context) return context;
+  } catch {}
+  try { return target.getContext('2d'); } catch { return null; }
+}
+// Safari ignores desynchronized but some WebKit builds stop compositing 2D
+// overlays correctly with it; request the plain opaque context there.
+const underlayCtx = create2dContext(
+  canvas,
+  IS_SAFARI ? { alpha: false } : { alpha: false, desynchronized: true },
+);
+const overlayCtx = create2dContext(overlayCanvas, { alpha: true });
 let ctx2d = underlayCtx;
 const sceneNameInput = document.getElementById('scene-name');
 const sceneMeta = document.getElementById('scene-meta');
@@ -520,7 +538,7 @@ const voxelEditRow = document.getElementById('voxel-edit-row');
 const voxelEditButton = document.getElementById('voxel-edit-button');
 const dropOverlay = document.getElementById('drop-overlay');
 const objectContextMenu = document.getElementById('object-context-menu');
-const viewportEl = canvas.parentElement;
+const viewportEl = canvas.closest('main') || canvas.parentElement;
 const alignCountEl = document.getElementById('align-count');
 const alignGrid = document.getElementById('align-grid');
 const distGrid = document.getElementById('dist-grid');
@@ -8481,7 +8499,8 @@ async function chooseRendererAuto() {
     // benchmarkRenderer already warms once and then takes a median; the old
     // extra warm pass ran every backend twice and doubled startup time.
     const webglFps = await benchmarkRenderer('webgl2');
-    const webgpuReason = unsupportedSceneObjects(state.objects, state.renderMode);
+    const webgpuReason = unsupportedSceneObjects(state.objects, state.renderMode)
+      || (IS_SAFARI ? 'safari-prefers-webgl2' : null);
     const webgpuFps = webgpuReason ? 0 : await benchmarkRenderer('webgpu');
     // CPU and WebGL2 execute the same code without materials. With materials,
     // WebGL2 is the only backend with the live water mesh, so do not spend a
@@ -12050,6 +12069,7 @@ function makeEyeButton(visible, label, onToggle) {
   button.setAttribute('aria-label', button.title);
   button.setAttribute('aria-pressed', String(visible));
   button.innerHTML = eyeIcon(visible);
+  button.draggable = false;
   button.addEventListener('click', (event) => {
     event.stopPropagation();
     onToggle(!visible);
@@ -12140,6 +12160,7 @@ function beginRowRename(kind, id) {
   input.className = 'rename-input';
   input.value = name;
   input.spellcheck = false;
+  input.draggable = false;
   input.style.boxSizing = 'border-box';
   input.style.width = `${Math.max(40, hitRect.width)}px`;
   input.style.height = `${Math.max(20, hitRect.height)}px`;
@@ -12591,6 +12612,7 @@ function makeDisclosureButton(collapsed, onToggle) {
   button.type = 'button';
   button.className = 'disclosure';
   button.innerHTML = '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2.5 4.5 3.5 3 3.5-3"/></svg>';
+  button.draggable = false;
   button.title = collapsed ? 'Expand group' : 'Collapse group';
   button.setAttribute('aria-label', button.title);
   button.setAttribute('aria-expanded', String(!collapsed));
@@ -12933,6 +12955,10 @@ function updateObjectList() {
     row.style.paddingLeft = `${depth * 14}px`;
     row.draggable = true;
     row.addEventListener('dragstart', (event) => {
+      if (event.target.closest?.('.eye, .disclosure, input, textarea, select')) {
+        event.preventDefault();
+        return;
+      }
       const ids = state.selectedIds.includes(object.id) && state.selectedIds.length
         ? [...state.selectedIds]
         : [object.id];
@@ -13027,6 +13053,10 @@ function updateObjectList() {
     row.style.paddingLeft = `${depth * 14}px`;
     row.draggable = true;
     row.addEventListener('dragstart', (event) => {
+      if (event.target.closest?.('.eye, .disclosure, input, textarea, select')) {
+        event.preventDefault();
+        return;
+      }
       listDragPayload = { kind: 'group', id: group.id };
       row.classList.add('dragging');
       if (event.dataTransfer) {
@@ -16462,8 +16492,8 @@ async function exportAnimatedScene(options) {
           rasterMs += rendered.timings.raster || 0;
           compositeMs += rendered.timings.composite || 0;
           const frame = new VideoFrame(rendered.canvas, {
-            timestamp: Math.round(index * 1_000_000 / fps),
-            duration: Math.round(1_000_000 / fps),
+            timestamp: Math.round(index * 1000000 / fps),
+            duration: Math.round(1000000 / fps),
           });
           encoder.encode(frame, { keyFrame: index % keyEvery === 0 });
           frame.close();
@@ -22963,7 +22993,7 @@ canvas.addEventListener('pointerdown', (event) => {
   // Camera navigation is allowed during Play: wheel already moved the camera,
   // and blocking pointer drag made Play feel frozen in both view modes. Play
   // only disables authoring gestures (extrude, selection, undo history).
-  canvas.setPointerCapture(event.pointerId);
+  try { canvas.setPointerCapture(event.pointerId); } catch {}
   state.dragging = { x: event.clientX, y: event.clientY };
   state.panning = event.shiftKey || event.button === 1;
   state.orbit = !state.panning;
@@ -25647,7 +25677,7 @@ addDocument(DOCUMENTS[0].path, { history: false })
           // per-frame CPU raster/blur. Start there when the browser exposes
           // WebGPU and the scene has no WebGPU-unsupported construct; the
           // deferred Auto measurement can still reject it.
-          initial = !hasMaterialObjects() && !unsupportedInitial && navigator.gpu
+          initial = !hasMaterialObjects() && !unsupportedInitial && navigator.gpu && !IS_SAFARI
             ? 'webgpu'
             : (hasWebGL2() ? 'webgl2' : 'cpu');
         }

@@ -11,8 +11,8 @@
 
 export const MAX_VIEW_DPR = 2;
 export const MAX_EXPORT_SIDE = 8192;
-export const MAX_VIEW_RASTER_PIXELS = 16_000_000;
-export const MAX_SOURCE_PIXELS = 24_000_000;
+export const MAX_VIEW_RASTER_PIXELS = 16000000;
+export const MAX_SOURCE_PIXELS = 24000000;
 export const MAX_SOURCE_SIDE = 8192;
 export const MAX_VIEW_TEXTURE_SIDE = 2048;
 export const MAX_MATERIAL_TEXTURE_SIDE = 4096;

@@ -290,7 +290,7 @@ function analyzeVoxelVolume(volume, { collectQuads = false } = {}) {
   // Dense numeric occupancy for ordinary volumes: direct typed-array lookups
   // are much faster than a Map during face culling. Very large coordinate
   // spaces keep the sparse Map fallback. Value 1 = full cube, 2 = partial.
-  const dense = paddedCount <= 3_000_000 && (paddedCount <= 65_536 || cells.length * 24 >= paddedCount);
+  const dense = paddedCount <= 3000000 && (paddedCount <= 65536 || cells.length * 24 >= paddedCount);
   const grid = dense ? new Uint8Array(paddedCount) : null;
   const occupancy = dense ? null : new Map();
   const cellKeys = new Int32Array(cells.length);

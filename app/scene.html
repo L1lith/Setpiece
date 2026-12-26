@@ -22,6 +22,14 @@
   }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
+  #boot-error {
+    position: fixed; left: 12px; bottom: 12px; z-index: 2000;
+    max-width: min(620px, calc(100vw - 24px));
+    padding: 8px 11px; border: 1px solid #6b3a3a; border-radius: 7px;
+    background: #2a1717; color: #ffd7d7;
+    font: 12px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    box-shadow: 0 8px 28px rgba(0,0,0,.45); cursor: pointer;
+  }
   html, body { height: 100%; margin: 0; }
   body {
     display: flex;
@@ -33,6 +41,8 @@
   aside {
     width: 292px;
     flex: 0 0 292px;
+    display: flex;
+    flex-direction: column;
     background: var(--panel);
     border-right: 1px solid var(--line);
     overflow: hidden;
@@ -48,7 +58,8 @@
   }
   .sidebar-content {
     width: 292px;
-    height: 100%;
+    flex: 1 1 auto;
+    height: auto;
     display: flex;
     flex-direction: column;
     min-height: 0;
@@ -73,6 +84,7 @@
     background: rgba(20,21,24,.92);
     color: var(--muted);
     cursor: pointer;
+    -webkit-backdrop-filter: blur(6px);
     backdrop-filter: blur(6px);
     transition: left .24s cubic-bezier(.2,.7,.2,1), color .14s ease,
       background .14s ease, border-color .14s ease;
@@ -325,7 +337,8 @@
   .group-children-inner { min-height: 0; overflow: hidden; }
 
   .collapse-section { border-top: 1px solid var(--line); }
-  .collapse-section > summary { cursor: pointer; list-style: none; user-select: none; }
+  input, select, textarea { -webkit-user-drag: none; }
+  .collapse-section > summary { cursor: pointer; list-style: none; user-select: none; -webkit-user-select: none; }
   .collapse-section > summary::-webkit-details-marker { display: none; }
   .collapse-section > summary::after { content: '▸'; color: var(--faint); margin-left: 2px; font-size: 10px; }
   .collapse-section[open] > summary::after { content: '▾'; }
@@ -549,22 +562,39 @@
 
   main {
     position: relative; flex: 1 1 auto; min-width: 0; overflow: hidden;
+    isolation: isolate;
     background:
       radial-gradient(circle at 58% 42%, rgba(58,72,108,.16), rgba(58,72,108,0) 74%),
       linear-gradient(#16181d, #0b0c0e);
   }
   /* World layers top out at z-index 2; every HTML control layer is >= 3.
      A retained #gl-view/#gpu-view (z1) or #overlay-view (z2) otherwise paints
-     over auto-stacked panels such as the inspector. */
+     over auto-stacked panels such as the inspector. The wrapper isolates the
+     GPU/composited canvases and clips them on Safari, where a transformed
+     canvas can otherwise escape an ancestor's overflow clip and intercept
+     pointer events over the sidebar. */
+  .world-layers {
+    position: absolute;
+    inset: 0;
+    top: 0; right: 0; bottom: 0; left: 0;
+    z-index: 0;
+    overflow: hidden;
+    isolation: isolate;
+    -webkit-transform: translateZ(0);
+    transform: translateZ(0);
+  }
   canvas { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }
-  #view { position: absolute; inset: 0; z-index: 0; }
+  #view {
+    position: absolute; inset: 0; top: 0; right: 0; bottom: 0; left: 0;
+    z-index: 0; pointer-events: auto;
+  }
   #water-view { position: absolute; z-index: 1; pointer-events: none; }
   #water-view[hidden] { display: none; }
-  #gl-view { position: absolute; inset: 0; z-index: 1; pointer-events: none; }
+  #gl-view { position: absolute; inset: 0; top: 0; right: 0; bottom: 0; left: 0; z-index: 1; pointer-events: none; }
   #gl-view[hidden] { display: none; }
-  #gpu-view { position: absolute; inset: 0; z-index: 1; pointer-events: none; }
+  #gpu-view { position: absolute; inset: 0; top: 0; right: 0; bottom: 0; left: 0; z-index: 1; pointer-events: none; }
   #gpu-view[hidden] { display: none; }
-  #overlay-view { position: absolute; inset: 0; z-index: 2; pointer-events: none; }
+  #overlay-view { position: absolute; inset: 0; top: 0; right: 0; bottom: 0; left: 0; z-index: 2; pointer-events: none; }
   #overlay-view[hidden] { display: none; }
   canvas.dragging { cursor: grabbing; }
   canvas.modal { cursor: crosshair; }
@@ -694,6 +724,7 @@
     align-items: center;
     justify-content: center;
     background: rgba(7,8,10,.72);
+    -webkit-backdrop-filter: blur(4px);
     backdrop-filter: blur(4px);
   }
   .export-dialog {
@@ -837,6 +868,7 @@
     border: 1px solid var(--line);
     border-radius: 8px;
     padding: 4px;
+    -webkit-backdrop-filter: blur(10px);
     backdrop-filter: blur(10px);
     box-shadow: 0 6px 22px rgba(0,0,0,.28);
   }
@@ -893,6 +925,7 @@
     background: rgba(20,21,24,.88);
     border: 1px solid var(--line);
     border-radius: 8px;
+    -webkit-backdrop-filter: blur(10px);
     backdrop-filter: blur(10px);
     box-shadow: 0 6px 22px rgba(0,0,0,.28);
     isolation: isolate;
@@ -941,6 +974,7 @@
     border-radius: 8px;
     background: rgba(20,21,24,.97);
     box-shadow: 0 12px 32px rgba(0,0,0,.42);
+    -webkit-backdrop-filter: blur(12px);
     backdrop-filter: blur(12px);
   }
   .lens-popover[hidden] { display: none; }
@@ -999,6 +1033,7 @@
     border: 1px solid var(--line);
     border-radius: 9px;
     padding: 11px 12px 12px;
+    -webkit-backdrop-filter: blur(10px);
     backdrop-filter: blur(10px);
     box-shadow: 0 10px 28px rgba(0,0,0,.35);
   }
@@ -1174,6 +1209,7 @@
     border-radius: 8px;
     background: rgba(20,21,24,.97);
     box-shadow: 0 12px 32px rgba(0,0,0,.42);
+    -webkit-backdrop-filter: blur(12px);
     backdrop-filter: blur(12px);
   }
   .world-popover[hidden] { display: none; }
@@ -1401,6 +1437,7 @@
     font: 600 11px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
     text-align: center;
     pointer-events: none;
+    -webkit-backdrop-filter: blur(8px);
     backdrop-filter: blur(8px);
   }
   .fps-meter[hidden] { display: none; }
@@ -1442,6 +1479,7 @@
     border: 1px solid var(--line);
     border-radius: 9px;
     box-shadow: 0 12px 32px rgba(0,0,0,.4);
+    -webkit-backdrop-filter: blur(10px);
     backdrop-filter: blur(10px);
   }
   .workbench.open .workbench-panel { display: block; }
@@ -1455,6 +1493,7 @@
     background: rgba(20,21,24,.88);
     border: 1px solid var(--line);
     border-radius: 8px;
+    -webkit-backdrop-filter: blur(10px);
     backdrop-filter: blur(10px);
   }
   .workbench-tabs button {
@@ -2003,6 +2042,7 @@
     border: 1px solid var(--line);
     border-radius: 8px;
     padding: 3px;
+    -webkit-backdrop-filter: blur(10px);
     backdrop-filter: blur(10px);
   }
   .zoom button { width: 28px; height: 26px; padding: 0; font-size: 15px; }
@@ -2066,6 +2106,7 @@
     padding: 6px 10px 6px 8px;
     background: rgba(20,21,24,.94); border: 1px solid var(--line);
     border-radius: 10px; box-shadow: 0 10px 28px rgba(0,0,0,.35);
+    -webkit-backdrop-filter: blur(10px);
     backdrop-filter: blur(10px);
   }
   .voxel-topbar button, .voxel-panel button, .voxel-palette-panel button {
@@ -2095,6 +2136,7 @@
     display: flex; flex-direction: column; gap: 10px; padding: 12px;
     background: rgba(20,21,24,.97); border: 1px solid var(--line);
     border-radius: 10px; box-shadow: 0 16px 38px rgba(0,0,0,.42);
+    -webkit-backdrop-filter: blur(10px);
     backdrop-filter: blur(10px); z-index: 2;
   }
   .voxel-bounds-popover[hidden] { display: none; }
@@ -2131,6 +2173,7 @@
     padding: 11px;
     background: rgba(20,21,24,.94); border: 1px solid var(--line);
     border-radius: 10px; box-shadow: 0 12px 30px rgba(0,0,0,.32);
+    -webkit-backdrop-filter: blur(10px);
     backdrop-filter: blur(10px);
   }
   .voxel-panel { left: 14px; width: 242px; }
@@ -2192,6 +2235,7 @@
     display: flex; flex-direction: column; gap: 2px;
     background: rgba(22,24,28,.98); border: 1px solid var(--line);
     border-radius: 8px; box-shadow: 0 12px 30px rgba(0,0,0,.48);
+    -webkit-backdrop-filter: blur(10px);
     backdrop-filter: blur(10px); font-size: 12px;
   }
   .context-menu[hidden] { display: none; }
@@ -2211,6 +2255,7 @@
     padding: 4px; display: flex; flex-direction: column; gap: 2px;
     background: rgba(22,24,28,.98); border: 1px solid var(--line);
     border-radius: 8px; box-shadow: 0 12px 30px rgba(0,0,0,.48);
+    -webkit-backdrop-filter: blur(10px);
     backdrop-filter: blur(10px); font-size: 12px;
   }
   .context-submenu[hidden] { display: none; }
@@ -2390,11 +2435,13 @@
   <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3.5 5.5 8l4.5 4.5"/></svg>
 </button>
 <main>
-  <canvas id="view"></canvas>
-  <canvas id="water-view" aria-hidden="true" hidden></canvas>
-  <canvas id="gl-view" aria-hidden="true" hidden></canvas>
-  <canvas id="gpu-view" aria-hidden="true" hidden></canvas>
-  <canvas id="overlay-view" aria-hidden="true" hidden></canvas>
+  <div class="world-layers">
+    <canvas id="view"></canvas>
+    <canvas id="water-view" aria-hidden="true" hidden></canvas>
+    <canvas id="gl-view" aria-hidden="true" hidden></canvas>
+    <canvas id="gpu-view" aria-hidden="true" hidden></canvas>
+    <canvas id="overlay-view" aria-hidden="true" hidden></canvas>
+  </div>
   <div class="drop-overlay" id="drop-overlay" hidden>Drop image</div>
   <div class="mouse-modes" id="mouse-modes" role="toolbar" aria-label="Mouse mode" aria-orientation="vertical">
     <span class="mouse-mode-indicator" id="mouse-mode-indicator" aria-hidden="true"></span>
@@ -3392,6 +3439,37 @@
   </section>
 </div>
 <div id="object-context-menu" class="context-menu" role="menu" aria-label="Object actions" hidden></div>
+<div id="boot-error" role="alert" hidden></div>
+<script nomodule>
+  (function () {
+    var box = document.getElementById('boot-error');
+    if (!box) return;
+    box.hidden = false;
+    box.textContent = 'This editor needs a current browser with ES modules (Safari 13.1+, Chrome, Firefox or Edge).';
+  })();
+</script>
+<script>
+  (function () {
+    var box = document.getElementById('boot-error');
+    function show(message) {
+      if (!box || !message) return;
+      box.hidden = false;
+      box.textContent = 'Editor error: ' + message;
+    }
+    box.addEventListener('click', function () { box.hidden = true; });
+    window.addEventListener('error', function (event) {
+      var message = event && event.message;
+      if (!message && event && event.target && event.target.src) {
+        message = 'failed to load ' + event.target.src;
+      }
+      if (message) show(message);
+    }, true);
+    window.addEventListener('unhandledrejection', function (event) {
+      var reason = event && event.reason;
+      show(reason && reason.message ? reason.message : String(reason || 'script failed'));
+    });
+  })();
+</script>
 <script type="module" src="./scene3d.js"></script>
 </body>
 </html>

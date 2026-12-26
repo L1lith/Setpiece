@@ -20,25 +20,25 @@ function concat(parts) {
 }
 
 function sizeBytes(value, length = null) {
-  let n = BigInt(value);
+  let n = Math.max(0, Math.round(Number(value) || 0));
   let len = length || 1;
-  while (!length && len < 8 && n >= (1n << BigInt(7 * len)) - 1n) len += 1;
+  while (!length && len < 8 && n >= Math.pow(2, 7 * len) - 1) len += 1;
   const bytes = new Uint8Array(len);
   for (let index = len - 1; index >= 0; index--) {
-    bytes[index] = Number(n & 0xffn);
-    n >>= 8n;
+    bytes[index] = n % 256;
+    n = Math.floor(n / 256);
   }
   bytes[0] |= 1 << (8 - len);
   return bytes;
 }
 
 function uintBytes(value) {
-  let n = BigInt(Math.max(0, Math.round(value)));
+  let n = Math.max(0, Math.round(Number(value) || 0));
   const bytes = [];
   do {
-    bytes.unshift(Number(n & 0xffn));
-    n >>= 8n;
-  } while (n > 0n);
+    bytes.unshift(n % 256);
+    n = Math.floor(n / 256);
+  } while (n > 0);
   return new Uint8Array(bytes);
 }
 
@@ -74,12 +74,12 @@ export function muxWebM({ chunks, width, height, fps, codec }) {
   const sorted = [...chunks].sort((a, b) => a.timestamp - b.timestamp);
   const baseUs = sorted[0].timestamp || 0;
   const frameDurationUs = sorted[0].duration
-    || Math.max(1, Math.round(1_000_000 / Math.max(1, fps)));
+    || Math.max(1, Math.round(1000000 / Math.max(1, fps)));
   const last = sorted[sorted.length - 1];
   const durationMs = ((last.timestamp + (last.duration || frameDurationUs)) - baseUs) / 1000;
 
   const info = element([0x15, 0x49, 0xA9, 0x66], concat([
-    uintElement([0x2A, 0xD7, 0xB1], 1_000_000),
+    uintElement([0x2A, 0xD7, 0xB1], 1000000),
     stringElement([0x4D, 0x80], 'Setpiece'),
     stringElement([0x57, 0x41], 'Setpiece'),
     floatElement([0x44, 0x89], durationMs),
@@ -90,7 +90,7 @@ export function muxWebM({ chunks, width, height, fps, codec }) {
     uintElement([0x73, 0xC5], 1),
     uintElement([0x83], 1),
     stringElement([0x86], id),
-    uintElement([0x23, 0xE3, 0x83], Math.round(1_000_000_000 / Math.max(1, fps))),
+    uintElement([0x23, 0xE3, 0x83], Math.round(1000000000 / Math.max(1, fps))),
     element([0xE0], concat([
       uintElement([0xB0], width),
       uintElement([0xBA], height),

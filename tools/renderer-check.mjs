@@ -91,6 +91,14 @@ const layerStack = await page.evaluate(() => {
   };
   const canvases = ['#view', '#water-view', '#gl-view', '#gpu-view', '#overlay-view']
     .map((selector) => ({ selector, z: z(selector) }));
+  const worldLayersEl = document.querySelector('.world-layers');
+  const worldLayers = worldLayersEl ? {
+    isolation: getComputedStyle(worldLayersEl).isolation,
+    overflow: getComputedStyle(worldLayersEl).overflow,
+    containsView: Boolean(worldLayersEl.querySelector('#view')),
+    viewPointerEvents: getComputedStyle(document.getElementById('view')).pointerEvents,
+    bootErrorHidden: document.getElementById('boot-error')?.hidden === true,
+  } : null;
   const controls = {
     dropOverlay: z('.drop-overlay'),
     axisGizmo: z('.axis-gizmo'),
@@ -105,11 +113,24 @@ const layerStack = await page.evaluate(() => {
     toolbar: z('.toolbar'),
     mouseModes: z('.mouse-modes'),
   };
-  return { canvases, canvasMax: Math.max(...canvases.map((entry) => entry.z ?? 0)), controls };
+  return {
+    canvases,
+    canvasMax: Math.max(...canvases.map((entry) => entry.z ?? 0)),
+    worldLayers,
+    controls,
+  };
 });
 results.layerStack = layerStack;
 if (layerStack.canvasMax !== 2) {
   failures.push(`world canvas layer max is ${layerStack.canvasMax}, expected 2`);
+}
+if (!layerStack.worldLayers?.containsView || layerStack.worldLayers.isolation !== 'isolate'
+  || layerStack.worldLayers.overflow !== 'hidden'
+  || layerStack.worldLayers.viewPointerEvents !== 'auto') {
+  failures.push(`world-layers isolation wrapper is incomplete: ${JSON.stringify(layerStack.worldLayers)}`);
+}
+if (!layerStack.worldLayers?.bootErrorHidden) {
+  failures.push('boot error banner is visible on a healthy load');
 }
 for (const [name, value] of Object.entries(layerStack.controls)) {
   if (!(value > layerStack.canvasMax)) {

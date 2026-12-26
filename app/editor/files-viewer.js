@@ -309,7 +309,7 @@ function highlightCss(source) {
 
 function highlightSource(source, language) {
   const value = String(source ?? '');
-  if (value.length > 300_000) return escapeHtml(value);
+  if (value.length > 300000) return escapeHtml(value);
   if (language === 'js') return highlightJs(value);
   if (language === 'json') return highlightJson(value);
   if (language === 'markup') return highlightMarkup(value);
