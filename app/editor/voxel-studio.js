@@ -7,6 +7,7 @@
 // identity-driven.
 
 import {
+  MAX_EDIT_DIMENSION,
   addVoxelPaletteColor,
   boxShapeCells,
   brushCells,
@@ -694,7 +695,7 @@ export function createVoxelStudio(host) {
 
   function readBoundsValue(input, fallback) {
     const value = Number(input?.value);
-    return Number.isFinite(value) ? Math.max(1, Math.min(512, Math.trunc(value))) : fallback;
+    return Number.isFinite(value) ? Math.max(1, Math.min(MAX_EDIT_DIMENSION, Math.trunc(value))) : fallback;
   }
 
   function anchorsFromBoundsUi() {
@@ -790,7 +791,7 @@ export function createVoxelStudio(host) {
       : normalizeVoxelInfiniteWalls(settings.infiniteWalls);
     const target = [0, 1, 2].map((axis) => {
       const value = Number(requested[axis]);
-      const size = Number.isFinite(value) ? Math.max(1, Math.min(512, Math.trunc(value))) : current[axis];
+      const size = Number.isFinite(value) ? Math.max(1, Math.min(MAX_EDIT_DIMENSION, Math.trunc(value))) : current[axis];
       return Math.max(size, minDims[axis]);
     });
     let result;
@@ -1086,10 +1087,15 @@ export function createVoxelStudio(host) {
     cells = restrictCells(mirrorCells(cells));
     if (!cells.length) return false;
     let result;
-    if (stroke.mode === 'erase') result = eraseVoxelCells(v, cells);
-    else if (stroke.mode === 'paint') result = paintVoxelCells(v, cells, { color: colorHex() });
-    else if (stroke.mode === 'reshape') result = paintVoxelCells(v, cells, { shape: blockShapeCode() });
-    else result = placeVoxelCells(v, cells, { color: colorHex(), shape: blockShapeCode() });
+    try {
+      if (stroke.mode === 'erase') result = eraseVoxelCells(v, cells);
+      else if (stroke.mode === 'paint') result = paintVoxelCells(v, cells, { color: colorHex() });
+      else if (stroke.mode === 'reshape') result = paintVoxelCells(v, cells, { shape: blockShapeCode() });
+      else result = placeVoxelCells(v, cells, { color: colorHex(), shape: blockShapeCode() });
+    } catch (error) {
+      host.notify?.(error?.message || String(error));
+      return false;
+    }
     if (!result.changed) return false;
     commitVolumeResult(result, { before: stroke.before });
     stroke.changed = true;

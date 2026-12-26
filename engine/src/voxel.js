@@ -13,6 +13,10 @@ import {
   shapeIsCube,
 } from './voxel-shapes.js';
 
+// Maximum edited grid extent per axis. Sparse cell storage keeps this cheap;
+// larger coordinates would overflow the numeric sparse-cell key packing.
+export const MAX_EDIT_DIMENSION = 4096;
+
 function clampByte(value) {
   return Math.max(0, Math.min(255, Math.round(value)));
 }
@@ -707,7 +711,10 @@ export function voxelMeshPacked(volume) {
 }
 
 export function voxelChunkKey(cx, cy, cz) {
-  return cx + cy * 64 + cz * 4096;
+  // Chunk indices can reach 127 for the 4096-cell edit bound (32 px chunks).
+  // A 4096 stride keeps the numeric key collision-free well past that limit;
+  // the old 64 stride collided at cx=64 / cy=1.
+  return cx + cy * 4096 + cz * 4096 * 4096;
 }
 
 function hashMix(hash, value) {

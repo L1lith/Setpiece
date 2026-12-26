@@ -13,6 +13,7 @@ import {
   voxelMeshStats,
   voxelChunkSignatures,
   voxelChunkMeshPacked,
+  voxelChunkKey,
   voxelRaycast,
   voxelCellShapeBoxes,
 } from '../engine/src/voxel.js';
@@ -342,6 +343,25 @@ const emptyAnchorMax = resizeVoxelVolume({
 }, [10, 8, 8], { anchors: ['max', 'center', 'center'] });
 check(near(emptyAnchorMin.localOffset[0], 1) && near(emptyAnchorMax.localOffset[0], -1),
   'empty volume resize keeps the chosen fixed side in world space too');
+
+// The 4096-cell edit bound replaces the old 512 cap that cut off long
+// infinite-wall strokes; sparse placement past 512 stays cheap and meshable.
+const wideSparse = placeVoxelCells({
+  dimensions: [8, 8, 8], palette: ['#ffffff'], cellSize: 1, cells: [],
+}, [[-600, 0, 0], [600, 0, 0]], { color: '#ffffff' });
+check(wideSparse.volume.dimensions[0] === 1201 && wideSparse.volume.cells.length === 2
+  && voxelMeshPacked(wideSparse.volume).voxels === 2
+  && normalizeVoxelMinDimensions([99999, 1, 1])[0] === 4096,
+  `voxel edit bounds allow sparse growth past 512 up to 4096 (${wideSparse.volume.dimensions.join('x')})`);
+let farSparseRejected = false;
+try {
+  placeVoxelCells({
+    dimensions: [8, 8, 8], palette: ['#ffffff'], cellSize: 1, cells: [],
+  }, [[-3000, 0, 0], [3000, 0, 0]], { color: '#ffffff' });
+} catch { farSparseRejected = true; }
+check(farSparseRejected && voxelChunkKey(64, 1, 0) !== voxelChunkKey(0, 0, 0)
+  && voxelChunkKey(127, 127, 127) !== voxelChunkKey(1, 0, 0),
+  'chunk keys cannot collide at the wider edit bound and oversized growth is rejected');
 
 // Selection fill helpers: solid, all six walls and named wall subsets.
 const fillSolid = selectionFillCells([0, 0, 0], [2, 2, 2], { mode: 'solid' });
@@ -867,6 +887,7 @@ try {
     width: Number(document.getElementById('voxel-bounds-width').value),
     height: Number(document.getElementById('voxel-bounds-height').value),
     depth: Number(document.getElementById('voxel-bounds-depth').value),
+    widthMax: Number(document.getElementById('voxel-bounds-width').max),
     min: ['x', 'y', 'z'].map((axis) => Number(document.getElementById(`voxel-bounds-min-${axis}`).value)),
     autoGrow: document.getElementById('voxel-bounds-auto-grow').checked,
     infiniteWalls: document.getElementById('voxel-bounds-infinite-walls').checked,
@@ -875,6 +896,7 @@ try {
     state: window.__scene3d.voxelStudioState().bounds,
   }));
   check(boundsUi.width === boundsDims[0] && boundsUi.height === boundsDims[1] && boundsUi.depth === boundsDims[2]
+    && boundsUi.widthMax === 4096
     && boundsUi.min.join(',') === '1,1,1' && boundsUi.autoGrow === true && boundsUi.infiniteWalls === true
     && boundsUi.state.open === true && boundsUi.state.infiniteWalls === true
     && boundsUi.anchorButtons === 9 && boundsUi.anchors.join(',') === 'center,center,center'

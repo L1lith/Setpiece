@@ -9,8 +9,9 @@ import {
   storeVoxelShape,
   voxelShapeCode,
 } from './voxel-shapes.js';
+import { MAX_EDIT_DIMENSION } from './voxel.js';
 
-export const MAX_EDIT_DIMENSION = 512;
+export { MAX_EDIT_DIMENSION };
 export const MAX_BRUSH_RADIUS = 32;
 
 // Chunk-renderer edit metadata. Kept in a WeakMap so volumes serialize exactly
@@ -50,7 +51,7 @@ function cellKey(x, y, z) {
 }
 
 // Numeric sparse-cell key: exact for integer coordinates in [-4096, 4095],
-// far beyond the 512^3 edit bound, and collision-free across axes.
+// far beyond the 4096^3 edit bound, and collision-free across axes.
 const KEY_OFFSET = 4096;
 const KEY_Z_STRIDE = 8192;
 const KEY_Y_STRIDE = 8192 * 8192;

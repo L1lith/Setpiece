@@ -16,6 +16,7 @@ import {
   normalizeCameraTurnConfig,
 } from './input.js';
 import { storeVoxelShape } from './voxel-shapes.js';
+import { MAX_EDIT_DIMENSION } from './voxel.js';
 
 export const SCENE_FORMAT = 'setpiece.scene';
 export const SCENE_VERSION = 2;
@@ -34,7 +35,7 @@ export function normalizeVoxelMinDimensions(value) {
   const source = Array.isArray(value) ? value : [];
   return [0, 1, 2].map((axis) => {
     const number = Number(source[axis]);
-    return Number.isFinite(number) ? Math.max(1, Math.min(512, Math.trunc(number))) : 1;
+    return Number.isFinite(number) ? Math.max(1, Math.min(MAX_EDIT_DIMENSION, Math.trunc(number))) : 1;
   });
 }
 export function normalizeVoxelInfiniteWalls(value) {
