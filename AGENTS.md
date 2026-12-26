@@ -3037,6 +3037,22 @@ Each of these was a real bug. Do not reintroduce them.
     growth is rejected, checks chunk-key uniqueness, and asserts the Bounds
     width input advertises max 4096.
 
+214. **HTML control layers always paint above the stacked world canvases.**
+    The world layers are `#view` z0, `#water-view`/`#gl-view`/`#gpu-view` z1 and
+    `#overlay-view` z2. Several editor controls (`.inspector-stack`, `.zoom`,
+    `.badge`, `.modal-hud`, `.drop-overlay`) had no explicit z-index and sat at
+    auto, so in retained WebGL2/WebGPU or overlay modes the viewport objects
+    painted over the inspector/HUD ("sometimes the world viewport objects
+    overlap the HTML GUI"). The layer contract is now explicit: canvas layers
+    max at 2, then drop-overlay 3, axis-gizmo 4, workbench 5, zoom 6, FPS meter
+    7, badge 8, modal HUD 9, inspector stack 10, settings popover 12, Voxel
+    Studio 24, toolbar/mouse-modes/sidebar-toggle 30, export backdrop 60, files
+    backdrop 70, context menu 90, graph fullscreen 100. The runtime HUD also has
+    z-index 10 above its canvas. `tools/renderer-check.mjs` asserts every HTML
+    control layer's computed z-index is greater than the max canvas z-index (2)
+    while retained WebGL2 and `#overlay-view` are both visible; its
+    `webgl2.png` shows the inspector glass panel above the scene.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
@@ -5184,10 +5200,12 @@ interpretable.
   WebGPU, WebGL2, CPU and Auto, and asserts the GPU bake, WebGPU/WebGL2 parity
   (SSIM 0.9952, MAE 0.230), CPU/WebGL2 parity (SSIM 0.99997), GPU picking (a hit
   selects the object, an empty pixel clears), Auto's CPU/WebGL2/WebGPU scores and
-  live FPS, and that a camera drag keeps rendering while the pointer is held
-  still (full quality when fast, adaptive down toward 0.2 only on a slow host).
-  The three stacked canvases are also what the existing camera/pick checks read
-  in headless mode.
+  live FPS, that a camera drag keeps rendering while the pointer is held still
+  (full quality when fast, adaptive down toward 0.2 only on a slow host), and
+  that every HTML GUI layer sits above the world canvases (max canvas z2 vs
+  drop-overlay/axis-gizmo/workbench/zoom/FPS/badge/modal-hud/inspector/settings/
+  voxel-studio/toolbar/mouse-modes). The stacked canvases are also what the
+  existing camera/pick checks read in headless mode.
 
 - Retained-vector performance: `node tools/vector-perf-check.mjs` builds a
   16-object vector grid, drags it on WebGPU and WebGL2, and reports draw calls,

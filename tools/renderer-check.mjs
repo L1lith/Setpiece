@@ -81,6 +81,41 @@ if (!await waitFor(() => window.__scene3d.measure().renderer.effective === 'webg
 if (objectId) await page.evaluate((id) => window.__scene3d.select(id), objectId);
 await new Promise((resolve) => setTimeout(resolve, 120));
 results.webgl2 = await page.evaluate(() => window.__scene3d.measure().renderer);
+// Every HTML control layer must paint above the stacked world canvases while
+// retained WebGL2 (#gl-view z1) and #overlay-view (z2) are both visible.
+const layerStack = await page.evaluate(() => {
+  const z = (selector) => {
+    const element = document.querySelector(selector);
+    if (!element) return null;
+    return Number(getComputedStyle(element).zIndex) || 0;
+  };
+  const canvases = ['#view', '#water-view', '#gl-view', '#gpu-view', '#overlay-view']
+    .map((selector) => ({ selector, z: z(selector) }));
+  const controls = {
+    dropOverlay: z('.drop-overlay'),
+    axisGizmo: z('.axis-gizmo'),
+    workbench: z('.workbench'),
+    zoom: z('.zoom'),
+    fps: z('.fps-meter'),
+    badge: z('.badge'),
+    modalHud: z('.modal-hud'),
+    inspector: z('.inspector-stack'),
+    settings: z('.settings-popover'),
+    voxelStudio: z('.voxel-studio'),
+    toolbar: z('.toolbar'),
+    mouseModes: z('.mouse-modes'),
+  };
+  return { canvases, canvasMax: Math.max(...canvases.map((entry) => entry.z ?? 0)), controls };
+});
+results.layerStack = layerStack;
+if (layerStack.canvasMax !== 2) {
+  failures.push(`world canvas layer max is ${layerStack.canvasMax}, expected 2`);
+}
+for (const [name, value] of Object.entries(layerStack.controls)) {
+  if (!(value > layerStack.canvasMax)) {
+    failures.push(`HTML control layer ${name} z-index ${value} is not above world canvases ${layerStack.canvasMax}`);
+  }
+}
 await page.screenshot({ path: join(OUT, 'webgl2.png'), timeout: 20_000 });
 
 const glShot = decodePNG(readFileSync(join(OUT, 'webgl2.png')));
