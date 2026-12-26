@@ -605,7 +605,7 @@ state.timelineTransition = null;
 state.keyframeOverlayDebug = null;
 state.selectedPart = null; // primary/only virtual SVG component selection
 state.selectedParts = []; // ordered { objectId, part } multi-part selection
-state.vectorCollapsed = new Set();
+state.vectorExpanded = new Set();
 state.vectorPartCollapsed = new Set();
 state.exportOverride = null;
 
@@ -13003,10 +13003,25 @@ function updateObjectList() {
     row.append(hit);
     let childrenWrap = null;
     if (hasParts) {
-      const collapsed = state.vectorCollapsed.has(object.id);
+      // SVG objects start collapsed in the outliner; expansion is an explicit
+      // per-object choice remembered for the life of the open scene.
+      const expanded = state.vectorExpanded.has(object.id);
+      const collapsed = !expanded;
       const disclosure = makeDisclosureButton(collapsed, () => {
-        toggleDisclosureState(state.vectorCollapsed, object.id, row, childrenWrap, disclosure);
+        const nextExpanded = !state.vectorExpanded.has(object.id);
+        if (nextExpanded) state.vectorExpanded.add(object.id);
+        else state.vectorExpanded.delete(object.id);
+        const nextCollapsed = !nextExpanded;
+        row.classList.toggle('collapsed', nextCollapsed);
+        childrenWrap?.classList.toggle('collapsed', nextCollapsed);
+        const title = nextCollapsed ? 'Expand SVG' : 'Collapse SVG';
+        disclosure.title = title;
+        disclosure.setAttribute('aria-label', title);
+        disclosure.setAttribute('aria-expanded', String(nextExpanded));
       });
+      const disclosureTitle = collapsed ? 'Expand SVG' : 'Collapse SVG';
+      disclosure.title = disclosureTitle;
+      disclosure.setAttribute('aria-label', disclosureTitle);
       const spacer = document.createElement('span');
       spacer.className = 'row-spacer';
       const outerKind = document.createElement('span');
@@ -13026,7 +13041,7 @@ function updateObjectList() {
     container.appendChild(row);
     listRows.push({ kind: 'object', id: object.id });
     if (hasParts) {
-      const collapsed = state.vectorCollapsed.has(object.id);
+      const collapsed = !state.vectorExpanded.has(object.id);
       childrenWrap = document.createElement('div');
       childrenWrap.className = 'group-children';
       childrenWrap.classList.toggle('collapsed', collapsed);
@@ -22088,7 +22103,7 @@ async function applySceneDocument(input, sources = {}) {
   state.selected = null;
   state.selectedIds = [];
   clearSelectedParts();
-  state.vectorCollapsed.clear();
+  state.vectorExpanded.clear();
   state.vectorPartCollapsed.clear();
   state.cameraInSelection = false;
   state.history.undo = [];
@@ -22551,7 +22566,7 @@ function newProject() {
   state.selected = null;
   state.selectedIds = [];
   clearSelectedParts();
-  state.vectorCollapsed.clear();
+  state.vectorExpanded.clear();
   state.vectorPartCollapsed.clear();
   state.project = null;
   state.projectRecord = null;

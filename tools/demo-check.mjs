@@ -146,6 +146,42 @@ try {
   assert(orbit.actorAsset === 'assets/hero.svg', `demo SVG asset ${orbit.actorAsset}`);
   await page.screenshot({ path: join(OUT, 'demo-orbit.png'), timeout: 20_000 });
 
+  // SVG outliner groups start collapsed; expanding one remembers that choice
+  // for the life of the open scene.
+  const vectorCollapsedByDefault = await page.evaluate(() => {
+    const row = document.querySelector('.object[data-id="actor"]');
+    const disclosure = row?.querySelector(':scope > .disclosure');
+    const children = row?.nextElementSibling;
+    return {
+      isSvg: Boolean(row?.classList.contains('vector-group')),
+      collapsed: Boolean(row?.classList.contains('collapsed')),
+      expanded: disclosure?.getAttribute('aria-expanded') ?? null,
+      childrenCollapsed: Boolean(children?.classList.contains('collapsed')),
+      partRowsInDom: [...document.querySelectorAll('.vector-part, .vector-part-group')]
+        .filter((entry) => entry.dataset.objectId === 'actor').length,
+    };
+  });
+  assert(vectorCollapsedByDefault.isSvg && vectorCollapsedByDefault.collapsed
+    && vectorCollapsedByDefault.expanded === 'false' && vectorCollapsedByDefault.childrenCollapsed
+    && vectorCollapsedByDefault.partRowsInDom === 6,
+  `SVG object rows start collapsed with their part rows hidden (${JSON.stringify(vectorCollapsedByDefault)})`);
+  await page.evaluate(async () => {
+    const row = document.querySelector('.object[data-id="actor"]');
+    row?.querySelector(':scope > .disclosure')?.click();
+    await new Promise((resolve) => setTimeout(resolve, 260));
+  });
+  const vectorExpandedState = await page.evaluate(() => {
+    const row = document.querySelector('.object[data-id="actor"]');
+    return {
+      collapsed: Boolean(row?.classList.contains('collapsed')),
+      expanded: row?.querySelector(':scope > .disclosure')?.getAttribute('aria-expanded') ?? null,
+      childrenCollapsed: Boolean(row?.nextElementSibling?.classList.contains('collapsed')),
+    };
+  });
+  assert(!vectorExpandedState.collapsed && vectorExpandedState.expanded === 'true'
+    && !vectorExpandedState.childrenCollapsed,
+  `expanding an SVG row reveals its nested parts (${JSON.stringify(vectorExpandedState)})`);
+
   // Vectors are automatic outliner groups exposing their nested SVG parts;
   // selecting a part outlines only that part and is also pickable in the world.
   const vectorTree = await page.evaluate(() => {
@@ -1739,6 +1775,8 @@ try {
       indented: Boolean(objectEye && layerEye && partEye
         && layerEye.getBoundingClientRect().left > objectEye.getBoundingClientRect().left
         && partEye.getBoundingClientRect().left > layerEye.getBoundingClientRect().left),
+      collapsedByDefault: Boolean(objectRow?.classList.contains('collapsed')
+        && objectRow?.querySelector(':scope > .disclosure')?.getAttribute('aria-expanded') === 'false'),
     };
     const before = editor.measure();
     const input = document.getElementById('opacity-input');
@@ -1774,7 +1812,7 @@ try {
   }, editStart.logoId);
   assert(partAppearance.rows.objectEye && partAppearance.rows.layerEye && partAppearance.rows.partEyes
     && partAppearance.rows.layerPad === '14px' && partAppearance.rows.partPad === '28px'
-    && partAppearance.rows.indented
+    && partAppearance.rows.indented && partAppearance.rows.collapsedByDefault
     && Math.abs((partAppearance.opacityValue.rect3 ?? 1) - 0.35) < 1e-4
     && partAppearance.inputValue === '35'
     && partAppearance.opacityTitle === 'Opacity of the selected part'

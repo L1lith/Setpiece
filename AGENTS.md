@@ -1768,7 +1768,15 @@ Each of these was a real bug. Do not reintroduce them.
      tag or `PART`. Part rows use their own classes, so existing document-group
      selectors (`.object.group`) and document `groups` are never confused with
      the derived vector tree, and nothing extra serializes to `scene.json`.
-     Collapse state is an editor Set reset on scene load/new project.
+     Every SVG object row starts collapsed by default, including the default
+     DeepSand logo and any newly added vector; `state.vectorExpanded` records
+     IDs the user explicitly expanded, and both it and the nested-group
+     `state.vectorPartCollapsed` Set reset on scene load/new project. Expanding
+     the object row reveals the nested part rows; `tools/demo-check.mjs` checks
+     the collapsed initial state (`aria-expanded="false"` and collapsed child
+     wrapper), verifies expanding reveals the nested parts, and checks a newly
+     added logo starts collapsed with its part rows still rendered only after
+     expansion.
      Selecting a part is a sub-selection: `selected`/`selectedIds` stay on the
      owning object so Timeline, Play and inspector keep working, while
      `state.selectedPart = { objectId, part }` drives the UI. The blue selection
