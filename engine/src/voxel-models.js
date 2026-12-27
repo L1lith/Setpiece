@@ -1368,6 +1368,7 @@ function decorateModelQuads(quads) {
   const normals = quads.map((quad) => quad?.normal || [0, 0, 0]);
   const points = quads.map((quad) => quad?.positions || []);
   const seenGeometry = new Map();
+  const overlayBase = new Map();
   const active = [];
   for (let i = 0; i < quads.length; i++) {
     const quad = quads[i];
@@ -1381,8 +1382,13 @@ function decorateModelQuads(quads) {
     const geometryKey = `${cornerKey}|${normalKey}`;
     if (seenGeometry.has(geometryKey)) {
       // Overlay faces (grass side overlay, etc.) reuse the base cube quad's
-      // exact corners and normal; only the base quad owns the outline.
-      quad.noOutline = true;
+      // exact corners and normal. They still need the same cell outline mask:
+      // the overlay is drawn after the base quad, and transparent texels are
+      // discarded before the outline pass, so marking it noOutline made its
+      // green fringe paint over the base face's edge line. Keep the outline
+      // (copying the base suppression bits) but do not let the overlay join
+      // the coplanar active set, where it would suppress the base's outline.
+      overlayBase.set(i, seenGeometry.get(geometryKey));
       continue;
     }
     seenGeometry.set(geometryKey, i);
@@ -1415,7 +1421,10 @@ function decorateModelQuads(quads) {
   for (let i = 0; i < quads.length; i++) {
     const quad = quads[i];
     if (!quad) continue;
-    quad.outlineSuppress = suppress.get(i) || 0;
+    const overlayIndex = overlayBase.get(i);
+    quad.outlineSuppress = overlayIndex != null
+      ? (suppress.get(overlayIndex) || 0)
+      : (suppress.get(i) || 0);
     if (quad.noOutline) continue;
     const normal = normals[i];
     const corners = points[i];

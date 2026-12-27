@@ -2686,7 +2686,7 @@ Each of these was a real bug. Do not reintroduce them.
      the engine raycast stay exact. The browser check has 134 assertions and
      covers this Add flow, blank placement, inspector re-entry and the earlier
      railing/shape/clipboard/undo suite.
-     `tools/voxel-edit-check.mjs` has 297 assertions including the world-AABB
+     `tools/voxel-edit-check.mjs` has 304 assertions including the world-AABB
      compensation, one-step brush-drag undo, slab/slope placement, mirror,
      shapes, sphere brush raise/erase, eyedropper, clipboard/stack, retained WebGL2 isolation and
      scene snapshot round-trip; a 4,368-cell mixed volume meshes in ~30 ms.
@@ -2712,7 +2712,7 @@ Each of these was a real bug. Do not reintroduce them.
      289.5 ms to 73.1 ms; shared-cell numeric sparse edits avoid the previous
      string-Map clone/sort, brush moves coalesce to one interpolated edit per
      rAF, palette DOM only rebuilds when palette content changes, and stats
-     skip per-move work. `tools/voxel-edit-check.mjs` has 297 assertions
+     skip per-move work. `tools/voxel-edit-check.mjs` has 304 assertions
      including the context menu, wall fills and 16³ edit timing; remaining
      limit is whole-volume (not yet chunked) remesh on 100k+ face volumes.
 
@@ -2745,7 +2745,7 @@ Each of these was a real bug. Do not reintroduce them.
      upload method, and the dev server sends no-store cache headers. Measured
      on the 67,629-cell operator test level under SwiftShader WebGL2: 60 FPS
      continuous and 59.5 FPS orbit (was 30.7 FPS), studio edit frame ~35 ms
-     (was ~129 ms). `tools/voxel-edit-check.mjs` has 297 assertions covering the
+     (was ~129 ms). `tools/voxel-edit-check.mjs` has 304 assertions covering the
      world/camera menus, empty-space bounds picking, chunk signatures/metadata,
      9-chunk single-draw rendering and incremental rebuild count; limits are
      mixed-shape full rebuilds, combined-buffer re-upload on edit and
@@ -2769,7 +2769,7 @@ Each of these was a real bug. Do not reintroduce them.
      `boundaryWallsFirst` are normalized in scene-schema, stored per voxel object
      in `scene.json` (legacy projects default to inside/off), included in the
      undo snapshot key, and restored when loading a project or re-entering the
-     studio. `tools/voxel-edit-check.mjs` (297 assertions) verifies ~3 inside
+     studio. `tools/voxel-edit-check.mjs` (304 assertions) verifies ~3 inside
      faces and inside placement without dimension growth, outside placement with
      one-axis growth and position compensation, None blocking boundary hits while
      occupied faces still select, Walls first overriding a block hit and turning
@@ -2957,7 +2957,7 @@ Each of these was a real bug. Do not reintroduce them.
    `['center','center','center']`) are normalized in scene-schema, saved on
    voxel object records in `scene.json`, included in the history snapshot key,
    measured, and restored by undo/redo. Undo/redo shortcuts still run while a
-   panel select/slider/input has focus. `tools/voxel-edit-check.mjs` has 286
+   panel select/slider/input has focus. `tools/voxel-edit-check.mjs` has 304
    assertions and passes, covering all eight shape/origin drag combos,
    Automatic hold/Only-while-moving/Single-per-click placement, exactly-one
    click placement with jitter filtering, unthrottled multi-face movement at 5%
@@ -3170,7 +3170,7 @@ Each of these was a real bug. Do not reintroduce them.
        checked, and are always suppressed in Play and every export path.
        Changing the mode requests a render and the CPU cache key includes the
        outline mode; the retained WebGL2 mesh itself stays cached and only
-       uniforms change. `tools/voxel-edit-check.mjs` (298 assertions) drives the
+       uniforms change. `tools/voxel-edit-check.mjs` (304 assertions) drives the
        real `View…` popover controls, asserts default `edges`, option order
        `off|edges|regions|blocks`, region/boundary/rendered-toggle behaviour,
        screenshot pixel differences (`outline-off/edges/regions/blocks.png`,
@@ -3276,18 +3276,19 @@ Each of these was a real bug. Do not reintroduce them.
        scrollbar to a sliver); the check asserts every entry exists, row 2
        starts at least 2 px below row 1's bottom and scrolling reaches the last
        block.
-     - Measured by `tools/voxel-blocks-check.mjs` (74 assertions): bundled pack
+     - Measured by `tools/voxel-blocks-check.mjs` (75 assertions): bundled pack
        1206 blocks / 924 referenced texture files, Java and Bedrock parser
        probes, block-ID schema round-trip, tint/skip-colour rules, UV
        orientation on every cube face, full-list scrolling/non-overlap, custom
        pack upload, project-file save to OPFS and reopen, snapshot reload,
        model compilation and transparent grouping (218), greedy outline
-       splitting, CPU/WebGL2 parity on the grass cube and uploaded pack, and a
-       live 12x3x12 model/transparency gallery (runs, bed, bell, stairs,
-       fence, door, trapdoor, torch, chest, signs, banner, heads, pot, conduit,
-       glass, water, leaves, captured in Rendered style without editor
-       grid/outlines): MAE 3.69 / 2.96 % >48 on content pixels; grass cube
-       parity MAE 3.22 / 0.187 % and uploaded custom pack 0.123 / 0.065 %. The
+       splitting plus full top/bottom/side area coverage, overlay outline masks,
+       CPU/WebGL2 parity on the grass cube and uploaded pack, and a live
+       12x3x12 model/transparency gallery (runs, bed, bell, stairs, fence,
+       door, trapdoor, torch, chest, signs, banner, heads, pot, conduit, glass,
+       water, leaves, captured in Rendered style without editor grid/outlines):
+       MAE 3.69 / 2.96 % >48 on content pixels; grass cube parity MAE 3.15 /
+       0.054 % and uploaded custom pack 0.123 / 0.065 %. The
        colour field still uses the browser's native colour input (an app-wide
        HSV picker + eyedropper is the next UI pass), runtime/Lili voxel
        rendering still ignores block textures, and UVs for arbitrary partial
@@ -3371,7 +3372,7 @@ Each of these was a real bug. Do not reintroduce them.
        cell boundary and facing a full opaque neighbour are culled by their
        transformed normal/positions, fixing z-fighting where bed/stairs/rail
        bottoms sat coplanar with the floor.
-     - `tools/voxel-blocks-check.mjs` (74 assertions) covers the compiler
+     - `tools/voxel-blocks-check.mjs` (75 assertions) covers the compiler
        shapes (rails, two-block beds in two colours, two-block doors, bells,
        stairs, fences, seam-clean chests, anvils and top variants, signs,
        banners, conduit, campfires, pots, heads, heavy core), multipart defaults, boundary culling, transparent per-block
@@ -3384,21 +3385,65 @@ Each of these was a real bug. Do not reintroduce them.
        signs carry a blank planks face, banners are plain wool without
        patterns, and frames ignore per-texture `.mcmeta` timing (fixed 80 ms).
 
-219. **Greedy rectangle borders are not plane edges.** All-cube volumes with at
-     least 1024 cells greedy-merge coplanar same-colour cube faces into maximal
-     rectangles. The old greedy outline mask marked the entire perimeter of
-     each merged rectangle, so a large plain orange building showed black
-     seams across flat surfaces that never appeared on smaller volumes (the
-     greedy threshold was the scale dependency). `greedyQuadOutlineQuads` in
-     `engine/src/voxel.js` now scans each rectangle side per unit cell, splits
-     the rectangle at every transition in geometry-edge or region-edge status
-     (internal cut sides emit no outline bit), and lets only actual plane
-     boundaries keep geometry bits. A 40x40 floor with a 10x10 hole and a
-     two-colour split yields 0 interior geometry edges and 4 region-only
-     colour-boundary edges; a uniform 12^3 cube still yields exactly 6 greedy
-     quads, so the merge saving remains. `tools/voxel-blocks-check.mjs` pins
-     the counts, and the large-orange editor probe confirms flat decks outline
-     only their real perimeter, holes and steps.
+219. **Greedy rectangle borders are not plane edges, and split pieces must be
+     counted.** All-cube volumes with at least 1024 cells greedy-merge coplanar
+     same-colour cube faces into maximal rectangles. The old greedy outline
+     mask marked the entire perimeter of each merged rectangle, so a large
+     plain orange building showed black seams across flat surfaces that never
+     appeared on smaller volumes (the greedy threshold was the scale
+     dependency). `greedyQuadOutlineQuads` in `engine/src/voxel.js` scans each
+     rectangle side per unit cell, splits the rectangle at every transition in
+     geometry-edge or region-edge status (internal cut sides emit no outline
+     bit), and lets only actual plane boundaries keep geometry bits. Splitting
+     emits more quads than the original merged rectangles, so `quadCount` (and
+     `vertexCount = quadCount * 6`) must add `outlined.length`, not 1; the old
+     pre-split count under-allocated the typed attribute arrays and silently
+     dropped every piece past the original count, leaving whole holes in large
+     stepped terrain slabs and missing bottom faces on 40x40 plate probes. The
+     40x40 floor with a 10x10 hole and a two-colour split now yields 0 interior
+     geometry edges, 4 region-only colour-boundary edges, and exact surface
+     coverage 1500 top / 1500 bottom / 200 side; a uniform 12^3 cube still
+     yields exactly 6 greedy quads, so the merge saving remains.
+     `tools/voxel-blocks-check.mjs` pins the outline counts and surface areas,
+     and the large-orange editor probe confirms flat decks outline only their
+     real perimeter, holes and steps.
+
+220. **An overlay face must keep the base face's outline mask, not paint over
+     it.** Duplicate coplanar overlay quads (grass `grass_block_side_overlay`,
+     etc.) are drawn after their base side quad at the same depth. Marking them
+     `noOutline` stopped double outlines, but the overlay's green fringe was
+     then drawn with mask 0 after the base quad had mixed its outline into the
+     edge pixels, so the fringe visibly covered and broke the black cell
+     outline. `decorateModelQuads` now leaves overlay quads with a normal
+     outline mask (copying the base quad's `outlineSuppress` bits without
+     joining the active coplanar suppression set, so the base outline is not
+     suppressed); transparent texels are discarded before the shader outline
+     pass, so only the opaque fringe repaints the line and the result matches
+     the base outline. Fire quads remain `noOutline`. `voxel-blocks-check`
+     asserts the four grass overlay quads keep `edgeBounds` and `noOutline` is
+     absent; the live Ashen close-up shows a crisp black box edge over the
+     green fringe.
+
+221. **Smooth brush is a Y-up heightmap blur, not a sphere of edits.**
+     Voxel Studio's Brush mode select has `Place / Erase / Paint / Apply block /
+     Smooth`; Smooth uses the existing Size slider as its horizontal radius
+     (minimum 1 cell), Placement/Speed for stamp cadence, mirroring for stamp
+     centres, and one undo entry per stroke. `engine/src/voxel-edit.js`
+     `smoothVoxelCells(volume, center, { radius, iterations: 4 })` samples the
+     highest occupied cell in every column inside the circular footprint
+     `dx² + dz² <= (R + 0.5)²`, then applies 4 deterministic 3x3 Gaussian
+     passes (centre weight 4, orthogonal 2, diagonal 1) to those heights.
+     Columns with no cells are ignored (floating structures are not filled
+     from air); each changed column keeps its own top block colour/shape when
+     raised or trimmed; flat terrain is a byte-identical no-op and averages
+     cannot grow or shrink the volume. A 9x9 step cliff at heights 2/5 becomes
+     a 2/3/4/5 ramp with far columns unchanged and top colours preserved.
+     During a drag, stamps are spaced by half the radius and capped at 24 per
+     pointer sample so large brushes stay responsive. The hover preview shows
+     only the top surface cells in the footprint (cyan), not a 3D ghost sphere
+     that buries the terrain. `voxel-edit-check` (304 assertions) covers the
+     pure ramp/flat/determinism/no-resize checks, the real mode select, HUD
+     hint, preview, click smoothing and one-step undo.
 
 ## Retained textured-plane runtime
 
@@ -4913,9 +4958,15 @@ The toolbox uses tool approximations rather than text commands:
 
 - **Brush:** cube / sphere / cylinder / diamond shapes (Cube at size 0 is the
   default single-cell brush); Size slider 0..16 plus a 0..32 numeric input;
-  modes Place / Erase / Paint / Apply block; Placement Automatic, Only while
-  moving or Single per click; Speed slider 5..200% plus a 0.1..10000% numeric
-  input. Speed applies only to holding Automatic still: 100% equals twelve
+  modes Place / Erase / Paint / Apply block / Smooth; Placement Automatic,
+  Only while moving or Single per click; Speed slider 5..200% plus a
+  0.1..10000% numeric input. Smooth is a WorldEdit-style Y-up heightmap brush:
+  it samples column tops inside the brush radius, blurs them with four 3x3
+  Gaussian passes, and raises/lowers each column toward the averaged height
+  while keeping its own top block colour/shape; flat terrain is a no-op,
+  non-wall faces still raycast the cursor, the hover preview marks the surface
+  footprint in cyan, and one drag is one undo step. Speed applies only to
+  holding Automatic still: 100% equals twelve
   stamps/s (double the earlier baseline). Pointer movement is never throttled:
   Automatic and Only while moving resample the screen ray and stamp every new
   face immediately, even inside one fast mouse move. A plain click stamps one
@@ -5136,7 +5187,7 @@ than hidden behind a preview resolution drop:
   than using per-chunk `bufferSubData`; very sparse 100k+ face volumes still
   pay exposed-face O(n) work.
 
-Measured by `tools/voxel-edit-check.mjs` (297 assertions): cube mesh
+Measured by `tools/voxel-edit-check.mjs` (304 assertions): cube mesh
 6 faces/12 triangles/36 vertices; slab 6/12; wedge 5/8/24; mixed cube+slab
 culling gives 11 faces; a 4,368-cell mixed volume (4,697 faces, 9,364
 triangles) builds its full mesh in ~30 ms; browser studio entry isolates the
@@ -5377,7 +5428,7 @@ interpretable.
   distance, default Select mode, the Extrude label, placeholder selection and
   the sliding highlight's mid-transition position.
 
-- Voxel Studio checks: `node tools/voxel-edit-check.mjs` (298 assertions) covers
+- Voxel Studio checks: `node tools/voxel-edit-check.mjs` (304 assertions) covers
   voxel outline modes (Off / Plane edges / Color-ID regions / Every block) on a 4x4x4 cube,
   greedy flat-plane masks, CPU and WebGL2 screenshots, editor-only visibility,
   preference persistence,
@@ -5397,7 +5448,9 @@ interpretable.
   and center origins with live ghost
   previews, removal of the redundant Sculpt tab, mirror, face paint,
   Shift-add/Alt-subtract multi-selection, sphere brush raise/erase, eyedropper,
-  wand, stack, bounds popover manual resize/minimum/auto-grow and per-axis
+  wand, stack, Smooth brush mode (select wiring, HUD, footprint preview,
+  cliff ramping, distant columns preserved, one-step undo), bounds popover
+  manual resize/minimum/auto-grow and per-axis
   fixed-side anchors, fixed-size clipping, bounds undo/redo, studio-owned
   Home/double-click framing and blocked G shortcut, and right-drag
   orbit, Done restoration, final 6-object scene, the redesigned Add dropdown

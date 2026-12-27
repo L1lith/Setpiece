@@ -35,6 +35,7 @@ import {
   resizeVoxelVolume,
   selectionBounds,
   selectionFillCells,
+  smoothVoxelCells,
   sphereBoundsCells,
   sphereShapeCells,
   stackVoxelClipboard,
@@ -269,6 +270,58 @@ check(brushCells([0, 0, 0], { shape: 'cube', radius: 1 }).length === 27, 'cube b
 check(brushCells([0, 0, 0], { shape: 'sphere', radius: 1 }).length === 19, 'sphere brush radius 1 = 19');
 check(brushCells([0, 0, 0], { shape: 'diamond', radius: 1 }).length === 7, 'diamond brush radius 1 = 7');
 check(brushCells([0, 0, 0], { shape: 'cylinder', radius: 1, axis: 'y' }).length === 27, 'cylinder brush radius 1 = 27');
+// Smooth brush: WorldEdit-style heightmap blur. A cliff becomes a ramp, a flat
+// plane is a no-op, top block colours stay with their columns, and columns
+// outside the brush radius are untouched.
+const smoothHeights = (cells) => {
+  const tops = new Map();
+  for (const cell of cells) {
+    const key = `${cell.x},${cell.z}`;
+    const current = tops.get(key);
+    if (!current || cell.y > current.y) tops.set(key, { y: cell.y, c: cell.c });
+  }
+  return tops;
+};
+const smoothCliffCells = [];
+for (let z = 0; z < 9; z++) for (let x = 0; x < 9; x++) {
+  const h = x < 4 ? 2 : 5;
+  for (let y = 0; y < h; y++) smoothCliffCells.push({ x, y, z, c: y === h - 1 && x >= 4 ? 1 : 0 });
+}
+const smoothCliff = {
+  dimensions: [9, 8, 9],
+  palette: ['#ff9f43', '#38bdf8'],
+  cellSize: 1,
+  cells: smoothCliffCells,
+};
+const smoothedCliff = smoothVoxelCells(smoothCliff, [4, 4, 4], { radius: 3, iterations: 4 });
+const smoothBeforeTops = smoothHeights(smoothCliff.cells);
+const smoothAfterTops = smoothHeights(smoothedCliff.volume.cells);
+const smoothAfterHeights = new Set([...smoothAfterTops.values()].map((entry) => entry.y + 1));
+check(smoothedCliff.changed && voxelVolumeDigest(smoothedCliff.volume) !== voxelVolumeDigest(smoothCliff)
+  && smoothBeforeTops.get('8,8').y + 1 === smoothAfterTops.get('8,8').y + 1
+  && smoothBeforeTops.get('0,0').y + 1 === smoothAfterTops.get('0,0').y + 1,
+'smooth brush changes a cliff inside radius and leaves flat columns outside untouched');
+check(smoothAfterHeights.has(2) && smoothAfterHeights.has(3) && smoothAfterHeights.has(4)
+  && smoothAfterHeights.has(5)
+  && smoothAfterTops.get('3,4').c === 0 && smoothAfterTops.get('5,4').c === 1,
+  `smooth brush turns the step into an intermediate ramp while preserving each column's top colour (${[...smoothAfterHeights].sort().join(',')})`);
+const flatSmoothVolume = {
+  dimensions: [5, 4, 5],
+  palette: ['#ffffff'],
+  cellSize: 1,
+  cells: Array.from({ length: 50 }, (_, index) => ({
+    x: index % 5,
+    y: Math.floor((index % 10) / 5),
+    z: Math.floor(index / 10),
+    c: 0,
+  })),
+};
+const flatSmooth = smoothVoxelCells(flatSmoothVolume, [2, 1, 2], { radius: 2, iterations: 4 });
+const smoothAgain = smoothVoxelCells(smoothCliff, [4, 4, 4], { radius: 3, iterations: 4 });
+check(!flatSmooth.changed && flatSmooth.volume === flatSmoothVolume
+  && voxelVolumeDigest(smoothAgain.volume) === voxelVolumeDigest(smoothedCliff.volume)
+  && smoothedCliff.volume.dimensions.join('x') === '9x8x9',
+'smooth brush is a deterministic no-op on flat terrain and never resizes the volume');
 check(boxShapeCells([0, 0, 0], [1, 1, 1], 'fill').length === 8
   && boxShapeCells([0, 0, 0], [1, 1, 1], 'hollow').length === 8
   && boxShapeCells([0, 0, 0], [2, 2, 2], 'walls').length === 24, 'box shape modes');
@@ -625,6 +678,7 @@ try {
     swatches: document.querySelectorAll('.voxel-swatch').length,
     brushPlacementOptions: [...document.querySelectorAll('#voxel-brush-placement option')].map((option) => option.value),
     brushShapeOptions: [...document.querySelectorAll('#voxel-brush-shape option')].map((option) => option.value),
+    brushModeOptions: [...document.querySelectorAll('#voxel-brush-mode option')].map((option) => option.value),
     defaultBrush: studioState.brush,
     brushSpeed: (() => {
       const slider = document.getElementById('voxel-brush-speed');
@@ -665,9 +719,10 @@ try {
     && !studio.hasRemovedShapeSize,
   'brush placement offers Automatic, Only while moving and Single per click; shape origin replaces fixed size inputs');
   check(studio.brushShapeOptions.join('|') === 'cube|sphere|cylinder|diamond'
+    && studio.brushModeOptions.join('|') === 'place|erase|paint|reshape|smooth'
     && studio.defaultBrush.shape === 'cube' && studio.defaultBrush.radius === 0
     && studio.defaultBrush.placement === 'auto',
-  `single cell is the default Cube at size 0, not a separate shape mode (${JSON.stringify(studio.defaultBrush)})`);
+  `single cell is the default Cube at size 0; brush modes include WorldEdit-style Smooth (${JSON.stringify({ shape: studio.brushShapeOptions, modes: studio.brushModeOptions, defaultBrush: studio.defaultBrush })})`);
   check(studio.brushSpeed && studio.brushSpeed.min <= 20 && studio.brushSpeed.min === 5
     && studio.brushSpeed.max >= 100 && studio.brushSpeed.step === 5 && studio.brushSpeed.value === 100
     && studio.brushSpeed.inputMin <= 1 && studio.brushSpeed.inputMax >= 10000,
@@ -2758,6 +2813,100 @@ try {
     ed.setVoxelOutlineMode('edges');
     await new Promise((resolve) => setTimeout(resolve, 200));
   });
+
+  // Smooth brush wiring and undo: build a small cliff in a fresh voxel, select
+  // Smooth in the real select, click the cliff top, and verify intermediate
+  // heights appear while distant columns stay put; one undo restores it.
+  const smoothStart = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    ed.setRendererMode('webgl2');
+    ed.setRenderMode('editor');
+    ed.setVoxelOutlineMode('edges');
+    const blank = ed.addBlankVoxel({ dimensions: [11, 8, 11], name: 'Smooth brush probe' });
+    const snap = await ed.sceneSnapshot();
+    const obj = snap.doc.objects.find((entry) => entry.id === blank.id);
+    const cells = [];
+    for (let z = 0; z < 11; z++) for (let x = 0; x < 11; x++) {
+      let h = x < 5 ? 2 : 5;
+      if (x >= 7 && x <= 8 && z >= 5 && z <= 6) h = 7;
+      for (let y = 0; y < h; y++) cells.push({ x, y, z, c: y === h - 1 && x >= 5 ? 1 : 0 });
+    }
+    obj.voxel = { dimensions: [11, 8, 11], palette: ['#ff9f43', '#38bdf8'], cells, cellSize: 1 };
+    ed.exitVoxelStudio?.();
+    await ed.loadSceneSnapshot(snap);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    ed.enterVoxelStudio(blank.id);
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    window.__smoothProbeId = blank.id;
+    return { id: blank.id, cells: cells.length };
+  });
+  await page.select('#voxel-brush-mode', 'smooth');
+  await page.$eval('#voxel-brush-size-input', (el) => {
+    el.value = '3';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await page.select('#voxel-brush-placement', 'single');
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const smoothUi = await page.evaluate(() => {
+    const state = window.__scene3d.voxelStudioState();
+    return {
+      select: document.getElementById('voxel-brush-mode').value,
+      mode: state.brush.mode,
+      radius: state.brush.radius,
+      placement: state.brush.placement,
+      hint: document.getElementById('voxel-hud')?.textContent || '',
+    };
+  });
+  const smoothClick = await projectVoxelLocal([0, 1, 0]);
+  await page.mouse.move(smoothClick.x, smoothClick.y);
+  await new Promise((resolve) => setTimeout(resolve, 160));
+  const smoothHover = await page.evaluate(() => window.__scene3d.voxelStudioState().hover);
+  const smoothBeforeCells = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    const snap = await ed.sceneSnapshot();
+    const obj = snap.doc.objects.find((entry) => entry.id === window.__smoothProbeId);
+    return obj?.voxel?.cells || [];
+  });
+  await page.mouse.down();
+  await new Promise((resolve) => setTimeout(resolve, 140));
+  await page.mouse.up();
+  await new Promise((resolve) => setTimeout(resolve, 450));
+  const smoothAfter = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    const snap = await ed.sceneSnapshot();
+    const obj = snap.doc.objects.find((entry) => entry.id === window.__smoothProbeId);
+    return obj?.voxel?.cells || [];
+  });
+  // Undo the smoothing stroke and compare against the pre-click state (the
+  // fill above was part of the loaded snapshot, so one undo must restore it).
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  const smoothUndone = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    const snap = await ed.sceneSnapshot();
+    const obj = snap.doc.objects.find((entry) => entry.id === window.__smoothProbeId);
+    return obj?.voxel?.cells || [];
+  });
+  const smoothBeforeTopsBrowser = smoothHeights(smoothBeforeCells);
+  const smoothAfterTopsBrowser = smoothHeights(smoothAfter);
+  const smoothUndoneTops = smoothHeights(smoothUndone);
+  const smoothIntermediate = [...new Set([...smoothAfterTopsBrowser.values()].map((entry) => entry.y + 1))]
+    .filter((height) => height === 3 || height === 4).length;
+  const smoothFarUnchanged = smoothAfterTopsBrowser.get('0,0')?.y === smoothBeforeTopsBrowser.get('0,0')?.y
+    && smoothAfterTopsBrowser.get('0,0')?.y === smoothUndoneTops.get('0,0')?.y;
+  const smoothStrokeCellsChanged = JSON.stringify(smoothAfter) !== JSON.stringify(smoothBeforeCells);
+  const smoothUndoRestored = JSON.stringify(smoothUndone) === JSON.stringify(smoothBeforeCells);
+  check(Boolean(smoothHover && !smoothHover.empty) && smoothUi.select === 'smooth'
+    && smoothUi.mode === 'smooth' && smoothUi.radius === 3 && smoothUi.placement === 'single'
+    && smoothUi.hint.includes('smooth'),
+  `Smooth brush mode is wired through the UI select, HUD and studio state (${JSON.stringify({ hover: smoothHover?.cell, smoothUi })})`);
+  check(smoothStrokeCellsChanged && smoothIntermediate > 0 && smoothFarUnchanged
+    && smoothUndoRestored,
+  `clicking the Smooth brush ramps a cliff while preserving distant columns and one undo restores the volume (${JSON.stringify({ before: smoothStart.cells, after: smoothAfter.length, intermediate: smoothIntermediate, far: smoothFarUnchanged, undo: smoothUndoRestored })})`);
+  await page.evaluate(() => window.__scene3d.exitVoxelStudio?.());
 
   await page.close();
 } finally {

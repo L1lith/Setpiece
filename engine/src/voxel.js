@@ -853,32 +853,36 @@ function analyzeVoxelVolume(volume, { collectQuads = false, blockTable = null } 
           for (let j = 0; j < h; j++) {
             for (let i = 0; i < w; i++) used.add((v0 + j) * du + u0 + i);
           }
-          quadCount += 1;
+          const info = mergeInfo.get(mergeKey) || { colorKey: 0, valueKey: '', colour: WHITE_RGB };
+          const cellKeyAt = (x, y, z) => {
+            if (x < 0 || y < 0 || z < 0 || x >= dx || y >= dy || z >= dz) return -1;
+            return (x + 1) * strideX + (y + 1) * strideY + (z + 1) * strideZ;
+          };
+          const hasCell = (x, y, z) => {
+            const key = cellKeyAt(x, y, z);
+            if (key < 0) return false;
+            return (dense ? grid[key] : (occupancy.get(key) || 0)) === 1;
+          };
+          const cellValueAt = (x, y, z) => {
+            const key = cellKeyAt(x, y, z);
+            if (key < 0) return null;
+            const index = (dense ? indexGrid[key] : (indexMap.get(key) || 0)) - 1;
+            return index >= 0 ? (paletteKeys[index] ?? null) : null;
+          };
+          // Greedy outline splitting can turn one merged rectangle into several
+          // pieces. Count the emitted pieces, not the pre-split rectangle: the
+          // old count under-allocated the attribute arrays and silently dropped
+          // every piece past the original rectangle count (missing faces/holes
+          // in large terrain slabs).
+          const outlined = greedyQuadOutlineQuads(
+            dir, planeCoord, u0, v0, w, h, hasCell, cellValueAt, info.valueKey,
+          );
+          quadCount += outlined.length;
           if (quads) {
-            const info = mergeInfo.get(mergeKey) || { colorKey: 0, valueKey: '', colour: WHITE_RGB };
-            const corners = greedyQuadCorners(dir.face, planeCoord, u0, v0, w, h);
-            const cellKeyAt = (x, y, z) => {
-              if (x < 0 || y < 0 || z < 0 || x >= dx || y >= dy || z >= dz) return -1;
-              return (x + 1) * strideX + (y + 1) * strideY + (z + 1) * strideZ;
-            };
-            const hasCell = (x, y, z) => {
-              const key = cellKeyAt(x, y, z);
-              if (key < 0) return false;
-              return (dense ? grid[key] : (occupancy.get(key) || 0)) === 1;
-            };
-            const cellValueAt = (x, y, z) => {
-              const key = cellKeyAt(x, y, z);
-              if (key < 0) return null;
-              const index = (dense ? indexGrid[key] : (indexMap.get(key) || 0)) - 1;
-              return index >= 0 ? (paletteKeys[index] ?? null) : null;
-            };
             const render = resolveRender(info.valueKey);
             const faceName = FACES[dir.face].name;
             const tile = tileForRender(render, faceName);
             const tint = tile >= 0 ? tintForRender(render, faceName) : null;
-            const outlined = greedyQuadOutlineQuads(
-              dir, planeCoord, u0, v0, w, h, hasCell, cellValueAt, info.valueKey,
-            );
             for (const piece of outlined) {
               quads.push({
                 face: dir.face,

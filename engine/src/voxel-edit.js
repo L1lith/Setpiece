@@ -577,6 +577,138 @@ export function eraseVoxelCells(volume, cells) {
 }
 
 /**
+ * WorldEdit-style heightmap smooth brush. Samples the highest occupied cell in
+ * each column inside the circular brush footprint, blurs those heights with a
+ * deterministic 3x3 Gaussian kernel (center 4, orthogonal 2, diagonal 1) for a
+ * few iterations, then raises or lowers each column toward the rounded target
+ * while keeping that column's own top block colour/shape. Columns with no
+ * cells are ignored, so floating structures are not filled with air columns;
+ * flat surfaces are byte-identical no-ops. The edit never grows the volume
+ * because an average cannot leave the initial min/max occupied height.
+ */
+export function smoothVoxelCells(volume, center, { radius = 2, iterations = 4 } = {}) {
+  const unchanged = { volume, localOffset: [0, 0, 0], shift: [0, 0, 0], changed: false };
+  if (!volume || !center) return unchanged;
+  const cx = Math.trunc(Number(Array.isArray(center) ? center[0] : center.x) || 0);
+  const cz = Math.trunc(Number(Array.isArray(center) ? center[2] : center.z) || 0);
+  const R = Math.max(1, Math.min(MAX_BRUSH_RADIUS, Math.round(Number(radius) || 0)));
+  const passes = Math.max(1, Math.min(16, Math.round(Number(iterations) || 4)));
+  const size = 2 * R + 1;
+  const reach = (R + 0.5) * (R + 0.5);
+  const active = new Uint8Array(size * size);
+  const heights = new Float64Array(size * size);
+  const topCells = new Array(size * size);
+  let activeCount = 0;
+  const cells = volume.cells || [];
+  for (const cell of cells) {
+    const dx = cell.x - cx;
+    const dz = cell.z - cz;
+    if (Math.abs(dx) > R || Math.abs(dz) > R) continue;
+    if (dx * dx + dz * dz > reach) continue;
+    const index = (dz + R) * size + (dx + R);
+    if (!active[index] || cell.y > topCells[index].y) {
+      if (!active[index]) activeCount += 1;
+      active[index] = 1;
+      topCells[index] = cell;
+      heights[index] = cell.y + 1;
+    }
+  }
+  if (activeCount < 2) return unchanged;
+  let current = heights;
+  let next = new Float64Array(size * size);
+  for (let pass = 0; pass < passes; pass++) {
+    next.fill(0);
+    for (let z = 0; z < size; z++) {
+      for (let x = 0; x < size; x++) {
+        const index = z * size + x;
+        if (!active[index]) continue;
+        let sum = 0;
+        let weight = 0;
+        for (let oz = -1; oz <= 1; oz++) {
+          const nz = z + oz;
+          if (nz < 0 || nz >= size) continue;
+          for (let ox = -1; ox <= 1; ox++) {
+            const nx = x + ox;
+            if (nx < 0 || nx >= size) continue;
+            const neighbour = nz * size + nx;
+            if (!active[neighbour]) continue;
+            const w = ox === 0 && oz === 0 ? 4 : (ox === 0 || oz === 0 ? 2 : 1);
+            sum += current[neighbour] * w;
+            weight += w;
+          }
+        }
+        next[index] = weight > 0 ? sum / weight : current[index];
+      }
+    }
+    const swap = current;
+    current = next;
+    next = swap;
+  }
+  const plans = [];
+  for (let z = 0; z < size; z++) {
+    for (let x = 0; x < size; x++) {
+      const index = z * size + x;
+      if (!active[index]) continue;
+      const top = topCells[index];
+      const oldHeight = top.y + 1;
+      const targetHeight = Math.max(1, Math.round(current[index]));
+      if (targetHeight === oldHeight) continue;
+      plans.push({
+        key: packKey(cx + x - R, 0, cz + z - R),
+        x: cx + x - R,
+        z: cz + z - R,
+        oldHeight,
+        targetHeight,
+        top,
+      });
+    }
+  }
+  if (!plans.length) return unchanged;
+  const planByColumn = new Map(plans.map((plan) => [plan.key, plan]));
+  const kept = [];
+  const touched = [];
+  let faces = volume.faces;
+  let facesCloned = false;
+  for (const cell of cells) {
+    const plan = planByColumn.get(packKey(cell.x, 0, cell.z));
+    if (plan && plan.targetHeight < plan.oldHeight && cell.y >= plan.targetHeight) {
+      touched.push([cell.x, cell.y, cell.z]);
+      if (faces) {
+        const faceKey = cellKey(cell.x, cell.y, cell.z);
+        if (faceKey in faces) {
+          if (!facesCloned) {
+            faces = { ...faces };
+            facesCloned = true;
+          }
+          delete faces[faceKey];
+        }
+      }
+      continue;
+    }
+    kept.push(cell);
+  }
+  const additions = [];
+  for (const plan of plans) {
+    if (plan.targetHeight <= plan.oldHeight) continue;
+    for (let y = plan.oldHeight; y < plan.targetHeight; y++) {
+      const added = { x: plan.x, y, z: plan.z, c: plan.top.c };
+      const shape = storeVoxelShape(plan.top.s);
+      if (shape) added.s = shape;
+      additions.push(added);
+      touched.push([plan.x, y, plan.z]);
+    }
+  }
+  const merged = additions.length ? mergeSortedCells(kept, sortedCells(additions)) : kept;
+  const out = { ...volume, cells: merged };
+  if (facesCloned) out.faces = faces;
+  recordEditInfo(out, volume, {
+    cells: touched,
+    mixed: plans.some((plan) => plan.top.s && plan.top.s !== 'cube'),
+  });
+  return { volume: out, localOffset: [0, 0, 0], shift: [0, 0, 0], changed: true };
+}
+
+/**
  * Paint existing cells: recolor (index or hex), change block shape (preserving
  * color), or override one face with a hex colour.
  */

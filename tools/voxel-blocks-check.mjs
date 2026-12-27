@@ -375,11 +375,14 @@ check(sampleCampfire?.quads?.length >= 50 && sampleCampfire.bounds[4] > 0.4
 const sampleGrass = compileBlockModel(modelLayers, 'minecraft:grass_block');
 const sampleGlazed = compileBlockModel(modelLayers, 'minecraft:white_glazed_terracotta');
 const sampleBlueGlazed = compileBlockModel(modelLayers, 'minecraft:light_blue_glazed_terracotta');
+const grassOverlayQuads = sampleGrass.quads.filter((quad) => /grass_block_side_overlay/.test(quad.textureRef || ''));
 check(sampleGrass?.fullCubeGeometry === true && sampleGrass.fullCube === false
-  && sampleGrass.quads.filter((quad) => quad.noOutline).length === 4
+  && grassOverlayQuads.length === 4
+  && grassOverlayQuads.every((quad) => quad.noOutline !== true && Array.isArray(quad.edgeBounds))
+  && sampleGrass.quads.every((quad) => quad.noOutline !== true)
   && sampleGlazed?.fullCubeGeometry === true && sampleGlazed.quads.length === 6
   && sampleBlueGlazed?.fullCubeGeometry === true,
-'full-cube model blocks (grass, glazed terracotta) expose cube geometry and drop overlay outlines');
+'full-cube model blocks (grass, glazed terracotta) expose cube geometry and overlay quads keep the base face outline');
 check(sampleGrass.quads.filter((quad) => quad.tint).length === 5
   && sampleGrass.quads.some((quad) => quad.face === 'right' && quad.tint == null)
   && sampleGrass.quads.some((quad) => quad.face === 'top' && quad.tint != null),
@@ -494,8 +497,42 @@ for (let q = 0; q < greedyMesh.vertexCount; q += 6) {
     if (Math.abs((a[0] + b[0]) / 2 - 20) < 0.01) greedyColorBoundary += 1;
   }
 }
+// Splitting adds emitted quads; every split piece must fit in the allocated
+// attribute arrays (area coverage catches an under-counted vertexCount that
+// silently drops faces and leaves holes in large terrain slabs).
+let greedyTopArea = 0;
+let greedyBottomArea = 0;
+let greedySideArea = 0;
+const vecSub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const vecCross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+for (let q = 0; q < greedyMesh.vertexCount; q += 6) {
+  const pts = [];
+  for (let k = 0; k < 6; k++) {
+    const i = q + k;
+    pts.push([greedyMesh.positions[i * 3], greedyMesh.positions[i * 3 + 1], greedyMesh.positions[i * 3 + 2]]);
+  }
+  const [a, b, c, d] = [pts[0], pts[1], pts[2], pts[5]];
+  const t1 = vecCross(vecSub(b, a), vecSub(c, a));
+  const t2 = vecCross(vecSub(c, a), vecSub(d, a));
+  const area = (Math.hypot(...t1) + Math.hypot(...t2)) / 2;
+  const normal = [0, 0, 0];
+  for (let k = 0; k < 6; k++) {
+    const i = q + k;
+    normal[0] += greedyMesh.normals[i * 3];
+    normal[1] += greedyMesh.normals[i * 3 + 1];
+    normal[2] += greedyMesh.normals[i * 3 + 2];
+  }
+  const len = Math.hypot(...normal) || 1;
+  const ny = normal[1] / len;
+  if (ny > 0.9) greedyTopArea += area;
+  else if (ny < -0.9) greedyBottomArea += area;
+  else greedySideArea += area;
+}
 check(greedyInterior === 0 && greedyColorBoundary > 0 && greedyRegionOnly >= 4,
   `greedy mesh emits no interior rectangle outlines on a large flat plane while preserving region colour boundaries (${JSON.stringify({ vertices: greedyMesh.vertexCount, interior: greedyInterior, regionOnly: greedyRegionOnly, colorBoundary: greedyColorBoundary })})`);
+check(Math.abs(greedyTopArea - 1500) < 0.01 && Math.abs(greedyBottomArea - 1500) < 0.01
+  && Math.abs(greedySideArea - 200) < 0.01,
+`greedy split pieces fill the allocated mesh arrays with complete top, bottom and side coverage (${JSON.stringify({ vertices: greedyMesh.vertexCount, top: greedyTopArea, bottom: greedyBottomArea, side: greedySideArea })})`);
 const campfireVolume = { dimensions: [1, 1, 1], palette: ['minecraft:campfire'], cells: [{ x: 0, y: 0, z: 0, c: 0 }], cellSize: 1 };
 const campfireTable = buildVoxelBlockTable(campfireVolume, {
   'minecraft:campfire': { name: 'Campfire', textures: {}, model: sampleCampfire },

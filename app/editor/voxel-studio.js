@@ -25,6 +25,7 @@ import {
   resizeVoxelVolume,
   selectionBounds,
   selectionFillCells,
+  smoothVoxelCells,
   sphereBoundsCells,
   stackVoxelClipboard,
   transformVoxelClipboard,
@@ -717,17 +718,20 @@ export function createVoxelStudio(host) {
         if (state.brushMode === 'erase') return 'Click to erase one stamp · Shift places · RMB orbit';
         if (state.brushMode === 'paint') return 'Click to paint one stamp · RMB orbit';
         if (state.brushMode === 'reshape') return 'Click to apply the block to one stamp · RMB orbit';
+        if (state.brushMode === 'smooth') return 'Click to smooth the terrain once · RMB orbit';
         return 'Click to place one stamp · Shift erases · RMB orbit';
       }
       if (state.brushPlacement === 'moving') {
         if (state.brushMode === 'erase') return 'Erase brush only while moving · Shift places · RMB orbit';
         if (state.brushMode === 'paint') return 'Paint brush only while moving · RMB orbit';
         if (state.brushMode === 'reshape') return 'Apply block only while moving · RMB orbit';
+        if (state.brushMode === 'smooth') return 'Smooth brush only while moving · RMB orbit';
         return 'Place brush only while moving · Shift erases · RMB orbit';
       }
       if (state.brushMode === 'erase') return `Hold to erase continuously at ${speed} · Shift places · RMB orbit`;
       if (state.brushMode === 'paint') return `Hold to paint continuously at ${speed} · RMB orbit`;
       if (state.brushMode === 'reshape') return `Hold to apply block continuously at ${speed} · RMB orbit`;
+      if (state.brushMode === 'smooth') return `Hold to smooth continuously at ${speed} · RMB orbit`;
       return `Hold to place continuously at ${speed} · Shift erases · RMB orbit`;
     }
     if (state.tool === 'shape') {
@@ -1101,6 +1105,7 @@ export function createVoxelStudio(host) {
     if (state.tool === 'paint') return state.paintMode === 'face' ? 'face' : (state.paintMode === 'eyedropper' ? 'sample' : 'paint');
     if (state.tool === 'brush' && state.brushMode === 'erase') return 'erase';
     if (state.tool === 'brush' && state.brushMode === 'paint') return 'paint';
+    if (state.tool === 'brush' && state.brushMode === 'smooth') return 'smooth';
     return 'place';
   }
 
@@ -1157,6 +1162,26 @@ export function createVoxelStudio(host) {
       if (state.tool === 'brush') {
         const target = state.brushMode === 'place' ? placementCell(hit) : hit.cell;
         if (!target) return [];
+        if (state.brushMode === 'smooth') {
+          // Preview the surface columns the heightmap smooth brush will touch
+          // rather than a full 3D sphere of ghost cells, so the overlay reads
+          // as a ground footprint and does not bury the terrain underneath.
+          const radius = Math.max(1, Math.round(state.brushRadius));
+          const reach = (radius + 0.5) * (radius + 0.5);
+          const cx = target[0];
+          const cz = target[2];
+          const tops = new Map();
+          for (const cell of v.cells || []) {
+            const dx = cell.x - cx;
+            const dz = cell.z - cz;
+            if (Math.abs(dx) > radius || Math.abs(dz) > radius) continue;
+            if (dx * dx + dz * dz > reach) continue;
+            const key = `${cell.x},${cell.z}`;
+            const previous = tops.get(key);
+            if (!previous || cell.y > previous.y) tops.set(key, cell);
+          }
+          return [...tops.values()].map((cell) => ({ x: cell.x, y: cell.y, z: cell.z }));
+        }
         return cellBrush(target, { shape: state.brushShape, radius: state.brushRadius, axis: state.brushAxis });
       }
       if (state.paintMode !== 'paint') return [{ x: hit.cell[0], y: hit.cell[1], z: hit.cell[2] }];
@@ -1301,6 +1326,14 @@ export function createVoxelStudio(host) {
       if (!result.changed) return false;
       return Boolean(commitVolumeResult(result, { before }));
     }
+    if (effectiveMode === 'smooth') {
+      const result = smoothVoxelCells(v, hit.cell, {
+        radius: state.brushRadius,
+        iterations: 4,
+      });
+      if (!result.changed) return false;
+      return Boolean(commitVolumeResult(result, { before }));
+    }
     const target = placementCell(hit);
     if (!target) return false;
     const cells = cellBrush(target, { shape: state.brushShape, radius: state.brushRadius, axis: state.brushAxis });
@@ -1312,6 +1345,61 @@ export function createVoxelStudio(host) {
   function applyBrushCenters(centers, stroke) {
     const v = volume();
     if (!v || !centers.length) return false;
+    if (stroke.mode === 'smooth') {
+      // Heightmap smoothing is non-linear; cap the number of stamps per pointer
+      // sample and space them by half the brush radius so a long drag stays
+      // responsive while still tracing a path. Mirroring applies to the stamp
+      // centres just like it applies to brush footprints in the other modes.
+      const spacing = Math.max(1, Math.round((Number(stroke.radius) || 1) * 0.5));
+      const spaced = [];
+      let previous = null;
+      for (const center of centers) {
+        const x = Math.trunc(Array.isArray(center) ? center[0] : center.x);
+        const y = Math.trunc(Array.isArray(center) ? center[1] : center.y);
+        const z = Math.trunc(Array.isArray(center) ? center[2] : center.z);
+        if (previous && Math.hypot(x - previous[0], z - previous[1]) < spacing) continue;
+        spaced.push({ x, y, z });
+        previous = [x, z];
+      }
+      if (!spaced.length) {
+        const center = centers[centers.length - 1];
+        spaced.push({
+          x: Math.trunc(Array.isArray(center) ? center[0] : center.x),
+          y: Math.trunc(Array.isArray(center) ? center[1] : center.y),
+          z: Math.trunc(Array.isArray(center) ? center[2] : center.z),
+        });
+      }
+      let stamps = uniqueCells(mirrorCells(spaced));
+      if (stamps.length > 24) {
+        const stride = Math.ceil(stamps.length / 24);
+        stamps = stamps.filter((_, index) => index % stride === 0 || index === stamps.length - 1);
+      }
+      let working = v;
+      let changed = false;
+      try {
+        for (const center of stamps) {
+          const result = smoothVoxelCells(working, center, {
+            radius: stroke.radius,
+            iterations: 4,
+          });
+          if (!result.changed) continue;
+          working = result.volume;
+          changed = true;
+        }
+      } catch (error) {
+        host.notify?.(error?.message || String(error));
+        return false;
+      }
+      if (!changed) return false;
+      commitVolumeResult({
+        volume: working,
+        localOffset: [0, 0, 0],
+        shift: [0, 0, 0],
+        changed: true,
+      }, { before: stroke.before });
+      stroke.changed = true;
+      return true;
+    }
     let cells = [];
     for (const center of centers) {
       cells.push(...brushCells(center, { shape: stroke.shape, radius: stroke.radius, axis: stroke.axis }));
@@ -2689,6 +2777,7 @@ export function createVoxelStudio(host) {
         paste: '#c084fc',
         face: '#c084fc',
         sample: '#ffffff',
+        smooth: '#38bdf8',
         place: '#5b8cff',
       };
       const color = colors[state.previewKind] || '#5b8cff';
@@ -2834,7 +2923,11 @@ export function createVoxelStudio(host) {
       if (patch.tool) {
         setTool(patch.tool);
       }
-      if (patch.brushMode) state.brushMode = patch.brushMode;
+      if (patch.brushMode) {
+        state.brushMode = ['place', 'erase', 'paint', 'reshape', 'smooth'].includes(patch.brushMode)
+          ? patch.brushMode
+          : 'place';
+      }
       if (patch.brushShape) state.brushShape = patch.brushShape;
       if (patch.brushRadius != null) state.brushRadius = Math.max(0, Math.min(32, Math.trunc(patch.brushRadius)));
       if (patch.brushPlacement) {
