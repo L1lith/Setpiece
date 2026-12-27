@@ -200,7 +200,7 @@ import {
   contentPaddingForAnimations,
   matrixTo2x3 as matrixTo2x3Part,
 } from '../engine/src/animation-bounds.js';
-import { renderMaterialMesh } from '../engine/src/raster/material.js';
+import { renderMaterialMesh, renderMaterialMeshGroups } from '../engine/src/raster/material.js';
 import { muxWebM } from '../engine/src/webm.js';
 import { muxMp4 } from '../engine/src/mp4.js';
 import { createGame } from '../runtime/game.js';
@@ -208,7 +208,15 @@ import {
   sampleCameraAnimation,
   cameraAnimationDuration,
 } from '../engine/src/camera-animation.js';
-import { voxelFromImageData, voxelMesh, voxelMeshStats, voxelRaycast, volumeSize } from '../engine/src/voxel.js';
+import {
+  voxelFromImageData,
+  voxelMesh,
+  voxelMeshGroups,
+  voxelRequiresGroups,
+  voxelMeshStats,
+  voxelRaycast,
+  volumeSize,
+} from '../engine/src/voxel.js';
 import { addVoxelPaletteColor, voxelVolumeDigest } from '../engine/src/voxel-edit.js';
 import {
   blockFaceTexture,
@@ -222,6 +230,12 @@ import {
   voxelBlockTableSignature,
 } from '../engine/src/voxel-blocks.js';
 import { builtinVoxelPackUrl, buildVoxelTextureSet } from './voxel-textures.js';
+import {
+  blockSummaryFromLayers,
+  blockIdsFromLayers,
+  compileBlockModel,
+  parseVoxelModelPack,
+} from '../engine/src/voxel-models.js';
 import { readVoxelPackFile } from './editor/voxel-pack-import.js';
 import {
   decodeHdrEnvironment,
@@ -635,6 +649,9 @@ state.voxelTextureLoading = null;
 state.voxelTextureEpoch = 0;
 state.voxelPackSeq = 0;
 state.builtinVoxelPacks = new Map();
+state.builtinVoxelLayers = [];
+state.voxelUploadedLayers = new Map();
+state.voxelCatalogMeta = new Map();
 state.builtinVoxelPacksLoading = null;
 state.voxelBlockLibrary = [];
 state.voxelAssetBaseUrl = null;
@@ -685,93 +702,203 @@ function ensureVoxelSection() {
   return state.voxel;
 }
 
-function voxelTexturePrefix(pack, builtin) {
-  return builtin ? `builtin:${pack.id}/` : `${pack.folder || `voxel-packs/${pack.id}`}/`;
+function prettyVoxelBlockName(id) {
+  return String(id)
+    .replace(/^[^:]+:/, '')
+    .split('/')
+    .pop()
+    .replace(/[_-]+/g, ' ')
+    .replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
 
-function libraryEntriesForPack(pack, builtin = false) {
-  const prefix = voxelTexturePrefix(pack, builtin);
-  return (pack.blocks || []).map((block) => {
-    const textures = Object.fromEntries(Object.entries(block.textures || {}).map(([face, ref]) => [
-      face,
-      /^[a-z][a-z0-9+.-]*:/i.test(ref) ? ref : `${prefix}${String(ref).replace(/^\/+/, '')}`,
-    ]));
-    const thumbRef = textures.front || textures.all || textures.top || Object.values(textures)[0] || null;
-    return {
-      id: block.id,
-      name: block.name || block.id,
-      color: block.color || null,
-      textures,
-      tints: block.tints && typeof block.tints === 'object' ? { ...block.tints } : undefined,
-      thumbnail: voxelTextureUrlSync(thumbRef),
-      packId: pack.id,
-      packName: pack.name || pack.id,
-      packLicense: pack.license || null,
-      builtin,
+function buildVoxelModelLayer(modelData, {
+  id, packId, builtin = false, name = '', license = null, prefix = '',
+} = {}) {
+  const textures = {};
+  for (const [key, rel] of Object.entries(modelData?.textures || {})) {
+    textures[key] = `${prefix}${String(rel).replace(/^\/+/, '')}`;
+  }
+  return {
+    id,
+    packId: packId || id,
+    builtin,
+    name,
+    license,
+    states: modelData?.states || {},
+    models: modelData?.models || {},
+    textures,
+  };
+}
+
+function synthesizeTextureOnlyPack(modelData) {
+  if (!modelData || Object.keys(modelData.states || {}).length) return modelData;
+  const states = { ...(modelData.states || {}) };
+  const models = { ...(modelData.models || {}) };
+  for (const key of Object.keys(modelData.textures || {})) {
+    const [ns, path] = key.includes(':') ? key.split(':') : ['minecraft', key];
+    const bare = path.replace(/^block\//, '').replace(/[^a-z0-9_/-]+/gi, '_').replace(/\//g, '_');
+    const blockId = `${ns}:${bare}`;
+    if (states[blockId]) continue;
+    const modelKey = `generated/${bare}`;
+    states[blockId] = { variants: { '': { model: `minecraft:block/${modelKey}` } } };
+    models[modelKey] = {
+      textures: { all: key },
+      elements: [{
+        from: [0, 0, 0], to: [16, 16, 16],
+        faces: Object.fromEntries(['east', 'west', 'up', 'down', 'south', 'north'].map((face) => [face, { texture: '#all' }])),
+      }],
     };
+  }
+  return { states, models, textures: { ...(modelData.textures || {}) } };
+}
+
+function uploadedVoxelLayerFromFiles(packId, pack) {
+  const folder = pack?.folder || `voxel-packs/${packId}`;
+  const prefix = `${folder}/`;
+  const entries = new Map();
+  for (const [path, value] of state.extraFiles || []) {
+    if (!path.startsWith(prefix)) continue;
+    entries.set(path.slice(prefix.length), value instanceof Uint8Array ? value : new Uint8Array(value || []));
+  }
+  if (!entries.size) return null;
+  let modelData = parseVoxelModelPack(entries);
+  modelData = synthesizeTextureOnlyPack(modelData);
+  if (!Object.keys(modelData.states || {}).length) return null;
+  return buildVoxelModelLayer(modelData, {
+    id: packId,
+    packId,
+    builtin: false,
+    name: pack?.name || packId,
+    license: pack?.license || null,
+    prefix,
   });
 }
 
-function rebuildVoxelBlockLibrary() {
-  const entries = [];
-  const seen = new Set();
-  for (const [packId, pack] of state.builtinVoxelPacks || []) {
-    for (const entry of libraryEntriesForPack(pack, true)) {
-      if (seen.has(entry.id)) continue;
-      seen.add(entry.id);
-      entries.push(entry);
-    }
-  }
+function restoreUploadedVoxelLayers() {
+  state.voxelUploadedLayers = new Map();
   const section = ensureVoxelSection();
   for (const [packId, pack] of Object.entries(section.packs || {})) {
-    for (const entry of libraryEntriesForPack(pack, false)) {
-      if (seen.has(entry.id)) continue;
-      seen.add(entry.id);
-      entries.push(entry);
+    const layer = uploadedVoxelLayerFromFiles(packId, pack);
+    if (layer) state.voxelUploadedLayers.set(packId, layer);
+  }
+}
+
+function voxelModelLayers() {
+  const section = ensureVoxelSection();
+  const layers = [...(state.builtinVoxelLayers || [])];
+  for (const packId of Object.keys(section.packs || {})) {
+    const layer = state.voxelUploadedLayers.get(packId);
+    if (layer) layers.push(layer);
+  }
+  return layers;
+}
+
+function rebuildVoxelBlockLibrary() {
+  const layers = voxelModelLayers();
+  const section = ensureVoxelSection();
+  const entries = [];
+  const seen = new Set();
+  if (layers.length) {
+    const ids = blockIdsFromLayers(layers).sort((a, b) => a.localeCompare(b));
+    for (const id of ids) {
+      let defining = null;
+      for (let i = layers.length - 1; i >= 0; i--) {
+        if (layers[i].states?.[id]) { defining = layers[i]; break; }
+      }
+      const summary = blockSummaryFromLayers(layers, id);
+      const meta = state.voxelCatalogMeta.get(id) || null;
+      const layerPackId = defining?.packId || 'invictus';
+      const pack = defining?.builtin
+        ? state.builtinVoxelPacks.get('invictus')
+        : section.packs[layerPackId];
+      entries.push({
+        id,
+        name: meta?.name || prettyVoxelBlockName(id),
+        color: meta?.color || null,
+        thumbnail: summary?.textureRef ? voxelTextureUrlSync(summary.textureRef) : null,
+        packId: layerPackId,
+        packName: pack?.name || defining?.name || (defining?.builtin ? 'Invictus - Vanilla' : layerPackId),
+        packLicense: pack?.license || defining?.license || null,
+        builtin: Boolean(defining?.builtin),
+      });
+      seen.add(id);
     }
   }
   for (const [id, definition] of Object.entries(section.blockTypes || {})) {
     if (seen.has(id)) continue;
-    seen.add(id);
+    let ref = null;
+    if (definition.model?.cubeFaces) {
+      ref = Object.values(definition.model.cubeFaces).find((face) => face?.textureRef)?.textureRef || null;
+    } else if (definition.model?.quads?.length) {
+      ref = definition.model.quads.find((quad) => quad?.textureRef)?.textureRef || null;
+    } else {
+      ref = blockFaceTexture(definition, 'front') || blockFaceTexture(definition, 'all') || null;
+    }
     entries.push({
       id,
-      name: definition.name || id,
+      name: definition.name || prettyVoxelBlockName(id),
       color: definition.color || null,
-      textures: { ...(definition.textures || {}) },
-      tints: definition.tints ? { ...definition.tints } : undefined,
-      thumbnail: voxelTextureUrlSync(blockFaceTexture(definition, 'front') || blockFaceTexture(definition, 'all')),
+      thumbnail: voxelTextureUrlSync(ref),
       packId: definition.packId || null,
       packName: definition.packId || 'Project blocks',
       packLicense: definition.license || null,
       builtin: false,
     });
+    seen.add(id);
   }
+  entries.sort((a, b) => a.id.localeCompare(b.id));
   state.voxelBlockLibrary = entries;
   voxelStudio?.refreshLibrary?.();
   return entries;
 }
 
 async function loadBuiltinVoxelPacks() {
+  if (state.builtinVoxelLayers.length) return state.builtinVoxelPacks;
   if (state.builtinVoxelPacksLoading) return state.builtinVoxelPacksLoading;
   state.builtinVoxelPacksLoading = (async () => {
-    for (const packId of BUILTIN_VOXEL_PACKS) {
-      if (state.builtinVoxelPacks.has(packId)) continue;
-      try {
-        const url = new URL(`./voxel-blocks/${packId}/manifest.json`, import.meta.url).href;
-        const response = await fetch(url);
-        if (!response.ok) continue;
-        const raw = await response.json();
-        const manifest = normalizeVoxelPackManifest({ ...raw, id: raw.id || packId }, packId);
-        if (!manifest) continue;
-        manifest.id = packId;
+    const baseUrl = new URL('./voxel-blocks/base/vanilla.json', import.meta.url).href;
+    const dataUrl = new URL('./voxel-blocks/invictus/data.json', import.meta.url).href;
+    const manifestUrl = new URL('./voxel-blocks/invictus/manifest.json', import.meta.url).href;
+    try {
+      const [baseResponse, dataResponse, manifestResponse] = await Promise.all([
+        fetch(baseUrl), fetch(dataUrl), fetch(manifestUrl),
+      ]);
+      if (!baseResponse.ok || !dataResponse.ok) throw new Error('bundled voxel model data failed to load');
+      const [baseData, invData, invManifest] = await Promise.all([
+        baseResponse.json(),
+        dataResponse.json(),
+        manifestResponse.ok ? manifestResponse.json() : null,
+      ]);
+      const baseLayer = buildVoxelModelLayer(baseData, {
+        id: 'base', packId: 'invictus', builtin: true,
+        name: 'Invictus - Vanilla', license: invManifest?.license || 'CC BY-NC-SA 4.0',
+        prefix: 'builtin:base/',
+      });
+      const invLayer = buildVoxelModelLayer(invData, {
+        id: 'invictus', packId: 'invictus', builtin: true,
+        name: invManifest?.name || 'Invictus - Vanilla',
+        license: invManifest?.license || 'CC BY-NC-SA 4.0',
+        prefix: 'builtin:invictus/',
+      });
+      state.builtinVoxelLayers = [baseLayer, invLayer];
+      state.voxelCatalogMeta = new Map((invManifest?.blocks || []).map((block) => [block.id, block]));
+      const manifest = normalizeVoxelPackManifest({
+        ...(invManifest || { id: 'invictus', name: 'Invictus - Vanilla', license: 'CC BY-NC-SA 4.0' }),
+        id: 'invictus',
+      }, 'invictus');
+      if (manifest) {
+        manifest.id = 'invictus';
         manifest.builtin = true;
-        state.builtinVoxelPacks.set(packId, manifest);
-      } catch (error) {
-        console.warn(`could not load built-in voxel pack ${packId}`, error);
+        state.builtinVoxelPacks.set('invictus', manifest);
       }
+    } catch (error) {
+      console.warn('could not load built-in voxel pack layers', error);
     }
     rebuildVoxelBlockLibrary();
-    if (state.objects.some((object) => object.kind === 'voxel')) scheduleVoxelTextureSync();
+    if (state.objects.some((object) => object.kind === 'voxel')) {
+      scheduleVoxelTextureSync();
+      requestRender(1);
+    }
     return state.builtinVoxelPacks;
   })();
   try {
@@ -783,7 +910,22 @@ async function loadBuiltinVoxelPacks() {
 
 function registerVoxelBlockDefinition(entry) {
   const section = ensureVoxelSection();
-  const definition = normalizeVoxelBlockDefinition(entry.id, entry);
+  let source = entry;
+  if (!entry.model) {
+    const layers = voxelModelLayers();
+    if (layers.length) {
+      const compiled = compileBlockModel(layers, entry.id);
+      if (compiled) {
+        source = {
+          ...entry,
+          textures: {},
+          model: compiled,
+          renderTypeHint: compiled.renderTypeHint || null,
+        };
+      }
+    }
+  }
+  const definition = normalizeVoxelBlockDefinition(entry.id, source);
   if (!definition) return null;
   section.blockTypes[entry.id] = definition;
   return definition;
@@ -806,16 +948,23 @@ function voxelBlockEntryForValue(value) {
   const section = ensureVoxelSection();
   const definition = section.blockTypes[key] || null;
   const libraryEntry = definition ? null : state.voxelBlockLibrary.find((entry) => entry.id === key);
+  let ref = null;
+  if (definition?.model?.cubeFaces) {
+    ref = Object.values(definition.model.cubeFaces).find((face) => face?.textureRef)?.textureRef || null;
+  } else if (definition?.model?.quads?.length) {
+    ref = definition.model.quads.find((quad) => quad?.textureRef)?.textureRef || null;
+  } else if (definition) {
+    ref = blockFaceTexture(definition, 'front') || blockFaceTexture(definition, 'all') || null;
+  }
   const source = definition || libraryEntry;
-  const ref = source ? (blockFaceTexture(source, 'front') || blockFaceTexture(source, 'all') || null) : null;
   return {
     value: key,
     id: key,
     name: source?.name || key,
     color: source?.color || '#9aa0a6',
     textures: source?.textures || {},
-    textured: Boolean(ref),
-    thumbnail: voxelTextureUrlSync(ref),
+    textured: Boolean(ref || libraryEntry?.thumbnail),
+    thumbnail: libraryEntry?.thumbnail || voxelTextureUrlSync(ref),
     packId: source?.packId || null,
     license: source?.license || source?.packLicense || null,
     packName: libraryEntry?.packName || null,
@@ -874,13 +1023,25 @@ async function resolveVoxelTextureBytes(ref) {
 function voxelTextureRefsNeeded() {
   const refs = new Set();
   const section = ensureVoxelSection();
-  const collectValue = (value) => {
-    if (typeof value !== 'string' || isVoxelColorValue(value)) return;
-    const definition = section.blockTypes[value];
-    if (!definition?.textures) return;
-    for (const ref of Object.values(definition.textures)) {
+  const collectDefinition = (definition) => {
+    if (!definition) return;
+    if (definition.model?.cubeFaces) {
+      for (const face of Object.values(definition.model.cubeFaces)) {
+        if (face?.textureRef) refs.add(face.textureRef);
+      }
+    }
+    if (definition.model?.quads) {
+      for (const quad of definition.model.quads) {
+        if (quad?.textureRef) refs.add(quad.textureRef);
+      }
+    }
+    for (const ref of Object.values(definition.textures || {})) {
       if (typeof ref === 'string' && ref) refs.add(ref);
     }
+  };
+  const collectValue = (value) => {
+    if (typeof value !== 'string' || isVoxelColorValue(value)) return;
+    collectDefinition(section.blockTypes[value]);
   };
   for (const object of state.objects) {
     if (object?.kind !== 'voxel' || !object.voxel) continue;
@@ -945,12 +1106,17 @@ function scheduleVoxelTextureSync() {
 function voxelBlockTableForObject(object) {
   if (!object?.voxel) return null;
   const section = ensureVoxelSection();
+  let registered = false;
   for (const value of object.voxel.palette || []) {
     if (typeof value !== 'string' || isVoxelColorValue(value)) continue;
     if (section.blockTypes[value]) continue;
     const found = state.voxelBlockLibrary.find((entry) => entry.id === value);
-    if (found) registerVoxelBlockDefinition(found);
+    if (found) {
+      registerVoxelBlockDefinition(found);
+      registered = true;
+    }
   }
+  if (registered) scheduleVoxelTextureSync();
   return buildVoxelBlockTable(object.voxel, section.blockTypes, state.voxelTextureSet);
 }
 
@@ -964,26 +1130,43 @@ async function importVoxelPackFile(file) {
   }
   state.voxelPackSeq = Math.max(state.voxelPackSeq || 0, Number(String(id).replace(/\D+/g, '')) || 0);
   const folder = `voxel-packs/${id}`;
-  const manifest = normalizeVoxelPackManifest({
-    ...parsed.manifest,
-    id,
+  const prefix = `${folder}/`;
+  const savedEntries = new Map();
+  const savePattern = /^(assets\/[^/]+\/(blockstates|models\/block)\/.+\.json|assets\/[^/]+\/textures\/block\/.+\.png|assets\/[^/]+\/textures\/entity\/(?:(?:chest|bell|shulker|banner|signs|bed|skeleton|zombie|villager|wither|creeper)\/.+|(?:steve|alex))\.png|textures\/terrain_texture\.json|textures\/blocks\/.+\.png|texts\/en_US\.lang)$/i;
+  for (const [rel, bytes] of parsed.entries) {
+    if (!savePattern.test(rel)) continue;
+    savedEntries.set(rel, bytes);
+    state.extraFiles.set(`${prefix}${rel}`, bytes);
+    if (/\.png$/i.test(rel)) cacheVoxelBlobUrl(`${prefix}${rel}`, bytes);
+  }
+  let modelData = synthesizeTextureOnlyPack(parseVoxelModelPack(savedEntries));
+  if (!Object.keys(modelData.states || {}).length) {
+    throw new Error('texture pack has no blockstates, models or block textures');
+  }
+  const layer = buildVoxelModelLayer(modelData, {
+    id, packId: id, builtin: false,
     name: parsed.manifest.name || parsed.sourceName.replace(/\.(zip|mcpack|mcaddon)$/i, ''),
+    license: parsed.manifest.license || null,
+    prefix,
+  });
+  const manifest = normalizeVoxelPackManifest({
+    id,
+    name: layer.name,
+    license: layer.license,
+    credit: parsed.manifest.credit || null,
+    kind: parsed.manifest.kind || 'java',
     folder,
+    blockIds: Object.keys(layer.states).map((blockId) => blockId),
+    blocks: [],
   }, id);
-  if (!manifest || !manifest.blocks.length) throw new Error('texture pack has no recognizable block textures');
+  if (!manifest) throw new Error('could not read texture pack manifest');
   manifest.folder = folder;
   section.packs[id] = manifest;
-  for (const rel of parsed.textureFiles || []) {
-    const bytes = parsed.entries.get(rel);
-    if (!bytes) continue;
-    const projectPath = `${folder}/${rel}`;
-    state.extraFiles.set(projectPath, bytes);
-    cacheVoxelBlobUrl(projectPath, bytes);
-  }
+  state.voxelUploadedLayers.set(id, layer);
   markProjectDirty();
   rebuildVoxelBlockLibrary();
   requestRender(1);
-  return manifest;
+  return { ...manifest, blockCount: manifest.blockIds?.length || 0 };
 }
 
 function useVoxelBlock(entry) {
@@ -4234,6 +4417,41 @@ function voxelMeshForObject(object, entry = null) {
   return voxelMesh(object.voxel, { blockTable, renderKey, textureVersion });
 }
 
+function voxelRenderMeshForObject(object, entry = null) {
+  if (object?.kind !== 'voxel' || !object.voxel) return null;
+  const blockTable = entry?.voxelBlockTable || voxelBlockTableForObject(object);
+  const textureVersion = Number(entry?.voxelTextureVersion ?? state.voxelTextureSet?.version) || 0;
+  const renderKey = entry?.voxelRenderKey || voxelBlockTableSignature(blockTable, textureVersion);
+  if (voxelRequiresGroups(object.voxel, blockTable)) {
+    const meshed = voxelMeshGroups(object.voxel, { blockTable });
+    return {
+      grouped: true,
+      renderKey,
+      groups: meshed.groups.map((group) => ({ ...group, renderType: group.renderType || 'opaque' })),
+    };
+  }
+  const mesh = voxelMesh(object.voxel, { blockTable, renderKey, textureVersion });
+  return {
+    grouped: false,
+    renderKey,
+    groups: [{ ...mesh, key: 'opaque', renderType: 'opaque', centroid: [0, 0, 0] }],
+  };
+}
+
+function renderVoxelEntryMesh(renderMesh, options, entry) {
+  if (!renderMesh?.groups?.length) return null;
+  if (renderMesh.grouped) {
+    return renderMaterialMeshGroups(
+      renderMesh.groups.map((group) => ({ mesh: group, renderType: group.renderType || 'opaque' })),
+      {
+        ...options,
+        opacity: Number(entry?.displayOpacity ?? entry?.object?.opacity ?? 1),
+      },
+    );
+  }
+  return renderMaterialMesh(renderMesh.groups[0], options);
+}
+
 
 function voxelStudioStatsForObject(object) {
   if (object?.kind !== 'voxel' || !object.voxel) return null;
@@ -4682,7 +4900,7 @@ function initVoxelStudio() {
       return setVoxelOutlinesInRendered(enabled);
     },
     getVoxelBlockLibrary() {
-      if (!state.builtinVoxelPacks.size && !state.builtinVoxelPacksLoading) {
+      if (!state.builtinVoxelLayers.length && !state.builtinVoxelPacksLoading) {
         loadBuiltinVoxelPacks().catch((error) => console.warn(error));
       }
       return state.voxelBlockLibrary;
@@ -15493,8 +15711,8 @@ function renderLegacy(quality) {
       entryRaster += performance.now() - quadStarted;
       entryDraws = 1;
     } else if (entry.voxelMesh) {
-      const mesh = voxelMeshForObject(entry.object, entry);
-      const result = renderMaterialMesh(mesh, {
+      const renderMesh = voxelRenderMeshForObject(entry.object, entry);
+      const result = renderVoxelEntryMesh(renderMesh, {
         world: entry.root,
         camera,
         width,
@@ -15503,7 +15721,7 @@ function renderLegacy(quality) {
         lighting,
         voxelOutline: voxelOutlineOptionsForEntry(entry),
         voxelTextures: state.voxelTextureSet,
-      });
+      }, entry);
       off = document.createElement('canvas');
       off.width = width;
       off.height = height;
@@ -16583,8 +16801,8 @@ function renderExportCanvas({
         1,
       );
     } else if (entry.voxelMesh) {
-      const mesh = voxelMeshForObject(entry.object, entry);
-      const result = renderMaterialMesh(mesh, {
+      const renderMesh = voxelRenderMeshForObject(entry.object, entry);
+      const result = renderVoxelEntryMesh(renderMesh, {
         world: entry.root,
         camera,
         width: w,
@@ -16593,7 +16811,7 @@ function renderExportCanvas({
         lighting,
         voxelOutline: voxelOutlineOptionsForEntry(entry),
         voxelTextures: state.voxelTextureSet,
-      });
+      }, entry);
       off.getContext('2d').putImageData(new ImageData(result.data, w, h), 0, 0);
       entryDraws = 1;
     } else if (entry.meshMaterial && entry.material) {
@@ -22585,7 +22803,13 @@ async function applySceneDocument(input, sources = {}) {
   for (const [path, bytes] of extraFiles) {
     if (path.startsWith('voxel-packs/')) cacheVoxelBlobUrl(path, bytes);
   }
+  state.voxelUploadedLayers = new Map();
+  restoreUploadedVoxelLayers();
   rebuildVoxelBlockLibrary();
+  if (builtObjects.some((object) => object.kind === 'voxel')) {
+    await loadBuiltinVoxelPacks();
+    scheduleVoxelTextureSync();
+  }
   state.play = sections.play;
   state.world = sections.world;
   state.cameraAnimations = sections.cameraAnimations || [];
@@ -23118,6 +23342,7 @@ function newProject() {
   state.voxelTexturePixelCache = new Map();
   state.voxelTextureRefsKey = '';
   state.voxelPackBlobUrls = new Map();
+  state.voxelUploadedLayers = new Map();
   rebuildVoxelBlockLibrary();
   state.play = defaultPlaySection();
   state.input = defaultInputSection();

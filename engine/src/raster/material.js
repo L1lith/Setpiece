@@ -52,17 +52,7 @@ function screenBarycentric(a, b, c, x, y) {
   return [w0, w1, w2];
 }
 
-export function renderMaterialMesh(mesh, {
-  material,
-  world = M4.identity(),
-  camera,
-  width,
-  height,
-  background = null,
-  lighting = null,
-  voxelOutline = null,
-  voxelTextures = null,
-}) {
+function createTarget(width, height, background) {
   const w = Math.max(1, Math.round(width));
   const h = Math.max(1, Math.round(height));
   const data = new Uint8ClampedArray(w * h * 4);
@@ -75,6 +65,68 @@ export function renderMaterialMesh(mesh, {
     }
   }
   const depth = new Float32Array(w * h).fill(Infinity);
+  return { width: w, height: h, data, depth };
+}
+
+export function renderMaterialMeshGroups(groups, options = {}) {
+  const target = createTarget(options.width, options.height, options.background || null);
+  const order = { opaque: 0, cutout: 1, translucent: 2 };
+  const view = options.camera?.view
+    ? M4.multiply(options.camera.view, options.world || M4.identity())
+    : null;
+  const depthOf = (group) => {
+    const centroid = group?.mesh?.centroid;
+    if (!view || !centroid) return 0;
+    return M4.transformPoint(view, centroid[0], centroid[1], centroid[2])[2];
+  };
+  const sorted = [...(groups || [])].sort((a, b) => {
+    const typeDiff = (order[a.renderType || 'opaque'] ?? 0) - (order[b.renderType || 'opaque'] ?? 0);
+    if (typeDiff) return typeDiff;
+    if ((a.renderType || 'opaque') === 'translucent') return depthOf(b) - depthOf(a);
+    return 0;
+  });
+  for (const group of sorted) {
+    if (!group?.mesh) continue;
+    renderMaterialMeshInto(group.mesh, {
+      ...options,
+      background: null,
+      voxelRenderType: group.renderType || 'opaque',
+      opacity: Number(options.opacity ?? 1),
+    }, target);
+  }
+  return { width: target.width, height: target.height, data: target.data };
+}
+
+export function renderMaterialMesh(mesh, options = {}) {
+  const target = createTarget(options.width, options.height, options.background || null);
+  return renderMaterialMeshInto(mesh, options, target);
+}
+
+function renderMaterialMeshInto(mesh, {
+  material,
+  world = M4.identity(),
+  camera,
+  width,
+  height,
+  background = null,
+  lighting = null,
+  voxelOutline = null,
+  voxelTextures = null,
+  voxelRenderType = 'opaque',
+  opacity = 1,
+} = {}, target = null) {
+  const w = Math.max(1, Math.round(target?.width ?? width));
+  const h = Math.max(1, Math.round(target?.height ?? height));
+  let data;
+  let depth;
+  if (target) {
+    data = target.data;
+    depth = target.depth;
+  } else {
+    const created = createTarget(w, h, background);
+    data = created.data;
+    depth = created.depth;
+  }
   const prepared = material ? prepareMaterial(material) : null;
   const scratch = [0, 0, 0];
   const modelView = M4.multiply(camera.view, world);
@@ -237,6 +289,7 @@ export function renderMaterialMesh(mesh, {
           let r = 1;
           let g = 1;
           let bl = 1;
+          let sourceAlpha = 1;
           let outlineStrength = 0;
           let outlineR = 0;
           let outlineG = 0;
@@ -337,7 +390,10 @@ export function renderMaterialMesh(mesh, {
             const py = Math.min(size - 1, Math.max(0, Math.floor(fv * size)));
             const toffset = (py * size + px) * 4;
             const tex = texLayer.data;
-            if (tex[toffset + 3] < 13) continue;
+            const texAlpha = tex[toffset + 3];
+            const alphaCutoff = voxelRenderType === 'cutout' ? 128 : 5;
+            if (texAlpha < alphaCutoff) continue;
+            sourceAlpha = texAlpha / 255;
             r = tex[toffset] / 255;
             g = tex[toffset + 1] / 255;
             bl = tex[toffset + 2] / 255;
@@ -377,12 +433,30 @@ export function renderMaterialMesh(mesh, {
             g = linearChannelToSrgb(shaded[1]);
             bl = linearChannelToSrgb(shaded[2]);
           }
-          depth[pixelIndex] = pixelDepth;
           const offset = pixelIndex * 4;
-          data[offset] = r * 255;
-          data[offset + 1] = g * 255;
-          data[offset + 2] = bl * 255;
-          data[offset + 3] = 255;
+          if (voxelRenderType === 'translucent') {
+            const sa = sourceAlpha * Math.max(0, Math.min(1, Number(opacity) || 1));
+            if (sa <= 0) continue;
+            const da = data[offset + 3] / 255;
+            const oa = sa + da * (1 - sa);
+            if (oa > 0) {
+              const dr = data[offset] / 255;
+              const dg = data[offset + 1] / 255;
+              const db = data[offset + 2] / 255;
+              data[offset] = ((r * sa + dr * da * (1 - sa)) / oa) * 255;
+              data[offset + 1] = ((g * sa + dg * da * (1 - sa)) / oa) * 255;
+              data[offset + 2] = ((bl * sa + db * da * (1 - sa)) / oa) * 255;
+              data[offset + 3] = oa * 255;
+            }
+            // Translucent groups depth-test against opaque geometry but do not
+            // write depth, so layered faces inside the same block type blend.
+          } else {
+            depth[pixelIndex] = pixelDepth;
+            data[offset] = r * 255;
+            data[offset + 1] = g * 255;
+            data[offset + 2] = bl * 255;
+            data[offset + 3] = 255;
+          }
         }
       }
     }

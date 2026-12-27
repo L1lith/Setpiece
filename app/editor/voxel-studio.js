@@ -2184,7 +2184,8 @@ export function createVoxelStudio(host) {
           updateLibraryPackFilter(state.libraryEntries);
           renderBlockLibrary({ resetScroll: true });
         }
-        host.notify?.(`Imported ${manifest?.name || file.name} (${manifest?.blocks?.length || 0} blocks)`);
+        const importedCount = manifest?.blockCount ?? manifest?.blocks?.length ?? 0;
+        host.notify?.(`Imported ${manifest?.name || file.name} (${importedCount} blocks)`);
       } catch (error) {
         host.notify?.(error?.message || 'texture pack import failed');
       }

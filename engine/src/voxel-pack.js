@@ -16,11 +16,16 @@ function normPath(path) {
 }
 
 function parseJson(bytes) {
+  const text = textDecoder().decode(bytes);
   try {
-    return JSON.parse(textDecoder().decode(bytes));
-  } catch {
-    return null;
+    return JSON.parse(text);
+  } catch {}
+  const start = text.search(/[\[{]/);
+  const end = Math.max(text.lastIndexOf('}'), text.lastIndexOf(']'));
+  if (start >= 0 && end > start) {
+    try { return JSON.parse(text.slice(start, end + 1)); } catch {}
   }
+  return null;
 }
 
 export function normalizeVoxelPackEntries(entries) {

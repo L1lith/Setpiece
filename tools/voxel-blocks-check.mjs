@@ -19,7 +19,17 @@ import {
   parseVoxelTexturePack,
   voxelPackTextureFiles,
 } from '../engine/src/voxel-pack.js';
-import { voxelMesh, voxelMeshPacked } from '../engine/src/voxel.js';
+import {
+  voxelMesh,
+  voxelMeshPacked,
+  voxelMeshGroups,
+  voxelRequiresGroups,
+  packVoxelGroupAttributes,
+} from '../engine/src/voxel.js';
+import {
+  compileBlockModel,
+  blockSummaryFromLayers,
+} from '../engine/src/voxel-models.js';
 import { migrateSceneDocument, normalizeVoxelVolume } from '../engine/src/scene-schema.js';
 import { startWorkspaceServer, launchWebGLBrowser } from './gpu-harness.mjs';
 
@@ -216,6 +226,166 @@ check(blockSchema.objects[0].voxel.palette[0] === 'minecraft:oak_planks'
 check(normalizeVoxelVolume({ dimensions: [1, 1, 1], palette: ['minecraft:stone'], cells: [{ x: 0, y: 0, z: 0, c: 0 }] }).palette[0] === 'minecraft:stone',
   'normalizeVoxelVolume preserves Minecraft block IDs');
 
+// --- Java blockstate/model compiler checks ---------------------------------
+const baseData = JSON.parse(readFileSync('app/voxel-blocks/base/vanilla.json', 'utf8'));
+const invData = JSON.parse(readFileSync('app/voxel-blocks/invictus/data.json', 'utf8'));
+const baseTex = Object.fromEntries(Object.entries(baseData.textures || {}).map(([key, rel]) => [key, `builtin:base/${rel}`]));
+const invTex = Object.fromEntries(Object.entries(invData.textures || {}).map(([key, rel]) => [key, `builtin:invictus/${rel}`]));
+const modelLayers = [
+  { id: 'base', packId: 'invictus', builtin: true, states: baseData.states, models: baseData.models, textures: baseTex },
+  { id: 'invictus', packId: 'invictus', builtin: true, states: invData.states, models: invData.models, textures: invTex },
+];
+check(Object.keys(baseData.states).length > 1000 && Object.keys(baseData.models).length > 2000
+  && Object.keys(baseData.textures || {}).length > 1000,
+`vanilla base model layer carries 1.21.x states/models/fallback textures (${Object.keys(baseData.states).length}/${Object.keys(baseData.models).length}/${Object.keys(baseData.textures || {}).length})`);
+check(Object.keys(invData.states).length > 300 && Object.keys(invData.models).length > 1200,
+  `Invictus data layer carries blockstates and models (${Object.keys(invData.states).length}/${Object.keys(invData.models).length})`);
+const sampleStone = compileBlockModel(modelLayers, 'minecraft:stone');
+const sampleStairs = compileBlockModel(modelLayers, 'minecraft:oak_stairs');
+const sampleRail = compileBlockModel(modelLayers, 'minecraft:rail');
+const sampleBed = compileBlockModel(modelLayers, 'minecraft:red_bed');
+const sampleBell = compileBlockModel(modelLayers, 'minecraft:bell');
+const sampleFence = compileBlockModel(modelLayers, 'minecraft:oak_fence');
+const sampleGlass = compileBlockModel(modelLayers, 'minecraft:glass');
+const sampleWater = compileBlockModel(modelLayers, 'minecraft:water');
+check(sampleStone?.fullCube === true && sampleStone.cubeFaces.top.textureRef.includes('builtin:invictus/'),
+  'simple cube blocks compile through the fast cube path with a resolved texture');
+check(sampleStairs && sampleStairs.fullCube === false && sampleStairs.quads.length >= 8
+  && near(sampleStairs.bounds[4], 1, 0.05),
+'stairs compile from blockstate/model elements with a full-height non-cube silhouette');
+check(sampleRail && sampleRail.fullCube === false && sampleRail.quads.length >= 4
+  && sampleRail.bounds[4] < 0.2,
+`rails compile as a thin non-cube model (${sampleRail?.quads?.length} quads, height ${sampleRail?.bounds?.[4]})`);
+const sampleBlueBed = compileBlockModel(modelLayers, 'minecraft:blue_bed');
+check(sampleBed && sampleBed.fullCube === false && sampleBed.quads.length === 36
+  && sampleBed.quads.every((quad) => quad.textureRef.includes('entity/bed/red'))
+  && sampleBlueBed?.quads?.every((quad) => quad.textureRef.includes('entity/bed/blue')),
+'beds compress the two-block entity model into one cell and keep their colour atlas');
+check(sampleBell && sampleBell.fullCube === false && sampleBell.quads.length >= 30
+  && sampleBell.bounds[3] - sampleBell.bounds[0] < 1.01
+  && sampleBell.quads.some((quad) => quad.textureRef.includes('bell_side'))
+  && sampleBell.quads.some((quad) => quad.textureRef.includes('bell_top')),
+'bells compile the frame plus the synthetic bell body (frame-only models are not a bell)');
+check(sampleFence && sampleFence.fullCube === false && sampleFence.quads.length >= 6
+  && sampleFence.bounds[0] > 0.3 && sampleFence.bounds[3] < 0.7
+  && sampleFence.bounds[2] > 0.3 && sampleFence.bounds[5] < 0.7,
+`multipart fences default to the isolated post, not four connected arms (${JSON.stringify(sampleFence?.bounds)})`);
+const sampleChest = compileBlockModel(modelLayers, 'minecraft:chest');
+const sampleTrappedChest = compileBlockModel(modelLayers, 'minecraft:trapped_chest');
+const sampleEnderChest = compileBlockModel(modelLayers, 'minecraft:ender_chest');
+const sampleSign = compileBlockModel(modelLayers, 'minecraft:oak_sign');
+const sampleWallSign = compileBlockModel(modelLayers, 'minecraft:oak_wall_sign');
+const sampleHangingSign = compileBlockModel(modelLayers, 'minecraft:oak_hanging_sign');
+const sampleBanner = compileBlockModel(modelLayers, 'minecraft:white_banner');
+const sampleConduit = compileBlockModel(modelLayers, 'minecraft:conduit');
+const sampleSkull = compileBlockModel(modelLayers, 'minecraft:skeleton_skull');
+const samplePlayerHead = compileBlockModel(modelLayers, 'minecraft:player_head');
+const sampleZombieHead = compileBlockModel(modelLayers, 'minecraft:zombie_head');
+const samplePot = compileBlockModel(modelLayers, 'minecraft:decorated_pot');
+const sampleCampfire = compileBlockModel(modelLayers, 'minecraft:campfire');
+const sampleSoulCampfire = compileBlockModel(modelLayers, 'minecraft:soul_campfire');
+check(sampleChest && sampleChest.fullCube === false && sampleChest.quads.length === 18
+  && sampleChest.quads.every((quad) => quad.textureRef.includes('entity/chest/normal'))
+  && sampleChest.bounds[5] < 1 && sampleChest.bounds[4] > 0.8,
+'chests compile the synthetic body/lid/latch with the entity chest atlas');
+check(sampleTrappedChest?.quads?.[0]?.textureRef.includes('entity/chest/trapped')
+  && sampleEnderChest?.quads?.[0]?.textureRef.includes('entity/chest/ender'),
+'trapped and ender chests select their own entity textures');
+check(sampleSign?.fullCube === false && sampleSign.quads.length === 12
+  && sampleSign.quads.every((quad) => quad.textureRef.includes('oak_planks'))
+  && sampleWallSign?.quads?.length === 6 && sampleHangingSign?.quads?.length === 18,
+'signs synthesize board/post silhouettes with the matching wood planks texture');
+check(sampleBanner?.fullCube === false && sampleBanner.quads.length === 18
+  && sampleBanner.quads.every((quad) => quad.textureRef.includes('white_wool')),
+'banners synthesize a cloth/pole silhouette in the banner colour');
+check(sampleConduit?.quads?.length === 6 && sampleConduit.bounds[4] < 0.75,
+'conduit renders as a centred small cube instead of a full block');
+check(sampleSkull?.quads?.length === 6 && sampleSkull.bounds[4] < 0.6
+  && sampleSkull.quads.every((quad) => quad.textureRef.includes('skeleton/skeleton'))
+  && sampleZombieHead?.quads?.some((quad) => quad.textureRef.includes('zombie/zombie'))
+  && samplePlayerHead?.quads?.some((quad) => quad.textureRef.includes('steve')),
+'mob heads render as 8x8x8 head cubes sampled from their entity skins');
+check(samplePot?.quads?.length === 12 && samplePot.bounds[3] < 0.9
+  && samplePot.quads.every((quad) => quad.textureRef.includes('terracotta')),
+'decorated pots render as a two-box pot silhouette instead of a full block');
+check(sampleCampfire?.quads?.length >= 50 && sampleCampfire.bounds[4] > 0.4
+  && sampleCampfire.quads.some((quad) => quad.textureRef.includes('fire_0'))
+  && sampleSoulCampfire?.quads?.length >= 30
+  && sampleSoulCampfire.quads.some((quad) => quad.textureRef.includes('soul_campfire_fire')),
+'campfires default to their lit fire model instead of the extinguished log pile');
+check(sampleGlass?.fullCube === true && sampleWater?.fullCube === true,
+  'glass and water remain full-cube meshes but are classified transparent');
+const waterLayer = { index: 0, avg: '#ffffff', chroma: 0, alphaMode: 'opaque' };
+const waterTextureSet = { version: 0, layers: [waterLayer], byKey: new Map(Object.values(sampleWater.cubeFaces).map((face) => [face.textureRef, waterLayer])) };
+const waterTable = buildVoxelBlockTable(
+  { palette: ['minecraft:water'] },
+  { 'minecraft:water': { color: '#ffffff', model: sampleWater } },
+  waterTextureSet,
+);
+check(waterTable[0]?.renderType === 'translucent' && waterTable[0].tinted
+  && Math.abs(waterTable[0].tints.top[2] - 0xe4 / 255) < 0.01,
+`water gets the fixed blue render-layer tint even though its model has no tintindex (${JSON.stringify(waterTable[0]?.tints?.top)})`);
+check(blockSummaryFromLayers(modelLayers, 'minecraft:oak_planks')?.textureRef?.includes('oak_planks'),
+  'block summary resolves a thumbnail texture through the model chain');
+const modelIds = new Set([...Object.keys(baseData.states), ...Object.keys(invData.states)]);
+const compiledCounts = { ok: 0, failed: [] };
+for (const id of modelIds) {
+  const compiled = compileBlockModel(modelLayers, id);
+  if (compiled) compiledCounts.ok += 1;
+  else compiledCounts.failed.push(id);
+}
+check(compiledCounts.ok > modelIds.size - 12,
+  `almost every real block compiles from the layered model data (${compiledCounts.ok}/${modelIds.size}, failed ${compiledCounts.failed.slice(0, 4)})`);
+
+// Pure grouped-mesher checks: an opaque face behind glass must survive, and
+// each transparent block id gets its own group rather than mixing with opaque.
+const fakeCube = (value, renderType, color) => ({
+  value,
+  color,
+  colorHex: '#888888',
+  tiles: { top: 0, bottom: 0, front: 0, back: 0, left: 0, right: 0 },
+  tints: { top: null, bottom: null, front: null, back: null, left: null, right: null },
+  tinted: false,
+  textured: true,
+  model: null,
+  fullCube: true,
+  renderType,
+  quads: null,
+});
+const holeTable = [fakeCube('minecraft:stone', 'opaque', [0.5, 0.5, 0.5]), fakeCube('minecraft:glass', 'cutout', [0.8, 0.9, 1])];
+const holeVolume = {
+  dimensions: [1, 1, 2],
+  palette: ['minecraft:stone', 'minecraft:glass'],
+  cells: [{ x: 0, y: 0, z: 0, c: 1 }, { x: 0, y: 0, z: 1, c: 0 }],
+  cellSize: 1,
+};
+check(voxelRequiresGroups(holeVolume, holeTable) === true, 'transparency routes a volume through the grouped mesher');
+const holeMesh = voxelMeshGroups(holeVolume, { blockTable: holeTable });
+const holeOpaque = holeMesh.groups.find((group) => group.key === 'opaque');
+const holeGlass = holeMesh.groups.find((group) => group.key === 'minecraft:glass');
+check(holeOpaque?.faces === 6 && holeGlass?.faces === 5 && holeGlass.renderType === 'cutout',
+  `opaque face behind glass is retained and glass hides only its stone-facing face (${JSON.stringify({ opaque: holeOpaque?.faces, glass: holeGlass?.faces, type: holeGlass?.renderType })})`);
+check(holeOpaque && holeOpaque.positions.some((value) => value === -0.5 || value === 0.5)
+  && packVoxelGroupAttributes(holeOpaque).data.length === holeOpaque.vertexCount * 16,
+'grouped opaque geometry packs into the 16-float backend layout');
+const mixedTransparentTable = [
+  fakeCube('minecraft:glass', 'cutout', [0.8, 0.9, 1]),
+  fakeCube('minecraft:water', 'translucent', [0.2, 0.4, 0.9]),
+  fakeCube('minecraft:stone', 'opaque', [0.5, 0.5, 0.5]),
+];
+const mixedVolume = {
+  dimensions: [3, 1, 1],
+  palette: ['minecraft:glass', 'minecraft:water', 'minecraft:stone'],
+  cells: [{ x: 0, y: 0, z: 0, c: 0 }, { x: 1, y: 0, z: 0, c: 1 }, { x: 2, y: 0, z: 0, c: 2 }],
+  cellSize: 1,
+};
+const mixedMesh = voxelMeshGroups(mixedVolume, { blockTable: mixedTransparentTable });
+const mixedKeys = mixedMesh.groups.map((group) => `${group.key}:${group.renderType}`).sort();
+check(mixedKeys.join('|') === 'minecraft:glass:cutout|minecraft:water:translucent|opaque:opaque'
+  && mixedMesh.groups.find((g) => g.key === 'minecraft:glass').faces === 6
+  && mixedMesh.groups.find((g) => g.key === 'minecraft:water').faces === 5,
+`transparent blocks are grouped per block id and different transparent neighbours keep both faces (${mixedKeys.join(', ')})`);
+
 // Bundled Invictus manifest + license.
 const invictusDir = 'app/voxel-blocks/invictus';
 const invictus = JSON.parse(readFileSync(join(invictusDir, 'manifest.json'), 'utf8'));
@@ -361,8 +531,9 @@ try {
     paletteHasGrass: document.querySelector('#voxel-palette')?.innerHTML.includes('<img') || false,
   }));
   check(grassState.studio.block === 'minecraft:grass_block' && grassState.studio.palette.includes('minecraft:grass_block')
-    && grassState.textures.layers === 3 && grassState.librarySelected === 'minecraft:grass_block' && grassState.paletteHasGrass,
-  `selecting a library block adds a textured palette entry (${JSON.stringify({ block: grassState.studio.block, palette: grassState.studio.palette, textures: grassState.textures })} )`);
+    && grassState.textures.layers >= 3 && grassState.textures.refs.some((ref) => ref.includes('grass_top'))
+    && grassState.librarySelected === 'minecraft:grass_block' && grassState.paletteHasGrass,
+  `selecting a library block adds a textured palette entry (${JSON.stringify({ block: grassState.studio.block, palette: grassState.studio.palette, layers: grassState.textures.layers })} )`);
 
   await page.evaluate(() => {
     const ed = window.__scene3d;
@@ -379,7 +550,7 @@ try {
     return decodePNG(readFileSync(join(OUT, name)));
   };
   const grassGl = await capture('grass-gl2.png');
-  await page.evaluate(async () => { window.__scene3d.setRendererMode('cpu'); await new Promise((r) => setTimeout(r, 700)); });
+  await page.evaluate(async () => { window.__scene3d.setRendererMode('cpu'); await new Promise((r) => setTimeout(r, 700)); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); });
   const grassCpu = await capture('grass-cpu.png');
   const compare = (a, b) => {
     const length = Math.min(a.data.length, b.data.length);
@@ -389,6 +560,10 @@ try {
     let green = 0;
     let brown = 0;
     for (let i = 0; i < length; i += 4) {
+      // The stacked #view underlay can come back blank in a headless
+      // screenshot while the retained #gl-view canvas is present, shifting the
+      // dark viewport background between captures. Compare content pixels only.
+      if (Math.max(a.data[i], a.data[i + 1], a.data[i + 2], b.data[i], b.data[i + 1], b.data[i + 2]) < 36) continue;
       const dr = Math.abs(a.data[i] - b.data[i]);
       const dg = Math.abs(a.data[i + 1] - b.data[i + 1]);
       const db = Math.abs(a.data[i + 2] - b.data[i + 2]);
@@ -419,7 +594,8 @@ try {
   }));
   check(imported.packs.includes('pack1') && imported.library.length === 1
     && imported.library[0].name === 'Custom Check'
-    && imported.library[0].textures.top.includes('voxel-packs/pack1/')
+    && imported.library[0].packId === 'pack1'
+    && Boolean(imported.library[0].thumbnail)
     && imported.filter.length >= 3,
   `custom pack import registers its blocks in the library and pack filter (${JSON.stringify(imported)})`);
 
@@ -442,7 +618,7 @@ try {
     await new Promise((resolve) => setTimeout(resolve, 500));
   });
   const customGl = await capture('custom-gl2.png');
-  await page.evaluate(async () => { window.__scene3d.setRendererMode('cpu'); await new Promise((r) => setTimeout(r, 700)); });
+  await page.evaluate(async () => { window.__scene3d.setRendererMode('cpu'); await new Promise((r) => setTimeout(r, 700)); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); });
   const customCpu = await capture('custom-cpu.png');
   const customCmp = compare(customGl, customCpu);
   metrics.customParity = customCmp;
@@ -473,9 +649,9 @@ try {
   });
   check(snapshot.packId === 'pack1' && snapshot.pack?.folder === 'voxel-packs/pack1'
     && snapshot.objectPalette.includes('minecraft:custom_check')
-    && snapshot.blockType?.textures?.top?.includes('voxel-packs/pack1/')
-    && snapshot.filePaths.filter((path) => path.startsWith('voxel-packs/pack1/')).length >= 3,
-  `project snapshot stores pack metadata, block definition and texture files (${JSON.stringify({ packId: snapshot.packId, palette: snapshot.objectPalette, blockType: snapshot.blockType, files: snapshot.filePaths.filter((p) => p.startsWith('voxel-packs/')) })} )`);
+    && snapshot.blockType?.model?.cubeFaces?.top?.textureRef?.includes('voxel-packs/pack1/')
+    && snapshot.filePaths.filter((path) => path.startsWith('voxel-packs/pack1/')).length >= 4,
+  `project snapshot stores pack metadata, compiled block model and source files (${JSON.stringify({ packId: snapshot.packId, palette: snapshot.objectPalette, blockType: snapshot.blockType?.model?.cubeFaces?.top, files: snapshot.filePaths.filter((p) => p.startsWith('voxel-packs/')) })} )`);
 
   // Reload snapshot in a clean scene; pack metadata, blocks and textures return.
   await page.evaluate(async (snap) => {
@@ -509,6 +685,101 @@ try {
     && reloaded.textures.refs.some((ref) => ref.includes('voxel-packs/pack1/'))
     && reloaded.render.retained === true,
   `reloading the project restores uploaded pack blocks and rendered textures (${JSON.stringify(reloaded)})`);
+
+  // Complex block models + transparency grouping in one live volume:
+  // rails, bed, bell, stairs, fence, door, trapdoor, torch, glass, water,
+  // leaves and stone behind glass. Both backends must agree.
+  await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    ed.newProject();
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    ed.setRendererMode('webgl2');
+    ed.setRenderMode('rendered');
+    const blank = ed.addBlankVoxel({ dimensions: [10, 3, 10], name: 'Model gallery' });
+    const snap = await ed.sceneSnapshot();
+    const obj = snap.doc.objects.find((entry) => entry.id === blank.id);
+    const palette = [
+      'minecraft:stone', 'minecraft:glass', 'minecraft:rail', 'minecraft:red_bed',
+      'minecraft:bell', 'minecraft:oak_stairs', 'minecraft:oak_fence', 'minecraft:oak_door',
+      'minecraft:oak_trapdoor', 'minecraft:torch', 'minecraft:white_carpet',
+      'minecraft:grass_block', 'minecraft:oak_leaves', 'minecraft:oak_log',
+      'minecraft:oak_pressure_plate', 'minecraft:oak_button', 'minecraft:white_stained_glass',
+      'minecraft:chest', 'minecraft:trapped_chest', 'minecraft:ender_chest', 'minecraft:oak_sign',
+      'minecraft:oak_hanging_sign', 'minecraft:white_banner', 'minecraft:conduit', 'minecraft:water',
+      'minecraft:oak_planks',
+    ];
+    const cIndex = (id) => palette.indexOf(id);
+    const cells = [];
+    for (let z = 0; z < 12; z++) for (let x = 0; x < 12; x++) cells.push({ x, y: 0, z, c: 0 });
+    const rows = [
+      [3, ['glass', 'rail', 'red_bed', 'bell', 'oak_stairs', 'oak_fence', 'oak_door', 'oak_trapdoor', 'torch', 'white_carpet']],
+      [6, ['grass_block', 'oak_leaves', 'oak_log', 'oak_pressure_plate', 'oak_button', 'white_stained_glass', 'chest', 'trapped_chest', 'ender_chest', 'oak_sign']],
+      [9, ['oak_hanging_sign', 'white_banner', 'conduit', 'water', 'glass', 'white_stained_glass', 'stone', 'stone']],
+    ];
+    for (const [z, ids] of rows) {
+      ids.forEach((id, i) => cells.push({ x: i + 1, y: 1, z, c: cIndex(`minecraft:${id}`) }));
+    }
+    // solid stone wall one cell behind the transparency row so the opaque
+    // face behind glass/water has to survive in the opaque group.
+    for (let x = 4; x <= 7; x++) cells.push({ x, y: 1, z: 10, c: 0 });
+    cells.push({ x: 5, y: 2, z: 9, c: 1 });
+    obj.voxel = { dimensions: [12, 3, 12], palette, cells, cellSize: 1 };
+    await ed.loadSceneSnapshot(snap);
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    for (let i = 0; i < 150; i++) {
+      const state = ed.voxelTextureState();
+      if (!state.loading && state.layers >= 20) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    ed.setViewMode('orbit');
+    ed.home();
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    ed.setTarget(0, 1, 0);
+    ed.setView(-28, 22, 1.55);
+    // Compare the block models and transparency grouping themselves; editor
+    // outline strokes have their own fwidth implementation in each backend.
+    ed.setVoxelOutlineMode('off');
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    window.__galleryId = blank.id;
+  });
+  const galleryInfo = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    const snap = await ed.sceneSnapshot();
+    const object = snap.doc.objects.find((entry) => entry.id === window.__galleryId);
+    const m = ed.measure();
+    return {
+      palette: object?.voxel?.palette || [],
+      blockTypes: Object.keys(snap.doc.voxel.blockTypes || {}),
+      textures: ed.voxelTextureState(),
+      draws: m.render?.draws || 0,
+      retained: Boolean(m.render?.retained),
+      fallback: m.render?.fallback || null,
+    };
+  });
+  check(galleryInfo.palette.includes('minecraft:rail') && galleryInfo.palette.includes('minecraft:red_bed')
+    && galleryInfo.palette.includes('minecraft:bell') && galleryInfo.palette.includes('minecraft:oak_stairs')
+    && galleryInfo.palette.includes('minecraft:chest') && galleryInfo.palette.includes('minecraft:oak_sign')
+    && galleryInfo.palette.includes('minecraft:white_banner')
+    && galleryInfo.blockTypes.length >= 22
+    && galleryInfo.textures.refs.some((ref) => ref.includes('rail/normal'))
+    && galleryInfo.textures.refs.some((ref) => ref.includes('entity/bed/red'))
+    && galleryInfo.textures.refs.some((ref) => ref.includes('entity/chest/normal'))
+    && galleryInfo.textures.refs.some((ref) => ref.includes('bell_side'))
+    && galleryInfo.textures.refs.some((ref) => ref.includes('white_wool'))
+    && galleryInfo.retained && galleryInfo.draws >= 10 && !galleryInfo.fallback,
+  `model gallery compiles rails/beds/bells/chests/signs plus transparent groups as separate draws (${JSON.stringify({ blockTypes: galleryInfo.blockTypes.length, draws: galleryInfo.draws, layers: galleryInfo.textures.layers, fallback: galleryInfo.fallback })})`);
+  const galleryGl = await capture('models-gl2.png');
+  let galleryBlue = 0;
+  for (let i = 0; i < galleryGl.data.length; i += 4) {
+    if (galleryGl.data[i + 2] > galleryGl.data[i] + 24 && galleryGl.data[i + 2] > galleryGl.data[i + 1] + 10 && galleryGl.data[i + 2] > 90) galleryBlue += 1;
+  }
+  check(galleryBlue > 200, `water renders with its blue tint in the live gallery (${galleryBlue} blue pixels)`);
+  await page.evaluate(async () => { window.__scene3d.setRendererMode('cpu'); await new Promise((r) => setTimeout(r, 1800)); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); });
+  const galleryCpu = await capture('models-cpu.png');
+  const galleryCmp = compare(galleryGl, galleryCpu);
+  metrics.modelGalleryParity = galleryCmp;
+  check(galleryCmp.mae < 10 && galleryCmp.pctOver < 5,
+    `CPU and WebGL2 agree on the model + transparency gallery (${JSON.stringify(galleryCmp)})`);
 
   await page.close();
 } finally {

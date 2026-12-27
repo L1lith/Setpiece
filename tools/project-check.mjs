@@ -22,8 +22,11 @@ const OUT = 'out/project-check';
 const WEB = join(OUT, 'web');
 const WEB_URL = `${OUT}/web`;
 const root = process.cwd();
-const overallMs = 90_000;
-const stepMs = 20_000;
+// Software SwiftShader can spend tens of seconds compositing the embedded
+// water-demo iframe and its screenshots on a busy CI host; these budgets are
+// still short enough to fail a real hang.
+const overallMs = 240_000;
+const stepMs = 45_000;
 
 const TYPES = {
   '.html': 'text/html; charset=utf-8',

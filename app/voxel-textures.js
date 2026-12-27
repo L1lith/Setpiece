@@ -69,14 +69,22 @@ export async function decodeVoxelTextureBytes(bytes, mime = 'image/png') {
 }
 
 function averageColour(image) {
-  if (!image?.data?.length) return { avg: '#9aa0a6', chroma: 0 };
+  if (!image?.data?.length) return { avg: '#9aa0a6', chroma: 0, alphaMode: 'opaque' };
   let r = 0;
   let g = 0;
   let b = 0;
   let chroma = 0;
   let count = 0;
+  let visible = 0;
+  let semi = 0;
+  let transparent = 0;
   for (let i = 0; i < image.data.length; i += 4) {
-    if (image.data[i + 3] < 24) continue;
+    const alpha = image.data[i + 3];
+    if (alpha < 250) transparent += 1;
+    if (alpha > 13 && alpha < 250) semi += 1;
+    if (alpha < 24) continue;
+    visible += 1;
+    if (alpha >= 24) count += 1;
     const red = image.data[i];
     const green = image.data[i + 1];
     const blue = image.data[i + 2];
@@ -84,22 +92,47 @@ function averageColour(image) {
     g += green;
     b += blue;
     chroma += (Math.max(red, green, blue) - Math.min(red, green, blue)) / 255;
-    count += 1;
   }
-  if (!count) return { avg: '#9aa0a6', chroma: 0 };
+  if (!count) return { avg: '#9aa0a6', chroma: 0, alphaMode: 'opaque' };
+  let alphaMode = 'opaque';
+  if (transparent > 0) {
+    // Binary-ish alpha (leaves, rails, glass frames) is cutout; a meaningful
+    // fraction of intermediate pixels (water, stained glass, ice) blends.
+    alphaMode = semi > Math.max(8, visible * 0.08) ? 'translucent' : 'cutout';
+  }
   return {
     avg: `#${[r / count, g / count, b / count].map((value) => (
       Math.max(0, Math.min(255, Math.round(value))).toString(16).padStart(2, '0')
     )).join('')}`,
     chroma: chroma / count,
+    alphaMode,
   };
+}
+
+// Animated Java block textures (water_still, lava_still, fire_0,
+// campfire_fire, portal, ...) are vertical strips of square frames. Sampling
+// the whole strip into one square smears every frame together; use the first
+// square frame instead, matching the model UVs which cover one 16x16 frame.
+function firstTextureFrame(image) {
+  const width = Math.max(1, Number(image?.width) || 0);
+  const height = Math.max(1, Number(image?.height) || 0);
+  if (height > width && height % width === 0) {
+    return {
+      width,
+      height: width,
+      data: image.data.subarray(0, width * width * 4),
+      frames: height / width,
+    };
+  }
+  return image;
 }
 
 function resampleFlippedY(image, size) {
   const out = new Uint8ClampedArray(size * size * 4);
-  const sw = Math.max(1, image.width);
-  const sh = Math.max(1, image.height);
-  const src = image.data;
+  const frame = firstTextureFrame(image);
+  const sw = Math.max(1, frame.width);
+  const sh = Math.max(1, frame.height);
+  const src = frame.data;
   for (let y = 0; y < size; y++) {
     const sy = Math.min(sh - 1, Math.floor(((size - 1 - y) * sh) / size));
     for (let x = 0; x < size; x++) {
@@ -133,9 +166,10 @@ export async function buildVoxelTextureSet(refs, {
     try {
       const bytes = await loadBytes(ref);
       if (!bytes) continue;
-      const image = await decodeVoxelTextureBytes(bytes);
+      const decoded = await decodeVoxelTextureBytes(bytes);
+      const image = firstTextureFrame(decoded);
       const stats = averageColour(image);
-      pixelCache.set(ref, { ...image, avg: stats.avg, chroma: stats.chroma });
+      pixelCache.set(ref, { ...image, avg: stats.avg, chroma: stats.chroma, alphaMode: stats.alphaMode });
     } catch (error) {
       console.warn('voxel texture failed', ref, error?.message || error);
       pixelCache.set(ref, { failed: true });
@@ -158,6 +192,7 @@ export async function buildVoxelTextureSet(refs, {
       data: resampleFlippedY(image, layerSize),
       avg: image.avg,
       chroma: image.chroma,
+      alphaMode: image.alphaMode || 'opaque',
     };
     layers.push(layer);
     byKey.set(ref, layer);

@@ -3153,7 +3153,7 @@ Each of these was a real bug. Do not reintroduce them.
        Shoeboxam, derived from Soar49's public-domain Soartex textures). It is
        checked into `app/voxel-blocks/invictus/` with `LICENSE`,
        `LICENSE_CC_BY_NC_SA.md`, `PACK_README.md` and a manifest of 1206 blocks
-       / 931 block PNGs. `engine/src/voxel-pack.js` parses Java packs
+       / 924 referenced texture files. `engine/src/voxel-pack.js` parses Java packs
        (blockstates, model parents, face textures, lang) and Bedrock packs
        (`textures/blocks`, `terrain_texture.json`), strips a wrapping folder and
        exposes every block PNG as a block even when its blockstate/model is
@@ -3198,17 +3198,92 @@ Each of these was a real bug. Do not reintroduce them.
        scrollbar to a sliver); the check asserts every entry exists, row 2
        starts at least 2 px below row 1's bottom and scrolling reaches the last
        block.
-     - Measured by `tools/voxel-blocks-check.mjs` (34 assertions): bundled pack
-       1206 blocks / 931 PNGs on disk, Java and Bedrock parser probes, block-ID
-       schema round-trip, tint/skip-colour rules, UV orientation on every cube
-       face, full-list scrolling/non-overlap, custom pack upload and snapshot
-       reload, CPU/WebGL2 parity MAE 0.127 / 0.028 % >48 on the grass cube and
-       MAE 1.001 / 0.056 % >48 on the uploaded checker/blue custom pack.
-       Remaining limits: the color field still uses the browser's native colour
-       input (an app-wide HSV picker + eyedropper is the next UI pass),
-       runtime/Lili voxel rendering still ignores block textures, and UVs for
-       arbitrary partial shapes stretch one tile across each face instead of
-       using world-scale tiling.
+     - Measured by `tools/voxel-blocks-check.mjs` (61 assertions): bundled pack
+       1206 blocks / 924 referenced texture files, Java and Bedrock parser
+       probes, block-ID schema round-trip, tint/skip-colour rules, UV
+       orientation on every cube face, full-list scrolling/non-overlap, custom
+       pack upload and snapshot reload, model compilation and transparent
+       grouping (218), CPU/WebGL2 parity on the grass cube and uploaded pack,
+       and a live 12x3x12 model/transparency gallery (runs, bed, bell, stairs,
+       fence, door, trapdoor, torch, chest, signs, banner, heads, pot, conduit,
+       glass, water, leaves, captured in Rendered style without editor
+       grid/outlines): MAE 3.56 / 2.60 % >48 on content pixels. The
+       colour field still uses the browser's native colour input (an app-wide
+       HSV picker + eyedropper is the next UI pass), runtime/Lili voxel
+       rendering still ignores block textures, and UVs for arbitrary partial
+       shapes stretch one tile across each face instead of using world-scale
+       tiling.
+
+218. **Voxel blocks compile from layered Java model data, block-entity shapes
+     are synthesised, and transparent blocks render in per-block meshes.**
+     - `engine/src/voxel-models.js` is a clean-room Minecraft Java model
+       compiler over ordered layers: base vanilla (`app/voxel-blocks/base/`,
+       1105 states, 2242 models, 1083 fallback textures, `NOTICE.md`),
+       bundled Invictus (`app/voxel-blocks/invictus/data.json`, 324 states,
+       1284 models, 1024 texture refs including entity textures), then uploaded
+       project packs. It handles blockstate variants and multipart selection,
+       parent chains, `#alias` (and alias values written without `#`), element
+       and model x/y/z rotations, `rescale`, face UV rotation, `uvlock`, face
+       `cullface`, `tintindex`, and the full-cube fast path. 1105 of 1112 block
+       IDs compile: 392 full cubes and 713 complex models; the only failures
+       are the six invisible placeholders (`air`, `barrier`, `light`,
+       `structure_void`, `void_air`, `cave_air`) and one orphan Invictus model
+       (`smooth_quartz_slab_top`). 23 blocks still use the particle-texture
+       fallback cube (water/lava, shulker boxes, portals, moving piston, bubble
+       column); all named shape failures (rails, beds, bells, stairs, fences,
+       doors, trapdoors, torches, chests, signs, banners, heads, pots, conduit,
+       campfires) have geometry.
+     - Multipart defaults must describe the unmentioned state. Connection
+       booleans (`north/east/south/west`) default to `false` (fence/iron-bar
+       post only), walls default `up=true` and sides `none`, redstone wire
+       defaults `none` (dot); campfires default `lit=true` while furnaces and
+       lamps stay `lit=false`. Using the first allowed condition value
+       connected every fence to all four sides and gave walls no post.
+     - Block-entity-like blocks have synthetic models built from their own
+       atlases: beds compress the two-block head/foot/leg model into one voxel
+       cell using the colour's `entity/bed/<colour>` texture; chests use the
+       body/lid/latch UV unwrap from `entity/chest/{normal,trapped,ender}`;
+       bells append a bell body (posts/bar frames only exist in the block
+       model) using the bell textures; signs build board/post/chain
+       silhouettes from matching wood planks; banners use the colour's wool;
+       skulls/heads use the standard 8x8x8 head cube mapped to the skeleton
+       (64x32), wither, zombie (64x64), creeper and Steve entity skins;
+       decorated pots are a two-box pot; conduit is a centred small cube.
+       Textures are parsed from `block/` and the needed `entity/` folders, and
+       uploaded packs persist only those entity textures they supply.
+     - Animated Java textures (`water_still`, `lava_still`, `fire_0`,
+       `campfire_fire`, portals) are vertical frame strips; the texture packer
+       crops the first square frame instead of squashing the whole strip into
+       one layer. Water/lava have no `tintindex`, so the block table applies the
+       fixed render-layer tint (water `#3f76e4`) only when the sampled texture
+       chroma is below 0.13, the same grayscale gate as leaves/grass.
+     - **Transparent grouping is per block ID and separated from opaque.**
+       `voxelRequiresGroups` routes any volume containing a non-opaque block or
+       a non-cube model through `voxelMeshGroups`; all-opaque full-cube volumes
+       keep the fast path. Opaque cells form one `opaque` group; every
+       non-opaque block value gets its own group tagged `cutout` or
+       `translucent`. Groups draw opaque -> cutout -> translucent, with
+       translucent groups sorted far-to-near by centroid; retained WebGL2 sets
+       translucent depth writes off and blending on, opaque/cutout depth writes
+       on; the CPU grouped rasteriser shares one depth target with the same
+       order. Cube face culling keeps an opaque face behind a transparent
+       neighbour (that face is what you see through glass/water), removes a
+       transparent face against an opaque neighbour, merges faces between the
+       same transparent block ID, and keeps both faces between different
+       transparent IDs. This removes the "see through the whole mesh" holes
+       while preserving normal face culling. Model faces lying exactly on a
+       cell boundary and facing a full opaque neighbour are culled by their
+       transformed normal/positions, fixing z-fighting where bed/stairs/rail
+       bottoms sat coplanar with the floor.
+     - `tools/voxel-blocks-check.mjs` (61 assertions) covers the compiler
+       shapes (rails, beds in two colours, bells, stairs, fences, doors, chests,
+       signs, banners, conduit, campfires, pots, heads, heavy core), multipart
+       defaults, boundary culling, transparent per-block grouping, animated
+       strip cropping, water tint, and live gallery CPU/WebGL2 parity. Limits:
+       neighbours do not yet switch blockstates (adjacent fences/walls/panes do
+       not connect, slabs/stairs keep one default state), double chests are not
+       assembled, signs carry a blank planks face, banners are plain wool
+       without patterns, and animated strips show only frame 0.
 
 ## Retained textured-plane runtime
 
@@ -5151,15 +5226,20 @@ interpretable.
   MAE 0.19, 0.23 % over 48). The comparison draws `#view`, `#gl-view` and
   `#overlay-view` inside the render frame; a headless page screenshot can return
   a blank desynchronized `#view` after a renderer switch.
-- Voxel block/texture-pack checks: `node tools/voxel-blocks-check.mjs` (34
+- Voxel block/texture-pack checks: `node tools/voxel-blocks-check.mjs` (61
   assertions) covers Java/Bedrock pack parsing, block IDs vs arbitrary colour
   palette values, per-face tiles, grayscale-only biome tints and Minecraft face
   UV orientation, the bundled Invictus manifest/license/texture files, the full
   block library scroll/non-overlap layout, Voxel Studio search and selection,
-  textured WebGL2/CPU parity (grass MAE 0.127 / 0.028 % >48; custom pack MAE
-  1.001 / 0.056 % >48), real file-input upload of a Java pack zip, voxel-packs/
-  project-file persistence and snapshot reload restoring the pack, block
-  definitions and textures.
+  textured WebGL2/CPU parity, real file-input upload of a Java pack zip,
+  voxel-packs/project-file persistence and snapshot reload restoring the pack,
+  block definitions and textures. It also compiles representative complex
+  models and block-entity synthetics (rails, beds, bells, stairs, fences, doors,
+  chests, signs, banners, campfires, pots, conduit, heads), checks animated
+  strip cropping and water tint, verifies opaque-face retention and per-block
+  transparent grouping in the mesher, and renders a 12x3x12 live gallery of
+  blocks, glass, water and a stone wall behind them with CPU/WebGL2 parity
+  (MAE 3.56, 2.60 % >48 on content pixels, Rendered style without editor grid/outlines).
 
 - Embedded-raster SVG checks: `node tools/svg-image-check.mjs` uploads
   `corpus/user/1796935015205-bluemountain.svg` into the scene editor and loads

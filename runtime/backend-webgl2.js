@@ -309,6 +309,7 @@ function meshFragmentSource(mode, lit = false) {
   uniform vec3 u_voxel_half_extent;
   uniform float u_voxel_mesh;
   uniform float u_voxel_textured;
+  uniform float u_voxel_alpha_mode;
   uniform sampler2DArray u_voxel_textures;
   in vec2 v_bary;
   in vec2 v_voxel;
@@ -346,6 +347,7 @@ function meshFragmentSource(mode, lit = false) {
   uniform vec3 u_voxel_half_extent;
   uniform float u_voxel_mesh;
   uniform float u_voxel_textured;
+  uniform float u_voxel_alpha_mode;
   uniform sampler2DArray u_voxel_textures;
   in vec2 v_bary;
   in vec2 v_voxel;
@@ -374,9 +376,11 @@ function meshFragmentSource(mode, lit = false) {
     float alpha = u_voxel_mesh > 0.5 ? u_opacity : v_color.a * u_opacity;
     if (u_voxel_textured > 0.5 && v_voxel.x >= -0.5) {
       vec4 texel = texture(u_voxel_textures, vec3(v_uv, floor(v_voxel.x + 0.5)));
-      if (texel.a < 0.05) discard;
+      float alphaCutoff = u_voxel_alpha_mode > 1.5 ? 0.02 : (u_voxel_alpha_mode > 0.5 ? 0.5 : 0.02);
+      if (texel.a < alphaCutoff) discard;
       colour = texel.rgb;
       if (mod(floor(v_voxel.y / 4.0), 2.0) > 0.5) colour *= v_color.rgb;
+      if (u_voxel_alpha_mode > 1.5) alpha = texel.a * u_opacity;
     }
     if (u_voxel_outline_mode > 0.5) {
       float mask = floor(v_color.a + 0.5);
@@ -431,7 +435,7 @@ function meshFragmentSource(mode, lit = false) {
         vec3 outlineColour = lum > 0.42 ? vec3(0.025, 0.03, 0.035) : vec3(0.96, 0.97, 0.98);
         colour = mix(colour, outlineColour, strength);
       }
-      alpha = u_opacity;
+      if (u_voxel_alpha_mode < 1.5) alpha = u_opacity;
     }
     outColor = finishMeshColor(colour, alpha);
   }`;
@@ -557,6 +561,7 @@ export function createWebGL2Backend(canvas, options = {}) {
       voxelHalfExtent: gl.getUniformLocation(program, 'u_voxel_half_extent'),
       voxelMesh: gl.getUniformLocation(program, 'u_voxel_mesh'),
       voxelTextured: gl.getUniformLocation(program, 'u_voxel_textured'),
+      voxelAlphaMode: gl.getUniformLocation(program, 'u_voxel_alpha_mode'),
       voxelTextures: gl.getUniformLocation(program, 'u_voxel_textures'),
     };
   }
@@ -976,9 +981,12 @@ export function createWebGL2Backend(canvas, options = {}) {
         gl.bindVertexArray(object.mesh.vao);
         // Opaque meshes write alpha 1; skipping the blend unit saves a per-pixel
         // read-modify-write on large material floors (software GL measured ~1.5x
-        // faster). Semi-transparent meshes keep blending.
-        if ((Number(object.opacity ?? 1)) >= 0.999) gl.disable(gl.BLEND);
-        else gl.enable(gl.BLEND);
+        // faster). Semi-transparent meshes keep blending, and translucent voxel
+        // groups blend against the opaque depth buffer without writing depth.
+        const wantsBlend = object.blend === true || (Number(object.opacity ?? 1)) < 0.999;
+        if (wantsBlend) gl.enable(gl.BLEND);
+        else gl.disable(gl.BLEND);
+        gl.depthMask(object.depthWrite === false ? false : true);
         gl.activeTexture(gl.TEXTURE1);
         gl.bindTexture(gl.TEXTURE_2D_ARRAY, voxelTextureArray || ensureDummyVoxelTexture());
         gl.activeTexture(gl.TEXTURE0);
@@ -993,6 +1001,7 @@ export function createWebGL2Backend(canvas, options = {}) {
         if (meshUniforms.voxelHalfExtent != null) gl.uniform3fv(meshUniforms.voxelHalfExtent, object.voxelHalfExtent || [0, 0, 0]);
         if (meshUniforms.voxelMesh != null) gl.uniform1f(meshUniforms.voxelMesh, object.voxel ? 1 : 0);
         if (meshUniforms.voxelTextured != null) gl.uniform1f(meshUniforms.voxelTextured, object.voxelTextured ? 1 : 0);
+        if (meshUniforms.voxelAlphaMode != null) gl.uniform1f(meshUniforms.voxelAlphaMode, Number(object.voxelAlphaMode) || 0);
         if (object.material) {
           const colours = materialColors(object.material);
           const angle = (Number(object.material.rotation) || 0) * Math.PI / 180;

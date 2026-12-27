@@ -7,6 +7,8 @@
 // The mesher and the CPU/GPU renderers all consume the table built here, so
 // colours and textures follow the same rules in every backend.
 
+import { blockTintForId } from './voxel-models.js';
+
 const FACE_NAMES = ['top', 'bottom', 'front', 'back', 'left', 'right'];
 
 function normaliseHex(value, fallback = '#000000') {
@@ -70,6 +72,10 @@ export function normalizeVoxelBlockDefinition(id, entry) {
   };
   if (out.color == null) delete out.color;
   if (tints) out.tints = tints;
+  if (entry.model && typeof entry.model === 'object') {
+    try { out.model = JSON.parse(JSON.stringify(entry.model)); } catch {}
+  }
+  if (typeof entry.renderTypeHint === 'string' && entry.renderTypeHint) out.renderTypeHint = entry.renderTypeHint;
   if (typeof entry.packId === 'string' && entry.packId) out.packId = entry.packId;
   if (typeof entry.license === 'string' && entry.license) out.license = entry.license;
   if (entry.translucent === true) out.translucent = true;
@@ -107,6 +113,9 @@ export function normalizeVoxelPackManifest(entry, fallbackId = 'pack') {
     source: typeof entry.source === 'string' ? entry.source : null,
     kind: entry.kind === 'bedrock' ? 'bedrock' : (entry.kind === 'java' ? 'java' : 'folders'),
     folder: typeof entry.folder === 'string' ? entry.folder : null,
+    blockIds: Array.isArray(entry.blockIds)
+      ? [...new Set(entry.blockIds.filter((id) => typeof id === 'string'))]
+      : blocks.map((block) => block.id),
     blocks,
   };
 }
@@ -147,37 +156,115 @@ export function buildVoxelBlockTable(volume, blockTypes = {}, textureSet = null)
   const palette = Array.isArray(volume?.palette) ? volume.palette : [];
   const byKey = textureSet?.byKey instanceof Map ? textureSet.byKey : null;
   const cache = new Map();
+  const FACE_NAMES = ['top', 'bottom', 'front', 'back', 'left', 'right'];
+  const layerFor = (ref) => (ref && byKey ? byKey.get(ref) || null : null);
+  const alphaRank = { opaque: 0, cutout: 1, translucent: 2 };
+  const combineAlpha = (current, next) => (alphaRank[next] > alphaRank[current] ? next : current);
+
   const resolveValue = (value, fallbackColor = '#9aa0a6') => {
     const key = normalizeVoxelPaletteValue(value, fallbackColor);
     if (cache.has(key)) return cache.get(key);
     let colorHex = normaliseHex(key, fallbackColor);
-    const tiles = {
-      top: -1, bottom: -1, front: -1, back: -1, left: -1, right: -1,
-    };
-    const tints = {
-      top: null, bottom: null, front: null, back: null, left: null, right: null,
-    };
+    const tiles = { top: -1, bottom: -1, front: -1, back: -1, left: -1, right: -1 };
+    const tints = { top: null, bottom: null, front: null, back: null, left: null, right: null };
     let definition = null;
+    let model = null;
+    let fullCube = true;
+    let renderType = 'opaque';
+    let quads = null;
+    let faceColors = null;
     if (!isVoxelColorValue(key)) {
       definition = blockTypes?.[key] || null;
       colorHex = normaliseHex(definition?.color, '#9aa0a6');
-      for (const face of FACE_NAMES) {
-        const ref = blockFaceTexture(definition, face);
-        const layer = ref && byKey ? byKey.get(ref) : null;
-        if (layer) {
-          tiles[face] = layer.index;
-          if (definition?.color == null) colorHex = normaliseHex(layer.avg, colorHex);
-          const tintHex = definition?.tints?.[face] || definition?.tints?.all || null;
-          // Only multiply the texture when it is itself near-grayscale: packs
-          // that bake colour into the leaf/grass pixels must stay untouched.
-          if (tintHex && (layer.chroma == null || layer.chroma < 0.13)) {
-            tints[face] = voxelColorChannels(tintHex, '#77ab2f');
+      model = definition?.model && typeof definition.model === 'object' ? definition.model : null;
+      if (model) {
+        fullCube = model.fullCube === true;
+        let hint = null;
+        let alphaMode = 'opaque';
+        let decodedAny = false;
+        if (fullCube && model.cubeFaces) {
+          faceColors = {};
+          const fixedTint = blockTintForId(key);
+          for (const face of FACE_NAMES) {
+            const source = model.cubeFaces[face];
+            if (!source) continue;
+            const layer = layerFor(source.textureRef);
+            if (layer) {
+              tiles[face] = layer.index;
+              decodedAny = true;
+              alphaMode = combineAlpha(alphaMode, layer.alphaMode || 'opaque');
+              if (definition?.color == null) colorHex = normaliseHex(layer.avg, colorHex);
+            }
+            if (source.tint) tints[face] = source.tint;
+            else if (fixedTint && layer && (layer.chroma == null || layer.chroma < 0.13)) {
+              // Water and similar fixed-tint blocks have no tintindex in the
+              // model; their still textures are grayscale and the biome/environment
+              // tint comes from the render layer.
+              tints[face] = voxelColorChannels(fixedTint);
+            }
+            faceColors[face] = tints[face] || null;
+          }
+          const hintBlock = definition?.renderTypeHint || model.renderTypeHint || null;
+          const inferred = blockRenderTypeHintFor(definition, key, hintBlock);
+          if (inferred === 'translucent') renderType = 'translucent';
+          else if (inferred === 'cutout' && (alphaMode !== 'opaque' || !decodedAny)) renderType = 'cutout';
+          else renderType = alphaMode;
+          if (definition?.renderTypeHint && /translucent/i.test(String(definition.renderTypeHint))) renderType = 'translucent';
+        } else {
+          fullCube = false;
+          quads = [];
+          const fixedTint = blockTintForId(key);
+          for (const quad of model.quads || []) {
+            const layer = layerFor(quad.textureRef);
+            if (layer) {
+              decodedAny = true;
+              alphaMode = combineAlpha(alphaMode, layer.alphaMode || 'opaque');
+              if (definition?.color == null) colorHex = normaliseHex(layer.avg, colorHex);
+            }
+            const fallbackTint = fixedTint && layer && (layer.chroma == null || layer.chroma < 0.13)
+              ? voxelColorChannels(fixedTint)
+              : null;
+            quads.push({
+              positions: quad.positions,
+              normal: quad.normal,
+              uvs: quad.uvs,
+              tile: layer ? layer.index : -1,
+              tint: quad.tint || fallbackTint,
+              face: quad.face,
+            });
+          }
+          const hint = definition?.renderTypeHint || model.renderTypeHint || null;
+          const inferred = blockRenderTypeHintFor(definition, key, hint);
+          if (inferred === 'translucent') renderType = 'translucent';
+          else if (inferred === 'cutout' && (alphaMode !== 'opaque' || !decodedAny)) renderType = 'cutout';
+          else renderType = alphaMode;
+          if (definition?.renderTypeHint && /translucent/i.test(String(definition.renderTypeHint))) renderType = 'translucent';
+        }
+      } else {
+        // Legacy face-texture definition (saved scenes and old manifest blocks):
+        // build a cube entry with per-face tiles and grayscale-gated tints.
+        for (const face of FACE_NAMES) {
+          const ref = blockFaceTexture(definition, face);
+          const layer = layerFor(ref);
+          if (layer) {
+            tiles[face] = layer.index;
+            if (definition?.color == null) colorHex = normaliseHex(layer.avg, colorHex);
+            const tintHex = definition?.tints?.[face] || definition?.tints?.all || null;
+            if (tintHex && (layer.chroma == null || layer.chroma < 0.13)) {
+              tints[face] = voxelColorChannels(tintHex, '#77ab2f');
+            }
           }
         }
+        const hint = blockRenderTypeHintFor(definition, key, null);
+        renderType = hint === 'translucent' ? 'translucent' : (hint === 'cutout' ? 'cutout' : 'opaque');
+        faceColors = tints;
       }
     }
     let tinted = false;
     for (const face of FACE_NAMES) if (tints[face]) tinted = true;
+    if (quads) {
+      for (const quad of quads) if (quad.tint) { tinted = true; break; }
+    }
     const entry = {
       value: key,
       color: voxelColorChannels(colorHex, '#9aa0a6'),
@@ -185,8 +272,13 @@ export function buildVoxelBlockTable(volume, blockTypes = {}, textureSet = null)
       tiles,
       tints,
       tinted,
-      textured: FACE_NAMES.some((face) => tiles[face] >= 0),
+      textured: FACE_NAMES.some((face) => tiles[face] >= 0) || Boolean(quads?.some((quad) => quad.tile >= 0)),
       translucent: definition?.translucent === true,
+      model,
+      fullCube,
+      renderType,
+      quads,
+      cubeFaces: model?.fullCube ? model.cubeFaces : null,
     };
     cache.set(key, entry);
     return entry;
@@ -196,6 +288,18 @@ export function buildVoxelBlockTable(volume, blockTypes = {}, textureSet = null)
   return table;
 }
 
+function blockRenderTypeHintFor(definition, blockId, compileHint) {
+  const rawHint = definition?.renderTypeHint || compileHint || '';
+  if (/translucent/i.test(rawHint)) return 'translucent';
+  if (/cutout/i.test(rawHint)) return 'cutout';
+  const bare = String(blockId || '').replace(/^[^:]+:/, '');
+  if (/^(water|flowing_water|bubble_column|ice|packed_ice|frosted_ice|slime_block|honey_block|tinted_glass|nether_portal)$/.test(bare)
+    || /stained_glass(_pane)?$/.test(bare) || /(^|_)portal$/.test(bare)) return 'translucent';
+  if (/(^|_)glass($|_pane$)/.test(bare) || /leaves$/.test(bare) || /(^|_)(rail|powered_rail|detector_rail|activator_rail)$/.test(bare)
+    || /(^|_)(door|trapdoor|torch|lantern|cobweb|vine|lily_pad|sapling)$/.test(bare)) return 'cutout';
+  return null;
+}
+
 export function voxelBlockTableSignature(table, textureVersion = 0) {
   const parts = [`tv${textureVersion}`];
   for (const entry of table || []) {
@@ -203,7 +307,8 @@ export function voxelBlockTableSignature(table, textureVersion = 0) {
     const tiles = entry.tiles || {};
     const tints = entry.tints || {};
     const tintKey = (rgb) => (rgb ? rgb.map((value) => Math.round(value * 255)).join(',') : '');
-    parts.push(`${entry.value}:${entry.colorHex}:${tiles.top},${tiles.bottom},${tiles.front},${tiles.back},${tiles.left},${tiles.right}:${tintKey(tints.top)};${tintKey(tints.bottom)};${tintKey(tints.front)};${tintKey(tints.back)};${tintKey(tints.left)};${tintKey(tints.right)}`);
+    const quadKey = entry.quads ? `q${entry.quads.length}:${entry.quads.map((quad) => `${quad.tile}/${quad.tint ? tintKey(quad.tint) : ''}`).join(',')}` : '';
+    parts.push(`${entry.value}:${entry.colorHex}:${tiles.top},${tiles.bottom},${tiles.front},${tiles.back},${tiles.left},${tiles.right}:${tintKey(tints.top)};${tintKey(tints.bottom)};${tintKey(tints.front)};${tintKey(tints.back)};${tintKey(tints.left)};${tintKey(tints.right)}:${entry.renderType}:${quadKey}`);
   }
   return parts.join('|');
 }

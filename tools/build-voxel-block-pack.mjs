@@ -2,12 +2,13 @@
 // Build the bundled default voxel block pack from a Java resource pack checkout.
 // Usage: node tools/build-voxel-block-pack.mjs <packDir> <outDir>
 
-import { cpSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { parseVoxelTexturePack, voxelPackTextureFiles } from '../engine/src/voxel-pack.js';
+import { parseVoxelModelPack } from '../engine/src/voxel-models.js';
 import { decodePNG } from '../engine/src/png-decode.js';
 
-const source = resolve(process.argv[2] || '/tmp/Invictus_Textures');
+const source = resolve(process.argv[2] || (existsSync('out/_sources/Invictus_Textures') ? 'out/_sources/Invictus_Textures' : '/tmp/Invictus_Textures'));
 const outDir = resolve(process.argv[3] || 'app/voxel-blocks/invictus');
 
 function walk(dir, base = dir, files = []) {
@@ -25,6 +26,14 @@ const includeRoots = [
   'assets/minecraft/blockstates',
   'assets/minecraft/models/block',
   'assets/minecraft/textures/block',
+  'assets/minecraft/textures/entity/chest',
+  'assets/minecraft/textures/entity/bell',
+  'assets/minecraft/textures/entity/shulker',
+  'assets/minecraft/textures/entity/banner',
+  'assets/minecraft/textures/entity/bed',
+  'assets/minecraft/textures/entity/skeleton',
+  'assets/minecraft/textures/entity/zombie',
+  'assets/minecraft/textures/entity/creeper',
 ];
 const entries = new Map();
 for (const root of includeRoots) {
@@ -34,6 +43,10 @@ for (const root of includeRoots) {
 }
 const langFile = join(source, 'assets/minecraft/lang/en_us.json');
 try { entries.set('assets/minecraft/lang/en_us.json', new Uint8Array(readFileSync(langFile))); } catch {}
+for (const name of ['steve.png', 'alex.png']) {
+  const file = join(source, 'assets/minecraft/textures/entity', name);
+  try { entries.set(`assets/minecraft/textures/entity/${name}`, new Uint8Array(readFileSync(file))); } catch {}
+}
 
 const averageCache = new Map();
 function averageColor(file, bytes) {
@@ -77,13 +90,18 @@ if (!manifest.blocks.length || !entries.size) {
 }
 
 const files = voxelPackTextureFiles(manifest);
+const modelData = parseVoxelModelPack(entries);
+const blockPngs = [...entries.keys()].filter((path) => /^assets\/minecraft\/textures\/block\/.+\.png$/i.test(path));
+const modelTextures = Object.values(modelData.textures || {}).filter(Boolean);
+const copyFiles = [...new Set([...files, ...blockPngs, ...modelTextures])].sort();
 mkdirSync(outDir, { recursive: true });
-for (const rel of files) {
+for (const rel of copyFiles) {
   const from = join(source, rel);
   const to = join(outDir, rel);
   mkdirSync(dirname(to), { recursive: true });
   cpSync(from, to);
 }
+writeFileSync(join(outDir, 'data.json'), JSON.stringify(modelData));
 for (const extra of ['LICENSE', 'LICENSE_CC_BY_NC_SA.md', 'README.md']) {
   const from = join(source, extra);
   try {
@@ -94,6 +112,8 @@ mkdirSync(outDir, { recursive: true });
 writeFileSync(join(outDir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
 console.log(JSON.stringify({
   blocks: manifest.blocks.length,
-  textures: files.length,
+  textures: copyFiles.length,
+  states: Object.keys(modelData.states).length,
+  models: Object.keys(modelData.models).length,
   sample: manifest.blocks.slice(0, 5),
 }, null, 2));

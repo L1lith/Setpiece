@@ -27,6 +27,9 @@ import {
   voxelChunkMeshPacked,
   voxelChunkKey,
   registerVoxelMeshStats,
+  voxelRequiresGroups,
+  voxelMeshGroups,
+  packVoxelGroupAttributes,
 } from '../engine/src/voxel.js';
 import { voxelVolumeEditInfo, voxelVolumeToken } from '../engine/src/voxel-edit.js';
 import {
@@ -473,6 +476,9 @@ export function createSceneGL2Renderer(canvas, options = {}) {
   }
 
   function disposeVoxelResources(record) {
+    if (record?.mode === 'groups') {
+      return (record.groups || []).map((group) => group.resource).filter(Boolean);
+    }
     return record?.resource ? [record.resource] : [];
   }
 
@@ -513,6 +519,64 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     const textureVersion = Number(entry?.voxelTextureVersion) || 0;
     const paletteLength = Array.isArray(volume.palette) ? volume.palette.length : 0;
     const paletteKey = blockTablePrefixKey(blockTable, paletteLength);
+
+    // Non-cube block models and transparent blocks use grouped meshes: opaque
+    // geometry stays in one opaque mesh and every transparent block id gets its
+    // own mesh/draw so alpha mode, blending and depth writes are per block type.
+    if (voxelRequiresGroups(volume, blockTable)) {
+      const recycle = disposeVoxelResources(cached);
+      const meshed = voxelMeshGroups(volume, { blockTable });
+      const groups = [];
+      for (const group of meshed.groups) {
+        if (!group.vertexCount) continue;
+        const packed = packVoxelGroupAttributes(group);
+        const resource = recycle.pop() || backend.createVoxelMesh();
+        uploadVoxelPacked(resource, packed.data, packed.vertexCount);
+        groups.push({
+          key: group.key,
+          renderType: group.renderType,
+          blockValue: group.blockValue,
+          resource,
+          data: packed.data,
+          vertexCount: packed.vertexCount,
+          faces: group.faces,
+          triangles: group.triangles,
+          centroid: group.centroid,
+          textured: group.tileIndices.some((tile) => tile >= 0),
+        });
+      }
+      for (const extra of recycle) backend.deleteMesh(extra);
+      let vertexCount = 0;
+      let faces = 0;
+      let triangles = 0;
+      for (const group of groups) {
+        vertexCount += group.vertexCount;
+        faces += group.faces;
+        triangles += group.triangles;
+      }
+      const record = {
+        volume,
+        renderKey: cacheKey,
+        paletteLength,
+        paletteKey,
+        textureVersion,
+        textured: groups.some((group) => group.textured),
+        mode: 'groups',
+        groups,
+        faces,
+        triangles,
+        vertexCount,
+        token: voxelVolumeToken(volume),
+      };
+      registerVoxelMeshStats(volume, {
+        faces,
+        vertices: vertexCount,
+        triangles,
+        voxels: volume.cells?.length || 0,
+      });
+      voxelMeshes.set(object.id, record);
+      return record;
+    }
     // Appending a palette entry (a paint click picking a new block colour)
     // changes the whole-table signature, but untouched chunks bake only the
     // entries they already referenced. Reuse them when the cached prefix of the
@@ -1058,7 +1122,39 @@ export function createSceneGL2Renderer(canvas, options = {}) {
           ],
           voxel: true,
           voxelTextured: mesh.textured === true,
+          renderType: 'opaque',
+          voxelAlphaMode: 0,
+          depthWrite: true,
+          blend: Number(entry.displayOpacity ?? entry.object.opacity ?? 1) < 0.999,
         };
+        if (mesh.mode === 'groups') {
+          const sortedGroups = (mesh.groups || []).slice();
+          const view = context.camera ? M4.multiply(context.camera.view, entry.root) : null;
+          const groupDepth = (group) => {
+            if (!view || !group.centroid) return 0;
+            return M4.transformPoint(view, group.centroid[0], group.centroid[1], group.centroid[2])[2];
+          };
+          const opaqueGroups = sortedGroups.filter((group) => group.renderType === 'opaque');
+          const cutoutGroups = sortedGroups.filter((group) => group.renderType === 'cutout');
+          const translucentGroups = sortedGroups.filter((group) => group.renderType === 'translucent')
+            .sort((a, b) => groupDepth(b) - groupDepth(a));
+          for (const group of [...opaqueGroups, ...cutoutGroups, ...translucentGroups]) {
+            const renderType = group.renderType || 'opaque';
+            objects.push({
+              ...shared,
+              mesh: group.resource,
+              record: group,
+              voxelTextured: group.textured === true,
+              voxel: true,
+              renderType,
+              voxelAlphaMode: renderType === 'translucent' ? 2 : (renderType === 'cutout' ? 1 : 0),
+              depthWrite: renderType !== 'translucent',
+              blend: renderType === 'translucent' || Number(entry.displayOpacity ?? entry.object.opacity ?? 1) < 0.999,
+              cull: renderType === 'opaque',
+            });
+          }
+          continue;
+        }
         objects.push({ ...shared, mesh: mesh.resource, record: mesh });
         continue;
       }

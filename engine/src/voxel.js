@@ -1220,6 +1220,417 @@ export function voxelMeshPacked(volume, options = {}) {
   return mesh;
 }
 
+const MODEL_QUAD_MASK_A = 2 | 4 | 16 | 32 | 8192 | 16384;
+const MODEL_QUAD_MASK_B = 1 | 4 | 8 | 32 | 4096 | 16384;
+
+function groupCellKey(x, y, z) {
+  return `${x},${y},${z}`;
+}
+
+function cubeFaceGroupMask(cell, faceIndex, cellMap, table, entry) {
+  let mask = OUTLINE_GRID_BIT | OUTLINE_LOCAL_SIDES_BIT | OUTLINE_LOCAL_REGION_SIDES_BIT;
+  const normal = FACES[faceIndex].normal;
+  for (let edge = 0; edge < 4; edge++) {
+    const spec = FACE_EDGE_NEIGHBOURS[faceIndex][edge];
+    const nx = cell.x + (spec.axis === 0 ? spec.delta : 0);
+    const ny = cell.y + (spec.axis === 1 ? spec.delta : 0);
+    const nz = cell.z + (spec.axis === 2 ? spec.delta : 0);
+    const neighbour = cellMap.get(groupCellKey(nx, ny, nz));
+    let geometryEdge = true;
+    let regionEdge = true;
+    if (neighbour) {
+      const nEntry = table[neighbour.c];
+      const nShape = neighbour.s ? voxelShapeCode(neighbour) : 'cube';
+      if (nShape === 'cube' && nEntry && nEntry.fullCube !== false) {
+        const ahead = cellMap.get(groupCellKey(nx + normal[0], ny + normal[1], nz + normal[2]));
+        const aheadEntry = ahead ? table[ahead.c] : null;
+        const aheadFullOpaque = Boolean(ahead && (!ahead.s || voxelShapeCode(ahead) === 'cube')
+          && aheadEntry && aheadEntry.fullCube !== false && (aheadEntry.renderType || 'opaque') === 'opaque');
+        if (!aheadFullOpaque) {
+          geometryEdge = false;
+          regionEdge = nEntry.value !== entry.value;
+        }
+      }
+    }
+    if (geometryEdge) mask |= FACE_SIDE_EDGE_BITS[faceIndex][edge];
+    if (regionEdge) mask |= FACE_REGION_SIDE_BITS[faceIndex][edge];
+  }
+  return mask;
+}
+
+function newVoxelGroup(key, renderType, entry) {
+  return {
+    key,
+    renderType: renderType || 'opaque',
+    blockValue: entry?.value || null,
+    positions: [],
+    normals: [],
+    colors: [],
+    uvs: [],
+    barys: [],
+    tileIndices: [],
+    flags: [],
+    masks: [],
+    faces: 0,
+    cx: 0,
+    cy: 0,
+    cz: 0,
+    cells: 0,
+  };
+}
+
+function groupForCell(groups, entry) {
+  const renderType = entry?.renderType || 'opaque';
+  const key = renderType === 'opaque' ? 'opaque' : `${entry?.value || 'transparent'}`;
+  let group = groups.get(key);
+  if (!group) {
+    group = newVoxelGroup(key, renderType, entry);
+    groups.set(key, group);
+  }
+  return group;
+}
+
+function pushVertex(group, position, normal, uv, bary, color, mask, tile, flags) {
+  group.positions.push(position[0], position[1], position[2]);
+  group.normals.push(normal[0], normal[1], normal[2]);
+  group.colors.push(color[0], color[1], color[2], 1);
+  group.uvs.push(uv[0], uv[1]);
+  group.barys.push(bary[0], bary[1]);
+  group.tileIndices.push(tile);
+  group.flags.push(flags);
+  group.masks.push(mask);
+  group.faces += 0;
+}
+
+function finishGroup(group) {
+  const vertexCount = group.tileIndices.length;
+  return {
+    key: group.key,
+    renderType: group.renderType,
+    blockValue: group.blockValue,
+    positions: new Float32Array(group.positions),
+    normals: new Float32Array(group.normals),
+    colors: new Float32Array(group.colors),
+    uvs: new Float32Array(group.uvs),
+    barys: new Float32Array(group.barys),
+    tileIndices: new Float32Array(group.tileIndices),
+    flags: new Uint8Array(group.flags),
+    edgeMasks: new Uint32Array(group.masks),
+    vertexCount,
+    faces: group.faces,
+    triangles: vertexCount / 3,
+    centroid: group.cells
+      ? [group.cx / group.cells, group.cy / group.cells, group.cz / group.cells]
+      : [0, 0, 0],
+  };
+}
+
+function resolveFaceOverride(overrides, cell, faceName) {
+  if (!overrides) return null;
+  const entry = overrides[groupCellKey(cell.x, cell.y, cell.z)];
+  let value = null;
+  if (entry && typeof entry === 'object') value = entry[faceName] || entry[`${FACES.find((f) => f.name === faceName)?.normal.join(',') || ''}`] || null;
+  if (!value && typeof overrides[faceName] === 'string') value = overrides[faceName];
+  return typeof value === 'string' ? value : null;
+}
+
+function cubeFaceRenderInfo(cell, face, entry, table, overrides) {
+  const override = resolveFaceOverride(overrides, cell, face.name);
+  let source = entry;
+  if (override && typeof table?.resolveValue === 'function') {
+    const resolved = table.resolveValue(override);
+    if (resolved) source = resolved;
+  }
+  const faceName = face.name;
+  let tile = source?.tiles?.[faceName] ?? -1;
+  let tint = source?.tints?.[faceName] || null;
+  if (tile < 0 && source?.model?.quads?.length) {
+    const quad = source.model.quads.find((item) => item.face === faceName) || source.model.quads[0];
+    if (quad) {
+      tile = quad.tile;
+      tint ||= quad.tint || null;
+    }
+  }
+  const color = tint || source?.color || [1, 1, 1];
+  return {
+    tile,
+    tint,
+    color,
+    flags: (tile >= 0 ? 1 : 0) | (tint ? 4 : 0),
+  };
+}
+
+function shapeFaceRenderInfo(face, entry) {
+  const faceName = faceNameFromNormal(face.normal) || face.name;
+  let tile = entry?.tiles?.[faceName] ?? -1;
+  let tint = entry?.tints?.[faceName] || null;
+  if (tile < 0 && entry?.model?.quads?.length) {
+    const quad = entry.model.quads.find((item) => item.face === faceName) || entry.model.quads[0];
+    if (quad) {
+      tile = quad.tile;
+      tint ||= quad.tint || null;
+    }
+  }
+  const color = tint || entry?.color || [1, 1, 1];
+  return {
+    tile,
+    tint,
+    color,
+    flags: (tile >= 0 ? 1 : 0) | (tint ? 4 : 0),
+  };
+}
+
+function neighborCell(cellMap, cell, normal) {
+  return cellMap.get(groupCellKey(cell.x + normal[0], cell.y + normal[1], cell.z + normal[2])) || null;
+}
+
+/**
+ * Whether a volume needs the general grouped mesher. Plain opaque full-cube
+ * blocks (and legacy shapes using them) keep the fast greedy/chunk path; any
+ * non-cube model or transparent block goes through grouped meshes so opaque
+ * blocks stay in the opaque buffer and each transparent block gets its own
+ * mesh, draw order and alpha mode.
+ */
+export function voxelRequiresGroups(volume, blockTable) {
+  if (!volume || !Array.isArray(blockTable)) return false;
+  for (const cell of volume.cells || []) {
+    const entry = blockTable[cell.c];
+    if (!entry) continue;
+    if ((entry.renderType || 'opaque') !== 'opaque') return true;
+    if (entry.model && entry.fullCube === false) return true;
+  }
+  return false;
+}
+
+export function voxelMeshGroups(volume, options = {}) {
+  const dims = volume?.dimensions || [0, 0, 0];
+  const cellSize = Math.max(1e-6, Number(volume?.cellSize) || 1);
+  const offsets = [dims[0] / 2, dims[1] / 2, dims[2] / 2];
+  const table = options.blockTable || buildVoxelBlockTable(volume, {}, null);
+  const cells = volume.cells || [];
+  const cellMap = new Map();
+  for (const cell of cells) cellMap.set(groupCellKey(cell.x, cell.y, cell.z), cell);
+  const overrides = volume.faces && typeof volume.faces === 'object' ? volume.faces : null;
+  const groups = new Map();
+  const shapeCache = new Map();
+  let totalFaces = 0;
+
+  const isFullCubeCell = (cell) => {
+    if (!cell) return false;
+    const shape = cell.s ? voxelShapeCode(cell) : 'cube';
+    if (shape !== 'cube') return false;
+    const entry = table[cell.c];
+    return Boolean(entry && entry.fullCube !== false);
+  };
+  const entryForCell = (cell) => (cell ? table[cell.c] : null);
+
+  for (const cell of cells) {
+    const entry = table[cell.c];
+    if (!entry) continue;
+    const shape = cell.s ? voxelShapeCode(cell) : 'cube';
+    const group = groupForCell(groups, entry);
+    group.cx += cell.x + 0.5;
+    group.cy += cell.y + 0.5;
+    group.cz += cell.z + 0.5;
+    group.cells += 1;
+    const base = [
+      (cell.x - offsets[0]) * cellSize,
+      (cell.y - offsets[1]) * cellSize,
+      (cell.z - offsets[2]) * cellSize,
+    ];
+    const cellCoord = [cell.x, cell.y, cell.z];
+
+    if (shape === 'cube' && entry.model && entry.fullCube === false) {
+      // General block model geometry (stairs, rails, fences, bells, ...).
+      for (const quad of entry.quads || []) {
+        // A model face lying exactly on the cell boundary and facing a full
+        // opaque neighbour is hidden by that neighbour's face. Drawing both
+        // coplanar faces z-fights: the bed/stairs/rail bottoms striped against
+        // the floor, and fences flickered beside solid blocks. Cull the model
+        // face on the same rule as cube face culling; transparent or partial
+        // neighbours keep the face visible.
+        const normal = quad.normal || [0, 0, 0];
+        const axis = Math.abs(normal[0]) >= Math.abs(normal[1]) && Math.abs(normal[0]) >= Math.abs(normal[2])
+          ? 0 : (Math.abs(normal[1]) >= Math.abs(normal[2]) ? 1 : 2);
+        const sign = normal[axis] >= 0 ? 1 : -1;
+        const edge = sign > 0 ? 1 : 0;
+        if (Math.abs(normal[axis]) > 0.5
+          && quad.positions.every((p) => Math.abs(p[axis] - edge) < 1e-4)) {
+          const neighbour = cellMap.get(groupCellKey(
+            cell.x + (axis === 0 ? sign : 0),
+            cell.y + (axis === 1 ? sign : 0),
+            cell.z + (axis === 2 ? sign : 0),
+          ));
+          if (neighbour && isFullCubeCell(neighbour)) {
+            const nEntry = entryForCell(neighbour);
+            if ((nEntry?.renderType || 'opaque') === 'opaque') continue;
+          }
+        }
+        if (quad.tile < 0 && !quad.tint) {
+          // Untextured fallback model face still draws its fallback colour.
+        }
+        const color = quad.tint || entry.color || [1, 1, 1];
+        const flags = (quad.tile >= 0 ? 1 : 0) | (quad.tint ? 4 : 0);
+        const points = quad.positions.map((p) => [
+          base[0] + p[0] * cellSize,
+          base[1] + p[1] * cellSize,
+          base[2] + p[2] * cellSize,
+        ]);
+        const uvs = quad.uvs;
+        const order = [0, 2, 1, 2, 3, 1];
+        const bary = [[1, 0], [0, 1], [0, 0], [1, 0], [0, 1], [0, 0]];
+        for (let k = 0; k < 6; k++) {
+          const corner = order[k];
+          const mask = k < 3 ? MODEL_QUAD_MASK_A : MODEL_QUAD_MASK_B;
+          pushVertex(group, points[corner], normal, uvs[corner], bary[k], color, mask, quad.tile, flags);
+        }
+        group.faces += 1;
+        totalFaces += 1;
+      }
+      continue;
+    }
+
+    if (shape === 'cube') {
+      for (let f = 0; f < FACES.length; f++) {
+        const face = FACES[f];
+        const neighbour = neighborCell(cellMap, cell, face.normal);
+        if (neighbour) {
+          const nEntry = entryForCell(neighbour);
+          const nShape = neighbour.s ? voxelShapeCode(neighbour) : 'cube';
+          const nFullCube = nShape === 'cube' && nEntry && nEntry.fullCube !== false;
+          if (nFullCube) {
+            const nRenderType = nEntry.renderType || 'opaque';
+            const currentRenderType = entry.renderType || 'opaque';
+            if (nRenderType === 'opaque') {
+              // Opaque neighbours hide every touching face.
+              continue;
+            }
+            if (currentRenderType !== 'opaque' && nEntry.value === entry.value) {
+              // Glass-glass / water-water / leaves-leaves share faces.
+              continue;
+            }
+            // Opaque current against transparent neighbour keeps its face:
+            // that face is what you see through the glass.
+          }
+        }
+        const render = cubeFaceRenderInfo(cell, face, entry, table, overrides);
+        const groupMask = cubeFaceGroupMask(cell, f, cellMap, table, entry);
+        const uvSpec = FACE_UV_SPECS[f];
+        const corners = face.corners;
+        for (const o of QUAD_ORDER) {
+          const corner = corners[o];
+          const position = [
+            base[0] + corner[0] * cellSize,
+            base[1] + corner[1] * cellSize,
+            base[2] + corner[2] * cellSize,
+          ];
+          const uv = [
+            (cellCoord[uvSpec.uAxis] + corner[uvSpec.uAxis]) * uvSpec.uSign,
+            (cellCoord[uvSpec.vAxis] + corner[uvSpec.vAxis]) * uvSpec.vSign,
+          ];
+          const bary = QUAD_BARY[QUAD_ORDER.indexOf(o) >= 0 ? QUAD_ORDER.indexOf(o) : 0];
+          pushVertex(group, position, face.normal, uv, bary, render.color, groupMask, render.tile, render.flags);
+        }
+        group.faces += 1;
+        totalFaces += 1;
+      }
+      continue;
+    }
+
+    // Partial shapes (slab, slope, ...) keep their existing geometry. A
+    // shape's boundary face only culls against a full opaque cube neighbour.
+    let faces = shapeCache.get(shape);
+    if (!faces) { faces = preparedShapeFaces(shape); shapeCache.set(shape, faces); }
+    for (const face of faces) {
+      if (face.boundary) {
+        const neighbour = neighborCell(cellMap, cell, face.boundary);
+        if (neighbour && isFullCubeCell(neighbour)) {
+          const nEntry = entryForCell(neighbour);
+          if ((nEntry?.renderType || 'opaque') === 'opaque') continue;
+        }
+      }
+      const render = shapeFaceRenderInfo(face, entry);
+      const vertices = face.vertices;
+      const normal = face.normal;
+      const faceUvs = shapeFaceUvs(face);
+      for (let t = 0; t < face.tri.length; t += 3) {
+        const fanIndex = face.tri[t + 1];
+        const mask = shapeTriOutlineMask(vertices.length, fanIndex);
+        for (let k = 0; k < 3; k++) {
+          const vertexIndex = face.tri[t + k];
+          const corner = vertices[vertexIndex];
+          const position = [
+            base[0] + corner[0] * cellSize,
+            base[1] + corner[1] * cellSize,
+            base[2] + corner[2] * cellSize,
+          ];
+          pushVertex(group, position, normal, faceUvs[vertexIndex], QUAD_BARY[k], render.color, mask, render.tile, render.flags);
+        }
+        group.faces += 1;
+        totalFaces += 1;
+      }
+    }
+  }
+
+  const finalized = [...groups.values()].map(finishGroup);
+  const order = { opaque: 0, cutout: 1, translucent: 2 };
+  finalized.sort((a, b) => (order[a.renderType] - order[b.renderType]) || a.key.localeCompare(b.key));
+  return {
+    groups: finalized,
+    vertexCount: finalized.reduce((sum, group) => sum + group.vertexCount, 0),
+    triangles: finalized.reduce((sum, group) => sum + group.triangles, 0),
+    faces: totalFaces,
+    voxels: cells.length,
+  };
+}
+
+/** Pack one attribute group into the backend's 16-float interleaved layout. */
+export function packVoxelGroupAttributes(group) {
+  const count = group.vertexCount;
+  const data = new Float32Array(count * PACKED_FLOATS);
+  let dp = 0;
+  for (let i = 0; i < count; i++) {
+    const p = i * 3;
+    const c = i * 4;
+    const uv = i * 2;
+    data[dp] = group.positions[p];
+    data[dp + 1] = group.positions[p + 1];
+    data[dp + 2] = group.positions[p + 2];
+    data[dp + 3] = group.normals[p];
+    data[dp + 4] = group.normals[p + 1];
+    data[dp + 5] = group.normals[p + 2];
+    data[dp + 6] = group.uvs[uv];
+    data[dp + 7] = group.uvs[uv + 1];
+    data[dp + 8] = group.colors[c];
+    data[dp + 9] = group.colors[c + 1];
+    data[dp + 10] = group.colors[c + 2];
+    data[dp + 11] = group.edgeMasks[i];
+    data[dp + 12] = group.barys[uv];
+    data[dp + 13] = group.barys[uv + 1];
+    data[dp + 14] = group.tileIndices[i];
+    data[dp + 15] = group.flags[i];
+    dp += PACKED_FLOATS;
+  }
+  return {
+    key: group.key,
+    renderType: group.renderType,
+    blockValue: group.blockValue,
+    vertexCount: count,
+    faces: group.faces,
+    triangles: group.triangles,
+    centroid: group.centroid,
+    data,
+  };
+}
+
+export function voxelPackedGroups(volume, options = {}) {
+  const meshed = voxelMeshGroups(volume, options);
+  return {
+    ...meshed,
+    groups: meshed.groups.map((group) => packVoxelGroupAttributes(group)),
+  };
+}
+
 export function voxelChunkKey(cx, cy, cz) {
   // Chunk indices can reach 127 for the 4096-cell edit bound (32 px chunks).
   // A 4096 stride keeps the numeric key collision-free well past that limit;
