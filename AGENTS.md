@@ -3101,8 +3101,7 @@ Each of these was a real bug. Do not reintroduce them.
 
 216. **Voxel outlines are an editor-only screen-space mask with four modes.**
      `Outlines` lives in the Voxel Studio `View…` popover (alongside Boundary,
-     Walls first, Infinite walls and `Show in Rendered mode`) and in the voxel
-     inspector's Outline row. It offers `off`, `edges` ("Plane edges", default),
+     Walls first and Infinite walls) and in the voxel inspector's Outline row. It offers `off`, `edges` ("Plane edges", default),
      `regions` ("Color / ID regions") and `blocks` ("Every block"), persisted as
      `setpiece-voxel-outline-mode`. Region mode keeps differently coloured or
      differently block-ID-typed neighbouring cells separate instead of
@@ -3167,19 +3166,21 @@ Each of these was a real bug. Do not reintroduce them.
        viewport canvases in the same render frame, because a headless page
        screenshot can lose the desynchronized `#view` underlay behind
        translucent blocks.
-     - Visibility is gated in `sceneEntriesForCamera`: outlines show while
-       Voxel Studio is active or in the scene editor's `Editor` style, are
-       hidden in `Rendered` style unless `Show in Rendered mode`
-       (`setpiece-voxel-outlines-rendered`, `'on'`/`'off'`, default off) is
-       checked, and are always suppressed in Play and every export path.
-       Changing the mode requests a render and the CPU cache key includes the
-       outline mode; the retained WebGL2 mesh itself stays cached and only
+     - Visibility is gated in `sceneEntriesForCamera`: outlines show only in
+       the scene editor's `Editor` style (and therefore in Voxel Studio's
+       Editor mode), are always hidden in `Rendered` style, Play and every
+       export path. The old `Show in Rendered mode` checkbox and its
+       `setpiece-voxel-outlines-rendered` preference were removed;
+       `setVoxelOutlinesInRendered` remains a compatibility no-op returning
+       false. Changing the mode requests a render and the CPU cache key includes
+       the outline mode; the retained WebGL2 mesh itself stays cached and only
        uniforms change. `tools/voxel-edit-check.mjs` (315 assertions) drives the
        real `View…` popover controls, asserts default `edges`, option order
-       `off|edges|regions|blocks`, region/boundary/rendered-toggle behaviour,
+       `off|edges|regions|blocks`, region/boundary/rendered behaviour, and
        screenshot pixel differences (`outline-off/edges/regions/blocks.png`,
        `outline-cpu-*.png`, `outline-editor-*.png`, `outline-rendered-*.png`),
-       the saved preferences and the Rendered-mode hide/show behaviour.
+       the saved preferences and that Rendered mode produces the same pixels
+       even when the removed toggle API is called.
 
 217. **Voxel palettes hold block type IDs or arbitrary flat colours, and
      textures come from a bundled pack or user-uploaded project packs.**
@@ -3244,11 +3245,19 @@ Each of these was a real bug. Do not reintroduce them.
        `layer.frames`; `advanceVoxelTextureAnimation(set, timeMs)` swaps
        `layer.data` at `frameMs = 80`, WebGL2 uploads only changed layers with
        `texSubImage3D` (same set version), and a timer loop in `scene3d` ticks
-       and repaints while visible voxel objects have animated layers.
-       `setVoxelAnimationTime(ms, { pause })`, `setVoxelAnimationPaused` and
-       `voxelAnimationState()` expose a deterministic frozen frame for tests
-       and exports; the visible campfire check verifies `fire_0` (30 frames)
-       and `soul_campfire_fire` (8 frames) both advance and repaint.
+       and repaints while an object with the `animations` rule enabled has
+       animated layers. Layer sizing uses the square frame size rather than the
+       full strip height (water_flow 128x4096 / lava_flow 128x8192 / portal
+       64x1600 would otherwise force every layer to the 256 px cap and upload
+       16x the frame pixels). Flowing fluid cells sample the `*_flow` texture,
+       and fluids whose still strip is static (Invictus lava_still) use the
+       animated flow layer even for source cells. `setVoxelAnimationTime(ms,
+       { pause })`, `setVoxelAnimationPaused`, `setVoxelAnimationPlaying`,
+       `playVoxelAnimation` / `pauseVoxelAnimation` / `stopVoxelAnimation` and
+       `voxelAnimationState()` expose playing/paused/stopped state; the visible
+       campfire check and `voxel-minecraft-check` verify `fire_0` (30 frames),
+       `soul_campfire_fire` (8 frames), `nether_portal` (25 frames), water_still
+       (64 frames), lava_flow/water_flow and campfire/portal repaint.
        **Biome tinting is intentionally off until terrain generation supplies
        real biomes, except for colours authored by a model's `tintindex`.**
        Model-compiled `tintindex` faces keep their fixed tint (`blockTintForId`:
@@ -3602,6 +3611,102 @@ Each of these was a real bug. Do not reintroduce them.
      - `tools/voxel-blocks-check.mjs` now has 79 assertions including grouped
        grass culling (2×2×2 = 40 faces), grass overlay chunk routing and finite
        packing, and the medium-volume browser grass parity above.
+
+226. **Minecraft-style voxel rules are pure, toggleable, default-on and saved
+     per object.** `engine/src/voxel-minecraft.js` owns the deterministic rule
+     pass and `engine/src/scene-schema.js` persists `minecraftRules` on every
+     voxel object (and `.s`-style optional `f` fluid level on sparse cells):
+     - **Rule set and storage.** `flowingWater`, `flowingLava`, `grassToDirt`,
+       `infiniteWater`, `blockConnections` and `animations` all default to true;
+       `normalizeVoxelMinecraftRules` preserves explicit `false` toggles and
+       `minecraftRulesKey` enters the editor history key, so rule toggles are
+       one undo step each. `objectFromDocument` / `objectToDocument` keep the
+       field in scene.json. Voxel Studio's topbar `Rules…` button opens
+       `#voxel-rules-popover` with one checkbox per rule;
+       `voxelStudioState().rules`, `voxelRulesState()` and
+       `setVoxelRules(patch, objectId)` expose the same model. Enabling a flow /
+       infinite-water / grass rule immediately propagates it through the rule
+       pass; toggling it off leaves existing cells untouched. Pure and browser
+       checks: `tools/voxel-minecraft-check.mjs` (32 assertions) plus the
+       existing 315 editor and 79 block checks.
+     - **Water and lava flow.** `applyVoxelMinecraftRules` recomputes derived
+       flowing cells from source cells (cells with no `f`) to a fixed point
+       inside the current volume bounds. Water spreads up to level 7, lava up
+       to level 3; falling fluid resets to level 1, horizontal spread only
+       continues from a cell with solid support below (or a source), and
+       flowing cells carry `f` (1..7) while source cells carry no `f`. Removing
+       or covering a source drains/relocates its stream; placing a solid into
+       the path reroutes it; `flowingWater:false` / `flowingLava:false` keeps
+       the corresponding fluid static. Fluid cells render through the grouped
+       mesher with `voxelRequiresGroups` true: flowing cells are lowered boxes
+       of height `max(1/8, (8-f)/8)` (except stacked falling columns, which
+       render full height so waterfalls have no slats) with culled hidden
+       neighbours, source cells keep the full cube; flowing water/lava sample the frame-animated
+       `water_flow` / `lava_flow` strips (and source lava falls back to the
+       animated flow texture when the still strip is static). Fluid levels
+       survive schema normalisation, clone/copy/paste, digest/history and
+       project round-trips.
+     - **Infinite water.** With `infiniteWater` on, a water cell with at least
+       two horizontally adjacent source neighbours and support below (solid
+       block, source water, or the volume floor y=0) becomes a source; the flow
+       pass reruns to a fixed point (two source ends of a 3x1 floor make the
+       middle cell a source; with the rule off the middle stays level 1).
+     - **Grass cover.** A grass block with an opaque full block directly above
+       turns into `minecraft:dirt` (palette entry appended when missing);
+       uncovered grass, water and transparent glass covers stay grass; cutout
+       full-cube model blocks such as grass/podzol count as solid opaque covers
+       while glass/leaves do not. The rule is disabled by `grassToDirt:false`.
+     - **Fence, wall and gate connections.** `connectionKindFor` classifies
+       fence/wall/fence-gate blockstates, `compileBlockModel(..., {properties})`
+       overrides blockstate properties, and `createConnectionModelResolver`
+       lazily compiles/caches neighbour variants with texture-array tiles.
+       `voxelMeshGroups` derives per-cell properties from the live occupancy map:
+       fences connect to solid blocks, fences, walls and gates; walls connect
+       with tall arms to solid/wall neighbours and low arms to fence/gate
+       neighbours; fence gates sit on the X axis by default and rotate to the
+       Z axis when only north/south neighbours connect, setting `in_wall` when
+       a side neighbour is a wall. `voxelBlockTableForObject` attaches the
+       resolver and nulls it when `blockConnections` is off, so the toggle
+       falls back to each block's single post model (studio fixture mesh 658
+       faces connected vs 610 disconnected / off -> on restored 658; flowing
+       fluid faces are included). Fence and wall models keep their textures
+       through `attachVoxelModelTiles`.
+     - **Rule edits run through the real pipeline.** `applyVoxelVolumeResult`
+       runs `simulateVoxelObjectRules` after every accepted studio edit and
+       records the rule pass as edit info on the same history snapshot; a
+       pointer test placing water and stacking stone on grass verifies flow
+       cells and grass-to-dirt appear in scene.json, and undo/redo restores the
+       rule toggle.
+
+227. **Block animation playback, Voxel Studio transport controls and
+     Editor/Rendered parity.** `state.voxelAnimationPaused` plus
+     `state.voxelAnimationTimeMs` is the block animation clock;
+     `voxelAnimationShouldRun()` is false when paused, when no animated
+     texture layers exist, or when no voxel object has `animations: true`.
+     `voxelAnimationState()` reports `playing`, `paused`, `enabled`, `stopped`
+     and a frozen `timeMs` when not playing. The Voxel Studio topbar now has
+     `#voxel-anim-play` / `#voxel-anim-pause` / `#voxel-anim-stop` (icon
+     buttons matching the main play cluster): Pause freezes the clock and
+     frames, Play resumes, Stop resets the clock to 0 and pauses. The main
+     scene toolbar's Play/Pause/Stop simulation buttons also synchronise the
+     block animation clock so pressing Play resumes block animations and
+     Pause/Stop freeze or reset them. The animations rule toggle disables the
+     transport buttons, freezes `timeMs` and frames, and resuming re-enables
+     playback. The topbar also has an `Editor` / `Rendered` segmented control
+     wired to the same `setRenderMode` as the scene toolbar, so the frame
+     output uses the same style as outside Voxel Studio; Rendered mode hides
+     block outlines (`voxelOutlineVisibleNow` returns false in Rendered, Play
+     or export) and `drawOverlay` returns without drawing volume bounds, hover
+     boxes, mirror planes, selection boxes or ghost previews. Editor mode
+     restores those overlays and outlines, and the chosen mode persists after
+     leaving the studio. `voxel-minecraft-check` captures campfire, nether
+     portal and water/lava frames at fixed times through a same-render-frame
+     stacked-canvas composite (4080 changed pixels at t=0 -> 800 ms), checks
+     frame-size layer packing (128 px for the flowing-fluid/portal strips),
+     verifies Pause/Play/Stop frame locks and
+     the animations-off control disable, checks Rendered has
+     `outline.visible === false` while Editor has `true`, and checks the main
+     toolbar's aria-pressed state stays in sync.
 
 ## Retained textured-plane runtime
 
@@ -5565,6 +5670,15 @@ interpretable.
   MAE 0.19, 0.23 % over 48). The comparison draws `#view`, `#gl-view` and
   `#overlay-view` inside the render frame; a headless page screenshot can return
   a blank desynchronized `#view` after a renderer switch.
+- Minecraft voxel rules checks: `node tools/voxel-minecraft-check.mjs` (32
+  assertions) covers default-on rule normalisation, water flow levels/fall/
+  drain, lava three-cell spread, infinite water source creation and toggle,
+  grass-to-dirt with opaque covers and transparent exclusions, fluid cell
+  schema round-trip, fence/wall/gate neighbour geometry and live face counts,
+  studio Rules popover and rule persistence/undo, animation Pause/Play/Stop and
+  animations-rule gating, campfire/portal/water/lava frame repaint,
+  Editor/Rendered controls with Rendered outline suppression and an actual
+  studio pointer edit running flow + grass rules.
 - Voxel block/texture-pack checks: `node tools/voxel-blocks-check.mjs` (79
   assertions) covers Java/Bedrock pack parsing, block IDs vs arbitrary colour
   palette values, per-face tiles, grayscale-only biome tints (including muted

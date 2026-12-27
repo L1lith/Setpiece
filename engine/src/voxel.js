@@ -1844,6 +1844,7 @@ export function voxelRequiresGroups(volume, blockTable, { chunkOverlays = false 
   const needsGroups = (entry) => {
     if (!entry) return false;
     const renderType = entry.renderType || 'opaque';
+    if (entry.fluid) return true;
     if (renderType === 'translucent' || entry.translucent === true) return true;
     if (entry.model && entry.fullCube === false) {
       if (chunkOverlays && entry.fullCubeGeometry === true
@@ -1908,9 +1909,87 @@ export function voxelMeshGroups(volume, options = {}) {
     return { value: nEntry.value, filled: true };
   };
 
+  // Neighbour-aware blockstates (fences, walls, fence gates) are resolved per
+  // cell from the live occupancy map. The compiled variants are cached by the
+  // resolver and by this mesh pass; plain blocks keep their single model.
+  const connectionCache = new Map();
+  const neighbourEntryAt = (cell, dx, dy, dz) => {
+    const neighbour = cellMap.get(groupCellKey(cell.x + dx, cell.y + dy, cell.z + dz));
+    return { cell: neighbour || null, entry: neighbour ? table[neighbour.c] || null : null };
+  };
+  const isConnectionNeighbour = ({ cell: neighbour, entry: nEntry }) => {
+    if (!neighbour || !nEntry) return false;
+    if (nEntry.connectionKind) return true;
+    if (nEntry.fluid) return false;
+    const shape = neighbour.s ? voxelShapeCode(neighbour) : 'cube';
+    if (shape !== 'cube') return false;
+    const renderType = nEntry.renderType || 'opaque';
+    if (renderType === 'translucent') return false;
+    if (renderType === 'cutout') return nEntry.fullCubeGeometry === true;
+    return nEntry.fullCube !== false || nEntry.fullCubeGeometry === true;
+  };
+  const connectionPropsForCell = (cell, entry) => {
+    const north = neighbourEntryAt(cell, 0, 0, -1);
+    const south = neighbourEntryAt(cell, 0, 0, 1);
+    const east = neighbourEntryAt(cell, 1, 0, 0);
+    const west = neighbourEntryAt(cell, -1, 0, 0);
+    const kind = entry.connectionKind;
+    if (kind === 'fence') {
+      return {
+        north: isConnectionNeighbour(north) ? 'true' : 'false',
+        south: isConnectionNeighbour(south) ? 'true' : 'false',
+        east: isConnectionNeighbour(east) ? 'true' : 'false',
+        west: isConnectionNeighbour(west) ? 'true' : 'false',
+      };
+    }
+    if (kind === 'wall') {
+      const side = (neighbour) => {
+        if (!isConnectionNeighbour(neighbour)) return 'none';
+        const nKind = neighbour.entry?.connectionKind;
+        if (nKind === 'fence' || nKind === 'fence_gate') return 'low';
+        return 'tall';
+      };
+      return {
+        up: 'true',
+        north: side(north),
+        south: side(south),
+        east: side(east),
+        west: side(west),
+      };
+    }
+    if (kind === 'fence_gate') {
+      const ew = isConnectionNeighbour(east) || isConnectionNeighbour(west);
+      const ns = isConnectionNeighbour(north) || isConnectionNeighbour(south);
+      // Default gate model spans X (thin along Z). Flip to the perpendicular
+      // axis when only north/south neighbours connect so it sits in line.
+      const facing = (ns && !ew) ? 'east' : 'north';
+      const sideNeighbours = facing === 'north' ? [east, west] : [north, south];
+      const inWall = sideNeighbours.some((neighbour) => neighbour.entry?.connectionKind === 'wall');
+      return { facing, in_wall: inWall ? 'true' : 'false', open: 'false' };
+    }
+    return null;
+  };
+  const resolveConnectionEntry = (cell, entry) => {
+    if (!entry.connectionKind || typeof entry.connectionResolver !== 'function') return entry;
+    const props = connectionPropsForCell(cell, entry);
+    if (!props) return entry;
+    const keys = Object.keys(props).sort();
+    const cacheKey = `${cell.c}|${keys.map((key) => `${key}=${props[key]}`).join(',')}`;
+    let resolved = connectionCache.get(cacheKey);
+    if (!resolved) {
+      const model = entry.connectionResolver(entry.value, props);
+      resolved = model && model.quads?.length
+        ? { ...entry, model, quads: model.quads, stateProperties: model.stateProperties || props }
+        : entry;
+      connectionCache.set(cacheKey, resolved);
+    }
+    return resolved;
+  };
+
   for (const cell of cells) {
-    const entry = table[cell.c];
-    if (!entry) continue;
+    const baseEntry = table[cell.c];
+    if (!baseEntry) continue;
+    const entry = resolveConnectionEntry(cell, baseEntry);
     const shape = cell.s ? voxelShapeCode(cell) : 'cube';
     const group = groupForCell(groups, entry);
     group.cx += cell.x + 0.5;
@@ -1923,6 +2002,66 @@ export function voxelMeshGroups(volume, options = {}) {
       (cell.z - offsets[2]) * cellSize,
     ];
     const cellCoord = [cell.x, cell.y, cell.z];
+
+    if (shape === 'cube' && entry.fluid && Number(cell.f) > 0) {
+      // Flowing fluid renders as a lowered box matching its distance level
+      // (source blocks have no f and keep the full-cube path). Sides use the
+      // source texture; faces hidden by an equal/higher fluid surface or an
+      // opaque full cube are culled.
+      const level = Math.max(1, Math.min(7, Math.trunc(Number(cell.f))));
+      const above = neighborCell(cellMap, cell, [0, 1, 0]);
+      const fallingColumn = Boolean(above && entryForCell(above)?.fluid === entry.fluid);
+      const height = fallingColumn ? 1 : Math.max(1 / 8, (8 - level) / 8);
+      const fluidHeightOf = (other) => (
+        other && Number(other.f) > 0
+          ? Math.max(1 / 8, (8 - Math.min(7, Math.trunc(Number(other.f)))) / 8)
+          : 1
+      );
+      for (let f = 0; f < FACES.length; f++) {
+        const face = FACES[f];
+        const neighbour = neighborCell(cellMap, cell, face.normal);
+        if (neighbour) {
+          const nEntry = entryForCell(neighbour);
+          const nShape = neighbour.s ? voxelShapeCode(neighbour) : 'cube';
+          const nFullOpaque = nShape === 'cube' && nEntry && !nEntry.fluid
+            && (nEntry.fullCube !== false || nEntry.fullCubeGeometry === true)
+            && (nEntry.renderType || 'opaque') === 'opaque';
+          if (nFullOpaque) continue;
+          if (nEntry?.fluid === entry.fluid) {
+            if (face.normal[1] > 0.5) continue;
+            if (face.normal[1] < -0.5) continue;
+            if (fluidHeightOf(neighbour) >= height - 1e-5) continue;
+          }
+        }
+        const render = cubeFaceRenderInfo(cell, face, entry, table, overrides);
+        if (entry.fluid && entry.fluidFlowTile >= 0) {
+          render.tile = entry.fluidFlowTile;
+          render.flags = 1 | (render.tint ? 4 : 0);
+        }
+        const uvSpec = FACE_UV_SPECS[f];
+        const corners = face.corners;
+        for (const o of QUAD_ORDER) {
+          const corner = corners[o];
+          const y = Math.abs(face.normal[1]) > 0.5
+            ? (face.normal[1] > 0 ? height : 0)
+            : corner[1] * height;
+          const position = [
+            base[0] + corner[0] * cellSize,
+            base[1] + y * cellSize,
+            base[2] + corner[2] * cellSize,
+          ];
+          const uv = [
+            (cellCoord[uvSpec.uAxis] + corner[uvSpec.uAxis]) * uvSpec.uSign,
+            (cellCoord[uvSpec.vAxis] + corner[uvSpec.vAxis]) * uvSpec.vSign,
+          ];
+          const bary = QUAD_BARY[QUAD_ORDER.indexOf(o) >= 0 ? QUAD_ORDER.indexOf(o) : 0];
+          pushVertex(group, position, face.normal, uv, bary, render.color, 0, render.tile, render.flags);
+        }
+        group.faces += 1;
+        totalFaces += 1;
+      }
+      continue;
+    }
 
     if (shape === 'cube' && entry.model && entry.fullCube === false) {
       // General block model geometry (stairs, rails, fences, bells, ...).
@@ -2033,6 +2172,10 @@ export function voxelMeshGroups(volume, options = {}) {
           }
         }
         const render = cubeFaceRenderInfo(cell, face, entry, table, overrides);
+        if (entry.fluid && entry.fluidSourceAnimated === false && entry.fluidFlowTile >= 0) {
+          render.tile = entry.fluidFlowTile;
+          render.flags = 1 | (render.tint ? 4 : 0);
+        }
         const groupMask = cubeFaceGroupMask(cell, f, cellMap, table, entry);
         const uvSpec = FACE_UV_SPECS[f];
         const corners = face.corners;

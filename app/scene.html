@@ -2102,7 +2102,7 @@
   .voxel-studio > * { pointer-events: auto; }
   .voxel-topbar {
     position: absolute; top: 10px; left: 50%; transform: translateX(-50%);
-    display: flex; align-items: center; gap: 10px;
+    display: flex; align-items: center; gap: 7px;
     max-width: calc(100% - 24px);
     padding: 6px 10px 6px 8px;
     background: rgba(20,21,24,.94); border: 1px solid var(--line);
@@ -2122,10 +2122,18 @@
   .voxel-title-wrap strong { font-size: 12px; font-weight: 600; }
   .voxel-title-wrap span { color: var(--faint); font-size: 10px; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .voxel-tabs { display: flex; gap: 3px; padding: 2px; background: #14161a; border: 1px solid var(--line); border-radius: 7px; }
-  .voxel-tabs button { border-color: transparent; background: transparent; padding: 4px 10px; }
+  .voxel-tabs { flex: 0 0 auto; }
+  .voxel-tabs button { border-color: transparent; background: transparent; padding: 4px 8px; }
   .voxel-tabs button[aria-pressed="true"] { background: #2b3a57; border-color: #4d6fa9; }
+  .voxel-render-switch { flex: 0 0 auto; display: flex; gap: 2px; padding: 2px; background: #14161a; border: 1px solid var(--line); border-radius: 7px; }
+  .voxel-render-switch button { border-color: transparent !important; background: transparent !important; padding: 4px 8px !important; }
+  .voxel-render-switch button[aria-pressed="true"] { background: #2b3a57 !important; border-color: #4d6fa9 !important; color: #fff; }
+  .voxel-anim-controls { flex: 0 0 auto; display: flex; align-items: center; gap: 3px; }
+  .voxel-anim-controls button { padding: 4px 6px !important; display: inline-flex; align-items: center; justify-content: center; }
+  .voxel-anim-controls svg { width: 12px; height: 12px; display: block; }
+  .voxel-anim-controls button[aria-pressed="true"] { background: #2b3a57; border-color: #4d6fa9; color: #fff; }
   .voxel-top-spacer { flex: 1 1 auto; min-width: 4px; }
-  .voxel-mirror, .voxel-top-actions { display: flex; align-items: center; gap: 4px; color: var(--faint); font-size: 10.5px; }
+  .voxel-mirror, .voxel-top-actions { display: flex; align-items: center; gap: 4px; color: var(--faint); font-size: 10.5px; flex: 0 0 auto; white-space: nowrap; }
   .voxel-mirror button { width: 26px; padding: 4px 0; text-align: center; }
   .voxel-boundary { display: flex; align-items: center; gap: 4px; color: var(--faint); font-size: 10.5px; }
   .voxel-boundary button { padding: 4px 6px; font-size: 10.5px; white-space: nowrap; }
@@ -3117,6 +3125,22 @@
         <button type="button" data-voxel-tool="paint" aria-pressed="false" title="Paint and eyedropper">Paint</button>
       </div>
       <span class="voxel-top-spacer"></span>
+      <div class="voxel-anim-controls" role="group" aria-label="Block animation playback">
+        <button type="button" id="voxel-anim-play" aria-pressed="true" title="Play block animations" aria-label="Play block animations">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.2 12.4 8 5 12.8Z" fill="currentColor"/></svg>
+        </button>
+        <button type="button" id="voxel-anim-pause" aria-pressed="false" title="Pause block animations" aria-label="Pause block animations">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="3.5" width="2.8" height="9" rx=".6" fill="currentColor"/><rect x="9.2" y="3.5" width="2.8" height="9" rx=".6" fill="currentColor"/></svg>
+        </button>
+        <button type="button" id="voxel-anim-stop" title="Stop and reset block animations" aria-label="Stop block animations">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1" fill="currentColor"/></svg>
+        </button>
+      </div>
+      <div class="voxel-render-switch" role="group" aria-label="Render mode">
+        <button type="button" id="voxel-render-editor" data-voxel-render="editor" aria-pressed="true" title="Editor render mode">Editor</button>
+        <button type="button" id="voxel-render-rendered" data-voxel-render="rendered" aria-pressed="false" title="Rendered render mode">Rendered</button>
+      </div>
+      <button type="button" id="voxel-rules-settings" aria-expanded="false" aria-controls="voxel-rules-popover" title="Minecraft-style voxel rules">Rules…</button>
       <div class="voxel-mirror" role="group" aria-label="Mirror axes">
         <span>Mirror</span>
         <button type="button" data-voxel-mirror="x" aria-pressed="false" title="Mirror X">X</button>
@@ -3145,10 +3169,6 @@
           <option value="blocks">Every block</option>
         </select>
       </div>
-      <label class="voxel-bounds-toggle" title="Keep outlines visible when the scene editor is in Rendered mode">
-        <input type="checkbox" id="voxel-outlines-rendered">
-        Show in Rendered mode
-      </label>
       <div class="voxel-bounds-field">
         <span class="voxel-bounds-label">Boundary</span>
         <div class="voxel-view-seg">
@@ -3161,6 +3181,19 @@
           <button type="button" id="voxel-infinite-walls" aria-pressed="true" title="Infinite walls: continue strokes on the wall or face they started on, even past the bounds and behind other walls">Infinite walls</button>
         </div>
       </div>
+    </div>
+
+    <div class="voxel-view-popover" id="voxel-rules-popover" role="dialog" aria-label="Minecraft rules" hidden>
+      <div class="voxel-bounds-head">
+        <strong>Minecraft rules</strong>
+        <button type="button" id="voxel-rules-close" aria-label="Close Minecraft rules">&times;</button>
+      </div>
+      <label class="voxel-bounds-toggle"><input type="checkbox" id="voxel-rule-flowing-water" checked> Flowing water</label>
+      <label class="voxel-bounds-toggle"><input type="checkbox" id="voxel-rule-flowing-lava" checked> Flowing lava</label>
+      <label class="voxel-bounds-toggle"><input type="checkbox" id="voxel-rule-infinite-water" checked> Infinite water sources</label>
+      <label class="voxel-bounds-toggle"><input type="checkbox" id="voxel-rule-grass-dirt" checked> Grass to dirt under cover</label>
+      <label class="voxel-bounds-toggle"><input type="checkbox" id="voxel-rule-connections" checked> Fence / wall / gate connections</label>
+      <label class="voxel-bounds-toggle"><input type="checkbox" id="voxel-rule-animations" checked> Animated block textures</label>
     </div>
 
     <div class="voxel-bounds-popover" id="voxel-bounds-popover" role="dialog" aria-label="Bounds settings" hidden>

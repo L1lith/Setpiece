@@ -106,7 +106,15 @@ function cloneCell(cell) {
   const out = { x: cell.x, y: cell.y, z: cell.z, c: cell.c };
   const shape = storeVoxelShape(cell.s);
   if (shape) out.s = shape;
+  const flow = Math.trunc(Number(cell.f) || 0);
+  if (flow > 0) out.f = Math.min(7, flow);
   return out;
+}
+
+/** Record chunk-renderer edit metadata for a volume produced by another pure
+ * operation (the Minecraft rule pass) so retained chunks stay incremental. */
+export function recordVoxelEditInfo(volume, base, info = {}) {
+  recordEditInfo(volume, base, info);
 }
 
 export function normalizeVoxelHex(value, fallback = '#ffffff') {
@@ -448,7 +456,7 @@ export function placeVoxelCells(volume, cells, {
         && nextCells[index].x === target.x && nextCells[index].y === target.y && nextCells[index].z === target.z
         ? nextCells[index] : null;
       if (existing && (onlyEmpty || !replace)) continue;
-      if (existing && existing.c === safeColor && (existing.s || 'cube') === nextShape) continue;
+      if (existing && existing.c === safeColor && (existing.s || 'cube') === nextShape && !(Number(existing.f) > 0)) continue;
       const next = { x: target.x, y: target.y, z: target.z, c: safeColor };
       if (storedShape) next.s = storedShape;
       if (existing) nextCells[index] = next;
@@ -483,7 +491,7 @@ export function placeVoxelCells(volume, cells, {
       nextCells.push(cell);
       continue;
     }
-    if (cell.c === safeColor && (cell.s || 'cube') === nextShape) {
+    if (cell.c === safeColor && (cell.s || 'cube') === nextShape && !(Number(cell.f) > 0)) {
       nextCells.push(cell);
       continue;
     }
@@ -771,6 +779,7 @@ export function paintVoxelCells(volume, cells, {
       if (colorIndex != null && next.c !== colorIndex) {
         if (next === cell) next = { ...cell };
         next.c = colorIndex;
+        delete next.f;
         changed = true;
       }
       if (shapeRequested) {
@@ -779,6 +788,7 @@ export function paintVoxelCells(volume, cells, {
           if (next === cell) next = { ...cell };
           if (shapeStored) next.s = shapeStored;
           else delete next.s;
+          if (nextShape !== 'cube') delete next.f;
           changed = true;
         }
       }
@@ -820,6 +830,7 @@ export function paintVoxelCells(volume, cells, {
     if (colorIndex != null && next.c !== colorIndex) {
       if (next === cell) next = { ...cell };
       next.c = colorIndex;
+      delete next.f;
       changed = true;
     }
     if (shapeRequested) {
@@ -828,6 +839,7 @@ export function paintVoxelCells(volume, cells, {
         if (next === cell) next = { ...cell };
         if (shapeStored) next.s = shapeStored;
         else delete next.s;
+        if (nextShape !== 'cube') delete next.f;
         changed = true;
       }
     }
@@ -1197,6 +1209,7 @@ export function copyVoxelSelection(volume, cells) {
     };
     const shape = storeVoxelShape(voxelShapeCode(cell));
     if (shape) entry.shape = shape;
+    if (Number(cell.f) > 0) entry.flow = Math.min(7, Math.trunc(Number(cell.f)));
     if (faces && faces[key] && typeof faces[key] === 'object') entry.faces = { ...faces[key] };
     entries.push(entry);
   }
@@ -1249,6 +1262,7 @@ export function pasteVoxelClipboard(volume, clipboard, target = [0, 0, 0], {
     const next = { x, y, z, c: colorIndex };
     const shape = storeVoxelShape(entry.shape);
     if (shape) next.s = shape;
+    if (Number(entry.flow) > 0) next.f = Math.min(7, Math.trunc(Number(entry.flow)));
     map.set(key, next);
     if (entry.faces) operations.push({ faceKey: key, faceName: null, facesValue: entry.faces });
     changed = true;
@@ -1360,6 +1374,7 @@ export function stackVoxelClipboard(volume, clipboard, {
     const next = { x, y, z, c: colorIndex };
     const shape = storeVoxelShape(placement.entry.shape);
     if (shape) next.s = shape;
+    if (Number(placement.entry.flow) > 0) next.f = Math.min(7, Math.trunc(Number(placement.entry.flow)));
     map.set(cellKey(x, y, z), next);
     changed = true;
   }
@@ -1468,6 +1483,9 @@ export function voxelVolumeDigest(volume) {
     } else {
       v = 0;
     }
+    h1 = Math.imul(h1 ^ v, 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ (v + 0x9e3779b9), 0x85ebca6b) >>> 0;
+    v = Math.trunc(Number(cell.f) || 0) >>> 0;
     h1 = Math.imul(h1 ^ v, 16777619) >>> 0;
     h2 = Math.imul(h2 ^ (v + 0x9e3779b9), 0x85ebca6b) >>> 0;
   }

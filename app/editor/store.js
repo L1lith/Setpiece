@@ -15,6 +15,7 @@ import {
 } from '../../engine/src/scene-schema.js';
 import { defaultInputSection } from '../../engine/src/input.js';
 import { voxelVolumeDigest } from '../../engine/src/voxel-edit.js';
+import { minecraftRulesKey } from '../../engine/src/voxel-minecraft.js';
 
 export function createEditorState({ initialProjectMode = () => 'folder', cameraMatrix = null } = {}) {
   const matrix = cameraMatrix || defaultCameraDocument().matrix;
@@ -268,7 +269,7 @@ export function historySnapshotKey(snapshot) {
         object.visible === false ? 0 : 1, object.groupId || '', object.order ?? 0,
         object.materialId || '', object.level || '',
         object.kind === 'voxel'
-          ? `${object.boundaryMode || 'inside'}|${object.boundaryWallsFirst === true ? 1 : 0}|${object.autoGrow === false ? 0 : 1}|${(object.minDimensions || [1, 1, 1]).join(',')}|${(object.boundsAnchors || ['center', 'center', 'center']).join(',')}|${object.infiniteWalls === false ? 0 : 1}|${object.voxel ? voxelVolumeDigest(object.voxel) : ''}`
+          ? `${object.boundaryMode || 'inside'}|${object.boundaryWallsFirst === true ? 1 : 0}|${object.autoGrow === false ? 0 : 1}|${(object.minDimensions || [1, 1, 1]).join(',')}|${(object.boundsAnchors || ['center', 'center', 'center']).join(',')}|${object.infiniteWalls === false ? 0 : 1}|${minecraftRulesKey(object.minecraftRules)}|${object.voxel ? voxelVolumeDigest(object.voxel) : ''}`
           : null,
         object.partTransforms
           ? Object.entries(object.partTransforms)

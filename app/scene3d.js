@@ -217,7 +217,13 @@ import {
   voxelRaycast,
   volumeSize,
 } from '../engine/src/voxel.js';
-import { addVoxelPaletteColor, voxelVolumeDigest } from '../engine/src/voxel-edit.js';
+import { addVoxelPaletteColor, recordVoxelEditInfo, voxelVolumeDigest } from '../engine/src/voxel-edit.js';
+import {
+  applyVoxelMinecraftRules,
+  defaultVoxelMinecraftRules,
+  minecraftRulesKey,
+  normalizeVoxelMinecraftRules,
+} from '../engine/src/voxel-minecraft.js';
 import {
   blockFaceTexture,
   buildVoxelBlockTable,
@@ -234,6 +240,7 @@ import {
   blockSummaryFromLayers,
   blockIdsFromLayers,
   compileBlockModel,
+  createConnectionModelResolver,
   parseVoxelModelPack,
 } from '../engine/src/voxel-models.js';
 import { readVoxelPackFile } from './editor/voxel-pack-import.js';
@@ -642,6 +649,7 @@ state.voxelOutlineMode = 'edges';
 state.voxelOutlinesInRendered = false;
 state.exportOverride = null;
 state.voxelTextureSet = { version: 0, layerSize: 1, layers: [], byKey: new Map() };
+state.voxelConnectionResolver = null;
 state.voxelTexturePixelCache = new Map();
 state.voxelPackBlobUrls = new Map();
 state.voxelTextureRefsKey = '';
@@ -1043,6 +1051,7 @@ function voxelTextureRefsNeeded() {
         if (quad?.textureRef) refs.add(quad.textureRef);
       }
     }
+    if (definition.model?.fluidFlowTextureRef) refs.add(definition.model.fluidFlowTextureRef);
     for (const ref of Object.values(definition.textures || {})) {
       if (typeof ref === 'string' && ref) refs.add(ref);
     }
@@ -1081,6 +1090,7 @@ function invalidateVoxelRenderCaches() {
 function recompileLayerBlockTypes() {
   const layers = voxelModelLayers();
   if (!layers.length) return false;
+  state.voxelConnectionResolver = createConnectionModelResolver(layers, { getTextureSet: () => state.voxelTextureSet });
   const section = ensureVoxelSection();
   const ids = new Set(blockIdsFromLayers(layers));
   let changed = false;
@@ -1105,10 +1115,15 @@ function voxelAnimationNow() {
   return Math.max(0, performance.now() - (state.voxelAnimationAnchor || 0));
 }
 
+function voxelAnimationEnabled() {
+  return state.objects.some((object) => object.kind === 'voxel' && object.voxel
+    && normalizeVoxelMinecraftRules(object.minecraftRules).animations);
+}
+
 function voxelAnimationShouldRun() {
   if (state.voxelAnimationPaused) return false;
   if (!hasAnimatedVoxelTextures(state.voxelTextureSet)) return false;
-  return state.objects.some((object) => object.kind === 'voxel' && object.voxel);
+  return voxelAnimationEnabled();
 }
 
 function stopVoxelAnimationTimer() {
@@ -1169,11 +1184,24 @@ function setVoxelAnimationTime(timeMs, { pause = true } = {}) {
   return { timeMs: time, paused: state.voxelAnimationPaused, changed };
 }
 
+function setVoxelAnimationPlaying(playing) {
+  return setVoxelAnimationPaused(!playing);
+}
+
+function stopVoxelAnimation() {
+  return setVoxelAnimationTime(0, { pause: true });
+}
+
 function voxelAnimationState() {
   const layers = state.voxelTextureSet?.layers || [];
+  const enabled = voxelAnimationEnabled();
+  const playing = enabled && state.voxelAnimationPaused !== true;
   return {
+    playing,
     paused: state.voxelAnimationPaused === true,
-    timeMs: state.voxelAnimationPaused ? state.voxelAnimationTimeMs : voxelAnimationNow(),
+    enabled,
+    stopped: state.voxelAnimationPaused === true && Number(state.voxelAnimationTimeMs) <= 0.001,
+    timeMs: playing ? voxelAnimationNow() : state.voxelAnimationTimeMs,
     animatedLayers: layers.filter((layer) => layer.frames?.length > 1).length,
     layers: layers.filter((layer) => layer.frames?.length > 1).map((layer) => ({
       ref: layer.ref,
@@ -1192,6 +1220,7 @@ function scheduleVoxelTextureSync() {
     return cached && !cached.failed;
   }).join('|');
   if (!missing.length && state.voxelTextureRefsKey === availableKey) {
+    syncVoxelAnimationLoop();
     return Promise.resolve(state.voxelTextureSet);
   }
   if (state.voxelTextureLoading) return state.voxelTextureLoading;
@@ -1236,7 +1265,37 @@ function voxelBlockTableForObject(object) {
     }
   }
   if (registered) scheduleVoxelTextureSync();
-  return buildVoxelBlockTable(object.voxel, section.blockTypes, state.voxelTextureSet);
+  if (!state.voxelConnectionResolver) {
+    const layers = voxelModelLayers();
+    if (layers.length) state.voxelConnectionResolver = createConnectionModelResolver(layers, { getTextureSet: () => state.voxelTextureSet });
+  }
+  const table = buildVoxelBlockTable(object.voxel, section.blockTypes, state.voxelTextureSet, {
+    connectionResolver: state.voxelConnectionResolver || null,
+  });
+  const rules = normalizeVoxelMinecraftRules(object.minecraftRules);
+  if (!rules.blockConnections) {
+    // Disabling connections falls back to each block's single default model.
+    for (const entry of table) {
+      if (!entry?.connectionKind) continue;
+      entry.connectionKind = null;
+      entry.connectionResolver = null;
+    }
+  }
+  return table;
+}
+
+function simulateVoxelObjectRules(object) {
+  if (!object || object.kind !== 'voxel' || !object.voxel) return false;
+  const rules = normalizeVoxelMinecraftRules(object.minecraftRules);
+  if (!Object.values(rules).some(Boolean)) return false;
+  const baseVolume = object.voxel;
+  const table = voxelBlockTableForObject(object);
+  const simulated = applyVoxelMinecraftRules(baseVolume, { blockTable: table, rules });
+  if (!simulated.changed) return false;
+  recordVoxelEditInfo(simulated.volume, baseVolume, { cells: simulated.touched, mixed: false });
+  object.voxel = simulated.volume;
+  object.size = volumeSize(simulated.volume);
+  return true;
 }
 
 async function importVoxelPackFile(file) {
@@ -4956,6 +5015,9 @@ function applyVoxelVolumeResult(objectId, result, { history = false, before = nu
     object.size = volumeSize(result.volume);
     changed = true;
   }
+  if (changed && simulateVoxelObjectRules(object)) {
+    changed = true;
+  }
   if (Array.isArray(result.localOffset) && result.localOffset.some((value) => Math.abs(Number(value) || 0) > 1e-9)) {
     object.matrix = M4.multiply(
       object.matrix,
@@ -4974,6 +5036,44 @@ function applyVoxelVolumeResult(objectId, result, { history = false, before = nu
   if (state.selected?.id === objectId && !voxelStudio?.active()) updateInspector();
   requestRender(1);
   return true;
+}
+
+function voxelRulesForObject(objectOrId) {
+  const object = typeof objectOrId === 'string'
+    ? state.objects.find((entry) => entry.id === objectOrId)
+    : objectOrId;
+  return normalizeVoxelMinecraftRules(object?.minecraftRules);
+}
+
+function setVoxelRulesForObject(objectId, patch = {}) {
+  const object = state.objects.find((entry) => entry.id === objectId);
+  if (!object || object.kind !== 'voxel' || !object.voxel) return null;
+  const previous = normalizeVoxelMinecraftRules(object.minecraftRules);
+  const next = normalizeVoxelMinecraftRules({ ...previous, ...(patch || {}) });
+  if (minecraftRulesKey(previous) === minecraftRulesKey(next)) {
+    return { objectId, rules: next, changed: false, volumeChanged: false };
+  }
+  const historyBefore = captureHistorySnapshot();
+  if (previous.animations && !next.animations) {
+    state.voxelAnimationTimeMs = voxelAnimationNow();
+    state.voxelAnimationAnchor = performance.now() - state.voxelAnimationTimeMs;
+  } else if (!previous.animations && next.animations) {
+    state.voxelAnimationAnchor = performance.now() - state.voxelAnimationTimeMs;
+  }
+  object.minecraftRules = next;
+  let volumeChanged = false;
+  const simulateOnEnable = (next.flowingWater && !previous.flowingWater)
+    || (next.flowingLava && !previous.flowingLava)
+    || (next.infiniteWater && !previous.infiniteWater)
+    || (next.grassToDirt && !previous.grassToDirt);
+  if (simulateOnEnable) volumeChanged = simulateVoxelObjectRules(object);
+  invalidateVoxelRenderCaches();
+  syncVoxelAnimationLoop();
+  pushHistory(historyBefore);
+  markProjectDirty();
+  if (!voxelStudio?.active() && state.selected?.id === objectId) updateInspector();
+  requestRender(1);
+  return { objectId, rules: next, changed: true, volumeChanged };
 }
 
 function enterVoxelStudio(objectId) {
@@ -5025,6 +5125,31 @@ function initVoxelStudio() {
     },
     importVoxelPack(file) {
       return importVoxelPackFile(file);
+    },
+    getVoxelRules(objectId) {
+      return voxelRulesForObject(objectId);
+    },
+    setVoxelRules(objectId, patch) {
+      return setVoxelRulesForObject(objectId, patch);
+    },
+    getRenderMode() {
+      return state.renderMode;
+    },
+    setRenderMode(mode) {
+      setRenderMode(mode);
+      return state.renderMode;
+    },
+    getVoxelAnimationState() {
+      return voxelAnimationState();
+    },
+    playVoxelAnimation() {
+      return setVoxelAnimationPaused(false);
+    },
+    pauseVoxelAnimation() {
+      return setVoxelAnimationPaused(true);
+    },
+    stopVoxelAnimation() {
+      return stopVoxelAnimation();
     },
     captureHistory() {
       return captureHistorySnapshot();
@@ -5218,6 +5343,7 @@ function addVoxelVolumeObject(volume, options = {}) {
     minDimensions: [1, 1, 1],
     boundsAnchors: ['center', 'center', 'center'],
     infiniteWalls: true,
+    minecraftRules: defaultVoxelMinecraftRules(),
   };
   insertNewObject(object, { historyBefore, select: true });
   requestRender(1);
@@ -14784,13 +14910,12 @@ function normalizeVoxelOutlineMode(value) {
   return value === 'off' || value === 'blocks' || value === 'regions' ? value : 'edges';
 }
 
-/** Outlines are an editing aid: shown in Voxel Studio or scene Editor style,
- * never in Rendered mode, Play or exported output. */
+/** Outlines are an editing aid: shown only in Editor style or Voxel Studio's
+ * Editor mode, never in Rendered mode, Play or exported output. */
 function voxelOutlineVisibleNow() {
-  if (voxelStudio?.active()) return true;
   if (state.playback?.active) return false;
-  if (state.renderMode === 'editor') return true;
-  return state.voxelOutlinesInRendered === true;
+  if (state.renderMode === 'rendered') return false;
+  return state.renderMode === 'editor';
 }
 
 function voxelOutlineModeForObject(object) {
@@ -14803,20 +14928,15 @@ function voxelOutlineModeForObject(object) {
 function syncVoxelOutlineControls() {
   if (voxelOutlineSelect) voxelOutlineSelect.value = state.voxelOutlineMode;
   if (voxelOutlineInspectorSelect) voxelOutlineInspectorSelect.value = state.voxelOutlineMode;
-  if (voxelOutlinesRenderedToggle) voxelOutlinesRenderedToggle.checked = state.voxelOutlinesInRendered === true;
+  if (voxelOutlinesRenderedToggle) voxelOutlinesRenderedToggle.checked = false;
 }
 
-function setVoxelOutlinesInRendered(enabled) {
-  const next = Boolean(enabled);
-  if (state.voxelOutlinesInRendered !== next) {
-    state.voxelOutlinesInRendered = next;
-    persistPreference(VOXEL_OUTLINES_RENDERED_PREF_KEY, next ? 'on' : 'off');
-    syncVoxelOutlineControls();
-    requestRender(1);
-  } else {
-    syncVoxelOutlineControls();
-  }
-  return state.voxelOutlinesInRendered;
+// Kept for API compatibility; Rendered mode never draws editing outlines now.
+function setVoxelOutlinesInRendered() {
+  state.voxelOutlinesInRendered = false;
+  syncVoxelOutlineControls();
+  requestRender(1);
+  return false;
 }
 
 function setVoxelOutlineMode(mode) {
@@ -22556,6 +22676,7 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
     base.minDimensions = normalizeVoxelMinDimensions(entry.minDimensions);
     base.boundsAnchors = normalizeVoxelBoundsAnchors(entry.boundsAnchors);
     base.infiniteWalls = normalizeVoxelInfiniteWalls(entry.infiniteWalls);
+    base.minecraftRules = normalizeVoxelMinecraftRules(entry.minecraftRules);
   }
   if (kind === 'voxel' && entry.voxel) base.voxel = entry.voxel;
 
@@ -22904,6 +23025,7 @@ async function applySceneDocument(input, sources = {}) {
   state.voxel = ensureVoxelSection();
   state.voxelAssetBaseUrl = sources.baseUrl || null;
   state.voxelTextureSet = { version: 0, layerSize: 1, layers: [], byKey: new Map() };
+  state.voxelConnectionResolver = null;
   state.voxelTexturePixelCache = new Map();
   state.voxelTextureRefsKey = '';
   state.voxelPackBlobUrls = new Map();
@@ -24413,6 +24535,8 @@ addButton.addEventListener('click', () => addFromSourceValue(sourceSelect.value)
 playStartButton?.addEventListener('click', async () => {
   try {
     suspendTimelinePreviewForPlay();
+    setVoxelAnimationPaused(false);
+    voxelStudio?.refreshAnimationControls?.();
     if (state.playback?.paused) playController.resume();
     else await playController.start();
   } catch (error) {
@@ -24420,8 +24544,16 @@ playStartButton?.addEventListener('click', async () => {
     console.error(error);
   }
 });
-playPauseButton?.addEventListener('click', () => playController.pause());
-playStopButton?.addEventListener('click', () => playController.stop());
+playPauseButton?.addEventListener('click', () => {
+  playController.pause();
+  setVoxelAnimationPaused(true);
+  voxelStudio?.refreshAnimationControls?.();
+});
+playStopButton?.addEventListener('click', () => {
+  playController.stop();
+  stopVoxelAnimation();
+  voxelStudio?.refreshAnimationControls?.();
+});
 playAddActorButton?.addEventListener('click', () => createTestActor());
 playPlayerSelect?.addEventListener('change', () => {
   const historyBefore = captureHistorySnapshot();
@@ -24933,6 +25065,18 @@ window.__scene3d = {
   setVoxelAnimationPaused(paused) {
     return setVoxelAnimationPaused(paused);
   },
+  setVoxelAnimationPlaying(playing) {
+    return setVoxelAnimationPlaying(playing);
+  },
+  playVoxelAnimation() {
+    return setVoxelAnimationPaused(false);
+  },
+  pauseVoxelAnimation() {
+    return setVoxelAnimationPaused(true);
+  },
+  stopVoxelAnimation() {
+    return stopVoxelAnimation();
+  },
   setVoxelAnimationTime(timeMs, options) {
     return setVoxelAnimationTime(timeMs, options);
   },
@@ -24993,7 +25137,20 @@ window.__scene3d = {
   },
   voxelStudioState() {
     const api = voxelStudio?.api();
-    return api ? { ...api, outlineMode: state.voxelOutlineMode } : { active: false, outlineMode: state.voxelOutlineMode };
+    const object = state.voxelStudioObjectId
+      ? state.objects.find((entry) => entry.id === state.voxelStudioObjectId)
+      : null;
+    return api
+      ? { ...api, outlineMode: state.voxelOutlineMode, renderMode: state.renderMode, rules: voxelRulesForObject(object) }
+      : { active: false, outlineMode: state.voxelOutlineMode, renderMode: state.renderMode };
+  },
+  voxelRulesState(objectId = state.voxelStudioObjectId || state.selected?.id) {
+    return { objectId: objectId || null, rules: voxelRulesForObject(objectId), animation: voxelAnimationState(), renderMode: state.renderMode };
+  },
+  setVoxelRules(patch = {}, objectId = state.voxelStudioObjectId || state.selected?.id) {
+    const result = objectId ? setVoxelRulesForObject(objectId, patch) : null;
+    voxelStudio?.refreshRules?.();
+    return result;
   },
   voxelStudioSetTool(tool) {
     voxelStudio?.setTool(tool);

@@ -2890,13 +2890,13 @@ try {
   const renderedEnabled = await page.evaluate(() => ({
     state: window.__scene3d.voxelOutlineState(),
     stored: localStorage.getItem('setpiece-voxel-outlines-rendered'),
-    checkbox: document.getElementById('voxel-outlines-rendered')?.checked,
+    checkbox: document.getElementById('voxel-outlines-rendered'),
+    api: window.__scene3d.setVoxelOutlinesInRendered(false),
   }));
   const renderedEnabledDiff = shotDiff(renderedOff, renderedWithOutlines);
-  check(renderedEnabledDiff > 100 && renderedEnabled.state.visible === true
-    && renderedEnabled.stored === 'on' && renderedEnabled.checkbox === true,
-  `Show in Rendered mode keeps outlines visible and persists the preference (${JSON.stringify({ renderedEnabledDiff, renderedEnabled })})`);
-  await page.evaluate(() => window.__scene3d.setVoxelOutlinesInRendered(false));
+  check(renderedEnabledDiff < 20 && renderedEnabled.state.visible === false
+    && renderedEnabled.checkbox === null && renderedEnabled.api === false,
+  `Rendered mode never shows editing outlines and the old Show-in-Rendered toggle is gone (${JSON.stringify({ renderedEnabledDiff, renderedEnabled })})`);
   await new Promise((resolve) => setTimeout(resolve, 200));
   await page.evaluate(async () => {
     const ed = window.__scene3d;

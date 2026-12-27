@@ -40,6 +40,10 @@ import {
   normalizeVoxelPaletteValue,
 } from '../../engine/src/voxel-blocks.js';
 import {
+  normalizeVoxelMinecraftRules,
+  VOXEL_MINECRAFT_RULE_KEYS,
+} from '../../engine/src/voxel-minecraft.js';
+import {
   normalizeVoxelAutoGrow,
   normalizeVoxelBoundaryMode,
   normalizeVoxelBoundaryWallsFirst,
@@ -163,6 +167,21 @@ export function createVoxelStudio(host) {
     viewSettings: byId('voxel-view-settings'),
     viewPopover: byId('voxel-view-popover'),
     viewClose: byId('voxel-view-close'),
+    rulesSettings: byId('voxel-rules-settings'),
+    rulesPopover: byId('voxel-rules-popover'),
+    rulesClose: byId('voxel-rules-close'),
+    ruleInputs: {
+      flowingWater: byId('voxel-rule-flowing-water'),
+      flowingLava: byId('voxel-rule-flowing-lava'),
+      infiniteWater: byId('voxel-rule-infinite-water'),
+      grassToDirt: byId('voxel-rule-grass-dirt'),
+      blockConnections: byId('voxel-rule-connections'),
+      animations: byId('voxel-rule-animations'),
+    },
+    renderButtons: [...document.querySelectorAll('[data-voxel-render]')],
+    animPlay: byId('voxel-anim-play'),
+    animPause: byId('voxel-anim-pause'),
+    animStop: byId('voxel-anim-stop'),
     boundsSettings: byId('voxel-bounds-settings'),
     boundsPopover: byId('voxel-bounds-popover'),
     boundsClose: byId('voxel-bounds-close'),
@@ -278,6 +297,7 @@ export function createVoxelStudio(host) {
     infiniteWalls: true,
     boundsOpen: false,
     viewOpen: false,
+    rulesOpen: false,
     hover: null,
     previewCells: [],
     previewShape: null,
@@ -828,6 +848,10 @@ export function createVoxelStudio(host) {
     if (dom.outlinesRendered) dom.outlinesRendered.checked = host.getVoxelOutlinesInRendered?.() === true;
     dom.viewSettings?.setAttribute('aria-expanded', String(state.viewOpen === true));
     dom.boundsSettings?.setAttribute('aria-expanded', String(state.boundsOpen === true));
+    dom.rulesSettings?.setAttribute('aria-expanded', String(state.rulesOpen === true));
+    if (state.rulesOpen) syncRulesPopover();
+    syncRenderModeControls();
+    syncAnimationControls();
     if (dom.blockKind) dom.blockKind.value = state.blockKind;
     if (dom.slopeHeight) dom.slopeHeight.value = String(state.slopeHeight);
     if (dom.slopeDir) dom.slopeDir.value = state.slopeDir;
@@ -1019,9 +1043,71 @@ export function createVoxelStudio(host) {
     updateBoundsHint();
   }
 
+  function currentVoxelRules() {
+    return normalizeVoxelMinecraftRules(host.getVoxelRules?.(state.objectId) || {});
+  }
+
+  function syncRulesPopover() {
+    const rules = currentVoxelRules();
+    for (const key of VOXEL_MINECRAFT_RULE_KEYS) {
+      const input = dom.ruleInputs?.[key];
+      if (input) input.checked = rules[key] !== false;
+    }
+  }
+
+  function closeRulesPopover() {
+    state.rulesOpen = false;
+    if (dom.rulesPopover) dom.rulesPopover.hidden = true;
+    dom.rulesSettings?.setAttribute('aria-expanded', 'false');
+  }
+
+  function openRulesPopover() {
+    if (!state.active) return false;
+    if (state.viewOpen) closeViewPopover();
+    if (state.boundsOpen) closeBoundsPopover();
+    state.rulesOpen = true;
+    syncRulesPopover();
+    if (dom.rulesPopover) dom.rulesPopover.hidden = false;
+    dom.rulesSettings?.setAttribute('aria-expanded', 'true');
+    return true;
+  }
+
+  function toggleRulesPopover() {
+    if (state.rulesOpen) {
+      closeRulesPopover();
+      return false;
+    }
+    return openRulesPopover();
+  }
+
+  function syncRenderModeControls() {
+    const mode = host.getRenderMode?.() === 'rendered' ? 'rendered' : 'editor';
+    for (const button of dom.renderButtons || []) {
+      button.setAttribute('aria-pressed', String(button.dataset.voxelRender === mode));
+    }
+  }
+
+  function syncAnimationControls() {
+    const animation = host.getVoxelAnimationState?.() || { playing: true, paused: false };
+    const rules = currentVoxelRules();
+    const disabled = rules.animations === false;
+    for (const button of [dom.animPlay, dom.animPause, dom.animStop]) {
+      if (button) button.disabled = disabled;
+    }
+    dom.animPlay?.setAttribute('aria-pressed', String(animation.playing === true && !disabled));
+    dom.animPause?.setAttribute('aria-pressed', String(animation.paused === true || disabled));
+  }
+
+  function refreshRules() {
+    syncRulesPopover();
+    syncRenderModeControls();
+    syncAnimationControls();
+  }
+
   function openViewPopover() {
     if (!state.active) return false;
     if (state.boundsOpen) closeBoundsPopover();
+    if (state.rulesOpen) closeRulesPopover();
     state.viewOpen = true;
     if (dom.viewPopover) dom.viewPopover.hidden = false;
     dom.viewSettings?.setAttribute('aria-expanded', 'true');
@@ -1042,6 +1128,7 @@ export function createVoxelStudio(host) {
   function openBoundsPopover() {
     if (!state.active) return false;
     if (state.viewOpen) closeViewPopover();
+    if (state.rulesOpen) closeRulesPopover();
     state.boundsOpen = true;
     syncBoundsPopover();
     if (dom.boundsPopover) dom.boundsPopover.hidden = false;
@@ -2379,6 +2466,45 @@ export function createVoxelStudio(host) {
     dom.outlinesRendered?.addEventListener('change', () => {
       host.setVoxelOutlinesInRendered?.(dom.outlinesRendered.checked);
     });
+    dom.rulesSettings?.addEventListener('click', (event) => {
+      event.stopPropagation();
+      toggleRulesPopover();
+    });
+    dom.rulesClose?.addEventListener('click', closeRulesPopover);
+    for (const key of VOXEL_MINECRAFT_RULE_KEYS) {
+      const input = dom.ruleInputs?.[key];
+      input?.addEventListener('change', () => {
+        const result = host.setVoxelRules?.(state.objectId, { [key]: Boolean(input.checked) });
+        if (!result) return;
+        afterMutation();
+        if (state.rulesOpen) syncRulesPopover();
+        syncAnimationControls();
+        syncControls();
+        host.requestRender(1);
+      });
+    }
+    for (const button of dom.renderButtons || []) {
+      button.addEventListener('click', () => {
+        const mode = button.dataset.voxelRender === 'rendered' ? 'rendered' : 'editor';
+        host.setRenderMode?.(mode);
+        syncRenderModeControls();
+        if (state.rulesOpen) syncRulesPopover();
+        syncAnimationControls();
+        host.requestRender(1);
+      });
+    }
+    dom.animPlay?.addEventListener('click', () => {
+      host.playVoxelAnimation?.();
+      syncAnimationControls();
+    });
+    dom.animPause?.addEventListener('click', () => {
+      host.pauseVoxelAnimation?.();
+      syncAnimationControls();
+    });
+    dom.animStop?.addEventListener('click', () => {
+      host.stopVoxelAnimation?.();
+      syncAnimationControls();
+    });
     dom.boundsSettings?.addEventListener('click', (event) => {
       event.stopPropagation();
       toggleBoundsPopover();
@@ -2408,6 +2534,11 @@ export function createVoxelStudio(host) {
       if (state.active && state.viewOpen) {
         if (!dom.viewPopover?.contains(event.target) && !dom.viewSettings?.contains(event.target)) {
           closeViewPopover();
+        }
+      }
+      if (state.active && state.rulesOpen) {
+        if (!dom.rulesPopover?.contains(event.target) && !dom.rulesSettings?.contains(event.target)) {
+          closeRulesPopover();
         }
       }
     }, true);
@@ -2612,9 +2743,12 @@ export function createVoxelStudio(host) {
     }
     if (state.boundsOpen) syncBoundsPopover();
     else closeBoundsPopover();
+    if (state.rulesOpen) syncRulesPopover();
     renderPalette();
     updateStats();
     syncControls();
+    syncRenderModeControls();
+    syncAnimationControls();
     refreshPreview();
   }
 
@@ -2649,6 +2783,9 @@ export function createVoxelStudio(host) {
     state.boundsOpen = false;
     if (dom.boundsPopover) dom.boundsPopover.hidden = true;
     dom.boundsSettings?.setAttribute('aria-expanded', 'false');
+    state.rulesOpen = false;
+    if (dom.rulesPopover) dom.rulesPopover.hidden = true;
+    dom.rulesSettings?.setAttribute('aria-expanded', 'false');
     state.blockKind = 'cube';
     state.slopeHeight = 2;
     state.slopeDir = '+x';
@@ -2712,6 +2849,7 @@ export function createVoxelStudio(host) {
     state.selectDrag = null;
     state.anchor = null;
     closeBoundsPopover();
+    closeRulesPopover();
     if (dom.root) dom.root.hidden = true;
     host.onExit?.();
     return true;
@@ -2742,6 +2880,11 @@ export function createVoxelStudio(host) {
     if (event.key === 'Escape' && state.boundsOpen) {
       event.preventDefault();
       closeBoundsPopover();
+      return true;
+    }
+    if (event.key === 'Escape' && state.rulesOpen) {
+      event.preventDefault();
+      closeRulesPopover();
       return true;
     }
     if (target && (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
@@ -3022,6 +3165,11 @@ export function createVoxelStudio(host) {
 
   function drawOverlay(ctx, camera, region) {
     if (!state.active) return;
+    syncAnimationControls();
+    syncRenderModeControls();
+    // Rendered mode is a clean preview matching the scene editor's Rendered
+    // output: no volume bounds, hover boxes, mirror planes or ghost previews.
+    if (host.getRenderMode?.() === 'rendered') return;
     const obj = object();
     const v = volume();
     if (!obj || !v) return;
@@ -3182,6 +3330,9 @@ export function createVoxelStudio(host) {
     drawOverlay,
     refreshFromHistory,
     refresh: refreshFromHistory,
+    refreshRules,
+    refreshAnimationControls: syncAnimationControls,
+    refreshRenderModeControls: syncRenderModeControls,
     api() {
       return {
         active: state.active,
@@ -3189,7 +3340,11 @@ export function createVoxelStudio(host) {
         tool: state.tool,
         blockShape: blockShapeCode(),
         outlineMode: host.getVoxelOutlineMode?.() || 'edges',
-        outlinesInRendered: host.getVoxelOutlinesInRendered?.() === true,
+        outlinesInRendered: false,
+        renderMode: host.getRenderMode?.() === 'rendered' ? 'rendered' : 'editor',
+        rules: currentVoxelRules(),
+        rulesOpen: state.rulesOpen === true,
+        animation: host.getVoxelAnimationState?.() || null,
         viewOpen: state.viewOpen === true,
         brush: {
           shape: state.brushShape,

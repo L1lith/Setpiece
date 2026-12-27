@@ -23,6 +23,16 @@ export function isVoxelColorValue(value) {
 }
 
 /** Palette entry normalisation: hex colours stay colours, other non-empty ids stay block ids. */
+/** Water/lava block IDs (source or flowing) drive fluid simulation and meshing. */
+export function voxelFluidKind(value) {
+  if (isVoxelColorValue(value)) return null;
+  const text = String(value || '').trim().toLowerCase();
+  const bare = text.includes(':') ? text.slice(text.indexOf(':') + 1) : text;
+  if (bare === 'water' || bare === 'flowing_water') return 'water';
+  if (bare === 'lava' || bare === 'flowing_lava') return 'lava';
+  return null;
+}
+
 export function normalizeVoxelPaletteValue(value, fallback = '#ffffff') {
   const text = String(value ?? '').trim();
   if (!text) return fallback;
@@ -143,6 +153,21 @@ export function blockFaceTexture(block, face) {
   return null;
 }
 
+/** Attach texture-array tile indices to a compiled model's quads (used by
+ * neighbour-dependent fence/wall/gate connection variants). */
+export function attachVoxelModelTiles(model, textureSet) {
+  if (!model || !Array.isArray(model.quads)) return model;
+  const byKey = textureSet?.byKey instanceof Map ? textureSet.byKey : null;
+  return {
+    ...model,
+    quads: model.quads.map((quad) => {
+      if (Number.isInteger(quad.tile) && quad.tile >= 0) return quad;
+      const layer = byKey && quad.textureRef ? byKey.get(quad.textureRef) || null : null;
+      return layer ? { ...quad, tile: layer.index } : { ...quad, tile: -1 };
+    }),
+  };
+}
+
 /**
  * Per-palette render table consumed by voxelMesh/voxelMeshPacked.
  *
@@ -150,7 +175,7 @@ export function blockFaceTexture(block, face) {
  * has not decoded yet the face keeps tile=-1 and renders its fallback colour,
  * then the mesh is rebuilt once `textureSet.version` changes.
  */
-export function buildVoxelBlockTable(volume, blockTypes = {}, textureSet = null) {
+export function buildVoxelBlockTable(volume, blockTypes = {}, textureSet = null, options = {}) {
   const palette = Array.isArray(volume?.palette) ? volume.palette : [];
   const byKey = textureSet?.byKey instanceof Map ? textureSet.byKey : null;
   const cache = new Map();
@@ -260,6 +285,9 @@ export function buildVoxelBlockTable(volume, blockTypes = {}, textureSet = null)
     if (quads) {
       for (const quad of quads) if (quad.tint) { tinted = true; break; }
     }
+    const fluidKind = voxelFluidKind(key);
+    const fluidFlowLayer = fluidKind && model?.fluidFlowTextureRef ? layerFor(model.fluidFlowTextureRef) : null;
+    const stillLayer = fluidKind && model?.cubeFaces?.top ? layerFor(model.cubeFaces.top.textureRef) : null;
     const entry = {
       value: key,
       color: voxelColorChannels(colorHex, '#9aa0a6'),
@@ -275,11 +303,20 @@ export function buildVoxelBlockTable(volume, blockTypes = {}, textureSet = null)
       renderType,
       quads,
       cubeFaces: model?.fullCube ? model.cubeFaces : null,
+      fluid: fluidKind,
+      fluidFlowTile: fluidFlowLayer ? fluidFlowLayer.index : -1,
+      fluidSourceAnimated: Boolean(stillLayer && Array.isArray(stillLayer.frames) && stillLayer.frames.length > 1),
+      connectionKind: model?.connectionKind || definition?.connectionKind || null,
     };
     cache.set(key, entry);
     return entry;
   };
   const table = palette.map((value) => resolveValue(value));
+  if (typeof options?.connectionResolver === 'function') {
+    for (const entry of table) {
+      if (entry?.connectionKind) entry.connectionResolver = options.connectionResolver;
+    }
+  }
   table.resolveValue = resolveValue;
   return table;
 }
@@ -304,7 +341,7 @@ export function voxelBlockTableSignature(table, textureVersion = 0) {
     const tints = entry.tints || {};
     const tintKey = (rgb) => (rgb ? rgb.map((value) => Math.round(value * 255)).join(',') : '');
     const quadKey = entry.quads ? `q${entry.quads.length}:${entry.quads.map((quad) => `${quad.tile}/${quad.tint ? tintKey(quad.tint) : ''}`).join(',')}` : '';
-    parts.push(`${entry.value}:${entry.colorHex}:${tiles.top},${tiles.bottom},${tiles.front},${tiles.back},${tiles.left},${tiles.right}:${tintKey(tints.top)};${tintKey(tints.bottom)};${tintKey(tints.front)};${tintKey(tints.back)};${tintKey(tints.left)};${tintKey(tints.right)}:${entry.renderType}:${quadKey}`);
+    parts.push(`${entry.value}:${entry.colorHex}:${tiles.top},${tiles.bottom},${tiles.front},${tiles.back},${tiles.left},${tiles.right}:${tintKey(tints.top)};${tintKey(tints.bottom)};${tintKey(tints.front)};${tintKey(tints.back)};${tintKey(tints.left)};${tintKey(tints.right)}:${entry.renderType}:${entry.fluid || ''}:${entry.fluidFlowTile ?? -1}:${entry.fluidSourceAnimated ? 1 : 0}:${entry.connectionKind || ''}:${quadKey}`);
   }
   return parts.join('|');
 }

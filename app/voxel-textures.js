@@ -196,7 +196,10 @@ export async function buildVoxelTextureSet(refs, {
   const available = unique.filter((ref) => pixelCache.get(ref) && !pixelCache.get(ref).failed);
   const maxDim = available.reduce((max, ref) => {
     const image = pixelCache.get(ref);
-    return Math.max(max, image.width || 0, image.height || 0);
+    // Use the square frame size, not the full animation strip height. Water
+    // flow is a 128x4096 strip; measuring the strip forced every layer to the
+    // 256 px cap and uploaded 16x more pixels per frame than the 128 px frame.
+    return Math.max(max, image.frameWidth || image.width || 0, image.frameHeight || image.height || 0);
   }, 1);
   const layerSize = Math.max(1, Math.min(maxSide, nextPowerOfTwoCeil(maxDim)));
   const layers = [];

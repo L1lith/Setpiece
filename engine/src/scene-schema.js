@@ -18,6 +18,7 @@ import {
 import { storeVoxelShape } from './voxel-shapes.js';
 import { MAX_EDIT_DIMENSION } from './voxel.js';
 import { normalizeVoxelPaletteValue, normalizeVoxelBlockTypes, normalizeVoxelPacks } from './voxel-blocks.js';
+import { normalizeVoxelMinecraftRules } from './voxel-minecraft.js';
 
 export const SCENE_FORMAT = 'setpiece.scene';
 export const SCENE_VERSION = 2;
@@ -502,6 +503,7 @@ function normalizeObject(entry) {
     out.minDimensions = normalizeVoxelMinDimensions(entry.minDimensions);
     out.boundsAnchors = normalizeVoxelBoundsAnchors(entry.boundsAnchors);
     out.infiniteWalls = normalizeVoxelInfiniteWalls(entry.infiniteWalls);
+    out.minecraftRules = normalizeVoxelMinecraftRules(entry.minecraftRules);
   }
   // Authored extras that belong to the object rather than a section: material
   // binding, level membership, and the material graph (kept for compatibility
@@ -549,6 +551,8 @@ export function normalizeVoxelVolume(volume) {
       };
       const shape = storeVoxelShape(source?.s);
       if (shape) out.s = shape;
+      const rawFlow = Number(source?.f ?? (Array.isArray(cell) ? cell[5] : undefined));
+      if (Number.isFinite(rawFlow) && rawFlow > 0) out.f = Math.max(1, Math.min(7, Math.trunc(rawFlow)));
       return out;
     })
     .filter((cell) => cell.x >= 0 && cell.y >= 0 && cell.z >= 0
@@ -1119,6 +1123,7 @@ export function objectToDocument(object) {
     entry.minDimensions = normalizeVoxelMinDimensions(object.minDimensions);
     entry.boundsAnchors = normalizeVoxelBoundsAnchors(object.boundsAnchors);
     entry.infiniteWalls = normalizeVoxelInfiniteWalls(object.infiniteWalls);
+    entry.minecraftRules = normalizeVoxelMinecraftRules(object.minecraftRules);
   }
   if (object.partTransforms && typeof object.partTransforms === 'object'
     && !Array.isArray(object.partTransforms)) {

@@ -11,6 +11,7 @@
 // backend share exactly one geometry definition.
 
 import { normalizeVoxelPackEntries } from './voxel-pack.js';
+import { attachVoxelModelTiles } from './voxel-blocks.js';
 
 const DEG = Math.PI / 180;
 const FACE_ORDER = ['east', 'west', 'up', 'down', 'south', 'north'];
@@ -398,8 +399,9 @@ function evalWhen(when, values) {
   return true;
 }
 
-function selectStateModels(state, blockId = '') {
+function selectStateModels(state, blockId = '', overrides = null) {
   if (!state || typeof state !== 'object') return { models: [], properties: {} };
+  const wanted = overrides && typeof overrides === 'object' ? overrides : null;
   if (state.variants && typeof state.variants === 'object') {
     const defaults = {};
     const entries = Object.entries(state.variants);
@@ -418,6 +420,13 @@ function selectStateModels(state, blockId = '') {
     }
     for (const [prop, vals] of Object.entries(allValues)) {
       defaults[prop] = propertyPreference(prop, [...new Set(vals)], blockId);
+    }
+    // Explicit neighbour-derived properties (a fence gate's facing/in_wall,
+    // for example) override the generic defaults before selecting a variant.
+    if (wanted) {
+      for (const [prop, value] of Object.entries(wanted)) {
+        if (value != null) defaults[prop] = String(value);
+      }
     }
     let bestKey = '';
     let bestScore = -Infinity;
@@ -461,6 +470,11 @@ function selectStateModels(state, blockId = '') {
       } else {
         props[prop] = PREFERRED_VALUES[prop] != null && allowed.includes(PREFERRED_VALUES[prop])
           ? PREFERRED_VALUES[prop] : allowed[0];
+      }
+    }
+    if (wanted) {
+      for (const [prop, value] of Object.entries(wanted)) {
+        if (value != null) props[prop] = String(value);
       }
     }
     const models = [];
@@ -1642,12 +1656,58 @@ function compileDoorModel(layers, blockId) {
   return null;
 }
 
+/** Recognise fence / wall / fence-gate blockstates from their shape. */
+export function connectionKindFor(blockId = '', state = null) {
+  const bare = String(blockId || '').toLowerCase().replace(/^[^:]+:/, '');
+  if (!state || typeof state !== 'object') return null;
+  if (state.variants && typeof state.variants === 'object') {
+    const keys = Object.keys(state.variants);
+    const hasProp = (prop) => keys.some((key) => key === prop || key.includes(`${prop}=`));
+    if (hasProp('in_wall') && hasProp('facing') && hasProp('open')) return 'fence_gate';
+    if (bare.endsWith('_fence_gate')) return 'fence_gate';
+  }
+  if (Array.isArray(state.multipart)) {
+    const properties = new Map();
+    const collect = (when) => {
+      if (!when || typeof when !== 'object') return;
+      for (const key of ['OR', 'AND']) {
+        if (Array.isArray(when[key])) when[key].forEach(collect);
+      }
+      for (const [prop, test] of Object.entries(when)) {
+        if (prop === 'OR' || prop === 'AND') continue;
+        if (!properties.has(prop)) properties.set(prop, new Set());
+        for (const value of String(test).split('|')) properties.get(prop).add(value.trim());
+      }
+    };
+    for (const part of state.multipart) collect(part.when);
+    const sides = ['north', 'east', 'south', 'west'].filter((prop) => properties.has(prop));
+    if (sides.length >= 4 && properties.has('up')) {
+      const sideValues = [...properties.get('north') || []];
+      if (sideValues.some((value) => value === 'low' || value === 'tall' || value === 'none')) return 'wall';
+    }
+    if (sides.length >= 4) {
+      const sideValues = [...properties.get('north') || []];
+      if (sideValues.includes('true') || sideValues.includes('false')) return 'fence';
+    }
+  }
+  if (/_fence$/.test(bare)) return 'fence';
+  if (/_wall$/.test(bare) && !/(sign|banner|torch)$/.test(bare)) return 'wall';
+  return null;
+}
+
+function fluidFlowTextureRef(layers, blockId) {
+  const bare = String(blockId || '').toLowerCase().replace(/^[^:]+:/, '');
+  if (!/(^|_)(flowing_)?(water|lava)$/.test(bare)) return null;
+  const kind = bare.includes('lava') ? 'lava' : 'water';
+  return findLayerValue(layers, `minecraft:block/${kind}_flow`, 'textures') || null;
+}
+
 /**
  * Compile one block ID against layered model/texture maps.
  * `layers` are ordered low -> high priority; each has `states`, `models` and
  * `textures` (texture key -> final project/URL ref).
  */
-export function compileBlockModel(layers, blockId, { tint = null } = {}) {
+export function compileBlockModel(layers, blockId, { tint = null, properties = null } = {}) {
   if (!layers?.length || !blockId) return null;
   let id = String(blockId);
   if (!id.includes(':')) id = `minecraft:${id}`;
@@ -1666,7 +1726,7 @@ export function compileBlockModel(layers, blockId, { tint = null } = {}) {
   }
   const state = findLayerValue(layers, id, 'states');
   if (!state) return null;
-  const selection = selectStateModels(state, id);
+  const selection = selectStateModels(state, id, properties);
   if (!selection.models.length) return null;
   const quads = [];
   let cubeFaces = null;
@@ -1715,6 +1775,29 @@ export function compileBlockModel(layers, blockId, { tint = null } = {}) {
     renderTypeHint,
     fallbackCube,
     stateProperties: selection.properties || {},
+    connectionKind: connectionKindFor(id, state),
+    fluidFlowTextureRef: fluidFlowTextureRef(layers, id),
+  };
+}
+
+/**
+ * Lazily compile neighbour-dependent blockstate models (fence arms, wall
+ * sides/posts, fence-gate orientation) and cache them per properties key.
+ * Scene3d attaches this resolver to voxel block tables; the mesher asks it for
+ * the model matching each cell's neighbours.
+ */
+export function createConnectionModelResolver(layers, { getTextureSet = null } = {}) {
+  const cache = new Map();
+  return (blockId, properties = {}) => {
+    const props = properties && typeof properties === 'object' ? properties : {};
+    const propKey = Object.keys(props).sort().map((name) => `${name}=${props[name]}`).join(',');
+    const textureSet = typeof getTextureSet === 'function' ? getTextureSet() : null;
+    const key = `${blockId}|${propKey}|${textureSet?.version ?? 0}`;
+    if (cache.has(key)) return cache.get(key);
+    const compiled = compileBlockModel(layers, blockId, { properties: props });
+    const enriched = compiled ? attachVoxelModelTiles(compiled, textureSet) : compiled;
+    cache.set(key, enriched);
+    return enriched;
   };
 }
 
