@@ -144,12 +144,16 @@ check(solid4Mesh.faces === 96 && solid4FaceCells === 96 && solid4BoundarySides =
 const solid4Packed = voxelMeshPacked(solid4);
 let outlineLayoutMatches = true;
 for (let v = 0; v < solid4Mesh.vertexCount; v++) {
-  const base = v * 12;
+  const base = v * 16;
   if (solid4Packed.data[base + 11] !== solid4Mesh.edgeMasks[v]) outlineLayoutMatches = false;
   if (!near(solid4Packed.data[base + 6], solid4Mesh.uvs[v * 2], 1e-6)
     || !near(solid4Packed.data[base + 7], solid4Mesh.uvs[v * 2 + 1], 1e-6)) outlineLayoutMatches = false;
+  if (!near(solid4Packed.data[base + 12], solid4Mesh.barys[v * 2], 1e-6)
+    || !near(solid4Packed.data[base + 13], solid4Mesh.barys[v * 2 + 1], 1e-6)) outlineLayoutMatches = false;
+  if (solid4Packed.data[base + 14] !== solid4Mesh.tileIndices[v]
+    || solid4Packed.data[base + 15] !== solid4Mesh.flags[v]) outlineLayoutMatches = false;
 }
-check(outlineLayoutMatches, 'packed voxel mesh stores outline masks in color alpha and barycentric UVs');
+check(outlineLayoutMatches, 'packed voxel mesh stores texture UV, outline mask, barycentric UV, tile index and flags');
 
 const slabVolume = unit({ x: 0, y: 0, z: 0, c: 0, s: 'slab' });
 const slabMesh = voxelMesh(slabVolume);
@@ -416,7 +420,7 @@ const cachedMeshB = voxelMesh(mixed);
 const cachedPacked = voxelMeshPacked(mixed);
 const cachedStats = voxelMeshStats(mixed);
 check(cachedMeshA === cachedMeshB, 'voxelMesh memoizes per volume object');
-check(cachedPacked.data.length === cachedPacked.vertexCount * 12
+check(cachedPacked.data.length === cachedPacked.vertexCount * 16
   && cachedPacked.vertexCount === cachedMeshA.vertexCount
   && cachedStats.faces === cachedMeshA.faces && cachedStats.triangles === cachedMeshA.triangleCount,
 'packed mesh layout and shared stats agree with attribute mesh');
@@ -503,7 +507,7 @@ check(chunkCells.length === 1200 && beforeSignatures.eligible && beforeSignature
   `chunk signatures split the 48-wide volume into two chunks (${beforeSignatures.chunks.size})`);
 const chunkMeshA = voxelChunkMeshPacked(chunkVolume, [...beforeSignatures.chunks.values()].find((chunk) => chunk.cx === 0), 32);
 check(chunkMeshA.vertexCount > 0 && chunkMeshA.data instanceof Float32Array
-  && chunkMeshA.data.length === chunkMeshA.vertexCount * 12 && chunkMeshA.triangleCount === chunkMeshA.faces * 2,
+  && chunkMeshA.data.length === chunkMeshA.vertexCount * 16 && chunkMeshA.triangleCount === chunkMeshA.faces * 2,
 `chunk packed mesh layout ${chunkMeshA.vertexCount}/${chunkMeshA.faces}`);
 const placedChunk = placeVoxelCells(chunkVolume, [[10, 5, 2]], { color: 1 });
 const placedInfo = voxelVolumeEditInfo(placedChunk.volume);
@@ -670,10 +674,10 @@ try {
   `speed slider bottoms at 5% with a wide numeric input up to 10000% (${JSON.stringify(studio.brushSpeed)})`);
   check(studio.hasSizeInputs && studio.hasBoundsSettings && studio.infiniteToggle?.pressed === 'true',
     'brush/paint size inputs, Bounds settings and the topbar Infinite toggle exist');
-  check(studio.outlineOptions.join('|') === 'off|blocks|edges' && studio.outlineDefault === 'edges'
+  check(studio.outlineOptions.join('|') === 'off|edges|regions|blocks' && studio.outlineDefault === 'edges'
     && studio.outlineState?.mode === 'edges' && studio.outlineState?.visible === true
     && studio.outlineSelect && studio.outlineInspector,
-  `voxel outlines default to plane edges with Off / Every block / Plane edges options (${JSON.stringify({ options: studio.outlineOptions, value: studio.outlineDefault, state: studio.outlineState })})`);
+  `voxel outlines default to plane edges with Off / Plane edges / Color-ID regions / Every block options (${JSON.stringify({ options: studio.outlineOptions, value: studio.outlineDefault, state: studio.outlineState })})`);
   check(studio.blockOptions.includes('slab') && studio.blockOptions.includes('slab_top') && studio.blockOptions.includes('slope'),
     `block shape selector offers slabs and slopes (${JSON.stringify(studio.blockOptions)})`);
   check(studio.retained && studio.renderer === 'webgl2', `studio stays on retained WebGL2 (${JSON.stringify(studio)})`);
@@ -1608,6 +1612,12 @@ try {
     await page.click('#voxel-bounds-settings');
     await page.waitForFunction(() => !document.getElementById('voxel-bounds-popover').hidden, { timeout: 5_000 });
   };
+  const openViewPopover = async () => {
+    const open = await page.evaluate(() => !document.getElementById('voxel-view-popover').hidden);
+    if (open) return;
+    await page.click('#voxel-view-settings');
+    await page.waitForFunction(() => !document.getElementById('voxel-view-popover').hidden, { timeout: 5_000 });
+  };
   const applyBoundsPopover = async ({ size, min, autoGrow, anchors, infiniteWalls, screenshot } = {}) => {
     if (infiniteWalls != null) await page.$eval('#voxel-bounds-infinite-walls', (el, checked) => { el.checked = checked; }, infiniteWalls);
     if (anchors) {
@@ -1849,6 +1859,7 @@ try {
     // Toggle infinite walls off from the topbar: finite walls stop the same
     // out-of-bounds drag without growing the volume, and the bounds checkbox
     // reflects the same state.
+    await openViewPopover();
     await page.click('#voxel-infinite-walls');
     await new Promise((resolve) => setTimeout(resolve, 180));
     const offTogglePressed = await page.evaluate(() => document.getElementById('voxel-infinite-walls').getAttribute('aria-pressed'));
@@ -2284,6 +2295,7 @@ try {
     && nearVec(afterInsidePlace.position, boundarySetup.position, 1e-3),
   `inside boundary drawing places a cell inside the seam without growing the volume (${JSON.stringify(afterInsidePlace)})`);
 
+  await openViewPopover();
   await page.click('[data-voxel-boundary="outside"]');
   await new Promise((resolve) => setTimeout(resolve, 200));
   const outsideState = await page.evaluate(() => {
@@ -2333,6 +2345,7 @@ try {
     && !nearVec(afterOutsidePlace.position, boundarySetup.position, 1e-3),
   `outside boundary drawing grows the volume outside the seam and re-centres it (${JSON.stringify(afterOutsidePlace)})`);
 
+  await openViewPopover();
   await page.click('[data-voxel-boundary="none"]');
   await new Promise((resolve) => setTimeout(resolve, 200));
   let noneMiss = null;
@@ -2397,6 +2410,7 @@ try {
   // Walls-first priority toggle swaps block hits vs boundary walls. With the
   // toggle off the placed far-wall cell wins the ray; with it on the inside
   // boundary wall wins instead even though the occupied cell lies on the ray.
+  await openViewPopover();
   await page.click('[data-voxel-boundary="inside"]');
   await new Promise((resolve) => setTimeout(resolve, 200));
   await page.mouse.move(640, 400);
@@ -2404,6 +2418,7 @@ try {
   const beforeWallsFirst = await page.evaluate(() => window.__scene3d.voxelStudioState().hover);
   check(beforeWallsFirst && beforeWallsFirst.empty === false,
     `with Walls first off a block hit wins over the boundary wall (${JSON.stringify(beforeWallsFirst)})`);
+  await openViewPopover();
   await page.click('#voxel-boundary-walls-first');
   await new Promise((resolve) => setTimeout(resolve, 200));
   const wallsFirstOn = await page.evaluate(() => {
@@ -2423,6 +2438,7 @@ try {
     && wallsFirstOn.button === 'true' && afterWallsFirst?.empty === true
     && afterWallsFirst?.boundaryMode === 'inside',
   `Walls first on prioritises the boundary wall over the block hit (${JSON.stringify({ wallsFirstOn, afterWallsFirst })})`);
+  await openViewPopover();
   await page.click('#voxel-boundary-walls-first');
   await new Promise((resolve) => setTimeout(resolve, 200));
   await page.mouse.move(640, 400);
@@ -2436,8 +2452,10 @@ try {
     && wallsFirstOffAgain.hover?.empty === false,
   `Walls first off restores block-hit priority (${JSON.stringify(wallsFirstOffAgain)})`);
   // Persist the non-default pair (outside walls + Walls first on).
+  await openViewPopover();
   await page.click('[data-voxel-boundary="outside"]');
   await new Promise((resolve) => setTimeout(resolve, 150));
+  await openViewPopover();
   await page.click('#voxel-boundary-walls-first');
   await new Promise((resolve) => setTimeout(resolve, 200));
 
@@ -2587,12 +2605,16 @@ try {
     await new Promise((resolve) => setTimeout(resolve, 550));
     window.__outlineCubeId = cube.id;
   });
+  await openViewPopover();
   await page.select('#voxel-outline-mode', 'off');
   await new Promise((resolve) => setTimeout(resolve, 350));
   const outlinedOff = await captureOutline('outline-off.png');
   await page.select('#voxel-outline-mode', 'edges');
   await new Promise((resolve) => setTimeout(resolve, 350));
   const outlinedEdges = await captureOutline('outline-edges.png');
+  await page.select('#voxel-outline-mode', 'regions');
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const outlinedRegions = await captureOutline('outline-regions.png');
   await page.select('#voxel-outline-mode', 'blocks');
   await new Promise((resolve) => setTimeout(resolve, 350));
   const outlinedBlocks = await captureOutline('outline-blocks.png');
@@ -2602,10 +2624,11 @@ try {
     stored: localStorage.getItem('setpiece-voxel-outline-mode'),
   }));
   const edgeDiff = shotDiff(outlinedOff, outlinedEdges);
+  const regionDiff = shotDiff(outlinedOff, outlinedRegions);
   const blockDiff = shotDiff(outlinedOff, outlinedBlocks);
   const edgeVsBlock = shotDiff(outlinedEdges, outlinedBlocks);
-  check(edgeDiff > 150 && blockDiff > edgeDiff * 1.5 && edgeVsBlock > 150,
-    `plane-edge outlines draw fewer pixels than every-block outlines (${JSON.stringify({ edgeDiff, blockDiff, edgeVsBlock })})`);
+  check(edgeDiff > 150 && regionDiff > 20 && blockDiff > edgeDiff * 1.5 && edgeVsBlock > 150,
+    `plane-edge, region and every-block outlines draw distinct masks (${JSON.stringify({ edgeDiff, regionDiff, blockDiff, edgeVsBlock })})`);
   check(studioOutline.mode === 'blocks' && studioOutline.state.visible === true
     && studioOutline.state.studio === true && studioOutline.stored === 'blocks',
   `outline mode select updates studio state and persists the preference (${JSON.stringify(studioOutline)})`);
@@ -2662,6 +2685,22 @@ try {
     && renderedState.visible === false && renderedState.renderMode === 'rendered'
     && renderedDiff < 20,
   `outlines show in scene Editor mode and disappear in Rendered mode (${JSON.stringify({ editorDiff, renderedDiff, editorState, renderedState })})`);
+  await page.select('#voxel-outline-mode-inspector', 'blocks');
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  await page.evaluate(() => window.__scene3d.setVoxelOutlinesInRendered(true));
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const renderedWithOutlines = await captureOutline('outline-rendered-enabled.png');
+  const renderedEnabled = await page.evaluate(() => ({
+    state: window.__scene3d.voxelOutlineState(),
+    stored: localStorage.getItem('setpiece-voxel-outlines-rendered'),
+    checkbox: document.getElementById('voxel-outlines-rendered')?.checked,
+  }));
+  const renderedEnabledDiff = shotDiff(renderedOff, renderedWithOutlines);
+  check(renderedEnabledDiff > 100 && renderedEnabled.state.visible === true
+    && renderedEnabled.stored === 'on' && renderedEnabled.checkbox === true,
+  `Show in Rendered mode keeps outlines visible and persists the preference (${JSON.stringify({ renderedEnabledDiff, renderedEnabled })})`);
+  await page.evaluate(() => window.__scene3d.setVoxelOutlinesInRendered(false));
+  await new Promise((resolve) => setTimeout(resolve, 200));
   await page.evaluate(async () => {
     const ed = window.__scene3d;
     ed.setRenderMode('editor');

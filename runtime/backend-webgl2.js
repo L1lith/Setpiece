@@ -144,6 +144,8 @@ const MESH_VERTEX_SOURCE = `#version 300 es
   layout(location = 1) in vec3 a_normal;
   layout(location = 2) in vec2 a_uv;
   layout(location = 3) in vec4 a_color;
+  layout(location = 4) in vec2 a_bary;
+  layout(location = 5) in vec2 a_voxel;
   uniform mat4 u_view;
   uniform mat4 u_model;
   uniform vec2 u_viewport;
@@ -160,6 +162,8 @@ const MESH_VERTEX_SOURCE = `#version 300 es
   out vec2 v_uv;
   out vec2 v_matuv;
   out vec4 v_color;
+  out vec2 v_bary;
+  out vec2 v_voxel;
   out vec3 v_local;
   out vec3 v_local_normal;
 
@@ -189,6 +193,8 @@ const MESH_VERTEX_SOURCE = `#version 300 es
     v_normal = mat3(u_model) * a_normal;
     v_uv = a_uv;
     v_color = a_color;
+    v_bary = a_bary;
+    v_voxel = a_voxel;
     v_local = a_position;
     v_local_normal = a_normal;
     // World-space material coordinates are linear in world position and the
@@ -210,6 +216,8 @@ const MESH_LIT_VERTEX_SOURCE = `#version 300 es
   layout(location = 1) in vec3 a_normal;
   layout(location = 2) in vec2 a_uv;
   layout(location = 3) in vec4 a_color;
+  layout(location = 4) in vec2 a_bary;
+  layout(location = 5) in vec2 a_voxel;
   uniform mat4 u_view;
   uniform mat4 u_model;
   uniform vec2 u_viewport;
@@ -229,6 +237,8 @@ const MESH_LIT_VERTEX_SOURCE = `#version 300 es
   out vec2 v_uv;
   out vec2 v_matuv;
   out vec4 v_color;
+  out vec2 v_bary;
+  out vec2 v_voxel;
   out vec3 v_local;
   out vec3 v_local_normal;
   out vec3 v_light;
@@ -261,6 +271,8 @@ const MESH_LIT_VERTEX_SOURCE = `#version 300 es
     v_normal = mat3(u_model) * a_normal;
     v_uv = a_uv;
     v_color = a_color;
+    v_bary = a_bary;
+    v_voxel = a_voxel;
     v_local = a_position;
     v_local_normal = a_normal;
     vec3 worldNormal = normalize(mat3(u_model) * a_normal);
@@ -282,6 +294,7 @@ function meshFragmentSource(mode, lit = false) {
   const common = lit
     ? `#version 300 es
   precision highp float;
+  precision highp sampler2DArray;
   uniform float u_opacity;
   uniform float u_tile_size;
   uniform float u_rot_cos;
@@ -294,6 +307,11 @@ function meshFragmentSource(mode, lit = false) {
   uniform float u_voxel_outline_width;
   uniform float u_voxel_cell_size;
   uniform vec3 u_voxel_half_extent;
+  uniform float u_voxel_mesh;
+  uniform float u_voxel_textured;
+  uniform sampler2DArray u_voxel_textures;
+  in vec2 v_bary;
+  in vec2 v_voxel;
   in vec3 v_local;
   in vec3 v_local_normal;
   in vec3 v_world;
@@ -314,6 +332,7 @@ function meshFragmentSource(mode, lit = false) {
 `
     : `#version 300 es
   precision highp float;
+  precision highp sampler2DArray;
   uniform float u_opacity;
   uniform float u_tile_size;
   uniform float u_rot_cos;
@@ -325,6 +344,11 @@ function meshFragmentSource(mode, lit = false) {
   uniform float u_voxel_outline_width;
   uniform float u_voxel_cell_size;
   uniform vec3 u_voxel_half_extent;
+  uniform float u_voxel_mesh;
+  uniform float u_voxel_textured;
+  uniform sampler2DArray u_voxel_textures;
+  in vec2 v_bary;
+  in vec2 v_voxel;
   in vec3 v_local;
   in vec3 v_local_normal;
   in vec3 v_world;
@@ -347,7 +371,13 @@ function meshFragmentSource(mode, lit = false) {
   }
   void main() {
     vec3 colour = v_color.rgb;
-    float alpha = v_color.a * u_opacity;
+    float alpha = u_voxel_mesh > 0.5 ? u_opacity : v_color.a * u_opacity;
+    if (u_voxel_textured > 0.5 && v_voxel.x >= -0.5) {
+      vec4 texel = texture(u_voxel_textures, vec3(v_uv, floor(v_voxel.x + 0.5)));
+      if (texel.a < 0.05) discard;
+      colour = texel.rgb;
+      if (mod(floor(v_voxel.y / 4.0), 2.0) > 0.5) colour *= v_color.rgb;
+    }
     if (u_voxel_outline_mode > 0.5) {
       float mask = floor(v_color.a + 0.5);
       float edgeDist = 1e9;
@@ -358,30 +388,46 @@ function meshFragmentSource(mode, lit = false) {
           vec2 d = abs(fract(coord + 0.5) - 0.5) / fw;
           edgeDist = min(d.x, d.y) * 2.0;
         } else {
-          vec3 bary = vec3(v_uv.x, v_uv.y, 1.0 - v_uv.x - v_uv.y);
+          vec3 bary = vec3(v_bary.x, v_bary.y, 1.0 - v_bary.x - v_bary.y);
           vec3 dist = bary / max(fwidth(bary), vec3(1e-5));
           if (mod(mask, 2.0) > 0.5) edgeDist = min(edgeDist, dist.x);
           if (mod(floor(mask / 2.0), 2.0) > 0.5) edgeDist = min(edgeDist, dist.y);
           if (mod(floor(mask / 4.0), 2.0) > 0.5) edgeDist = min(edgeDist, dist.z);
         }
-      } else if (mod(floor(mask / 2048.0), 2.0) > 0.5) {
+      } else if (u_voxel_outline_mode < 2.5) {
+        if (mod(floor(mask / 2048.0), 2.0) > 0.5) {
+          vec2 coord = voxelFaceCoord();
+          vec2 fw = max(fwidth(coord), vec2(1e-5));
+          vec2 frac = fract(coord);
+          if (mod(floor(mask / 128.0), 2.0) > 0.5) edgeDist = min(edgeDist, frac.x / fw.x);
+          if (mod(floor(mask / 256.0), 2.0) > 0.5) edgeDist = min(edgeDist, (1.0 - frac.x) / fw.x);
+          if (mod(floor(mask / 512.0), 2.0) > 0.5) edgeDist = min(edgeDist, frac.y / fw.y);
+          if (mod(floor(mask / 1024.0), 2.0) > 0.5) edgeDist = min(edgeDist, (1.0 - frac.y) / fw.y);
+        } else {
+          vec3 bary = vec3(v_bary.x, v_bary.y, 1.0 - v_bary.x - v_bary.y);
+          vec3 dist = bary / max(fwidth(bary), vec3(1e-5));
+          if (mod(floor(mask / 8.0), 2.0) > 0.5) edgeDist = min(edgeDist, dist.x);
+          if (mod(floor(mask / 16.0), 2.0) > 0.5) edgeDist = min(edgeDist, dist.y);
+          if (mod(floor(mask / 32.0), 2.0) > 0.5) edgeDist = min(edgeDist, dist.z);
+        }
+      } else if (mod(floor(mask / 524288.0), 2.0) > 0.5) {
         vec2 coord = voxelFaceCoord();
         vec2 fw = max(fwidth(coord), vec2(1e-5));
         vec2 frac = fract(coord);
-        if (mod(floor(mask / 128.0), 2.0) > 0.5) edgeDist = min(edgeDist, frac.x / fw.x);
-        if (mod(floor(mask / 256.0), 2.0) > 0.5) edgeDist = min(edgeDist, (1.0 - frac.x) / fw.x);
-        if (mod(floor(mask / 512.0), 2.0) > 0.5) edgeDist = min(edgeDist, frac.y / fw.y);
-        if (mod(floor(mask / 1024.0), 2.0) > 0.5) edgeDist = min(edgeDist, (1.0 - frac.y) / fw.y);
+        if (mod(floor(mask / 32768.0), 2.0) > 0.5) edgeDist = min(edgeDist, frac.x / fw.x);
+        if (mod(floor(mask / 65536.0), 2.0) > 0.5) edgeDist = min(edgeDist, (1.0 - frac.x) / fw.x);
+        if (mod(floor(mask / 131072.0), 2.0) > 0.5) edgeDist = min(edgeDist, frac.y / fw.y);
+        if (mod(floor(mask / 262144.0), 2.0) > 0.5) edgeDist = min(edgeDist, (1.0 - frac.y) / fw.y);
       } else {
-        vec3 bary = vec3(v_uv.x, v_uv.y, 1.0 - v_uv.x - v_uv.y);
+        vec3 bary = vec3(v_bary.x, v_bary.y, 1.0 - v_bary.x - v_bary.y);
         vec3 dist = bary / max(fwidth(bary), vec3(1e-5));
-        if (mod(floor(mask / 8.0), 2.0) > 0.5) edgeDist = min(edgeDist, dist.x);
-        if (mod(floor(mask / 16.0), 2.0) > 0.5) edgeDist = min(edgeDist, dist.y);
-        if (mod(floor(mask / 32.0), 2.0) > 0.5) edgeDist = min(edgeDist, dist.z);
+        if (mod(floor(mask / 4096.0), 2.0) > 0.5) edgeDist = min(edgeDist, dist.x);
+        if (mod(floor(mask / 8192.0), 2.0) > 0.5) edgeDist = min(edgeDist, dist.y);
+        if (mod(floor(mask / 16384.0), 2.0) > 0.5) edgeDist = min(edgeDist, dist.z);
       }
       float strength = clamp(u_voxel_outline_width + 0.5 - edgeDist, 0.0, 1.0);
       if (strength > 0.0) {
-        float lum = dot(colour, vec3(0.299, 0.587, 0.114));
+        float lum = dot(v_color.rgb, vec3(0.299, 0.587, 0.114));
         vec3 outlineColour = lum > 0.42 ? vec3(0.025, 0.03, 0.035) : vec3(0.96, 0.97, 0.98);
         colour = mix(colour, outlineColour, strength);
       }
@@ -509,6 +555,9 @@ export function createWebGL2Backend(canvas, options = {}) {
       voxelOutlineWidth: gl.getUniformLocation(program, 'u_voxel_outline_width'),
       voxelCellSize: gl.getUniformLocation(program, 'u_voxel_cell_size'),
       voxelHalfExtent: gl.getUniformLocation(program, 'u_voxel_half_extent'),
+      voxelMesh: gl.getUniformLocation(program, 'u_voxel_mesh'),
+      voxelTextured: gl.getUniformLocation(program, 'u_voxel_textured'),
+      voxelTextures: gl.getUniformLocation(program, 'u_voxel_textures'),
     };
   }
 
@@ -595,6 +644,29 @@ export function createWebGL2Backend(canvas, options = {}) {
     return { mode: 'mesh', vao: meshVao, buffer, vertexCount: 0 };
   }
 
+  function createVoxelMesh() {
+    const buffer = gl.createBuffer();
+    const meshVao = gl.createVertexArray();
+    gl.bindVertexArray(meshVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    // 16 floats / 64 bytes: position(3), normal(3), textureUV(2), colour+mask(4),
+    // barycentric(2), tile+flags(2).
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 64, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 64, 12);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 64, 24);
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 64, 32);
+    gl.enableVertexAttribArray(4);
+    gl.vertexAttribPointer(4, 2, gl.FLOAT, false, 64, 48);
+    gl.enableVertexAttribArray(5);
+    gl.vertexAttribPointer(5, 2, gl.FLOAT, false, 64, 56);
+    gl.bindVertexArray(null);
+    return { mode: 'mesh', vao: meshVao, buffer, vertexCount: 0, voxel: true };
+  }
+
   function uploadMesh(resource, positions, normals = null, uvs = null, colors = null) {
     const count = Math.floor(positions.length / 3);
     const data = new Float32Array(count * 12);
@@ -622,12 +694,56 @@ export function createWebGL2Backend(canvas, options = {}) {
 
   // Upload an already-interleaved 12-float vertex buffer (voxel meshes), so a
   // large geometry update does not allocate and copy a second full-size array.
-  function uploadPackedMesh(resource, data, vertexCount = Math.floor((data?.length || 0) / 12)) {
+  function uploadPackedMesh(resource, data, vertexCount = Math.floor((data?.length || 0) / 16)) {
     gl.bindBuffer(gl.ARRAY_BUFFER, resource.buffer);
     gl.bufferData(gl.ARRAY_BUFFER, data || new Float32Array(0), gl.DYNAMIC_DRAW);
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
     resource.vertexCount = vertexCount;
     return resource;
+  }
+
+  // Texture array for textured voxel blocks. All layers share layerSize so a
+  // single sampler2DArray lookup handles top/side/bottom/all face tiles.
+  let voxelTextureArray = null;
+  let voxelTextureVersion = -1;
+  let dummyVoxelTexture = null;
+  function makeVoxelTextureArray(set) {
+    const layers = set?.layers || [];
+    const size = Math.max(1, Number(set?.layerSize) || 1);
+    const depth = Math.max(1, layers.length);
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, texture);
+    const data = new Uint8Array(size * size * 4 * depth);
+    if (layers.length) {
+      for (let i = 0; i < layers.length; i++) {
+        const layer = layers[i];
+        if (layer?.data?.length === size * size * 4) data.set(layer.data, i * size * size * 4);
+      }
+    } else {
+      data.fill(255);
+    }
+    gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.RGBA8, size, size, depth, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+    return texture;
+  }
+  function ensureDummyVoxelTexture() {
+    if (!dummyVoxelTexture) dummyVoxelTexture = makeVoxelTextureArray(null);
+    return dummyVoxelTexture;
+  }
+  function setVoxelTextures(set) {
+    const version = Number(set?.version) || 0;
+    if (voxelTextureArray && version === voxelTextureVersion) return;
+    if (!set?.layers?.length) {
+      voxelTextureVersion = version;
+      return;
+    }
+    if (voxelTextureArray) gl.deleteTexture(voxelTextureArray);
+    voxelTextureArray = makeVoxelTextureArray(set);
+    voxelTextureVersion = version;
   }
 
   function deleteMesh(resource) {
@@ -803,6 +919,7 @@ export function createWebGL2Backend(canvas, options = {}) {
       if (targetUniforms.metallic != null) gl.uniform1f(targetUniforms.metallic, 0);
       if (targetUniforms.emission != null) gl.uniform3fv(targetUniforms.emission, [0, 0, 0]);
       if (isMesh) {
+        if (targetUniforms.voxelTextures != null) gl.uniform1i(targetUniforms.voxelTextures, 1);
         // Depth-test the band without writing blending state: the walls are
         // opaque samples and the near wall must win regardless of contour
         // order (the CPU path stable-sorts quads far to near every frame, which
@@ -862,6 +979,9 @@ export function createWebGL2Backend(canvas, options = {}) {
         // faster). Semi-transparent meshes keep blending.
         if ((Number(object.opacity ?? 1)) >= 0.999) gl.disable(gl.BLEND);
         else gl.enable(gl.BLEND);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, voxelTextureArray || ensureDummyVoxelTexture());
+        gl.activeTexture(gl.TEXTURE0);
         gl.uniformMatrix4fv(meshUniforms.model, false, new Float32Array(object.model));
         gl.uniform1f(meshUniforms.opacity, object.opacity);
         if (meshUniforms.roughness != null) gl.uniform1f(meshUniforms.roughness, object.lighting?.roughness ?? 0.55);
@@ -871,6 +991,8 @@ export function createWebGL2Backend(canvas, options = {}) {
         if (meshUniforms.voxelOutlineWidth != null) gl.uniform1f(meshUniforms.voxelOutlineWidth, Number(object.voxelOutlineWidth) || 1.3);
         if (meshUniforms.voxelCellSize != null) gl.uniform1f(meshUniforms.voxelCellSize, Math.max(1e-4, Number(object.voxelCellSize) || 1));
         if (meshUniforms.voxelHalfExtent != null) gl.uniform3fv(meshUniforms.voxelHalfExtent, object.voxelHalfExtent || [0, 0, 0]);
+        if (meshUniforms.voxelMesh != null) gl.uniform1f(meshUniforms.voxelMesh, object.voxel ? 1 : 0);
+        if (meshUniforms.voxelTextured != null) gl.uniform1f(meshUniforms.voxelTextured, object.voxelTextured ? 1 : 0);
         if (object.material) {
           const colours = materialColors(object.material);
           const angle = (Number(object.material.rotation) || 0) * Math.PI / 180;
@@ -948,7 +1070,9 @@ export function createWebGL2Backend(canvas, options = {}) {
     prepareRaster,
     prepareSolid,
     createMesh,
+    createVoxelMesh,
     uploadMesh,
+    setVoxelTextures,
     uploadPackedMesh,
     deleteMesh,
     updateTexture,

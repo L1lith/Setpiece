@@ -35,6 +35,10 @@ import {
   normalizeVoxelShape,
 } from '../../engine/src/voxel-shapes.js';
 import {
+  isVoxelColorValue,
+  normalizeVoxelPaletteValue,
+} from '../../engine/src/voxel-blocks.js';
+import {
   normalizeVoxelAutoGrow,
   normalizeVoxelBoundaryMode,
   normalizeVoxelBoundaryWallsFirst,
@@ -111,6 +115,10 @@ export function createVoxelStudio(host) {
     boundaryWallsFirst: byId('voxel-boundary-walls-first'),
     infiniteWallsToggle: byId('voxel-infinite-walls'),
     outlineMode: byId('voxel-outline-mode'),
+    outlinesRendered: byId('voxel-outlines-rendered'),
+    viewSettings: byId('voxel-view-settings'),
+    viewPopover: byId('voxel-view-popover'),
+    viewClose: byId('voxel-view-close'),
     boundsSettings: byId('voxel-bounds-settings'),
     boundsPopover: byId('voxel-bounds-popover'),
     boundsClose: byId('voxel-bounds-close'),
@@ -177,6 +185,13 @@ export function createVoxelStudio(host) {
     colorAdd: byId('voxel-color-add'),
     colorRecolor: byId('voxel-color-recolor'),
     paletteLabel: byId('voxel-palette-label'),
+    packImport: byId('voxel-pack-import'),
+    packFile: byId('voxel-pack-file'),
+    blockSearch: byId('voxel-block-search'),
+    blockPackFilter: byId('voxel-block-pack-filter'),
+    blockLibrary: byId('voxel-block-library'),
+    libraryCount: byId('voxel-library-count'),
+    packLicense: byId('voxel-pack-license'),
     hud: byId('voxel-hud'),
   };
 
@@ -200,8 +215,13 @@ export function createVoxelStudio(host) {
     paintMode: 'paint',
     paintRadius: 1,
     colorHex: '#ffffff',
+    blockValue: null,
     swatchIndex: 0,
     selectedSwatch: 0,
+    libraryEntries: [],
+    libraryQuery: '',
+    libraryPack: 'all',
+    libraryLimit: 60,
     mirror: { x: false, y: false, z: false },
     boundaryMode: 'inside',
     boundaryWallsFirst: false,
@@ -210,6 +230,7 @@ export function createVoxelStudio(host) {
     boundsAnchors: ['center', 'center', 'center'],
     infiniteWalls: true,
     boundsOpen: false,
+    viewOpen: false,
     hover: null,
     previewCells: [],
     previewKind: 'brush',
@@ -258,6 +279,159 @@ export function createVoxelStudio(host) {
 
   function colorHex() {
     return normalizeVoxelHex(state.colorHex || '#ffffff');
+  }
+
+  function blockValue() {
+    return normalizeVoxelPaletteValue(state.blockValue || colorHex(), colorHex());
+  }
+
+  function setActiveBlock(value) {
+    const normalized = normalizeVoxelPaletteValue(value, colorHex());
+    state.blockValue = normalized;
+    if (isVoxelColorValue(normalized)) {
+      state.colorHex = normalizeVoxelHex(normalized);
+    } else {
+      const info = host.getVoxelBlockInfo?.(normalized);
+      if (info?.color) state.colorHex = normalizeVoxelHex(info.color, state.colorHex);
+    }
+    if (dom.colorInput) dom.colorInput.value = colorHex();
+    syncPaletteSelection();
+    renderPalette();
+    renderBlockLibrary();
+    refreshPreview();
+  }
+
+  function libraryEntries() {
+    if (typeof host.getVoxelBlockLibrary !== 'function') return state.libraryEntries || [];
+    return host.getVoxelBlockLibrary() || [];
+  }
+
+  function blockSwatchContent(button, value) {
+    const info = isVoxelColorValue(value) ? null : host.getVoxelBlockInfo?.(value);
+    if (info?.thumbnail) {
+      const image = document.createElement('img');
+      image.src = info.thumbnail;
+      image.alt = '';
+      image.loading = 'lazy';
+      image.draggable = false;
+      button.appendChild(image);
+    } else {
+      const fallback = document.createElement('span');
+      fallback.className = 'voxel-block-fallback';
+      const colour = isVoxelColorValue(value) ? normalizeVoxelHex(value) : (info?.color || '#9aa0a6');
+      fallback.style.background = colour;
+      button.appendChild(fallback);
+    }
+  }
+
+  function updateLibraryPackFilter(entries) {
+    if (!dom.blockPackFilter) return;
+    const packs = new Map();
+    for (const entry of entries) {
+      const id = entry.packId || 'project';
+      if (!packs.has(id)) {
+        packs.set(id, {
+          id,
+          name: entry.packName || (id === 'project' ? 'Project blocks' : id),
+          license: entry.packLicense || entry.license || null,
+          builtin: entry.builtin === true,
+          count: 0,
+        });
+      }
+      packs.get(id).count += 1;
+    }
+    const current = state.libraryPack || 'all';
+    const dropdown = dom.blockPackFilter;
+    dropdown.replaceChildren();
+    const all = document.createElement('option');
+    all.value = 'all';
+    all.textContent = `All blocks (${entries.length})`;
+    dropdown.appendChild(all);
+    for (const pack of packs.values()) {
+      const option = document.createElement('option');
+      option.value = pack.id;
+      option.textContent = `${pack.name} (${pack.count})`;
+      dropdown.appendChild(option);
+    }
+    dropdown.value = packs.has(current) ? current : 'all';
+    state.libraryPack = dropdown.value;
+    if (dom.packLicense) {
+      const pack = packs.get(state.libraryPack);
+      if (pack) {
+        dom.packLicense.textContent = pack.license
+          ? `${pack.name} · ${pack.license}`
+          : `${pack.name} · ${pack.count} blocks`;
+      } else {
+        const total = entries.length;
+        const license = entries.find((entry) => entry.builtin && entry.packLicense)?.packLicense || null;
+        dom.packLicense.textContent = total ? `${total} blocks${license ? ` · bundled pack: ${license}` : ''}` : '';
+      }
+    }
+  }
+
+  function renderBlockLibrary() {
+    if (!dom.blockLibrary) return;
+    const entries = state.libraryEntries || [];
+    const query = String(state.libraryQuery || '').trim().toLowerCase();
+    const packId = state.libraryPack || 'all';
+    const filtered = entries.filter((entry) => {
+      if (packId !== 'all' && (entry.packId || 'project') !== packId) return false;
+      if (!query) return true;
+      return String(entry.name || '').toLowerCase().includes(query)
+        || String(entry.id || '').toLowerCase().includes(query);
+    });
+    const limit = query ? 240 : state.libraryLimit;
+    const shown = filtered.slice(0, limit);
+    const active = blockValue();
+    dom.blockLibrary.replaceChildren();
+    if (!shown.length) {
+      const empty = document.createElement('div');
+      empty.className = 'voxel-library-empty';
+      empty.textContent = entries.length ? 'No matching blocks' : 'Loading blocks…';
+      dom.blockLibrary.appendChild(empty);
+    }
+    for (const entry of shown) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'voxel-block-swatch';
+      button.title = `${entry.name || entry.id} · ${entry.id}`;
+      button.dataset.blockId = entry.id;
+      if (entry.id === active) button.classList.add('selected');
+      blockSwatchContent(button, entry.id);
+      button.addEventListener('click', () => pickLibraryBlock(entry));
+      dom.blockLibrary.appendChild(button);
+    }
+    if (dom.libraryCount) {
+      if (!filtered.length) dom.libraryCount.textContent = '';
+      else if (filtered.length > shown.length) dom.libraryCount.textContent = `${shown.length} of ${filtered.length} blocks — search to narrow`;
+      else dom.libraryCount.textContent = `${filtered.length} block${filtered.length === 1 ? '' : 's'}`;
+    }
+  }
+
+  function pickLibraryBlock(entry) {
+    if (!entry?.id) return;
+    const result = host.useVoxelBlock?.(entry) || entry;
+    const id = result?.id || entry.id;
+    state.blockValue = id;
+    const info = host.getVoxelBlockInfo?.(id);
+    if (info?.color) state.colorHex = normalizeVoxelHex(info.color, state.colorHex);
+    if (dom.colorInput) dom.colorInput.value = colorHex();
+    const v = volume();
+    if (v) state.paletteSignature = (v.palette || []).join('|');
+    syncPaletteSelection();
+    renderPalette();
+    renderBlockLibrary();
+    updateStats();
+    refreshPreview();
+    host.requestRender(1);
+  }
+
+  function refreshLibrary() {
+    state.libraryEntries = libraryEntries();
+    updateLibraryPackFilter(state.libraryEntries);
+    if (!state.libraryQuery && dom.blockSearch) state.libraryQuery = '';
+    renderBlockLibrary();
+    renderPalette();
   }
 
   function currentCells() {
@@ -439,39 +613,49 @@ export function createVoxelStudio(host) {
   function syncPaletteSelection() {
     const v = volume();
     const palette = v?.palette || [];
-    const hex = colorHex();
-    const index = palette.findIndex((entry) => String(entry).toLowerCase() === hex);
+    const value = blockValue();
+    const index = palette.findIndex((entry) => (
+      String(entry) === value
+      || (value.startsWith('#') && String(entry).toLowerCase() === value)
+    ));
     state.swatchIndex = index;
-    if (dom.colorInput) dom.colorInput.value = hex;
-    if (dom.paletteLabel) dom.paletteLabel.textContent = `${hex}${index >= 0 ? ` · slot ${index + 1}` : ' · new colour'}`;
+    if (index >= 0) state.selectedSwatch = index;
+    if (dom.colorInput) dom.colorInput.value = colorHex();
+    if (dom.paletteLabel) {
+      const info = isVoxelColorValue(value) ? null : host.getVoxelBlockInfo?.(value);
+      const name = info?.name && info.name !== value ? `${info.name} (${value})` : value;
+      dom.paletteLabel.textContent = `${name}${index >= 0 ? ` · slot ${index + 1}` : ' · not in palette'}`;
+    }
   }
 
   function renderPalette() {
     if (!dom.palette) return;
     const v = volume();
     const palette = v?.palette || [];
+    const active = blockValue();
     dom.palette.replaceChildren();
     if (!palette.length) {
       const empty = document.createElement('div');
       empty.className = 'voxel-palette-empty';
-      empty.textContent = 'No colours yet';
+      empty.textContent = 'No blocks yet';
       dom.palette.appendChild(empty);
     }
-    palette.forEach((hex, index) => {
+    palette.forEach((value, index) => {
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'voxel-swatch';
-      button.style.background = hex;
-      button.title = `${hex} · slot ${index + 1}`;
-      button.dataset.color = hex;
+      button.title = `${value} · slot ${index + 1}`;
+      button.dataset.color = value;
       button.dataset.index = String(index);
-      if (String(hex).toLowerCase() === colorHex()) button.classList.add('selected');
+      blockSwatchContent(button, value);
+      const selected = String(value) === active
+        || (active.startsWith('#') && String(value).toLowerCase() === active);
+      if (selected) button.classList.add('selected');
       button.addEventListener('click', () => {
-        state.colorHex = normalizeVoxelHex(hex);
         state.selectedSwatch = index;
-        syncPaletteSelection();
-        renderPalette();
+        setActiveBlock(value);
         refreshPreview();
+        host.requestRender(1);
       });
       dom.palette.appendChild(button);
     });
@@ -567,6 +751,9 @@ export function createVoxelStudio(host) {
 
   function syncControls() {
     if (dom.outlineMode) dom.outlineMode.value = host.getVoxelOutlineMode?.() || 'edges';
+    if (dom.outlinesRendered) dom.outlinesRendered.checked = host.getVoxelOutlinesInRendered?.() === true;
+    dom.viewSettings?.setAttribute('aria-expanded', String(state.viewOpen === true));
+    dom.boundsSettings?.setAttribute('aria-expanded', String(state.boundsOpen === true));
     if (dom.blockKind) dom.blockKind.value = state.blockKind;
     if (dom.slopeHeight) dom.slopeHeight.value = String(state.slopeHeight);
     if (dom.slopeDir) dom.slopeDir.value = state.slopeDir;
@@ -754,8 +941,29 @@ export function createVoxelStudio(host) {
     updateBoundsHint();
   }
 
+  function openViewPopover() {
+    if (!state.active) return false;
+    if (state.boundsOpen) closeBoundsPopover();
+    state.viewOpen = true;
+    if (dom.viewPopover) dom.viewPopover.hidden = false;
+    dom.viewSettings?.setAttribute('aria-expanded', 'true');
+    syncControls();
+    return true;
+  }
+
+  function closeViewPopover() {
+    state.viewOpen = false;
+    if (dom.viewPopover) dom.viewPopover.hidden = true;
+    dom.viewSettings?.setAttribute('aria-expanded', 'false');
+  }
+
+  function toggleViewPopover() {
+    return state.viewOpen ? (closeViewPopover(), false) : openViewPopover();
+  }
+
   function openBoundsPopover() {
     if (!state.active) return false;
+    if (state.viewOpen) closeViewPopover();
     state.boundsOpen = true;
     syncBoundsPopover();
     if (dom.boundsPopover) dom.boundsPopover.hidden = false;
@@ -765,8 +973,11 @@ export function createVoxelStudio(host) {
 
   function closeBoundsPopover() {
     state.boundsOpen = false;
+    state.viewOpen = false;
     if (dom.boundsPopover) dom.boundsPopover.hidden = true;
+    if (dom.viewPopover) dom.viewPopover.hidden = true;
     dom.boundsSettings?.setAttribute('aria-expanded', 'false');
+    dom.viewSettings?.setAttribute('aria-expanded', 'false');
   }
 
   function toggleBoundsPopover() {
@@ -1061,7 +1272,7 @@ export function createVoxelStudio(host) {
     }
     if (effectiveMode === 'paint') {
       const cells = cellBrush(hit.cell, { shape: state.brushShape, radius: state.brushRadius, axis: state.brushAxis });
-      const result = paintVoxelCells(v, cells, { color: colorHex() });
+      const result = paintVoxelCells(v, cells, { color: blockValue() });
       if (!result.changed) return false;
       return Boolean(commitVolumeResult(result, { before }));
     }
@@ -1074,7 +1285,7 @@ export function createVoxelStudio(host) {
     const target = placementCell(hit);
     if (!target) return false;
     const cells = cellBrush(target, { shape: state.brushShape, radius: state.brushRadius, axis: state.brushAxis });
-    const result = placeVoxelCells(v, cells, { color: colorHex(), shape: blockShapeCode() });
+    const result = placeVoxelCells(v, cells, { color: blockValue(), shape: blockShapeCode() });
     if (!result.changed) return false;
     return Boolean(commitVolumeResult(result, { before }));
   }
@@ -1091,9 +1302,9 @@ export function createVoxelStudio(host) {
     let result;
     try {
       if (stroke.mode === 'erase') result = eraseVoxelCells(v, cells);
-      else if (stroke.mode === 'paint') result = paintVoxelCells(v, cells, { color: colorHex() });
+      else if (stroke.mode === 'paint') result = paintVoxelCells(v, cells, { color: blockValue() });
       else if (stroke.mode === 'reshape') result = paintVoxelCells(v, cells, { shape: blockShapeCode() });
-      else result = placeVoxelCells(v, cells, { color: colorHex(), shape: blockShapeCode() });
+      else result = placeVoxelCells(v, cells, { color: blockValue(), shape: blockShapeCode() });
     } catch (error) {
       host.notify?.(error?.message || String(error));
       return false;
@@ -1316,10 +1527,7 @@ export function createVoxelStudio(host) {
         const v = volume();
         const cell = currentCells().find((entry) => entry.x === hit.cell[0] && entry.y === hit.cell[1] && entry.z === hit.cell[2]);
         if (cell) {
-          const hex = normalizeVoxelHex(v.palette?.[cell.c] || '#ffffff');
-          state.colorHex = hex;
-          syncPaletteSelection();
-          renderPalette();
+          setActiveBlock(v.palette?.[cell.c] || '#ffffff');
         }
         refreshPreview();
         return true;
@@ -1328,7 +1536,7 @@ export function createVoxelStudio(host) {
         const face = hit.face || faceNameFromNormal(hit.normal);
         const result = paintVoxelCells(volume(), [{ x: hit.cell[0], y: hit.cell[1], z: hit.cell[2] }], {
           face,
-          faceColor: colorHex(),
+          faceColor: blockValue(),
         });
         if (result.changed) applyResult(result);
         return true;
@@ -1520,7 +1728,7 @@ export function createVoxelStudio(host) {
       state.anchor = null;
       if (cells.length) {
         try {
-          const result = placeVoxelCells(volume(), cells, { color: colorHex(), shape: blockShapeCode() });
+          const result = placeVoxelCells(volume(), cells, { color: blockValue(), shape: blockShapeCode() });
           if (result.changed) applyResult(result);
         } catch (error) {
           host.notify?.(error?.message || String(error));
@@ -1615,7 +1823,7 @@ export function createVoxelStudio(host) {
     }
     const allowed = restrictCells(out);
     if (!allowed.length) return;
-    const result = placeVoxelCells(volume(), allowed, { color: colorHex(), shape: blockShapeCode(), replace: true });
+    const result = placeVoxelCells(volume(), allowed, { color: blockValue(), shape: blockShapeCode(), replace: true });
     if (result.changed) applyResult(result);
   }
 
@@ -1623,7 +1831,7 @@ export function createVoxelStudio(host) {
     if (!state.selection) return;
     const cells = selectedCells();
     if (!cells.length) return;
-    const result = replaceVoxelColor(volume(), cells, colorHex());
+    const result = replaceVoxelColor(volume(), cells, blockValue());
     if (result.changed) applyResult(result);
   }
 
@@ -1777,17 +1985,20 @@ export function createVoxelStudio(host) {
     const v = volume();
     if (!v) return;
     const selectedIndex = state.selectedSwatch;
-    const hex = colorHex();
+    const value = blockValue();
     if (!Number.isInteger(selectedIndex) || selectedIndex < 0 || selectedIndex >= (v.palette || []).length) {
-      host.notify?.('Select a palette swatch to recolour');
+      host.notify?.('Select a block slot to change');
       return;
     }
     const palette = v.palette.slice();
-    if (String(palette[selectedIndex]).toLowerCase() === hex) return;
-    palette[selectedIndex] = hex;
+    const same = String(palette[selectedIndex]) === value
+      || (value.startsWith('#') && String(palette[selectedIndex]).toLowerCase() === value);
+    if (same) return;
+    palette[selectedIndex] = value;
     applyResult({ volume: { ...v, palette }, localOffset: [0, 0, 0], changed: true });
     syncPaletteSelection();
     renderPalette();
+    refreshLibrary();
   }
 
   function bindEvents() {
@@ -1814,6 +2025,14 @@ export function createVoxelStudio(host) {
     dom.outlineMode?.addEventListener('change', () => {
       host.setVoxelOutlineMode?.(dom.outlineMode.value);
     });
+    dom.viewSettings?.addEventListener('click', (event) => {
+      event.stopPropagation();
+      toggleViewPopover();
+    });
+    dom.viewClose?.addEventListener('click', closeViewPopover);
+    dom.outlinesRendered?.addEventListener('change', () => {
+      host.setVoxelOutlinesInRendered?.(dom.outlinesRendered.checked);
+    });
     dom.boundsSettings?.addEventListener('click', (event) => {
       event.stopPropagation();
       toggleBoundsPopover();
@@ -1835,9 +2054,16 @@ export function createVoxelStudio(host) {
       });
     }
     document.addEventListener('pointerdown', (event) => {
-      if (!state.active || !state.boundsOpen) return;
-      if (dom.boundsPopover?.contains(event.target) || dom.boundsSettings?.contains(event.target)) return;
-      closeBoundsPopover();
+      if (state.active && state.boundsOpen) {
+        if (!dom.boundsPopover?.contains(event.target) && !dom.boundsSettings?.contains(event.target)) {
+          closeBoundsPopover();
+        }
+      }
+      if (state.active && state.viewOpen) {
+        if (!dom.viewPopover?.contains(event.target) && !dom.viewSettings?.contains(event.target)) {
+          closeViewPopover();
+        }
+      }
     }, true);
     dom.undo?.addEventListener('click', () => { host.undo(); refreshFromHistory(); });
     dom.redo?.addEventListener('click', () => { host.redo(); refreshFromHistory(); });
@@ -1910,18 +2136,49 @@ export function createVoxelStudio(host) {
     dom.paintMode?.addEventListener('change', () => { state.paintMode = dom.paintMode.value; syncControls(); refreshPreview(); });
     dom.paintSize?.addEventListener('input', () => { state.paintRadius = Math.max(0, Math.min(32, Math.trunc(Number(dom.paintSize.value) || 0))); syncControls(); refreshPreview(); host.requestRender(1); });
     dom.colorInput?.addEventListener('input', () => {
-      state.colorHex = normalizeVoxelHex(dom.colorInput.value);
+      state.blockValue = normalizeVoxelHex(dom.colorInput.value);
+      state.colorHex = state.blockValue;
       syncPaletteSelection();
       renderPalette();
+      renderBlockLibrary();
       refreshPreview();
     });
     dom.colorInput?.addEventListener('change', () => {
-      state.colorHex = normalizeVoxelHex(dom.colorInput.value);
+      state.blockValue = normalizeVoxelHex(dom.colorInput.value);
+      state.colorHex = state.blockValue;
       syncPaletteSelection();
       renderPalette();
+      renderBlockLibrary();
     });
     dom.colorAdd?.addEventListener('click', addColor);
     dom.colorRecolor?.addEventListener('click', recolorSwatch);
+    dom.packImport?.addEventListener('click', () => dom.packFile?.click());
+    dom.packFile?.addEventListener('change', async () => {
+      const file = dom.packFile.files?.[0];
+      dom.packFile.value = '';
+      if (!file) return;
+      try {
+        const manifest = await host.importVoxelPack?.(file);
+        refreshLibrary();
+        if (manifest?.id) {
+          state.libraryPack = manifest.id;
+          updateLibraryPackFilter(state.libraryEntries);
+          renderBlockLibrary();
+        }
+        host.notify?.(`Imported ${manifest?.name || file.name} (${manifest?.blocks?.length || 0} blocks)`);
+      } catch (error) {
+        host.notify?.(error?.message || 'texture pack import failed');
+      }
+    });
+    dom.blockSearch?.addEventListener('input', () => {
+      state.libraryQuery = dom.blockSearch.value || '';
+      renderBlockLibrary();
+    });
+    dom.blockPackFilter?.addEventListener('change', () => {
+      state.libraryPack = dom.blockPackFilter.value || 'all';
+      updateLibraryPackFilter(state.libraryEntries);
+      renderBlockLibrary();
+    });
     dom.selectBox?.addEventListener('click', () => { state.selectionMode = 'box'; state.selectDrag = null; state.anchor = null; syncControls(); refreshPreview(); });
     dom.selectWand?.addEventListener('click', () => { state.selectionMode = 'wand'; state.selectDrag = null; state.anchor = null; syncControls(); refreshPreview(); });
     dom.selectAll?.addEventListener('click', selectAllVoxels);
@@ -1965,8 +2222,16 @@ export function createVoxelStudio(host) {
     state.pastePending = false;
     state.stroke = null;
     clampSelectionToVolume();
-    if (!v.palette?.some((entry) => String(entry).toLowerCase() === colorHex())) {
-      state.colorHex = normalizeVoxelHex(v.palette?.[0] || '#ffffff');
+    const activeValue = blockValue();
+    if (!v.palette?.some((entry) => String(entry) === activeValue
+      || (activeValue.startsWith('#') && String(entry).toLowerCase() === activeValue))) {
+      const first = v.palette?.[0] || '#ffffff';
+      state.blockValue = normalizeVoxelPaletteValue(first, '#ffffff');
+      if (isVoxelColorValue(state.blockValue)) state.colorHex = normalizeVoxelHex(state.blockValue);
+      else {
+        const info = host.getVoxelBlockInfo?.(state.blockValue);
+        if (info?.color) state.colorHex = normalizeVoxelHex(info.color, state.colorHex);
+      }
     }
     state.paletteSignature = (v.palette || []).join('|');
     const currentObject = object();
@@ -2034,11 +2299,22 @@ export function createVoxelStudio(host) {
     state.selectionMode = 'box';
     state.fillMode = 'solid';
     state.fillWalls = { '-x': true, '+x': true, '-y': true, '+y': true, '-z': true, '+z': true };
-    state.colorHex = normalizeVoxelHex(obj.voxel.palette?.[0] || '#ffffff');
+    const firstValue = obj.voxel.palette?.[0] || state.colorHex || '#ffffff';
+    state.blockValue = normalizeVoxelPaletteValue(firstValue, '#ffffff');
+    if (isVoxelColorValue(state.blockValue)) state.colorHex = normalizeVoxelHex(state.blockValue);
+    else {
+      const info = host.getVoxelBlockInfo?.(state.blockValue);
+      state.colorHex = normalizeVoxelHex(info?.color || '#ffffff');
+    }
     state.swatchIndex = 0;
+    state.selectedSwatch = 0;
+    state.libraryQuery = '';
+    state.libraryPack = 'all';
+    if (dom.blockSearch) dom.blockSearch.value = '';
     host.onEnter?.(objectId);
     if (dom.root) dom.root.hidden = false;
     state.paletteSignature = (obj.voxel.palette || []).join('|');
+    refreshLibrary();
     renderPalette();
     syncControls();
     updateStats();
@@ -2086,6 +2362,11 @@ export function createVoxelStudio(host) {
       event.preventDefault();
       host.redo();
       refreshFromHistory();
+      return true;
+    }
+    if (event.key === 'Escape' && state.viewOpen) {
+      event.preventDefault();
+      closeViewPopover();
       return true;
     }
     if (event.key === 'Escape' && state.boundsOpen) {
@@ -2441,6 +2722,8 @@ export function createVoxelStudio(host) {
         tool: state.tool,
         blockShape: blockShapeCode(),
         outlineMode: host.getVoxelOutlineMode?.() || 'edges',
+        outlinesInRendered: host.getVoxelOutlinesInRendered?.() === true,
+        viewOpen: state.viewOpen === true,
         brush: {
           shape: state.brushShape,
           mode: state.brushMode,
@@ -2469,6 +2752,13 @@ export function createVoxelStudio(host) {
           open: state.boundsOpen === true,
         },
         color: colorHex(),
+        block: blockValue(),
+        palette: (volume()?.palette || []).slice(),
+        library: {
+          count: state.libraryEntries.length,
+          pack: state.libraryPack,
+          query: state.libraryQuery,
+        },
         selection: state.selection
           ? (() => {
             const bounds = selectionBoundsFor(state.selection);
@@ -2512,12 +2802,14 @@ export function createVoxelStudio(host) {
       host.requestRender(1);
     },
     setColor(hex) {
-      state.colorHex = normalizeVoxelHex(hex);
-      syncPaletteSelection();
-      renderPalette();
-      refreshPreview();
+      setActiveBlock(normalizeVoxelHex(hex));
       host.requestRender(1);
     },
+    setBlock(value) {
+      setActiveBlock(value);
+      host.requestRender(1);
+    },
+    refreshLibrary,
     setToolOption(patch = {}) {
       if (patch.tool) {
         setTool(patch.tool);

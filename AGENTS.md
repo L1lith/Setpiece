@@ -3092,21 +3092,28 @@ Each of these was a real bug. Do not reintroduce them.
     auto, and the hidden boot banner, while `video-check` still passes after the
     WebM muxer rewrite.
 
-216. **Voxel outlines are an editor-only screen-space mask with three modes.**
-     `Outlines` in the Voxel Studio shared panel (and the voxel inspector's
-     Outline row) offers `off`, `blocks` ("Every block") and `edges` ("Plane
-     edges", the default, persisted as `setpiece-voxel-outline-mode`).
-     - Voxel geometry writes barycentric UVs and a per-triangle outline mask;
-       cube faces carry a grid bit plus local cell coordinates, non-greedy cube
-       faces carry the four local cell-side flags, partial shapes carry triangle
-       perimeter masks, and greedy quads compute their four side flags from
-       occupancy so coplanar colour changes do not become outlines. A uniform
-       4x4x4 cube marks exactly 96 outer face sides (12 cube edges, 4 cells
-       each, 2 adjacent faces); a 12^3 uniform greedy cube has 6 quads and 24
-       edge bits, while a 12^3 checkerboard greedy cube has 864 quads but still
-       only 288 edge bits (12 edges x 12 segments x 2 faces). The packed WebGL2
-       mesh stores the mask in color alpha (attribute meshes keep alpha=1 for
-       the Lili runtime and carry `edgeMasks` separately).
+216. **Voxel outlines are an editor-only screen-space mask with four modes.**
+     `Outlines` lives in the Voxel Studio `View…` popover (alongside Boundary,
+     Walls first, Infinite walls and `Show in Rendered mode`) and in the voxel
+     inspector's Outline row. It offers `off`, `edges` ("Plane edges", default),
+     `regions` ("Color / ID regions") and `blocks` ("Every block"), persisted as
+     `setpiece-voxel-outline-mode`. Region mode keeps differently coloured or
+     differently block-ID-typed neighbouring cells separate instead of
+     outlining the whole flat plane or every block; its masks are the 4096 /
+     8192 / 16384 triangle bits and 32768..262144 local-side bits.
+     - Voxel geometry writes texture UVs, barycentric UVs at float offsets 12-13
+       and a per-triangle outline mask at offset 11; cube faces carry a grid bit
+       plus local cell coordinates, non-greedy cube faces carry the four local
+       cell-side flags, partial shapes carry triangle perimeter masks, and greedy
+       quads compute their four side flags from occupancy so coplanar colour
+       changes do not become outlines. A uniform 4x4x4 cube marks exactly 96
+       outer face sides (12 cube edges, 4 cells each, 2 adjacent faces); a 12^3
+       uniform greedy cube has 6 quads and 24 edge bits, while a 12^3
+       checkerboard greedy cube has 864 quads but still only 288 edge bits (12
+       edges x 12 segments x 2 faces). The packed WebGL2 voxel mesh is 16 floats
+       per vertex (position, normal, texture UV, colour+mask, barycentric, tile,
+       flags); attribute meshes keep `colors` alpha=1 plus separate `barys`,
+       `uvs`, `tileIndices`, `flags` and `edgeMasks`.
      - The color mesh fragment shader computes pixel distance to the selected
        edges with `fwidth`: `blocks` draws every cell boundary via the
        continuous local coordinate, `edges` draws only plane boundaries (and
@@ -3118,16 +3125,77 @@ Each of these was a real bug. Do not reintroduce them.
        masks, cell coordinates and contrast rule for the CPU oracle; the
        browser check compares CPU on/off screenshots as well as WebGL2.
      - Visibility is gated in `sceneEntriesForCamera`: outlines show while
-       Voxel Studio is active or in the scene editor's `Editor` style, and are
-       suppressed in `Rendered` style, Play and every export path. Changing the
-       mode requests a render and the CPU cache key includes the outline mode;
-       the retained WebGL2 mesh itself stays cached and only uniforms change.
-       `tools/voxel-edit-check.mjs` (297 assertions) drives the real selects,
-       asserts default `edges`, option order `off|blocks|edges`, screenshot
-       pixel differences (`outline-off/edges/blocks.png`,
-       `outline-cpu-off/edges.png`, `outline-editor-off/blocks.png`,
-       `outline-rendered-blocks/off.png`), the saved preference and the
-       Rendered-mode hide behaviour.
+       Voxel Studio is active or in the scene editor's `Editor` style, are
+       hidden in `Rendered` style unless `Show in Rendered mode`
+       (`setpiece-voxel-outlines-rendered`, `'on'`/`'off'`, default off) is
+       checked, and are always suppressed in Play and every export path.
+       Changing the mode requests a render and the CPU cache key includes the
+       outline mode; the retained WebGL2 mesh itself stays cached and only
+       uniforms change. `tools/voxel-edit-check.mjs` (298 assertions) drives the
+       real `View…` popover controls, asserts default `edges`, option order
+       `off|edges|regions|blocks`, region/boundary/rendered-toggle behaviour,
+       screenshot pixel differences (`outline-off/edges/regions/blocks.png`,
+       `outline-cpu-*.png`, `outline-editor-*.png`, `outline-rendered-*.png`),
+       the saved preferences and the Rendered-mode hide/show behaviour.
+
+217. **Voxel palettes hold block type IDs or arbitrary flat colours, and
+     textures come from a bundled pack or user-uploaded project packs.**
+     - Palette entries stay strings. `#rrggbb` is a textureless colour block and
+       is never coerced into a block ID; everything else (for example
+       `minecraft:oak_planks`) is a block type ID. `engine/src/voxel-blocks.js`
+       normalises palette values, block definitions (`name`, fallback `color`,
+       per-face `textures`, optional per-face `tints`, `packId`, `license`) and
+       pack manifests. Scene schema `voxel.blockTypes` and `voxel.packs` store
+       the definitions; old hex palettes migrate unchanged. `voxel-edit.js`
+       palette/place/paint/replace/copy/stack paths accept block IDs while
+       keeping arbitrary colour values.
+     - The bundled default pack is Invictus Vanilla (`CC BY-NC-SA 4.0`, by
+       Shoeboxam, derived from Soar49's public-domain Soartex textures). It is
+       checked into `app/voxel-blocks/invictus/` with `LICENSE`,
+       `LICENSE_CC_BY_NC_SA.md`, `PACK_README.md` and a manifest of 1206 blocks
+       / 931 block PNGs. `engine/src/voxel-pack.js` parses Java packs
+       (blockstates, model parents, face textures, lang) and Bedrock packs
+       (`textures/blocks`, `terrain_texture.json`), strips a wrapping folder and
+       exposes every block PNG as a block even when its blockstate/model is
+       missing. `tools/build-voxel-block-pack.mjs` regenerates the bundled
+       manifest from a resource-pack checkout and refuses to write an empty
+       catalogue.
+     - `app/editor/voxel-pack-import.js` unzips a `.zip`/`.mcpack`/`.mcaddon`
+       in the browser, stores every referenced texture under
+       `voxel-packs/packN/...` in `state.extraFiles`, records the pack in
+       `state.voxel.packs`, and exposes its blocks through the Voxel Studio
+       library/filter/search UI. `serializeSceneDocument` writes those files
+       into project snapshots, bundles and folder projects; `applySceneDocument`
+       reloads folder `voxel-packs/` files and snapshot/bundle files so a
+       reloaded project restores the pack, block types and textures. Block
+       library thumbnails use the same refs.
+     - Textured rendering: `buildVoxelBlockTable` resolves each palette entry
+       once per frame into flat fallback colour, six face tile indices and
+       optional tint arrays. The mesher emits 16-float vertices (position 0-2,
+       normal 3-5, texture UV 6-7, colour+mask 8-11, barycentric 12-13, tile
+       14, flags 15; flags bit 1 = textured, bit 2 = translucent candidate, bit
+       4 = grayscale biome tint). `app/voxel-textures.js` decodes textures,
+       resamples all layers to a common power-of-two size (capped at 256),
+       flips Y to match v=0 at the bottom, records average colour and chroma,
+       and packs a `sampler2DArray` with NEAREST/REPEAT; WebGL2 uploads it once
+       per texture-set version and CPU `renderMaterialMesh` samples the same
+       flipped layer bytes. Grayscale textures for grass/leaves/vines/water get
+       a default biome tint (grass top `#79c05a`, foliage `#77ab2f`, water
+       `#3f76e4`) only when their average chroma is below 0.13; packs that bake
+       colour into leaves stay untouched. Texture version, block table and
+       palette length are in mesh/cache keys; appending a palette entry keeps
+       untouched chunk meshes, while a texture-set version change rebuilds
+       them.
+     - Measured by `tools/voxel-blocks-check.mjs` (32 assertions): bundled pack
+       1206 blocks / 931 PNGs on disk, Java and Bedrock parser probes, block-ID
+       schema round-trip, tint/skip-colour rules, custom pack upload and
+       snapshot reload, CPU/WebGL2 parity MAE 0.124 / 0.020 % >48 on the grass
+       cube and MAE 0.102 / 0.054 % >48 on the uploaded checker/blue custom
+       pack. Remaining limits: the color field still uses the browser's native
+       colour input (an app-wide HSV picker + eyedropper is the next UI pass),
+       runtime/Lili voxel rendering still ignores block textures, and UVs for
+       arbitrary partial shapes stretch one tile across each face instead of
+       using world-scale tiling.
 
 ## Retained textured-plane runtime
 
@@ -5070,6 +5138,15 @@ interpretable.
   MAE 0.19, 0.23 % over 48). The comparison draws `#view`, `#gl-view` and
   `#overlay-view` inside the render frame; a headless page screenshot can return
   a blank desynchronized `#view` after a renderer switch.
+- Voxel block/texture-pack checks: `node tools/voxel-blocks-check.mjs` (32
+  assertions) covers Java/Bedrock pack parsing, block IDs vs arbitrary colour
+  palette values, per-face tiles and grayscale-only biome tints, the bundled
+  Invictus manifest/license/texture files, Voxel Studio library search and
+  selection, textured WebGL2/CPU parity (grass MAE 0.124 / 0.020 % >48; custom
+  pack MAE 0.102 / 0.054 % >48), real file-input upload of a Java pack zip,
+  voxel-packs/ project-file persistence and snapshot reload restoring the pack,
+  block definitions and textures.
+
 - Embedded-raster SVG checks: `node tools/svg-image-check.mjs` uploads
   `corpus/user/1796935015205-bluemountain.svg` into the scene editor and loads
   it in the 2D viewer. The file is a `baseProfile="tiny"` wrapper whose visible
@@ -5086,8 +5163,8 @@ interpretable.
   distance, default Select mode, the Extrude label, placeholder selection and
   the sliding highlight's mid-transition position.
 
-- Voxel Studio checks: `node tools/voxel-edit-check.mjs` (297 assertions) covers
-  voxel outline modes (Off / Every block / Plane edges) on a 4x4x4 cube,
+- Voxel Studio checks: `node tools/voxel-edit-check.mjs` (298 assertions) covers
+  voxel outline modes (Off / Plane edges / Color-ID regions / Every block) on a 4x4x4 cube,
   greedy flat-plane masks, CPU and WebGL2 screenshots, editor-only visibility,
   preference persistence,
   block shape geometry (cubes, bottom/top slabs, all 16 slope direction/height

@@ -10,6 +10,7 @@ import {
   voxelShapeCode,
 } from './voxel-shapes.js';
 import { MAX_EDIT_DIMENSION } from './voxel.js';
+import { normalizeVoxelPaletteValue } from './voxel-blocks.js';
 
 export { MAX_EDIT_DIMENSION };
 export const MAX_BRUSH_RADIUS = 32;
@@ -110,11 +111,12 @@ export function normalizeVoxelHex(value, fallback = '#ffffff') {
 }
 
 export function addVoxelPaletteColor(volume, value) {
-  const hex = normalizeVoxelHex(value);
+  const entryValue = normalizeVoxelPaletteValue(value, '#ffffff');
   const palette = (volume.palette || []).slice();
-  const existing = palette.findIndex((entry) => String(entry).toLowerCase() === hex);
+  const existing = palette.findIndex((entry) => String(entry) === entryValue
+    || (entryValue.startsWith('#') && String(entry).toLowerCase() === entryValue));
   if (existing >= 0) return { volume, index: existing, added: false };
-  palette.push(hex);
+  palette.push(entryValue);
   return { volume: { ...volume, palette }, index: palette.length - 1, added: true };
 }
 
@@ -598,7 +600,7 @@ export function paintVoxelCells(volume, cells, {
   }
   const shapeStored = shape != null ? storeVoxelShape(normalizeVoxelShape(shape)) : null;
   const shapeRequested = shape != null;
-  const faceHex = faceColor != null ? normalizeVoxelHex(faceColor) : null;
+  const faceHex = faceColor != null ? normalizeVoxelPaletteValue(faceColor, '#ffffff') : null;
   const targets = new Map();
   for (const cell of cells) {
     const x = Math.trunc(Number(Array.isArray(cell) ? cell[0] : cell.x) || 0);
@@ -1044,7 +1046,7 @@ export function copyVoxelSelection(volume, cells) {
       dx: cell.x - bounds.min[0],
       dy: cell.y - bounds.min[1],
       dz: cell.z - bounds.min[2],
-      color: normalizeVoxelHex(volume.palette?.[cell.c] || '#ffffff'),
+      color: normalizeVoxelPaletteValue(volume.palette?.[cell.c] || '#ffffff'),
     };
     const shape = storeVoxelShape(voxelShapeCode(cell));
     if (shape) entry.shape = shape;

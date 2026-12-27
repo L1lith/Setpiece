@@ -17,6 +17,7 @@ import {
 } from './input.js';
 import { storeVoxelShape } from './voxel-shapes.js';
 import { MAX_EDIT_DIMENSION } from './voxel.js';
+import { normalizeVoxelPaletteValue, normalizeVoxelBlockTypes, normalizeVoxelPacks } from './voxel-blocks.js';
 
 export const SCENE_FORMAT = 'setpiece.scene';
 export const SCENE_VERSION = 2;
@@ -133,6 +134,8 @@ export function defaultVoxelSection() {
     defaultDepth: 4,
     alphaThreshold: 128,
     objects: {},
+    blockTypes: {},
+    packs: {},
   };
 }
 
@@ -529,7 +532,7 @@ export function normalizeVoxelVolume(volume) {
     ? source.dimensions.slice(0, 3).map((value) => Math.max(0, Math.trunc(finiteNumber(value, 0))))
     : [0, 0, 0];
   const palette = (Array.isArray(source.palette) ? source.palette : [])
-    .map((value) => normalizeHexColor(value) || '#000000');
+    .map((value) => normalizeVoxelPaletteValue(value, '#000000'));
   // Sparse cells: [x, y, z, paletteIndex] or {x,y,z,c}. Sorted so a save/load
   // round trip is stable and collision/query order is deterministic.
   const rawCells = Array.isArray(source.cells) ? source.cells : [];
@@ -936,6 +939,8 @@ export function normalizeOptionalSections(doc = {}) {
           normalizeVoxelVolume(volume),
         ]))
         : {},
+      blockTypes: normalizeVoxelBlockTypes(voxel.blockTypes),
+      packs: normalizeVoxelPacks(voxel.packs),
     },
     world: normalizeWorldSection(doc.world),
     cameraAnimations,

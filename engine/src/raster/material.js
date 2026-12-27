@@ -29,6 +29,12 @@ function clipTriangleNear(vertices, near) {
         colour: a.colour
           ? a.colour.map((value, axis) => value + (b.colour[axis] - value) * t)
           : null,
+        local: a.local ? a.local.map((value, axis) => value + (b.local[axis] - value) * t) : null,
+        localNormal: a.localNormal ? a.localNormal.slice() : null,
+        uv: a.uv ? a.uv.map((value, axis) => value + (b.uv[axis] - value) * t) : null,
+        tile: a.tile,
+        flags: a.flags,
+        edgeMask: a.edgeMask,
       });
     }
   }
@@ -55,6 +61,7 @@ export function renderMaterialMesh(mesh, {
   background = null,
   lighting = null,
   voxelOutline = null,
+  voxelTextures = null,
 }) {
   const w = Math.max(1, Math.round(width));
   const h = Math.max(1, Math.round(height));
@@ -83,15 +90,16 @@ export function renderMaterialMesh(mesh, {
   const normals = mesh.normals || new Float32Array(positions.length);
   const vertexCount = Math.floor(positions.length / 3);
   const outline = voxelOutline && mesh.uvs && mesh.edgeMasks
-    && (voxelOutline.mode === 'blocks' || voxelOutline.mode === 'edges')
+    && (voxelOutline.mode === 'blocks' || voxelOutline.mode === 'edges' || voxelOutline.mode === 'regions')
     ? voxelOutline
     : null;
-  const outlineMode = outline ? (outline.mode === 'blocks' ? 1 : 2) : 0;
+  const outlineMode = outline ? (outline.mode === 'blocks' ? 1 : (outline.mode === 'edges' ? 2 : 3)) : 0;
   const outlineWidth = Math.max(0.1, Number(outline?.width) || 1.3);
   const outlineCell = Math.max(1e-4, Number(outline?.cellSize) || 1);
   const outlineHalf = Array.isArray(outline?.halfExtent) && outline.halfExtent.length === 3
     ? outline.halfExtent
     : [0, 0, 0];
+  const textureLayers = voxelTextures?.layers || (Array.isArray(voxelTextures) ? voxelTextures : null);
   const transformed = [];
   for (let index = 0; index < vertexCount; index++) {
     const local = [positions[index * 3], positions[index * 3 + 1], positions[index * 3 + 2]];
@@ -116,6 +124,8 @@ export function renderMaterialMesh(mesh, {
       local,
       localNormal,
       uv: mesh.uvs ? [mesh.uvs[index * 2], mesh.uvs[index * 2 + 1]] : [0, 0],
+      tile: mesh.tileIndices ? mesh.tileIndices[index] : -1,
+      flags: mesh.flags ? mesh.flags[index] : 0,
       edgeMask: mesh.edgeMasks ? mesh.edgeMasks[index] : 0,
     });
   }
@@ -172,6 +182,7 @@ export function renderMaterialMesh(mesh, {
       if (outline && (
         (outlineMode === 1 && (outlineMask & 64))
         || (outlineMode === 2 && (outlineMask & 2048))
+        || (outlineMode === 3 && (outlineMask & 524288))
       )) {
         const an = v0.localNormal.map((value) => Math.abs(value));
         if (an[0] >= an[1] && an[0] >= an[2]) outlineGridAxes = [1, 2];
@@ -182,6 +193,12 @@ export function renderMaterialMesh(mesh, {
         q0x: dw0dx / az, q1x: dw1dx / bz, q2x: dw2dx / cz,
         q0y: dw0dy / az, q1y: dw1dy / bz, q2y: dw2dy / cz,
       } : null;
+      const tileIndex = v0.tile != null && Number.isFinite(v0.tile) ? Math.floor(v0.tile) : -1;
+      const texLayer = textureLayers && tileIndex >= 0 && tileIndex < textureLayers.length
+        ? textureLayers[tileIndex]
+        : null;
+      const textureTint = Boolean(v0.flags & 4);
+      const uv0 = v0.uv, uv1 = v1.uv, uv2 = v2.uv;
       const w0x = v0.world[0], w0y = v0.world[1], w0z = v0.world[2];
       const w1x = v1.world[0], w1y = v1.world[1], w1z = v1.world[2];
       const w2x = v2.world[0], w2y = v2.world[1], w2z = v2.world[2];
@@ -220,6 +237,10 @@ export function renderMaterialMesh(mesh, {
           let r = 1;
           let g = 1;
           let bl = 1;
+          let outlineStrength = 0;
+          let outlineR = 0;
+          let outlineG = 0;
+          let outlineB = 0;
           if (useMaterial) {
             evaluatePreparedInto(prepared, wx, wy, wz, nx, ny, nz, scratch);
             r = scratch[0];
@@ -273,29 +294,63 @@ export function renderMaterialMesh(mesh, {
                 if (outlineMask & 2) edgeDist = Math.min(edgeDist, w1 / outlineGrad[1]);
                 if (outlineMask & 4) edgeDist = Math.min(edgeDist, w2 / outlineGrad[2]);
               }
-            } else if (outlineGridAxes) {
+            } else if (outlineMode === 2 && outlineGridAxes) {
               const fu = cellU - Math.floor(cellU);
               const fv = cellV - Math.floor(cellV);
               if (outlineMask & 128) edgeDist = Math.min(edgeDist, fu / cellGu);
               if (outlineMask & 256) edgeDist = Math.min(edgeDist, (1 - fu) / cellGu);
               if (outlineMask & 512) edgeDist = Math.min(edgeDist, fv / cellGv);
               if (outlineMask & 1024) edgeDist = Math.min(edgeDist, (1 - fv) / cellGv);
-            } else {
+            } else if (outlineMode === 2) {
               if (outlineMask & 8) edgeDist = Math.min(edgeDist, w0 / outlineGrad[0]);
               if (outlineMask & 16) edgeDist = Math.min(edgeDist, w1 / outlineGrad[1]);
               if (outlineMask & 32) edgeDist = Math.min(edgeDist, w2 / outlineGrad[2]);
+            } else if (outlineGridAxes) {
+              const fu = cellU - Math.floor(cellU);
+              const fv = cellV - Math.floor(cellV);
+              if (outlineMask & 32768) edgeDist = Math.min(edgeDist, fu / cellGu);
+              if (outlineMask & 65536) edgeDist = Math.min(edgeDist, (1 - fu) / cellGu);
+              if (outlineMask & 131072) edgeDist = Math.min(edgeDist, fv / cellGv);
+              if (outlineMask & 262144) edgeDist = Math.min(edgeDist, (1 - fv) / cellGv);
+            } else {
+              if (outlineMask & 4096) edgeDist = Math.min(edgeDist, w0 / outlineGrad[0]);
+              if (outlineMask & 8192) edgeDist = Math.min(edgeDist, w1 / outlineGrad[1]);
+              if (outlineMask & 16384) edgeDist = Math.min(edgeDist, w2 / outlineGrad[2]);
             }
             const strength = Math.max(0, Math.min(1, outlineWidth + 0.5 - edgeDist));
             if (strength > 0) {
               const lum = 0.299 * r + 0.587 * g + 0.114 * bl;
               const dark = lum > 0.42;
-              const or = dark ? 0.025 : 0.96;
-              const og = dark ? 0.03 : 0.97;
-              const ob = dark ? 0.035 : 0.98;
-              r += (or - r) * strength;
-              g += (og - g) * strength;
-              bl += (ob - bl) * strength;
+              outlineStrength = strength;
+              outlineR = dark ? 0.025 : 0.96;
+              outlineG = dark ? 0.03 : 0.97;
+              outlineB = dark ? 0.035 : 0.98;
             }
+          }
+          if (texLayer && uv0 && uv1 && uv2) {
+            const u = uv0[0] * wa + uv1[0] * wb + uv2[0] * wc;
+            const v = uv0[1] * wa + uv1[1] * wb + uv2[1] * wc;
+            const fu = u - Math.floor(u);
+            const fv = v - Math.floor(v);
+            const size = texLayer.size;
+            const px = Math.min(size - 1, Math.max(0, Math.floor(fu * size)));
+            const py = Math.min(size - 1, Math.max(0, Math.floor(fv * size)));
+            const toffset = (py * size + px) * 4;
+            const tex = texLayer.data;
+            if (tex[toffset + 3] < 13) continue;
+            r = tex[toffset] / 255;
+            g = tex[toffset + 1] / 255;
+            bl = tex[toffset + 2] / 255;
+            if (textureTint && hasColour) {
+              r *= c0[0] * wa + c1[0] * wb + c2[0] * wc;
+              g *= c0[1] * wa + c1[1] * wb + c2[1] * wc;
+              bl *= c0[2] * wa + c1[2] * wb + c2[2] * wc;
+            }
+          }
+          if (outlineStrength > 0) {
+            r += (outlineR - r) * outlineStrength;
+            g += (outlineG - g) * outlineStrength;
+            bl += (outlineB - bl) * outlineStrength;
           }
           if (lighting?.enabled) {
             const linear = [

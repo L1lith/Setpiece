@@ -2140,7 +2140,24 @@
     -webkit-backdrop-filter: blur(10px);
     backdrop-filter: blur(10px); z-index: 2;
   }
-  .voxel-bounds-popover[hidden] { display: none; }
+  .voxel-bounds-popover[hidden], .voxel-view-popover[hidden] { display: none; }
+  .voxel-view-popover {
+    position: absolute; top: 56px; left: 50%; transform: translateX(-50%); width: 286px;
+    display: flex; flex-direction: column; gap: 10px; padding: 12px;
+    background: rgba(20,21,24,.97); border: 1px solid var(--line);
+    border-radius: 10px; box-shadow: 0 16px 38px rgba(0,0,0,.45);
+    -webkit-backdrop-filter: blur(10px);
+    backdrop-filter: blur(10px); z-index: 2;
+  }
+  .voxel-view-popover .voxel-bounds-field select {
+    background: #1b1d21; color: var(--text); border: 1px solid var(--line);
+    border-radius: 5px; padding: 5px 6px; font: inherit; font-size: 11.5px; outline: none;
+  }
+  .voxel-view-seg { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+  .voxel-view-seg button { padding: 4px 0 !important; font-size: 10.5px; }
+  .voxel-view-popover .voxel-row button { flex: 1 1 0; }
+  #voxel-view-settings { padding: 4px 8px; font-size: 10.5px; white-space: nowrap; }
+  #voxel-view-settings[aria-expanded="true"] { background: #2b3a57; border-color: #4d6fa9; color: #fff; }
   .voxel-bounds-head { display: flex; align-items: center; justify-content: space-between; }
   .voxel-bounds-head strong { color: var(--muted); font-size: 10.5px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
   .voxel-bounds-popover button {
@@ -2167,6 +2184,7 @@
   .voxel-bounds-toggle input { accent-color: var(--accent); }
   .voxel-bounds-actions { display: flex; justify-content: flex-end; gap: 6px; }
   #voxel-bounds-apply { background: #2b3a57; border-color: #4d6fa9; color: #fff; }
+  #voxel-trim { margin-right: auto; }
   .voxel-panel, .voxel-palette-panel {
     position: absolute; top: 66px;
     display: flex; flex-direction: column; gap: 9px;
@@ -2178,7 +2196,35 @@
     backdrop-filter: blur(10px);
   }
   .voxel-panel { left: 14px; width: 242px; }
-  .voxel-palette-panel { right: 14px; width: 214px; }
+  .voxel-palette-panel { right: 14px; width:238px; }
+  .voxel-library-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    margin-top: 3px; padding-top: 8px; border-top: 1px solid var(--line);
+  }
+  #voxel-pack-import { padding: 3px 7px !important; font-size: 10.5px; white-space: nowrap; }
+  .voxel-library-controls { display: flex; gap: 5px; align-items: center; }
+  .voxel-library-controls input[type="search"], .voxel-library-controls select {
+    background: #1b1d21; color: var(--text); border: 1px solid var(--line);
+    border-radius: 5px; padding: 4px 6px; font: inherit; font-size: 10.5px; outline: none; min-width: 0;
+  }
+  .voxel-library-controls input[type="search"] { flex: 1 1 auto; }
+  .voxel-library-controls select { flex: 0 0 88px; width: 88px; }
+  .voxel-block-library {
+    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px;
+    max-height: 264px; overflow-y: auto; align-content: start; padding: 2px;
+  }
+  .voxel-block-swatch {
+    position: relative; aspect-ratio: 1; min-width: 0; padding: 0 !important;
+    border-radius: 5px !important; overflow: hidden; background: #1b1d21;
+    border: 1px solid rgba(255,255,255,.16) !important; display: flex; align-items: center; justify-content: center;
+  }
+  .voxel-block-swatch img, .voxel-swatch img {
+    width: 100%; height: 100%; object-fit: cover; image-rendering: pixelated; display: block;
+  }
+  .voxel-block-swatch .voxel-block-fallback, .voxel-swatch .voxel-block-fallback { width: 100%; height: 100%; display: block; }
+  .voxel-block-swatch.selected { outline: 2px solid var(--accent); outline-offset: 1px; border-color: #fff !important; }
+  .voxel-library-empty { grid-column: 1 / -1; color: var(--faint); font-size: 10.5px; padding: 6px 2px; }
+  .voxel-library-count { color: var(--faint); font-size: 10px; }
   .voxel-panel-title { color: var(--muted); font-size: 10.5px; letter-spacing: .06em; text-transform: uppercase; }
   .voxel-field { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 11.5px; }
   .voxel-field > span { flex: 0 0 auto; }
@@ -2711,10 +2757,11 @@
     </div>
     <div class="field-row" id="voxel-outline-row" hidden>
       <span>Outlines</span>
-      <select id="voxel-outline-mode-inspector" title="Off: plain blocks. Every block: outline each block in a contrasting colour. Plane edges: outline only edges of flat planes.">
+      <select id="voxel-outline-mode-inspector" title="Off: plain blocks. Plane edges: geometric flat-plane edges. Color / ID regions: separate outlines for differently coloured or typed blocks. Every block: outline every block.">
         <option value="off">Off</option>
-        <option value="blocks">Every block</option>
         <option value="edges" selected>Plane edges</option>
+        <option value="regions">Color/ID regions</option>
+        <option value="blocks">Every block</option>
       </select>
     </div>
     <div class="field-row side-color-row" id="side-color-row" hidden>
@@ -3070,19 +3117,43 @@
         <button type="button" data-voxel-mirror="y" aria-pressed="false" title="Mirror Y">Y</button>
         <button type="button" data-voxel-mirror="z" aria-pressed="false" title="Mirror Z">Z</button>
       </div>
-      <div class="voxel-boundary" role="group" aria-label="Boundary drawing">
-        <span>Boundary</span>
-        <button type="button" data-voxel-boundary="inside" aria-pressed="true" title="Draw/select camera-facing inside boundary walls">Inside</button>
-        <button type="button" data-voxel-boundary="outside" aria-pressed="false" title="Draw/select camera-facing outside boundary walls">Outside</button>
-        <button type="button" data-voxel-boundary="none" aria-pressed="false" title="Disable drawing and selecting on boundaries">None</button>
-        <button type="button" id="voxel-boundary-walls-first" aria-pressed="false" title="Off: block hits win; boundary walls apply only in empty space. On: boundary walls always win.">Walls first</button>
-        <button type="button" id="voxel-infinite-walls" aria-pressed="true" title="Infinite walls: continue strokes on the wall or face they started on, even past the bounds and behind other walls">Infinite</button>
-        <button type="button" id="voxel-bounds-settings" aria-expanded="false" aria-controls="voxel-bounds-popover" title="Bounds size, minimum size and auto-grow">Bounds…</button>
-      </div>
+      <button type="button" id="voxel-view-settings" aria-expanded="false" aria-controls="voxel-view-popover" title="Viewport display and boundary controls">View…</button>
+      <button type="button" id="voxel-bounds-settings" aria-expanded="false" aria-controls="voxel-bounds-popover" title="Bounds size, minimum size and auto-grow">Bounds…</button>
       <div class="voxel-top-actions">
-        <button type="button" id="voxel-trim" title="Trim empty border cells">Trim</button>
         <button type="button" id="voxel-undo" title="Undo (Ctrl/Cmd+Z)">Undo</button>
         <button type="button" id="voxel-redo" title="Redo (Ctrl/Cmd+Shift+Z)">Redo</button>
+      </div>
+    </div>
+
+    <div class="voxel-view-popover" id="voxel-view-popover" role="dialog" aria-label="View settings" hidden>
+      <div class="voxel-bounds-head">
+        <strong>View</strong>
+        <button type="button" id="voxel-view-close" aria-label="Close view settings">&times;</button>
+      </div>
+      <div class="voxel-bounds-field">
+        <span class="voxel-bounds-label">Outlines</span>
+        <select id="voxel-outline-mode" aria-label="Voxel outlines" title="Off: plain blocks. Plane edges: geometric flat-plane edges. Color / ID regions: separate outlines for differently coloured or typed blocks. Every block: outline every block.">
+          <option value="off">Off</option>
+          <option value="edges" selected>Plane edges</option>
+          <option value="regions">Color / ID regions</option>
+          <option value="blocks">Every block</option>
+        </select>
+      </div>
+      <label class="voxel-bounds-toggle" title="Keep outlines visible when the scene editor is in Rendered mode">
+        <input type="checkbox" id="voxel-outlines-rendered">
+        Show in Rendered mode
+      </label>
+      <div class="voxel-bounds-field">
+        <span class="voxel-bounds-label">Boundary</span>
+        <div class="voxel-view-seg">
+          <button type="button" data-voxel-boundary="inside" aria-pressed="true" title="Draw/select camera-facing inside boundary walls">Inside</button>
+          <button type="button" data-voxel-boundary="outside" aria-pressed="false" title="Draw/select camera-facing outside boundary walls">Outside</button>
+          <button type="button" data-voxel-boundary="none" aria-pressed="false" title="Disable drawing and selecting on boundaries">None</button>
+        </div>
+        <div class="voxel-row">
+          <button type="button" id="voxel-boundary-walls-first" aria-pressed="false" title="Off: block hits win; boundary walls apply only in empty space. On: boundary walls always win.">Walls first</button>
+          <button type="button" id="voxel-infinite-walls" aria-pressed="true" title="Infinite walls: continue strokes on the wall or face they started on, even past the bounds and behind other walls">Infinite walls</button>
+        </div>
       </div>
     </div>
 
@@ -3137,13 +3208,14 @@
       </label>
       <div class="voxel-info" id="voxel-bounds-hint">Auto-grow expands the bounds when placing outside. Minimum stops manual resizing and Trim from going smaller.</div>
       <div class="voxel-bounds-actions">
+        <button type="button" id="voxel-trim" title="Trim empty border cells">Trim</button>
         <button type="button" id="voxel-bounds-cancel">Cancel</button>
         <button type="button" id="voxel-bounds-apply">Apply</button>
       </div>
     </div>
 
     <div class="voxel-panel" id="voxel-panel">
-      <div class="voxel-shared">
+      <div class="voxel-tool-panel" data-voxel-panel="brush">
         <div class="voxel-field"><span>Block</span>
           <select id="voxel-block-kind" aria-label="Block shape">
             <option value="cube">Cube</option>
@@ -3170,16 +3242,6 @@
             </select>
           </div>
         </div>
-        <div class="voxel-field"><span>Outlines</span>
-          <select id="voxel-outline-mode" aria-label="Voxel outlines" title="Off: plain blocks. Every block: outline each block in a contrasting colour. Plane edges: outline only edges of flat planes.">
-            <option value="off">Off</option>
-            <option value="blocks">Every block</option>
-            <option value="edges" selected>Plane edges</option>
-          </select>
-        </div>
-      </div>
-
-      <div class="voxel-tool-panel" data-voxel-panel="brush">
         <div class="voxel-field"><span>Mode</span>
           <select id="voxel-brush-mode">
             <option value="place">Place</option>
@@ -3317,14 +3379,26 @@
     </div>
 
     <div class="voxel-palette-panel">
-      <div class="voxel-panel-title">Palette</div>
+      <div class="voxel-panel-title">Blocks</div>
       <div class="voxel-palette" id="voxel-palette"></div>
       <div class="voxel-color-row">
-        <input type="color" id="voxel-color-input" value="#ffffff" aria-label="Paint colour">
-        <button type="button" id="voxel-color-add" title="Add this colour to the palette">Add</button>
-        <button type="button" id="voxel-color-recolor" title="Apply this colour to the selected palette slot">Recolour</button>
+        <input type="color" id="voxel-color-input" value="#ffffff" aria-label="Colour block">
+        <button type="button" id="voxel-color-add" title="Add a textureless colour block to the palette">Add colour</button>
+        <button type="button" id="voxel-color-recolor" title="Assign the active block or colour to the selected palette slot">Apply</button>
       </div>
       <div class="voxel-info" id="voxel-palette-label">#ffffff</div>
+      <div class="voxel-library-head">
+        <span class="voxel-panel-title">Library</span>
+        <button type="button" id="voxel-pack-import" title="Import a Java or Bedrock texture pack (.zip, .mcpack)">Import pack…</button>
+      </div>
+      <input type="file" id="voxel-pack-file" accept=".zip,.mcpack,.mcaddon" hidden>
+      <div class="voxel-library-controls">
+        <input type="search" id="voxel-block-search" placeholder="Search blocks" aria-label="Search blocks">
+        <select id="voxel-block-pack-filter" aria-label="Block pack"><option value="all">All packs</option></select>
+      </div>
+      <div class="voxel-block-library" id="voxel-block-library"></div>
+      <div class="voxel-library-count" id="voxel-library-count"></div>
+      <div class="voxel-info" id="voxel-pack-license"></div>
     </div>
 
     <div class="voxel-hud" id="voxel-hud"></div>

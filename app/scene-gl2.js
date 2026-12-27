@@ -454,31 +454,10 @@ export function createSceneGL2Renderer(canvas, options = {}) {
   const VOXEL_CHUNK_SIZE = 32;
 
   function uploadVoxelPacked(resource, data, vertexCount) {
-    if (typeof backend.uploadPackedMesh === 'function') {
-      backend.uploadPackedMesh(resource, data, vertexCount);
-      return;
+    if (typeof backend.uploadPackedMesh !== 'function') {
+      throw new Error('WebGL2 backend does not support packed voxel meshes');
     }
-    // Compatibility with a cached older backend module (during development a
-    // stale runtime/backend-webgl2.js may not expose uploadPackedMesh yet).
-    const positions = new Float32Array(vertexCount * 3);
-    const normals = new Float32Array(vertexCount * 3);
-    const colors = new Float32Array(vertexCount * 4);
-    for (let i = 0; i < vertexCount; i++) {
-      const s = i * 12;
-      const p = i * 3;
-      const c = i * 4;
-      positions[p] = data[s];
-      positions[p + 1] = data[s + 1];
-      positions[p + 2] = data[s + 2];
-      normals[p] = data[s + 3];
-      normals[p + 1] = data[s + 4];
-      normals[p + 2] = data[s + 5];
-      colors[c] = data[s + 8];
-      colors[c + 1] = data[s + 9];
-      colors[c + 2] = data[s + 10];
-      colors[c + 3] = data[s + 11];
-    }
-    backend.uploadMesh(resource, positions, normals, null, colors);
+    backend.uploadPackedMesh(resource, data, vertexCount);
   }
 
   function voxelRecordTotals(record) {
@@ -506,7 +485,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       faces += chunk.faces;
       triangles += chunk.triangles;
     }
-    const data = new Float32Array(vertexCount * 12);
+    const data = new Float32Array(vertexCount * 16);
     let offset = 0;
     for (const chunk of chunks.values()) {
       data.set(chunk.data, offset);
@@ -515,17 +494,41 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     return { data, vertexCount, faces, triangles };
   }
 
-  function voxelMeshResource(object) {
+  function blockTablePrefixKey(blockTable, count) {
+    if (!Array.isArray(blockTable)) return '';
+    return blockTable.slice(0, Math.max(0, count)).map((entry) => {
+      const tiles = entry?.tiles || {};
+      return `${entry?.value}:${entry?.colorHex}:${tiles.top},${tiles.bottom},${tiles.front},${tiles.back},${tiles.left},${tiles.right}`;
+    }).join('|');
+  }
+
+  function voxelMeshResource(object, entry = null) {
     const volume = object.voxel;
+    const renderKey = entry?.voxelRenderKey || '';
+    const blockTable = entry?.voxelBlockTable || null;
+    const cacheKey = `${renderKey}`;
     const cached = voxelMeshes.get(object.id);
-    if (cached && cached.volume === volume) return cached;
+    if (cached && cached.volume === volume && cached.renderKey === cacheKey) return cached;
     const info = voxelVolumeEditInfo(volume);
+    const textureVersion = Number(entry?.voxelTextureVersion) || 0;
+    const paletteLength = Array.isArray(volume.palette) ? volume.palette.length : 0;
+    const paletteKey = blockTablePrefixKey(blockTable, paletteLength);
+    // Appending a palette entry (a paint click picking a new block colour)
+    // changes the whole-table signature, but untouched chunks bake only the
+    // entries they already referenced. Reuse them when the cached prefix of the
+    // block table, the palette length and the texture version still agree.
+    const cachedPrefixLength = Number(cached?.paletteLength) || 0;
+    const prefixCompatible = Boolean(cached)
+      && cached.textureVersion === textureVersion
+      && paletteLength >= cachedPrefixLength
+      && blockTablePrefixKey(blockTable, cachedPrefixLength) === (cached.paletteKey || '');
 
     // Incremental edit path: the cached chunk set belongs to the immediate
     // predecessor volume and the edit did not resize/reindex or introduce a
     // partial shape, so only chunks containing touched cells (and face-adjacent
     // chunks across a chunk border) need rebuilding.
     if (cached?.mode === 'chunks' && cached.chunkSize === VOXEL_CHUNK_SIZE
+      && prefixCompatible
       && info && !info.all && !info.mixed && info.baseToken === cached.token) {
       const chunks = new Map(cached.chunks);
       const dims = volume.dimensions || [0, 0, 0];
@@ -558,7 +561,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       }
       for (const chunk of dirty.values()) {
         voxelChunkBuilds += 1;
-        const geometry = voxelChunkMeshPacked(volume, chunk, VOXEL_CHUNK_SIZE);
+        const geometry = voxelChunkMeshPacked(volume, chunk, VOXEL_CHUNK_SIZE, { blockTable });
         if (!geometry.vertexCount) {
           chunks.delete(chunk.key);
           continue;
@@ -576,10 +579,15 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       // extra draws per frame under software GL, and unchanged chunks are not
       // rebuilt or re-merged.
       const combined = combineVoxelChunks(chunks);
-      const resource = cached.resource || backend.createMesh();
+      const resource = cached.resource || backend.createVoxelMesh();
       uploadVoxelPacked(resource, combined.data, combined.vertexCount);
       const record = {
         volume,
+        renderKey: cacheKey,
+        paletteLength,
+        paletteKey,
+        textureVersion,
+        textured: Boolean(blockTable?.some?.((item) => item?.textured)),
         mode: 'chunks',
         chunkSize: VOXEL_CHUNK_SIZE,
         chunks,
@@ -609,7 +617,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       const chunks = new Map();
       for (const chunk of layout.chunks.values()) {
         voxelChunkBuilds += 1;
-        const geometry = voxelChunkMeshPacked(volume, chunk, VOXEL_CHUNK_SIZE);
+        const geometry = voxelChunkMeshPacked(volume, chunk, VOXEL_CHUNK_SIZE, { blockTable });
         if (!geometry.vertexCount) continue;
         chunks.set(chunk.key, {
           key: chunk.key, cx: chunk.cx, cy: chunk.cy, cz: chunk.cz,
@@ -620,11 +628,16 @@ export function createSceneGL2Renderer(canvas, options = {}) {
         });
       }
       const combined = combineVoxelChunks(chunks);
-      const resource = recycle.pop() || backend.createMesh();
+      const resource = recycle.pop() || backend.createVoxelMesh();
       for (const extra of recycle) backend.deleteMesh(extra);
       uploadVoxelPacked(resource, combined.data, combined.vertexCount);
       const record = {
         volume,
+        renderKey: cacheKey,
+        paletteLength,
+        paletteKey,
+        textureVersion,
+        textured: Boolean(blockTable?.some?.((item) => item?.textured)),
         mode: 'chunks',
         chunkSize: VOXEL_CHUNK_SIZE,
         chunks,
@@ -644,13 +657,22 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       voxelMeshes.set(object.id, record);
       return record;
     }
-    const geometry = voxelMeshPacked(volume);
+    const geometry = voxelMeshPacked(volume, {
+      blockTable,
+      renderKey: entry?.voxelRenderKey || '',
+      textureVersion,
+    });
     const recycle = disposeVoxelResources(cached);
-    const resource = recycle.pop() || backend.createMesh();
+    const resource = recycle.pop() || backend.createVoxelMesh();
     for (const extra of recycle) backend.deleteMesh(extra);
     uploadVoxelPacked(resource, geometry.data, geometry.vertexCount);
     const record = {
       volume,
+      renderKey: cacheKey,
+      paletteLength,
+      paletteKey,
+      textureVersion,
+      textured: Boolean(blockTable?.some?.((item) => item?.textured)),
       mode: 'single',
       resource,
       data: geometry.data,
@@ -1013,7 +1035,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
         }
       }
       if (entry.voxelMesh && entry.object.kind === 'voxel') {
-        const mesh = voxelMeshResource(entry.object);
+        const mesh = voxelMeshResource(entry.object, entry);
         const volume = entry.object.voxel || {};
         const dims = volume.dimensions || [0, 0, 0];
         const cellSize = Math.max(1e-6, Number(volume.cellSize) || 1);
@@ -1025,7 +1047,8 @@ export function createSceneGL2Renderer(canvas, options = {}) {
           lighting: objectLighting(entry.object),
           priority: Number(entry.priority) || 0,
           entry,
-          voxelOutlineMode: entry.voxelOutline === 'blocks' ? 1 : (entry.voxelOutline === 'edges' ? 2 : 0),
+          voxelOutlineMode: entry.voxelOutline === 'blocks' ? 1
+            : (entry.voxelOutline === 'edges' ? 2 : (entry.voxelOutline === 'regions' ? 3 : 0)),
           voxelOutlineWidth: VOXEL_OUTLINE_WIDTH,
           voxelCellSize: cellSize,
           voxelHalfExtent: [
@@ -1033,6 +1056,8 @@ export function createSceneGL2Renderer(canvas, options = {}) {
             (Number(dims[1]) || 0) * 0.5 * cellSize,
             (Number(dims[2]) || 0) * 0.5 * cellSize,
           ],
+          voxel: true,
+          voxelTextured: mesh.textured === true,
         };
         objects.push({ ...shared, mesh: mesh.resource, record: mesh });
         continue;
@@ -1131,7 +1156,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     return { ok: true, objects };
   }
 
-  function render({ entries, camera, width, height, viewport = null, style = 'editor', clearColor = null, lighting = null }) {
+  function render({ entries, camera, width, height, viewport = null, style = 'editor', clearColor = null, lighting = null, voxelTextures = null }) {
     if (camera.type === 'fisheye' || camera.nearClip === false) {
       return { ok: false, reason: 'fisheye' };
     }
@@ -1144,6 +1169,9 @@ export function createSceneGL2Renderer(canvas, options = {}) {
         backend.deleteMesh(record.resource);
         meshes.delete(id);
       }
+    }
+    if (typeof backend.setVoxelTextures === 'function' && voxelTextures) {
+      backend.setVoxelTextures(voxelTextures);
     }
     const built = buildObjects(entries || [], style, { camera, width, height });
     if (!built.ok) return built;
@@ -1186,7 +1214,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       const modelView = M4.multiply(camera.view, object.model);
       if (object.mesh) {
         const t = object.record.data
-          ? rayMeshHit(object.record.data, modelView, ray, 12)
+          ? rayMeshHit(object.record.data, modelView, ray, 16)
           : rayMeshHit(object.record.positions, modelView, ray);
         if (t != null) consider(object, t);
         continue;
