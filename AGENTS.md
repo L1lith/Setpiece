@@ -2686,7 +2686,7 @@ Each of these was a real bug. Do not reintroduce them.
      the engine raycast stay exact. The browser check has 134 assertions and
      covers this Add flow, blank placement, inspector re-entry and the earlier
      railing/shape/clipboard/undo suite.
-     `tools/voxel-edit-check.mjs` has 313 assertions including the world-AABB
+     `tools/voxel-edit-check.mjs` has 315 assertions including the world-AABB
      compensation, one-step brush-drag undo, slab/slope placement, mirror,
      shapes, sphere brush raise/erase, eyedropper, clipboard/stack, retained WebGL2 isolation and
      scene snapshot round-trip; a 4,368-cell mixed volume meshes in ~30 ms.
@@ -2712,7 +2712,7 @@ Each of these was a real bug. Do not reintroduce them.
      289.5 ms to 73.1 ms; shared-cell numeric sparse edits avoid the previous
      string-Map clone/sort, brush moves coalesce to one interpolated edit per
      rAF, palette DOM only rebuilds when palette content changes, and stats
-     skip per-move work. `tools/voxel-edit-check.mjs` has 313 assertions
+     skip per-move work. `tools/voxel-edit-check.mjs` has 315 assertions
      including the context menu, wall fills and 16³ edit timing; remaining
      limit is whole-volume (not yet chunked) remesh on 100k+ face volumes.
 
@@ -2745,7 +2745,7 @@ Each of these was a real bug. Do not reintroduce them.
      upload method, and the dev server sends no-store cache headers. Measured
      on the 67,629-cell operator test level under SwiftShader WebGL2: 60 FPS
      continuous and 59.5 FPS orbit (was 30.7 FPS), studio edit frame ~35 ms
-     (was ~129 ms). `tools/voxel-edit-check.mjs` has 313 assertions covering the
+     (was ~129 ms). `tools/voxel-edit-check.mjs` has 315 assertions covering the
      world/camera menus, empty-space bounds picking, chunk signatures/metadata,
      9-chunk single-draw rendering and incremental rebuild count; limits are
      mixed-shape full rebuilds, combined-buffer re-upload on edit and
@@ -2769,7 +2769,7 @@ Each of these was a real bug. Do not reintroduce them.
      `boundaryWallsFirst` are normalized in scene-schema, stored per voxel object
      in `scene.json` (legacy projects default to inside/off), included in the
      undo snapshot key, and restored when loading a project or re-entering the
-     studio. `tools/voxel-edit-check.mjs` (313 assertions) verifies ~3 inside
+     studio. `tools/voxel-edit-check.mjs` (315 assertions) verifies ~3 inside
      faces and inside placement without dimension growth, outside placement with
      one-axis growth and position compensation, None blocking boundary hits while
      occupied faces still select, Walls first overriding a block hit and turning
@@ -3174,7 +3174,7 @@ Each of these was a real bug. Do not reintroduce them.
        checked, and are always suppressed in Play and every export path.
        Changing the mode requests a render and the CPU cache key includes the
        outline mode; the retained WebGL2 mesh itself stays cached and only
-       uniforms change. `tools/voxel-edit-check.mjs` (313 assertions) drives the
+       uniforms change. `tools/voxel-edit-check.mjs` (315 assertions) drives the
        real `View…` popover controls, asserts default `edges`, option order
        `off|edges|regions|blocks`, region/boundary/rendered-toggle behaviour,
        screenshot pixel differences (`outline-off/edges/regions/blocks.png`,
@@ -3445,34 +3445,43 @@ Each of these was a real bug. Do not reintroduce them.
      During a drag, stamps are spaced by half the radius and capped at 24 per
      pointer sample so large brushes stay responsive. The hover preview shows
      only the top surface cells in the footprint (cyan), not a 3D ghost sphere
-     that buries the terrain. `voxel-edit-check` (313 assertions) covers the
+     that buries the terrain. `voxel-edit-check` (315 assertions) covers the
      pure ramp/flat/determinism/no-resize checks, the real mode select, HUD
      hint, preview, click smoothing and one-step undo.
 
-222. **A Place stroke ignores its own newly created cells for a short timer.**
-     Sphere (and any radius > 0) Place stamps raycast the surface under the
-     cursor; without this, the first placed dome becomes the nearest target on
-     the next Automatic tick, each new stamp climbs toward the camera, and a
-     stationary sculpt turns into a long tendril (the operator's head-on and
-     side screenshots). `placeVoxelCells` now returns the coordinates it newly
-     occupied (not replacements/shape changes). For a `stroke.mode === 'place'`
-     stamp with `radius > 0`, `applyBrushCenters` records those keys in
-     `stroke.ownCells`/`stroke.recentCells` with a 350 ms timer and refreshes
-     the timer for the whole recent set on every new stamp; auto-grow shifts
-     both sets with the other stroke coordinates. `strokeRecentOptions` passes
-     an ignore set to `voxelRaycast` (option `ignore`, supported as a Set of
-     `"x,y,z"` keys or a predicate) via the scene host's `voxelHitAt(event,
-     object, options)`. While the pointer moves continuously the whole stroke
-     `ownCells` set stays ignored, so a slow drag still passes over earlier
-     dabs; after pausing for 350 ms the cells become targetable again, letting
-     a moving stroke double back and stack on a placed dome (verified by the
-     browser probe: 5-high dome becomes 8-high after the pause and move-back).
-     Stationary Automatic always passes `ignoreOwn: true`, so holding still
-     places one dome and never stacks or climbs even past the timer. Single-
-     cell Cube (radius 0) is deliberately exempt so its live column pour still
-     works; Paint/Erase/Apply/Smooth keep live raycasts. `voxel-edit-check`
-     (313 assertions) pins the no-tendril hold, moving pass-over, timer-expiry
-     double-back and one-step undo.
+222. **A Place stroke ignores its own newly created cells for a configurable
+     timer (`Ignore (ms)`).** Sphere (and any radius > 0) Place stamps raycast
+     the surface under the cursor; without a delay the first placed dome
+     becomes the nearest target on the next Automatic tick, each new stamp
+     climbs toward the camera, and a stationary sculpt turns into a long
+     tendril. `placeVoxelCells` returns the coordinates it newly occupied (not
+     replacements/shape changes). For a `stroke.mode === 'place'` stamp with
+     `radius > 0`, `applyBrushCenters` records those keys in
+     `stroke.ownCells`/`stroke.recentCells` with `state.selfIgnoreMs` (default
+     350 ms) and refreshes the timer for the whole recent set on every new
+     stamp; auto-grow shifts both sets with the other stroke coordinates.
+     `strokeRecentOptions` passes an ignore set to `voxelRaycast` (option
+     `ignore`, supported as a Set of `"x,y,z"` keys or a predicate) via the
+     scene host's `voxelHitAt(event, object, options)`. While the pointer moves
+     continuously the whole stroke `ownCells` set stays ignored, so a slow
+     drag still passes over earlier dabs; after pausing for the configured
+     delay the cells become targetable again, letting a moving stroke double
+     back and stack on a placed dome. Stationary Automatic uses the same
+     timer: within the delay its target stays on the original surface and
+     produces one dome; once the delay expires it can climb/stack on its own
+     cells (so a 1500 ms setting holds one dome for 780 ms while the 350 ms
+     default stacks after expiry). Setting `selfIgnoreMs` to **0 disables the
+     entire self-hit delay** and restores immediate live retargeting. The
+     brush panel has an `Ignore (ms)` row with a 0..1000 slider (step 25) and a
+     0..10000 numeric input (`#voxel-self-ignore`, `#voxel-self-ignore-input`),
+     persisted in localStorage key `setpiece-voxel-self-ignore-ms`; programmatic
+     `voxelStudioSetOptions({ selfIgnoreMs })` and
+     `voxelStudioState().brush.selfIgnoreMs` expose the same value. Single-cell
+     Cube (radius 0) remains exempt so its live column pour still works;
+     Paint/Erase/Apply/Smooth keep live raycasts. `voxel-edit-check`
+     (315 assertions) pins the controls/persistence, a 1500 ms no-climb hold,
+     default-delay expiry stacking, moving pass-over, timer-expiry double-back
+     and one-step undo.
 
 223. **Large voxel edits stay interactive: lean greedy meshing, adaptive
      chunks, zero-shift reuse and coalesced edit chains.** A radius-8 sphere
@@ -3515,7 +3524,7 @@ Each of these was a real bug. Do not reintroduce them.
      Also: large brush drags space target centers by half the brush radius
      (`placeStrokeMovement`, radius 0/1 stay exact), `uniqueCells` uses an
      exact integer key instead of `"x,y,z"` strings, and `voxel-edit-check` has
-     313 assertions including chunk floor outline/area coverage and zero-shift
+     315 assertions including chunk floor outline/area coverage and zero-shift
      chunk reuse + CPU parity.
 
 224. **A large brush ghost keeps the brush's shape instead of collapsing to a
@@ -5063,7 +5072,8 @@ The toolbox uses tool approximations rather than text commands:
   newly created cells and ignore them as targets for a 350 ms timer while
   moving, so a sphere stroke passes over its own fresh dabs instead of
   building a view-direction tendril; pausing lets you double back onto them,
-  and stationary Automatic never climbs its own cells. Pointer movement is
+  and the brush panel's `Ignore (ms)` row (0..10000, persisted) configures
+  that delay (0 disables it). Pointer movement is
   never throttled: Automatic and Only while moving resample the screen ray
   and stamp every new face immediately, even inside one fast mouse move. A
   plain click stamps one block at the clicked face in all modes (Only while
@@ -5287,7 +5297,7 @@ than hidden behind a preview resolution drop:
   than using per-chunk `bufferSubData`; very sparse 100k+ face volumes still
   pay exposed-face O(n) work.
 
-Measured by `tools/voxel-edit-check.mjs` (313 assertions): cube mesh
+Measured by `tools/voxel-edit-check.mjs` (315 assertions): cube mesh
 6 faces/12 triangles/36 vertices; slab 6/12; wedge 5/8/24; mixed cube+slab
 culling gives 11 faces; a 4,368-cell mixed volume (4,697 faces, 9,364
 triangles) builds its full mesh in ~30 ms; browser studio entry isolates the
@@ -5529,7 +5539,7 @@ interpretable.
   distance, default Select mode, the Extrude label, placeholder selection and
   the sliding highlight's mid-transition position.
 
-- Voxel Studio checks: `node tools/voxel-edit-check.mjs` (313 assertions) covers
+- Voxel Studio checks: `node tools/voxel-edit-check.mjs` (315 assertions) covers
   voxel outline modes (Off / Plane edges / Color-ID regions / Every block) on a 4x4x4 cube,
   greedy flat-plane masks, CPU and WebGL2 screenshots, editor-only visibility,
   preference persistence,

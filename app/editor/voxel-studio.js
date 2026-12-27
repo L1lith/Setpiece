@@ -71,11 +71,32 @@ export const BASE_STROKE_CELLS_PER_SECOND = 12;
 export const MAX_AUTO_STROKE_CELLS_PER_SECOND = 1200;
 const MAX_STROKE_SPEED = 10000;
 // Multi-cell Place stamps (sphere/cube radius > 0) record newly created cells
-// and hide them from target raycasts for this short window. A stroke can pass
-// over its own freshly placed dome without the next stamp climbing toward the
-// camera; after the timer expires the cells are targetable again for an
-// intentional double-back or stacked dab.
-const STROKE_SELF_IGNORE_MS = 350;
+// and hide them from target raycasts for a configurable window (default
+// 350 ms; 0 disables). The brush panel exposes this as "Ignore (ms)" and the
+// value persists in localStorage across sessions.
+const DEFAULT_SELF_IGNORE_MS = 350;
+const MAX_SELF_IGNORE_MS = 10000;
+const SELF_IGNORE_STORAGE_KEY = 'setpiece-voxel-self-ignore-ms';
+function clampSelfIgnoreMs(value) {
+  const number = Math.round(Number(value));
+  if (!Number.isFinite(number)) return DEFAULT_SELF_IGNORE_MS;
+  return Math.max(0, Math.min(MAX_SELF_IGNORE_MS, number));
+}
+function loadSelfIgnoreMs() {
+  try {
+    if (typeof localStorage === 'undefined') return DEFAULT_SELF_IGNORE_MS;
+    const stored = localStorage.getItem(SELF_IGNORE_STORAGE_KEY);
+    if (stored != null && stored !== '') return clampSelfIgnoreMs(Number(stored));
+  } catch {}
+  return DEFAULT_SELF_IGNORE_MS;
+}
+function saveSelfIgnoreMs(value) {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(SELF_IGNORE_STORAGE_KEY, String(clampSelfIgnoreMs(value)));
+    }
+  } catch {}
+}
 export function strokeCellsPerSecond(speed) {
   const value = Number(speed);
   if (!Number.isFinite(value) || value <= 0) return 0;
@@ -171,6 +192,8 @@ export function createVoxelStudio(host) {
     brushPlacement: byId('voxel-brush-placement'),
     brushSpeed: byId('voxel-brush-speed'),
     brushSpeedInput: byId('voxel-brush-speed-input'),
+    selfIgnoreMs: byId('voxel-self-ignore'),
+    selfIgnoreMsInput: byId('voxel-self-ignore-input'),
     brushAxis: byId('voxel-brush-axis'),
     brushAxisRow: byId('voxel-brush-axis-row'),
     shapeKind: byId('voxel-shape-kind'),
@@ -230,6 +253,7 @@ export function createVoxelStudio(host) {
     brushRadius: 0,
     brushPlacement: 'auto',
     brushSpeed: 100,
+    selfIgnoreMs: loadSelfIgnoreMs(),
     brushAxis: 'y',
     shapeKind: 'box',
     shapeOrigin: 'corner',
@@ -815,6 +839,8 @@ export function createVoxelStudio(host) {
     if (dom.brushPlacement) dom.brushPlacement.value = state.brushPlacement;
     if (dom.brushSpeed) dom.brushSpeed.value = String(Math.max(5, Math.min(200, state.brushSpeed)));
     if (dom.brushSpeedInput) dom.brushSpeedInput.value = String(state.brushSpeed);
+    if (dom.selfIgnoreMs) dom.selfIgnoreMs.value = String(Math.min(1000, state.selfIgnoreMs));
+    if (dom.selfIgnoreMsInput) dom.selfIgnoreMsInput.value = String(state.selfIgnoreMs);
     const speedApplies = state.tool === 'brush' && state.brushPlacement === 'auto';
     if (dom.brushSpeed) dom.brushSpeed.disabled = !speedApplies;
     if (dom.brushSpeedInput) dom.brushSpeedInput.disabled = !speedApplies;
@@ -1493,11 +1519,11 @@ export function createVoxelStudio(host) {
         ];
       }
     }
-    if (stroke.mode === 'place' && Number(stroke.radius) > 0
+    if (stroke.mode === 'place' && Number(stroke.radius) > 0 && state.selfIgnoreMs > 0
       && Array.isArray(result.added) && result.added.length) {
       if (!(stroke.recentCells instanceof Map)) stroke.recentCells = new Map();
       if (!(stroke.ownCells instanceof Set)) stroke.ownCells = new Set();
-      const expiry = performance.now() + STROKE_SELF_IGNORE_MS;
+      const expiry = performance.now() + state.selfIgnoreMs;
       for (const cell of result.added) {
         const x = Array.isArray(cell) ? cell[0] : cell.x;
         const y = Array.isArray(cell) ? cell[1] : cell.y;
@@ -1519,17 +1545,18 @@ export function createVoxelStudio(host) {
     return { shape: state.brushShape, radius: state.brushRadius, axis: state.brushAxis };
   }
 
-  function strokeRecentOptions(stroke, { ignoreOwn = false } = {}) {
+  function strokeRecentOptions(stroke) {
+    if (!(state.selfIgnoreMs > 0)) return null;
     const recent = stroke?.recentCells;
     if (!recent?.size && !stroke?.ownCells?.size) return null;
     const now = performance.now();
     // Continuous pointer movement keeps the whole stroke's added cells hidden,
     // even when a slow drag takes longer than the timer for an early dab.
-    // Pausing for STROKE_SELF_IGNORE_MS lets movement target the stroke's own
-    // cells again for an intentional double-back, and stationary Automatic
-    // always passes ignoreOwn so holding never climbs its own output.
-    const activeMove = (now - Number(stroke?.lastMoveAt || 0)) < STROKE_SELF_IGNORE_MS;
-    const own = ignoreOwn || activeMove ? stroke?.ownCells : null;
+    // Pausing for state.selfIgnoreMs lets movement target the stroke's own
+    // cells again for an intentional double-back. A value of 0 disables the
+    // entire self-hit delay.
+    const activeMove = (now - Number(stroke?.lastMoveAt || 0)) < state.selfIgnoreMs;
+    const own = activeMove ? stroke?.ownCells : null;
     if (!recent?.size && !own?.size) return null;
     let ignore = null;
     if (recent?.size) {
@@ -1574,7 +1601,7 @@ export function createVoxelStudio(host) {
     return host.voxelHitAt(event, obj, strokeRecentOptions(stroke));
   }
 
-  function resolveStrokeTarget(stroke, { lockPlane = true, ignoreOwn = false } = {}) {
+  function resolveStrokeTarget(stroke, { lockPlane = true } = {}) {
     const obj = object();
     if (!obj || !stroke?.pointer) return null;
     const pointerEvent = {
@@ -1584,7 +1611,7 @@ export function createVoxelStudio(host) {
     };
     const hit = lockPlane
       ? strokeHitAt(stroke, pointerEvent, obj)
-      : host.voxelHitAt(pointerEvent, obj, strokeRecentOptions(stroke, { ignoreOwn }));
+      : host.voxelHitAt(pointerEvent, obj, strokeRecentOptions(stroke));
     if (!hit) return null;
     state.hover = hit;
     const target = stroke.mode === 'place'
@@ -1900,11 +1927,10 @@ export function createVoxelStudio(host) {
     while (stroke.speedBudget >= 1 && state.stroke === stroke) {
       // Stationary Automatic keeps pouring against live geometry (building
       // outward or digging deeper) rather than repeating the locked plane cell.
-      // Stationary Automatic never climbs the cells it just placed, even after
-      // the short movement ignore timer expires: hold produces one dab per
-      // target, while pointer movement can double back over those cells once
-      // their timer has elapsed.
-      const resolved = resolveStrokeTarget(stroke, { lockPlane: false, ignoreOwn: true });
+      // Stationary Automatic follows the same configurable ignore timer as
+      // pointer movement: cells placed by this stroke stay hidden until the
+      // delay expires, then become valid targets again.
+      const resolved = resolveStrokeTarget(stroke, { lockPlane: false });
       if (!resolved) {
         stroke.speedBudget = 0;
         break;
@@ -2375,6 +2401,26 @@ export function createVoxelStudio(host) {
       if (applyBrushSpeedInput(dom.brushSpeedInput.value)) updateHud();
     });
     dom.brushSpeedInput?.addEventListener('change', () => { syncControls(); });
+    const applySelfIgnoreInput = (raw) => {
+      if (raw === '' || raw == null) return false;
+      const value = Number(raw);
+      if (!Number.isFinite(value)) return false;
+      state.selfIgnoreMs = clampSelfIgnoreMs(value);
+      if (dom.selfIgnoreMs) dom.selfIgnoreMs.value = String(Math.min(1000, state.selfIgnoreMs));
+      saveSelfIgnoreMs(state.selfIgnoreMs);
+      return true;
+    };
+    dom.selfIgnoreMs?.addEventListener('input', () => {
+      if (applySelfIgnoreInput(dom.selfIgnoreMs.value)) {
+        if (dom.selfIgnoreMsInput) dom.selfIgnoreMsInput.value = String(state.selfIgnoreMs);
+        updateHud();
+        host.requestRender(1);
+      }
+    });
+    dom.selfIgnoreMsInput?.addEventListener('input', () => {
+      if (applySelfIgnoreInput(dom.selfIgnoreMsInput.value)) updateHud();
+    });
+    dom.selfIgnoreMsInput?.addEventListener('change', () => { syncControls(); });
     dom.paintSizeInput?.addEventListener('input', () => {
       if (dom.paintSizeInput.value === '') return;
       const value = Number(dom.paintSizeInput.value);
@@ -3088,6 +3134,7 @@ export function createVoxelStudio(host) {
           radius: state.brushRadius,
           placement: state.brushPlacement,
           speed: state.brushSpeed,
+          selfIgnoreMs: state.selfIgnoreMs,
           axis: state.brushAxis,
         },
         shape: {
@@ -3201,6 +3248,10 @@ export function createVoxelStudio(host) {
           const speed = Number(patch.brushSpeed);
           if (Number.isFinite(speed)) state.brushSpeed = Math.max(0.1, Math.min(MAX_STROKE_SPEED, Math.round(speed * 10) / 10));
         }
+      }
+      if (patch.selfIgnoreMs != null) {
+        state.selfIgnoreMs = clampSelfIgnoreMs(patch.selfIgnoreMs);
+        saveSelfIgnoreMs(state.selfIgnoreMs);
       }
       if (patch.brushAxis) state.brushAxis = patch.brushAxis;
       if (patch.paintMode) state.paintMode = patch.paintMode;

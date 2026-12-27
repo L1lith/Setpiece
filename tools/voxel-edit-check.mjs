@@ -2953,7 +2953,45 @@ try {
     const heights = [...columns.values()].map((y) => y + 1);
     return { cells: obj.voxel.cells.length, columns: columns.size, max: Math.max(...heights), min: Math.min(...heights) };
   });
+  const ignoreUiDefault = await page.evaluate(() => {
+    const state = window.__scene3d.voxelStudioState();
+    return {
+      state: state.brush.selfIgnoreMs,
+      slider: Number(document.getElementById('voxel-self-ignore').value),
+      input: Number(document.getElementById('voxel-self-ignore-input').value),
+    };
+  });
+  await page.$eval('#voxel-self-ignore-input', (el) => {
+    el.value = '1500';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  const ignoreUiNumber = await page.evaluate(() => ({
+    state: window.__scene3d.voxelStudioState().brush.selfIgnoreMs,
+    slider: Number(document.getElementById('voxel-self-ignore').value),
+    input: Number(document.getElementById('voxel-self-ignore-input').value),
+    stored: localStorage.getItem('setpiece-voxel-self-ignore-ms'),
+  }));
+  await page.$eval('#voxel-self-ignore', (el) => {
+    el.value = '500';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const ignoreUiSlider = await page.evaluate(() => ({
+    state: window.__scene3d.voxelStudioState().brush.selfIgnoreMs,
+    slider: Number(document.getElementById('voxel-self-ignore').value),
+    input: Number(document.getElementById('voxel-self-ignore-input').value),
+    stored: localStorage.getItem('setpiece-voxel-self-ignore-ms'),
+  }));
+  check(ignoreUiDefault.state === 350 && ignoreUiDefault.slider === 350 && ignoreUiDefault.input === 350
+    && ignoreUiNumber.state === 1500 && ignoreUiNumber.input === 1500
+    && ignoreUiNumber.slider === 1000 && ignoreUiNumber.stored === '1500'
+    && ignoreUiSlider.state === 500 && ignoreUiSlider.slider === 500
+    && ignoreUiSlider.input === 500 && ignoreUiSlider.stored === '500',
+  `Voxel Studio exposes and persists a configurable ignore-stroke delay (${JSON.stringify({ default: ignoreUiDefault, number: ignoreUiNumber, slider: ignoreUiSlider })})`);
+
   const timerCenter = await projectVoxelLocal([0.5, -3, 0.5]);
+  // With a longer configured delay, stationary Automatic stays on one dome.
+  await page.evaluate(() => window.__scene3d.voxelStudioSetOptions({ selfIgnoreMs: 1500 }));
   await page.mouse.move(timerCenter.x, timerCenter.y);
   await page.mouse.down();
   await new Promise((resolve) => setTimeout(resolve, 220));
@@ -2970,12 +3008,34 @@ try {
   check(timerEarly.max === 5 && timerEarly.columns === 144
     && timerLate.max === timerEarly.max && timerLate.cells === timerEarly.cells
     && timerUndone.max === 2 && timerUndone.cells === 288,
-  `stationary Automatic sphere hold places one dome and never climbs its own cells, even past the timer (${JSON.stringify({ early: timerEarly, late: timerLate, undone: timerUndone })})`);
+  `with Ignore (ms) set to 1500, stationary Automatic sphere hold places one dome and waits out the delay (${JSON.stringify({ early: timerEarly, late: timerLate, undone: timerUndone })})`);
+
+  // With the 350 ms default, crossing the timer lets Automatic target the cells
+  // it placed: a second dome appears on top after the delay, not instantly.
+  await page.evaluate(() => window.__scene3d.voxelStudioSetOptions({ selfIgnoreMs: 350 }));
+  await page.mouse.move(timerCenter.x, timerCenter.y);
+  await page.mouse.down();
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  const timerShortEarly = await timerHeights();
+  await new Promise((resolve) => setTimeout(resolve, 560));
+  const timerShortLate = await timerHeights();
+  await page.mouse.up();
+  await new Promise((resolve) => setTimeout(resolve, 280));
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 280));
+  const timerShortUndone = await timerHeights();
+  check(timerShortEarly.max === 5 && timerShortLate.max > timerShortEarly.max
+    && timerShortLate.cells > timerShortEarly.cells
+    && timerShortUndone.max === 2 && timerShortUndone.cells === 288,
+  `the configured 350 ms delay expires and stationary Automatic can then build on its own dome (${JSON.stringify({ early: timerShortEarly, late: timerShortLate, undone: timerShortUndone })})`);
 
   // Drag across the flat floor with sub-timer pauses: stamps stay on the floor
   // surface (max height 5) because each new stamp refreshes the stroke timer.
   await page.evaluate(() => window.__scene3d.voxelStudioSetOptions({
     brushMode: 'place', brushShape: 'sphere', brushRadius: 2, brushPlacement: 'moving',
+    selfIgnoreMs: 350,
   }));
   const timerDragPoints = [];
   for (const x of [3, 5, 7, 9]) timerDragPoints.push(await projectVoxelLocal([x - 5.5, -3, 0.5]));

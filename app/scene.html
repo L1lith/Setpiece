@@ -3284,10 +3284,17 @@
             <input type="number" id="voxel-brush-speed-input" min="0.1" max="10000" step="1" value="100" aria-label="Brush stationary speed percent value" title="Stationary Automatic placement rate">
           </div>
         </div>
+        <div class="voxel-field" title="New cells placed by the active stroke are ignored as targets for this many milliseconds. 0 turns the delay off.">
+          <span>Ignore (ms)</span>
+          <div class="voxel-slider-pair">
+            <input type="range" id="voxel-self-ignore" min="0" max="1000" step="25" value="350" aria-label="Ignore stroke cells milliseconds" title="New cells placed by the active stroke are ignored as targets for this long (0 disables).">
+            <input type="number" id="voxel-self-ignore-input" min="0" max="10000" step="25" value="350" aria-label="Ignore stroke cells milliseconds value" title="New cells placed by the active stroke are ignored as targets for this many milliseconds. 0 disables.">
+          </div>
+        </div>
         <div class="voxel-field" id="voxel-brush-axis-row" hidden><span>Axis</span>
           <select id="voxel-brush-axis"><option value="y">Y</option><option value="x">X</option><option value="z">Z</option></select>
         </div>
-        <div class="voxel-hint">Speed sets how fast Automatic pours while held still; moving places on every new face immediately. Only while moving ignores Speed; Single stamps once per click. Cube at size 0 is a single cell. Shift erases. Right-drag orbits.</div>
+        <div class="voxel-hint">Speed sets how fast Automatic pours while held still; moving places on every new face immediately. Only while moving ignores Speed; Single stamps once per click. Cube at size 0 is a single cell. Ignore delays retargeting cells placed by the current stroke (0 disables). Shift erases. Right-drag orbits.</div>
       </div>
 
       <div class="voxel-tool-panel" data-voxel-panel="shape" hidden>
