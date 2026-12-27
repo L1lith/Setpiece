@@ -138,6 +138,43 @@ check(table[1].tiles.top === -1 && table[1].colorHex === '#ff8800',
 check(table[2].tiles.top === 1 && table[2].tiles.bottom === 3 && table[2].tinted === true
   && near(table[2].tints.top[0], 0x79 / 255, 0.002) && table[2].tints.bottom === null,
 'grass block resolves distinct per-face tiles and tints only its grayscale top');
+// Model faces: a muted multi-colour pack texture (Ashen's grass side is
+// green/brown at ~0.1 chroma) must not inherit the grass tint just because a
+// different face of the same model has tintindex. Only untinted near-gray
+// faces may take the render-layer fallback.
+const modelQuadStub = (face, normal, textureRef, tint = null) => ({
+  face, normal, textureRef, tint,
+  positions: [[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]],
+  uvs: [[0, 0], [1, 0], [0, 1], [1, 1]],
+});
+const mutedModel = {
+  fullCube: false, fullCubeGeometry: true, cubeFaces: null, bounds: [0, 0, 0, 1, 1, 1],
+  quads: [
+    modelQuadStub('top', [0, 1, 0], 'muted/top.png', [0.47, 0.75, 0.35]),
+    modelQuadStub('right', [1, 0, 0], 'muted/side.png'),
+    modelQuadStub('bottom', [0, -1, 0], 'muted/dirt.png'),
+    modelQuadStub('front', [0, 0, 1], 'muted/overlay_gray.png'),
+  ],
+};
+const mutedTextureSet = {
+  version: 5,
+  byKey: new Map([
+    ['muted/top.png', { index: 0, avg: '#808080', chroma: 0.0 }],
+    ['muted/side.png', { index: 1, avg: '#6b5a40', chroma: 0.1 }],
+    ['muted/dirt.png', { index: 2, avg: '#6b5a40', chroma: 0.1 }],
+    ['muted/overlay_gray.png', { index: 3, avg: '#808080', chroma: 0.0 }],
+  ]),
+};
+const mutedTable = buildVoxelBlockTable(
+  { dimensions: [1, 1, 1], palette: ['minecraft:grass_block'], cells: [{ x: 0, y: 0, z: 0, c: 0 }], cellSize: 1 },
+  { 'minecraft:grass_block': { name: 'Muted Grass', textures: {}, model: mutedModel } },
+  mutedTextureSet,
+);
+const mutedQuads = Object.fromEntries((mutedTable[0]?.quads || []).map((quad) => [quad.face, quad]));
+check(mutedQuads.right?.tint == null && mutedQuads.bottom?.tint == null
+  && mutedQuads.top?.tint != null
+  && mutedQuads.front?.tint != null,
+`model tintindex faces stay authoritative while muted coloured faces are never biome-tinted (${JSON.stringify({ top: mutedQuads.top?.tint, right: mutedQuads.right?.tint, bottom: mutedQuads.bottom?.tint, grayOverlay: mutedQuads.front?.tint })})`);
 
 const tintVolume = {
   dimensions: [1, 1, 1],

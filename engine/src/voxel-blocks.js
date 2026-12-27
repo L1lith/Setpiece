@@ -214,6 +214,15 @@ export function buildVoxelBlockTable(volume, blockTypes = {}, textureSet = null)
           fullCube = false;
           quads = [];
           const fixedTint = blockTintForId(key);
+          // A model that declares tintindex already carries its face tints in
+          // quad.tint. Its untinted faces must not inherit a biome tint just
+          // because a muted pack texture has low average chroma: Ashen's
+          // grass_block_side is green/brown at ~0.1 chroma, and applying the
+          // grass tint to it turned the dirt half dark olive green. Only
+          // genuinely grayscale untinted model faces may use the render-layer
+          // fallback there; models with no tintindex keep the wider 0.13 gate.
+          const modelHasTint = (model.quads || []).some((quad) => quad?.tint);
+          const fallbackChroma = modelHasTint ? 0.05 : 0.13;
           for (const quad of model.quads || []) {
             const layer = layerFor(quad.textureRef);
             if (layer) {
@@ -221,7 +230,7 @@ export function buildVoxelBlockTable(volume, blockTypes = {}, textureSet = null)
               alphaMode = combineAlpha(alphaMode, layer.alphaMode || 'opaque');
               if (definition?.color == null) colorHex = normaliseHex(layer.avg, colorHex);
             }
-            const fallbackTint = fixedTint && layer && (layer.chroma == null || layer.chroma < 0.13)
+            const fallbackTint = fixedTint && layer && (layer.chroma == null || layer.chroma < fallbackChroma)
               ? voxelColorChannels(fixedTint)
               : null;
             quads.push({

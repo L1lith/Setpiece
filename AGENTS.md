@@ -3232,7 +3232,15 @@ Each of these was a real bug. Do not reintroduce them.
        and `soul_campfire_fire` (8 frames) both advance and repaint. Grayscale textures for grass/leaves/vines/water get
        a default biome tint (grass top `#79c05a`, foliage `#77ab2f`, water
        `#3f76e4`) only when their average chroma is below 0.13; packs that bake
-       colour into leaves stay untouched. Texture version, block table and
+       colour into leaves stay untouched. For **model quads**, a model that
+       declares `tintindex` is authoritative: only its tinted faces carry the
+       tint, while untinted faces fall back to the biome tint only at truly
+       grayscale chroma (<0.05). Without that split, Invictus (grass side
+       chroma 0.23-0.28) looked right, but a muted pack such as Ashen has
+       `grass_block_side` (green fringe + brown dirt) below 0.13 chroma and the
+       fallback multiplied the whole side by grass green, turning the dirt dark
+       olive; `voxel-blocks-check` now pins a muted-side model fixture where the
+       tinted top/overlay keep their tint and the side/bottom stay untinted. Texture version, block table and
        palette length are in mesh/cache keys; appending a palette entry keeps
        untouched chunk meshes, while a texture-set version change rebuilds
        them.
@@ -3245,7 +3253,7 @@ Each of these was a real bug. Do not reintroduce them.
        scrollbar to a sliver); the check asserts every entry exists, row 2
        starts at least 2 px below row 1's bottom and scrolling reaches the last
        block.
-     - Measured by `tools/voxel-blocks-check.mjs` (70 assertions): bundled pack
+     - Measured by `tools/voxel-blocks-check.mjs` (71 assertions): bundled pack
        1206 blocks / 924 referenced texture files, Java and Bedrock parser
        probes, block-ID schema round-trip, tint/skip-colour rules, UV
        orientation on every cube face, full-list scrolling/non-overlap, custom
@@ -3338,7 +3346,7 @@ Each of these was a real bug. Do not reintroduce them.
        cell boundary and facing a full opaque neighbour are culled by their
        transformed normal/positions, fixing z-fighting where bed/stairs/rail
        bottoms sat coplanar with the floor.
-     - `tools/voxel-blocks-check.mjs` (70 assertions) covers the compiler
+     - `tools/voxel-blocks-check.mjs` (71 assertions) covers the compiler
        shapes (rails, two-block beds in two colours, two-block doors, bells,
        stairs, fences, seam-clean chests, anvils and top variants, signs,
        banners, conduit, campfires, pots, heads, heavy core), multipart defaults, boundary culling, transparent per-block
@@ -5292,10 +5300,11 @@ interpretable.
   MAE 0.19, 0.23 % over 48). The comparison draws `#view`, `#gl-view` and
   `#overlay-view` inside the render frame; a headless page screenshot can return
   a blank desynchronized `#view` after a renderer switch.
-- Voxel block/texture-pack checks: `node tools/voxel-blocks-check.mjs` (70
+- Voxel block/texture-pack checks: `node tools/voxel-blocks-check.mjs` (71
   assertions) covers Java/Bedrock pack parsing, block IDs vs arbitrary colour
-  palette values, per-face tiles, grayscale-only biome tints and Minecraft face
-  UV orientation, the bundled Invictus manifest/license/texture files, the full
+  palette values, per-face tiles, grayscale-only biome tints (including muted
+  model faces that stay untinted when the model's tintindex is authoritative)
+  and Minecraft face UV orientation, the bundled Invictus manifest/license/texture files, the full
   block library scroll/non-overlap layout, Voxel Studio search and selection,
   textured WebGL2/CPU parity, real file-input upload of a Java pack zip,
   voxel-packs/project-file persistence and snapshot reload restoring the pack,
