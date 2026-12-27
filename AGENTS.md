@@ -2686,7 +2686,7 @@ Each of these was a real bug. Do not reintroduce them.
      the engine raycast stay exact. The browser check has 134 assertions and
      covers this Add flow, blank placement, inspector re-entry and the earlier
      railing/shape/clipboard/undo suite.
-     `tools/voxel-edit-check.mjs` has 309 assertions including the world-AABB
+     `tools/voxel-edit-check.mjs` has 313 assertions including the world-AABB
      compensation, one-step brush-drag undo, slab/slope placement, mirror,
      shapes, sphere brush raise/erase, eyedropper, clipboard/stack, retained WebGL2 isolation and
      scene snapshot round-trip; a 4,368-cell mixed volume meshes in ~30 ms.
@@ -2712,7 +2712,7 @@ Each of these was a real bug. Do not reintroduce them.
      289.5 ms to 73.1 ms; shared-cell numeric sparse edits avoid the previous
      string-Map clone/sort, brush moves coalesce to one interpolated edit per
      rAF, palette DOM only rebuilds when palette content changes, and stats
-     skip per-move work. `tools/voxel-edit-check.mjs` has 309 assertions
+     skip per-move work. `tools/voxel-edit-check.mjs` has 313 assertions
      including the context menu, wall fills and 16³ edit timing; remaining
      limit is whole-volume (not yet chunked) remesh on 100k+ face volumes.
 
@@ -2745,7 +2745,7 @@ Each of these was a real bug. Do not reintroduce them.
      upload method, and the dev server sends no-store cache headers. Measured
      on the 67,629-cell operator test level under SwiftShader WebGL2: 60 FPS
      continuous and 59.5 FPS orbit (was 30.7 FPS), studio edit frame ~35 ms
-     (was ~129 ms). `tools/voxel-edit-check.mjs` has 309 assertions covering the
+     (was ~129 ms). `tools/voxel-edit-check.mjs` has 313 assertions covering the
      world/camera menus, empty-space bounds picking, chunk signatures/metadata,
      9-chunk single-draw rendering and incremental rebuild count; limits are
      mixed-shape full rebuilds, combined-buffer re-upload on edit and
@@ -2769,7 +2769,7 @@ Each of these was a real bug. Do not reintroduce them.
      `boundaryWallsFirst` are normalized in scene-schema, stored per voxel object
      in `scene.json` (legacy projects default to inside/off), included in the
      undo snapshot key, and restored when loading a project or re-entering the
-     studio. `tools/voxel-edit-check.mjs` (309 assertions) verifies ~3 inside
+     studio. `tools/voxel-edit-check.mjs` (313 assertions) verifies ~3 inside
      faces and inside placement without dimension growth, outside placement with
      one-axis growth and position compensation, None blocking boundary hits while
      occupied faces still select, Walls first overriding a block hit and turning
@@ -3174,7 +3174,7 @@ Each of these was a real bug. Do not reintroduce them.
        checked, and are always suppressed in Play and every export path.
        Changing the mode requests a render and the CPU cache key includes the
        outline mode; the retained WebGL2 mesh itself stays cached and only
-       uniforms change. `tools/voxel-edit-check.mjs` (309 assertions) drives the
+       uniforms change. `tools/voxel-edit-check.mjs` (313 assertions) drives the
        real `View…` popover controls, asserts default `edges`, option order
        `off|edges|regions|blocks`, region/boundary/rendered-toggle behaviour,
        screenshot pixel differences (`outline-off/edges/regions/blocks.png`,
@@ -3445,7 +3445,7 @@ Each of these was a real bug. Do not reintroduce them.
      During a drag, stamps are spaced by half the radius and capped at 24 per
      pointer sample so large brushes stay responsive. The hover preview shows
      only the top surface cells in the footprint (cyan), not a 3D ghost sphere
-     that buries the terrain. `voxel-edit-check` (309 assertions) covers the
+     that buries the terrain. `voxel-edit-check` (313 assertions) covers the
      pure ramp/flat/determinism/no-resize checks, the real mode select, HUD
      hint, preview, click smoothing and one-step undo.
 
@@ -3471,8 +3471,67 @@ Each of these was a real bug. Do not reintroduce them.
      places one dome and never stacks or climbs even past the timer. Single-
      cell Cube (radius 0) is deliberately exempt so its live column pour still
      works; Paint/Erase/Apply/Smooth keep live raycasts. `voxel-edit-check`
-     (309 assertions) pins the no-tendril hold, moving pass-over, timer-expiry
+     (313 assertions) pins the no-tendril hold, moving pass-over, timer-expiry
      double-back and one-step undo.
+
+223. **Large voxel edits stay interactive: lean greedy meshing, adaptive
+     chunks, zero-shift reuse and coalesced edit chains.** A radius-8 sphere
+     stamp used to stall frames because small volumes rebuilt one greedy mesh
+     and large volumes remeshed every chunk; profile samples showed
+     `voxelChunkMeshPacked` and GC dominating, with `voxelMeshResource` taking
+     100+ ms on a resize. Four measured changes:
+     - **Chunk sizes adapt to volume size** (`voxelChunkSizeForDims`: longest
+       side <=16 -> 8³, <=32 -> 16³, otherwise 32³), so a compact 20³ build
+       still gets multiple incrementally editable chunks.
+     - **Greedy meshing uses dense face-plane rasters** instead of Maps of
+       string keys, entry sorting and used Sets. Cells are visited from the
+       already sorted chunk/full cell list, merge keys are small palette
+       integers (per-face render/tint computed once per palette entry, not per
+       cell), `planeGrid` is a shared Int32Array cleared as rectangles consume
+       cells, and `planeEntries` only lists exposed face slots. `voxelChunkMeshPacked`
+       also applies the invariant-219 rectangular outline splitter, so chunked
+       volumes do not outline merged rectangle borders either. Warm-node
+       measurements on the 20k-cell terrain volume: one 32³ chunk ~1.5-3.4 ms
+       (was ~12-15 ms), eight chunks ~12-16 ms (was ~105 ms); the 3k-cell
+       radius-8 sphere full mesh is ~6.5 ms (was ~18.6 ms). `voxelMeshResource`
+       now records `voxelMeshMs`, `voxelUploadMs`, `lastBuildMs` and
+       `lastRenderMs` in `scene-gl2.measure()`.
+     - **Zero-shift auto-grow reuses chunks.** `growVoxelVolume` can add empty
+       rows only on the max side (shift all zero), leaving every existing cell
+       coordinate unchanged. `placeVoxelCells` now marks `all` only when the
+       reindex shift is nonzero; a zero-shift resize carries touched/added
+       cells incrementally, and `scene-gl2` re-centres unchanged cached chunk
+       vertex positions by `(oldDims - newDims) / 2 * cellSize` instead of
+       remeshing them. The browser probe grows a 20×6×20 floor to 20×9×20,
+       rebuilds 1 of 4 chunks, and matches the CPU render at MAE 0.03 /
+       0.01 % over 12.
+     - **Multiple edits between frames chain.** `recordEditInfo` stores a
+       `previous` link to the base volume's edit info (bounded at 16 hops so a
+       long stroke cannot retain every intermediate dirty-cell list);
+       `collectVoxelEditChain` walks back to the cached mesh token and unions
+       every intermediate dirty cell, so multiple pointermove stamps before
+       one animation frame update the touched chunks once instead of forcing a
+       full rebuild.
+     Also: large brush drags space target centers by half the brush radius
+     (`placeStrokeMovement`, radius 0/1 stay exact), `uniqueCells` uses an
+     exact integer key instead of `"x,y,z"` strings, and `voxel-edit-check` has
+     313 assertions including chunk floor outline/area coverage and zero-shift
+     chunk reuse + CPU parity.
+
+224. **A large brush ghost keeps the brush's shape instead of collapsing to a
+     cube.** `drawPreviewGhost` used to fall back to one bounding box when a
+     cell ghost exceeded 1024 cells or 2400 exposed faces, so at radius 6 the
+     sphere brush (1189 cells) suddenly previewed as a cube (reported "around
+     7ish"). `voxel-studio.js` now derives a `previewShape` descriptor for large
+     brushes (`LARGE_PREVIEW_RADIUS`: sphere 6, cube 5, cylinder 5, diamond 8;
+     large paint spheres from radius 6) and draws an analytic ghost in the same
+     translucent fill/stroke style: a 12×8 UV sphere, 16-segment capped
+     cylinder (respecting the brush axis), octahedron for diamond, and box for
+     cube. `computePreviewCells` returns `[]` for those shapes, avoiding
+     thousands of preview cell objects per hover; `voxelStudioState()` exposes
+     `previewShape: { shape, radius, center, axis }` and hover previews at
+     radius 8 render as a clear sphere while radius 5 stays the exact cell
+     ghost. The brush still places the exact voxel `brushCells` shape.
 
 ## Retained textured-plane runtime
 
@@ -3577,7 +3636,10 @@ textures or GPU meshes offline.
 The scene editor's app settings popover has two independent selectors:
 
 - **Renderer: Auto | CPU | WebGL2 | WebGPU.** `app/scene-gpu.js` and
-  `app/scene-gl2.js` wrap retained textured-quad backends. WebGPU bakes each
+  `app/scene-gl2.js` wrap retained textured-quad backends. All-cube volumes
+  use adaptive 8³/16³/32³ incremental chunks with zero-shift auto-grow vertex
+  reuse and edit-chain coalescing; `measure().renderer.gl` reports
+  `voxelChunks`, `voxelChunkBuilds`, `voxelMeshMs` and `voxelUploadMs`. WebGPU bakes each
   object's `doc` once and draws into `#gpu-view`; WebGL2 bakes through the CPU
   reference and draws into `#gl-view`. Both keep the existing per-pixel
   compositor for frames they cannot represent: cubes, material graphs, fisheye,
@@ -5009,6 +5071,10 @@ The toolbox uses tool approximations rather than text commands:
   click ignores drag movement; Speed is disabled in Only while moving and
   Single. Shift temporarily swaps Place and Erase, one stroke is one undo
   entry. Right-drag orbits; Alt/middle/Shift navigation matches the editor.
+  Large brushes draw analytic shape ghosts once they pass the cell-ghost
+  budget (sphere radius 6, cube/cylinder 5, diamond 8) and space drag centers
+  by half the radius so a radius-8 stroke does not generate overlapping
+  thousand-cell footprints on every 3 px sample.
 - **Shapes:** box (solid / hollow / walls), sphere/ellipsoid, cylinder (X/Y/Z
   axis) and 3D voxelised line. Every shape uses the same press-drag-release
   gesture in either Corners origin (two opposite corners) or Center origin
@@ -5221,7 +5287,7 @@ than hidden behind a preview resolution drop:
   than using per-chunk `bufferSubData`; very sparse 100k+ face volumes still
   pay exposed-face O(n) work.
 
-Measured by `tools/voxel-edit-check.mjs` (309 assertions): cube mesh
+Measured by `tools/voxel-edit-check.mjs` (313 assertions): cube mesh
 6 faces/12 triangles/36 vertices; slab 6/12; wedge 5/8/24; mixed cube+slab
 culling gives 11 faces; a 4,368-cell mixed volume (4,697 faces, 9,364
 triangles) builds its full mesh in ~30 ms; browser studio entry isolates the
@@ -5463,7 +5529,7 @@ interpretable.
   distance, default Select mode, the Extrude label, placeholder selection and
   the sliding highlight's mid-transition position.
 
-- Voxel Studio checks: `node tools/voxel-edit-check.mjs` (309 assertions) covers
+- Voxel Studio checks: `node tools/voxel-edit-check.mjs` (313 assertions) covers
   voxel outline modes (Off / Plane edges / Color-ID regions / Every block) on a 4x4x4 cube,
   greedy flat-plane masks, CPU and WebGL2 screenshots, editor-only visibility,
   preference persistence,

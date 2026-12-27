@@ -91,7 +91,11 @@ function uniqueCells(cells) {
   const out = [];
   for (const cell of cells) {
     const normalized = asCell(cell);
-    const key = cellKey(normalized);
+    // Coordinates are bounded by the 4096-cell edit limit plus a 32-cell brush
+    // reach; a single exact integer key avoids thousands of string allocations
+    // when deduplicating a large sphere footprint.
+    const key = ((normalized.x + 32768) * 65536 + (normalized.y + 32768)) * 65536
+      + (normalized.z + 32768);
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(normalized);
@@ -252,6 +256,7 @@ export function createVoxelStudio(host) {
     viewOpen: false,
     hover: null,
     previewCells: [],
+    previewShape: null,
     previewKind: 'brush',
     anchor: null,
     shapeDrag: null,
@@ -619,9 +624,11 @@ export function createVoxelStudio(host) {
     state.selection = selectionFromRegions(regions);
   }
 
-  function mirrorCells(cells) {
+  function mirrorCells(cells, { unique = true } = {}) {
     const v = volume();
-    if (!v || (!state.mirror.x && !state.mirror.y && !state.mirror.z)) return uniqueCells(cells);
+    if (!v || (!state.mirror.x && !state.mirror.y && !state.mirror.z)) {
+      return unique ? uniqueCells(cells) : cells;
+    }
     const d = v.dimensions || [0, 0, 0];
     const cx = d[0] - 1;
     const cy = d[1] - 1;
@@ -634,7 +641,7 @@ export function createVoxelStudio(host) {
       const zs = state.mirror.z ? [base.z, cz - base.z] : [base.z];
       for (const x of xs) for (const y of ys) for (const z of zs) out.push({ x, y, z });
     }
-    return uniqueCells(out);
+    return unique ? uniqueCells(out) : out;
   }
 
   function placementCell(hit) {
@@ -645,7 +652,9 @@ export function createVoxelStudio(host) {
   }
 
   function cellBrush(center, { shape, radius, axis }) {
-    return restrictCells(mirrorCells(brushCells(center, { shape, radius, axis })));
+    const raw = brushCells(center, { shape, radius, axis });
+    const mirroring = state.mirror.x || state.mirror.y || state.mirror.z;
+    return restrictCells(mirroring ? mirrorCells(raw) : raw);
   }
 
   function syncPaletteSelection() {
@@ -885,6 +894,7 @@ export function createVoxelStudio(host) {
     state.boundaryMode = next;
     state.hover = null;
     state.previewCells = [];
+    state.previewShape = null;
     host.setBoundaryMode?.(state.objectId, next);
     syncControls();
     refreshPreview();
@@ -916,6 +926,7 @@ export function createVoxelStudio(host) {
     state.boundaryWallsFirst = next;
     state.hover = null;
     state.previewCells = [];
+    state.previewShape = null;
     host.setBoundaryWallsFirst?.(state.objectId, next);
     syncControls();
     refreshPreview();
@@ -1158,9 +1169,43 @@ export function createVoxelStudio(host) {
     return restrictCells(mirrorCells(cells));
   }
 
+  const LARGE_PREVIEW_RADIUS = { sphere: 6, cube: 5, cylinder: 5, diamond: 8 };
+
+  function brushPreviewDescriptor(hit) {
+    if (!hit || state.tool !== 'brush') return null;
+    if (hit.empty && state.brushMode !== 'place') return null;
+    if (state.brushMode === 'smooth') return null;
+    const shape = ['cube', 'sphere', 'cylinder', 'diamond'].includes(state.brushShape)
+      ? state.brushShape
+      : 'cube';
+    const radius = Math.max(0, Math.min(32, Math.trunc(Number(state.brushRadius) || 0)));
+    if (radius < (LARGE_PREVIEW_RADIUS[shape] || 6)) return null;
+    const target = state.brushMode === 'place' ? placementCell(hit) : hit.cell;
+    if (!target) return null;
+    return { shape, radius, center: target.slice(), axis: state.brushAxis || 'y' };
+  }
+
+  function paintPreviewDescriptor(hit) {
+    if (!hit || state.tool !== 'paint' || state.paintMode !== 'paint') return null;
+    const radius = Math.max(0, Math.min(32, Math.trunc(Number(state.paintRadius) || 0)));
+    if (radius < 6 || !hit.cell) return null;
+    return { shape: 'sphere', radius, center: hit.cell.slice(), axis: 'y' };
+  }
+
+  function previewShapeForHit(hit) {
+    return brushPreviewDescriptor(hit) || paintPreviewDescriptor(hit);
+  }
+
+  function setPreviewForHit(hit) {
+    state.previewShape = previewShapeForHit(hit);
+    state.previewCells = state.previewShape ? [] : computePreviewCells(hit);
+    state.previewKind = previewKindForMode();
+  }
+
   function computePreviewCells(hit) {
     const v = volume();
     if (!v || !hit) return [];
+    if (previewShapeForHit(hit)) return [];
     if (state.pastePending && state.clipboard) {
       const target = placementCell(hit);
       if (!target) return [];
@@ -1247,8 +1292,7 @@ export function createVoxelStudio(host) {
     const obj = object();
     if (!obj) return;
     if (event) state.hover = host.voxelHitAt(event, obj);
-    state.previewCells = computePreviewCells(state.hover);
-    state.previewKind = previewKindForMode();
+    setPreviewForHit(state.hover);
     updateHud();
     if (!event) host.requestRender(1);
   }
@@ -1422,7 +1466,9 @@ export function createVoxelStudio(host) {
     for (const center of centers) {
       cells.push(...brushCells(center, { shape: stroke.shape, radius: stroke.radius, axis: stroke.axis }));
     }
-    cells = restrictCells(mirrorCells(cells));
+    const mirroring = state.mirror.x || state.mirror.y || state.mirror.z;
+    if (mirroring || centers.length > 1) cells = uniqueCells(mirrorCells(cells, { unique: false }));
+    cells = restrictCells(cells);
     if (!cells.length) return false;
     let result;
     try {
@@ -1682,8 +1728,7 @@ export function createVoxelStudio(host) {
         axis: state.shapeAxis,
       };
       state.anchor = target.slice();
-      state.previewCells = computePreviewCells(hit);
-      state.previewKind = previewKindForMode();
+      setPreviewForHit(hit);
       updateHud();
       host.requestRender(1);
       return true;
@@ -1709,8 +1754,7 @@ export function createVoxelStudio(host) {
         mode: selectionModifierMode(event),
       };
       state.anchor = start.slice();
-      state.previewCells = computePreviewCells(hit);
-      state.previewKind = previewKindForMode();
+      setPreviewForHit(hit);
       updateHud();
       host.requestRender(1);
       return true;
@@ -1796,6 +1840,14 @@ export function createVoxelStudio(host) {
       && a[0] === b[0] && a[1] === b[1] && a[2] === b[2]);
     const targets = [];
     let lastHit = null;
+    // A radius-8 sphere covers 17 cells across. Stamping every 3 px sample of
+    // a drag generated dozens of nearly identical 2500-cell footprints and
+    // stalled the frame; keep the same path surface at a spacing of half the
+    // brush radius (radius 0/1 stay exact 1-cell steps).
+    const spacing = stroke.mode === 'smooth'
+      ? 1
+      : Math.max(1, Math.round((Number(stroke.radius) || 0) * 0.5));
+    let anchor = stroke.last;
     for (let i = 1; i <= samples; i++) {
       const t = i / samples;
       const sampleEvent = {
@@ -1810,8 +1862,13 @@ export function createVoxelStudio(host) {
         ? placementCell(hit)
         : [hit.cell[0], hit.cell[1], hit.cell[2]];
       if (!target) continue;
-      if (sameCell(target, stroke.last) || sameCell(target, targets[targets.length - 1])) continue;
+      if (sameCell(target, anchor)) continue;
+      if (spacing > 1 && anchor) {
+        const gap = Math.hypot(target[0] - anchor[0], target[1] - anchor[1], target[2] - anchor[2]);
+        if (gap < spacing) continue;
+      }
       targets.push(target.slice());
+      anchor = target;
     }
     stroke.prevPointer = { ...currentPointer };
     stroke.lastMoveAt = performance.now();
@@ -1906,8 +1963,7 @@ export function createVoxelStudio(host) {
       }
     }
     state.hover = hit;
-    state.previewCells = computePreviewCells(state.hover);
-    state.previewKind = previewKindForMode();
+    setPreviewForHit(state.hover);
     updateHud();
     host.requestRender(1);
     return true;
@@ -2464,6 +2520,7 @@ export function createVoxelStudio(host) {
     state.tool = 'brush';
     state.hover = null;
     state.previewCells = [];
+    state.previewShape = null;
     state.previewKind = 'place';
     state.anchor = null;
     state.shapeDrag = null;
@@ -2540,6 +2597,7 @@ export function createVoxelStudio(host) {
     state.objectId = null;
     state.hover = null;
     state.previewCells = [];
+    state.previewShape = null;
     state.stroke = null;
     state.shapeDrag = null;
     state.selectDrag = null;
@@ -2692,6 +2750,139 @@ export function createVoxelStudio(host) {
     ];
   }
 
+  function buildUnitSphereFaces(lonSegments = 12, latSegments = 8) {
+    const faces = [];
+    const point = (lat, lon) => {
+      const cp = Math.cos(lat);
+      return [cp * Math.cos(lon), Math.sin(lat), cp * Math.sin(lon)];
+    };
+    for (let iy = 0; iy < latSegments; iy++) {
+      const lat0 = -Math.PI / 2 + (Math.PI * iy) / latSegments;
+      const lat1 = -Math.PI / 2 + (Math.PI * (iy + 1)) / latSegments;
+      for (let ix = 0; ix < lonSegments; ix++) {
+        const lon0 = (Math.PI * 2 * ix) / lonSegments;
+        const lon1 = (Math.PI * 2 * (ix + 1)) / lonSegments;
+        if (iy === 0) {
+          faces.push([point(lat0, (lon0 + lon1) / 2), point(lat1, lon1), point(lat1, lon0)]);
+        } else if (iy === latSegments - 1) {
+          faces.push([point(lat0, lon0), point(lat0, lon1), point(lat1, (lon0 + lon1) / 2)]);
+        } else {
+          faces.push([point(lat0, lon0), point(lat0, lon1), point(lat1, lon1), point(lat1, lon0)]);
+        }
+      }
+    }
+    return faces;
+  }
+
+  function buildUnitCylinderFaces(segments = 16) {
+    const faces = [];
+    const ring = [];
+    for (let i = 0; i < segments; i++) {
+      const angle = (Math.PI * 2 * i) / segments;
+      ring.push([Math.cos(angle), Math.sin(angle)]);
+    }
+    for (let i = 0; i < segments; i++) {
+      const [c0, s0] = ring[i];
+      const [c1, s1] = ring[(i + 1) % segments];
+      faces.push([[c0, -1, s0], [c1, -1, s1], [c1, 1, s1], [c0, 1, s0]]);
+    }
+    faces.push(ring.map(([c, s]) => [c, 1, s]));
+    faces.push(ring.map(([c, s]) => [c, -1, s]).reverse());
+    return faces;
+  }
+
+  function buildUnitDiamondFaces() {
+    const faces = [];
+    const top = [0, 1, 0];
+    const bottom = [0, -1, 0];
+    const ring = [[1, 0, 0], [0, 0, 1], [-1, 0, 0], [0, 0, -1]];
+    for (let i = 0; i < 4; i++) {
+      const a = ring[i];
+      const b = ring[(i + 1) % 4];
+      faces.push([top, a, b]);
+      faces.push([bottom, b, a]);
+    }
+    return faces;
+  }
+
+  const LARGE_GHOST_FACES = {
+    sphere: buildUnitSphereFaces(),
+    cylinder: buildUnitCylinderFaces(),
+    diamond: buildUnitDiamondFaces(),
+  };
+
+  function brushGhostFaces(object, descriptor) {
+    const v = object.voxel;
+    const d = v.dimensions || [0, 0, 0];
+    const cs = Math.max(1e-6, Number(v.cellSize) || 1);
+    const [cx, cy, cz] = descriptor.center;
+    const center = [
+      (cx + 0.5 - d[0] / 2) * cs,
+      (cy + 0.5 - d[1] / 2) * cs,
+      (cz + 0.5 - d[2] / 2) * cs,
+    ];
+    const radius = (descriptor.radius + 0.5) * cs;
+    const place = (point) => {
+      let x = point[0];
+      let y = point[1];
+      let z = point[2];
+      if (descriptor.shape === 'cylinder' && descriptor.axis === 'x') [x, y, z] = [y, x, z];
+      else if (descriptor.shape === 'cylinder' && descriptor.axis === 'z') [y, z] = [z, y];
+      return [center[0] + x * radius, center[1] + y * radius, center[2] + z * radius];
+    };
+    if (descriptor.shape === 'cube') {
+      const min = [cx - descriptor.radius, cy - descriptor.radius, cz - descriptor.radius];
+      const max = [cx + descriptor.radius, cy + descriptor.radius, cz + descriptor.radius];
+      const corners = localBoxPoints(object, min, max);
+      return GHOST_FACE_SPECS.map((spec) => spec.corners.map((index) => corners[index]));
+    }
+    const unit = LARGE_GHOST_FACES[descriptor.shape] || LARGE_GHOST_FACES.sphere;
+    return unit.map((face) => face.map(place));
+  }
+
+  function drawPreviewFaces(ctx, project, projectDepth, facePoints, color) {
+    if (!facePoints.length) return;
+    const flat = [];
+    for (const face of facePoints) for (const point of face) flat.push(point);
+    const projected = project(flat);
+    const depths = typeof projectDepth === 'function' ? projectDepth(flat) : null;
+    const items = [];
+    let cursor = 0;
+    for (let f = 0; f < facePoints.length; f++) {
+      const face = facePoints[f];
+      const screen = projected.slice(cursor, cursor + face.length);
+      const depthStart = cursor;
+      cursor += face.length;
+      if (screen.length < 3 || screen.some((point) => !point)) continue;
+      let depth = 0;
+      if (depths) {
+        for (let i = depthStart; i < depthStart + face.length; i++) depth += Number(depths[i]) || 0;
+        depth /= face.length;
+      } else {
+        depth = -screen.reduce((sum, point) => sum + point[1], 0) / screen.length;
+      }
+      items.push({ screen, depth });
+    }
+    items.sort((a, b) => b.depth - a.depth);
+    ctx.save();
+    ctx.lineJoin = 'round';
+    for (const item of items) {
+      const screen = item.screen;
+      ctx.beginPath();
+      ctx.moveTo(screen[0][0], screen[0][1]);
+      for (let i = 1; i < screen.length; i++) ctx.lineTo(screen[i][0], screen[i][1]);
+      ctx.closePath();
+      ctx.globalAlpha = 0.16;
+      ctx.fillStyle = color;
+      ctx.fill();
+      ctx.globalAlpha = 0.68;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
   function drawPreviewGhost(ctx, project, projectDepth, object, cells, color) {
     const unique = uniqueCells(cells);
     if (!unique.length) return;
@@ -2717,46 +2908,7 @@ export function createVoxelStudio(host) {
       const corners = localBoxPoints(object, bounds.min, bounds.max);
       facePoints = GHOST_FACE_SPECS.map((spec) => spec.corners.map((index) => corners[index]));
     }
-    const flat = [];
-    for (const face of facePoints) for (const point of face) flat.push(point);
-    const projected = project(flat);
-    const depths = typeof projectDepth === 'function' ? projectDepth(flat) : null;
-    const items = [];
-    let cursor = 0;
-    for (let f = 0; f < facePoints.length; f++) {
-      const faceStart = cursor;
-      const screen = projected.slice(cursor, cursor + 4);
-      cursor += 4;
-      if (screen.some((point) => !point)) continue;
-      let depth = 0;
-      if (depths) {
-        for (let i = faceStart; i < faceStart + 4; i++) depth += Number(depths[i]) || 0;
-        depth /= 4;
-      } else {
-        depth = -(screen[0][1] + screen[1][1] + screen[2][1] + screen[3][1]) / 4;
-      }
-      items.push({ screen, depth });
-    }
-    items.sort((a, b) => b.depth - a.depth);
-    ctx.save();
-    ctx.lineJoin = 'round';
-    for (const item of items) {
-      const [p0, p1, p2, p3] = item.screen;
-      ctx.beginPath();
-      ctx.moveTo(p0[0], p0[1]);
-      ctx.lineTo(p1[0], p1[1]);
-      ctx.lineTo(p2[0], p2[1]);
-      ctx.lineTo(p3[0], p3[1]);
-      ctx.closePath();
-      ctx.globalAlpha = 0.16;
-      ctx.fillStyle = color;
-      ctx.fill();
-      ctx.globalAlpha = 0.68;
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 1;
-      ctx.stroke();
-    }
-    ctx.restore();
+    drawPreviewFaces(ctx, project, projectDepth, facePoints, color);
   }
 
   function drawOverlay(ctx, camera, region) {
@@ -2864,7 +3016,7 @@ export function createVoxelStudio(host) {
     }
     // Live preview cells. Shape and brush previews draw a sorted translucent
     // ghost solid from exposed faces; selection previews keep their own box.
-    if (state.previewCells?.length) {
+    if (state.previewShape || state.previewCells?.length) {
       const colors = {
         erase: '#ff6464',
         paint: '#6ee27a',
@@ -2876,7 +3028,10 @@ export function createVoxelStudio(host) {
         place: '#5b8cff',
       };
       const color = colors[state.previewKind] || '#5b8cff';
-      if (state.previewKind === 'selection') {
+      const projectDepth = (points) => host.projectLocalBatchDepth?.(obj, points) || null;
+      if (state.previewShape) {
+        drawPreviewFaces(ctx, project, projectDepth, brushGhostFaces(obj, state.previewShape), color);
+      } else if (state.previewKind === 'selection') {
         if (!state.selectDrag) {
           projectBox(ctx, camera, project(localCellPoints(obj, state.previewCells[0])), {
             stroke: color,
@@ -2886,7 +3041,6 @@ export function createVoxelStudio(host) {
           });
         }
       } else {
-        const projectDepth = (points) => host.projectLocalBatchDepth?.(obj, points) || null;
         drawPreviewGhost(ctx, project, projectDepth, obj, state.previewCells, color);
       }
     }
@@ -2983,6 +3137,14 @@ export function createVoxelStudio(host) {
         selectDragging: Boolean(state.selectDrag),
         hover: state.hover ? { cell: state.hover.cell.slice(), normal: state.hover.normal.slice(), shape: state.hover.shape, empty: Boolean(state.hover.empty), boundaryMode: state.hover.boundaryMode || null, boundaryFace: state.hover.boundaryFace ? { ...state.hover.boundaryFace } : null } : null,
         previewCells: state.previewCells.length,
+        previewShape: state.previewShape
+          ? {
+            shape: state.previewShape.shape,
+            radius: state.previewShape.radius,
+            center: state.previewShape.center.slice(),
+            axis: state.previewShape.axis,
+          }
+          : null,
         previewKind: state.previewKind,
       };
     },

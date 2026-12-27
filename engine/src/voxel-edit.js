@@ -33,10 +33,18 @@ export function voxelVolumeToken(volume) {
 export function voxelVolumeEditInfo(volume) {
   return volume && typeof volume === 'object' ? editInfoCache.get(volume) || null : null;
 }
+const MAX_EDIT_CHAIN_DEPTH = 16;
 function recordEditInfo(volume, base, { cells = null, all = false, mixed = false } = {}) {
   if (!volume || typeof volume !== 'object' || volume === base) return;
+  const baseInfo = editInfoCache.get(base) || null;
+  const chainDepth = baseInfo ? (baseInfo.chainDepth || 0) + 1 : 1;
   editInfoCache.set(volume, {
     baseToken: voxelVolumeToken(base),
+    // Keep only a bounded chain so a long stroke's latest edit record cannot
+    // retain every intermediate dirty-cell list; deeper gaps fall back to a
+    // full rebuild rather than leaking memory.
+    previous: chainDepth <= MAX_EDIT_CHAIN_DEPTH ? baseInfo : null,
+    chainDepth,
     all: Boolean(all),
     cells: all ? null : (cells || []),
     mixed: Boolean(mixed),
@@ -503,9 +511,10 @@ export function placeVoxelCells(volume, cells, {
     merged = mergeSortedCells(nextCells, additions);
   }
   const out = { ...working, cells: merged };
+  const reindexed = Boolean(grown.resized && grown.shift.some((value) => value !== 0));
   recordEditInfo(out, volume, {
-    all: Boolean(grown.resized),
-    cells: grown.resized ? null : touched,
+    all: reindexed,
+    cells: reindexed ? null : touched,
     mixed: shapeCode !== 'cube',
   });
   return { volume: out, localOffset: grown.localOffset, shift: grown.shift, changed: true, added };

@@ -592,11 +592,88 @@ const paintedInfo = voxelVolumeEditInfo(paintedChunk.volume);
 check(paintedInfo && !paintedInfo.all && paintedInfo.cells.length === 1, 'paint edit carries its recoloured cell');
 const grownChunk = placeVoxelCells(chunkVolume, [[50, 1, 1]], { color: 0 });
 const grownInfo = voxelVolumeEditInfo(grownChunk.volume);
-check(grownChunk.changed && grownInfo?.all === true, 'auto-grow marks all chunks for rebuild');
+check(grownChunk.changed && grownInfo?.all === false && grownInfo.cells.length === 1
+  && grownChunk.shift.every((value) => value === 0) && grownChunk.volume.dimensions[0] === 51,
+'zero-shift auto-grow keeps cell coordinates and chunk metadata incremental');
+const grownMinChunk = placeVoxelCells(chunkVolume, [[-1, 1, 1]], { color: 0 });
+const grownMinInfo = voxelVolumeEditInfo(grownMinChunk.volume);
+check(grownMinChunk.changed && grownMinChunk.shift[0] === 1 && grownMinInfo?.all === true,
+'auto-grow on the min side reindexes cells and marks all chunks for rebuild');
 const mixedChunk = placeVoxelCells(chunkVolume, [[10, 6, 2]], { color: 0, shape: 'slab' });
 check(mixedChunk.changed && voxelVolumeEditInfo(mixedChunk.volume)?.mixed === true, 'partial shape marks chunk metadata mixed');
 const trimmedChunk = trimVoxelVolume(placedChunk.volume);
 check(trimmedChunk.resized && voxelVolumeEditInfo(trimmedChunk.volume)?.all === true, 'Trim marks all chunks for rebuild');
+
+// Chunked greedy meshing keeps the same flat-plane outline rules as the full
+// volume: split sub-rectangles never draw interior seams, including across
+// chunk boundaries, and every split piece is present in the packed buffers.
+const chunkFloorCells = [];
+for (let z = 0; z < 40; z++) for (let x = 0; x < 40; x++) {
+  if (x >= 14 && x < 24 && z >= 12 && z < 22) continue;
+  chunkFloorCells.push({ x, y: 0, z, c: x < 20 ? 0 : 1 });
+}
+const chunkFloor = {
+  dimensions: [40, 1, 40],
+  palette: ['#ff9f43', '#f58a2e'],
+  cellSize: 1,
+  cells: chunkFloorCells,
+};
+const chunkFloorLayout = voxelChunkSignatures(chunkFloor, 32);
+let chunkFloorTop = 0;
+let chunkFloorBottom = 0;
+let chunkFloorSide = 0;
+let chunkFloorInterior = 0;
+const cross3 = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const sub3 = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+for (const chunk of chunkFloorLayout.chunks.values()) {
+  const packed = voxelChunkMeshPacked(chunkFloor, chunk, 32, { blockTable: null });
+  for (let vi = 0; vi < packed.vertexCount; vi += 6) {
+    const pts = [];
+    for (let k = 0; k < 6; k++) {
+      const base = (vi + k) * 16;
+      pts.push([
+        packed.data[base] + 20,
+        packed.data[base + 1] + 0.5,
+        packed.data[base + 2] + 20,
+      ]);
+    }
+    const corners = [pts[0], pts[1], pts[2], pts[5]];
+    const normal = [packed.data[vi * 16 + 3], packed.data[vi * 16 + 4], packed.data[vi * 16 + 5]];
+    const t1 = cross3(sub3(corners[1], corners[0]), sub3(corners[2], corners[0]));
+    const t2 = cross3(sub3(corners[2], corners[0]), sub3(corners[3], corners[0]));
+    const area = (Math.hypot(...t1) + Math.hypot(...t2)) / 2;
+    if (normal[1] > 0.9) chunkFloorTop += area;
+    else if (normal[1] < -0.9) chunkFloorBottom += area;
+    else chunkFloorSide += area;
+    if (normal[1] < 0.9) continue;
+    const maskA = packed.data[vi * 16 + 11];
+    const maskB = packed.data[(vi + 3) * 16 + 11];
+    const geometryEdges = [];
+    if (maskA & 8) geometryEdges.push(1);
+    if (maskA & 32) geometryEdges.push(0);
+    if (maskB & 8) geometryEdges.push(2);
+    if (maskB & 16) geometryEdges.push(3);
+    for (const edge of geometryEdges) {
+      const a = corners[edge];
+      const b = corners[(edge + 1) % 4];
+      const mx = (a[0] + b[0]) / 2;
+      const mz = (a[2] + b[2]) / 2;
+      const outer = Math.abs(mx) < 0.01 || Math.abs(mx - 40) < 0.01
+        || Math.abs(mz) < 0.01 || Math.abs(mz - 40) < 0.01;
+      const onHoleX = (Math.abs(mx - 14) < 0.01 || Math.abs(mx - 24) < 0.01)
+        && mz >= 11.99 && mz <= 22.01;
+      const onHoleZ = (Math.abs(mz - 12) < 0.01 || Math.abs(mz - 22) < 0.01)
+        && mx >= 13.99 && mx <= 24.01;
+      if (!outer && !onHoleX && !onHoleZ) chunkFloorInterior += 1;
+    }
+  }
+}
+check(chunkFloorLayout.eligible && chunkFloorLayout.chunks.size === 4
+  && chunkFloorInterior === 0
+  && Math.abs(chunkFloorTop - 1500) < 0.01
+  && Math.abs(chunkFloorBottom - 1500) < 0.01
+  && Math.abs(chunkFloorSide - 200) < 0.01,
+`chunked greedy meshing splits rectangle seams and fills complete packed buffers (${JSON.stringify({ chunks: chunkFloorLayout.chunks.size, interior: chunkFloorInterior, top: chunkFloorTop, bottom: chunkFloorBottom, side: chunkFloorSide })})`);
 
 // Greedy meshing keeps flat-plane semantics regardless of colours: a uniform
 // 12x12x12 cube contributes four side edges per face; a checkerboard of the
@@ -2968,7 +3045,137 @@ try {
   check(timerBackStart.max === 5 && timerBackAfter.max > timerBackStart.max
     && timerBackUndone.max === 2 && timerBackUndone.cells === 288,
   `after the self-hit timer expires, moving back over the placed dome targets it again (${JSON.stringify({ start: timerBackStart, after: timerBackAfter, undone: timerBackUndone })})`);
+
+  // Large brush ghost previews stay true to their brush shape instead of
+  // falling back to a bounding cube: radius 5 sphere still draws the exact
+  // cell ghost, radius 8 switches to the analytic sphere, and large cylinders
+  // and diamonds use their own analytic shapes.
+  const previewAt = async (shape, radius) => {
+    await page.evaluate(({ shape, radius }) => window.__scene3d.voxelStudioSetOptions({
+      brushMode: 'place', brushShape: shape, brushRadius: radius, brushPlacement: 'single',
+    }), { shape, radius });
+    await page.mouse.move(timerCenter.x + (radius % 2 ? 1 : -1), timerCenter.y);
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    return page.evaluate(() => {
+      const state = window.__scene3d.voxelStudioState();
+      return { cells: state.previewCells, shape: state.previewShape };
+    });
+  };
+  const previewSphere5 = await previewAt('sphere', 5);
+  const previewSphere8 = await previewAt('sphere', 8);
+  await page.screenshot({ path: join(OUT, 'large-sphere-preview.png'), timeout: 20_000 });
+  const previewCube8 = await previewAt('cube', 8);
+  const previewCylinder5 = await previewAt('cylinder', 5);
+  const previewDiamond9 = await previewAt('diamond', 9);
+  check(previewSphere5.cells > 0 && previewSphere5.shape === null
+    && previewSphere8.cells === 0 && previewSphere8.shape?.shape === 'sphere'
+    && previewSphere8.shape?.radius === 8
+    && previewCube8.shape?.shape === 'cube'
+    && previewCylinder5.shape?.shape === 'cylinder'
+    && previewDiamond9.shape?.shape === 'diamond',
+  `large brush ghost previews keep sphere/cylinder/diamond shapes instead of collapsing to a cube (${JSON.stringify({ sphere5: { cells: previewSphere5.cells, shape: previewSphere5.shape }, sphere8: previewSphere8, cube8: previewCube8, cylinder5: previewCylinder5, diamond9: previewDiamond9 })})`);
   await page.evaluate(() => window.__scene3d.exitVoxelStudio?.());
+
+  // Zero-shift auto-grow reuses the cached chunk meshes and re-centres their
+  // vertex positions instead of rebuilding every chunk. The retained WebGL2
+  // frame must still agree with the CPU reference afterwards.
+  const growSetup = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    ed.setRendererMode('webgl2');
+    ed.setRenderMode('editor');
+    ed.setVoxelOutlineMode('edges');
+    const blank = ed.addBlankVoxel({ dimensions: [20, 6, 20], name: 'Grow reuse probe' });
+    const snap = await ed.sceneSnapshot();
+    const obj = snap.doc.objects.find((entry) => entry.id === blank.id);
+    const cells = [];
+    for (let z = 0; z < 20; z++) for (let x = 0; x < 20; x++) {
+      for (let y = 0; y < 4; y++) cells.push({ x, y, z, c: 0 });
+    }
+    obj.voxel = { dimensions: [20, 6, 20], palette: ['#ff9f43'], cells, cellSize: 1 };
+    ed.exitVoxelStudio?.();
+    await ed.loadSceneSnapshot(snap);
+    await new Promise((resolve) => setTimeout(resolve, 550));
+    ed.enterVoxelStudio(blank.id);
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    ed.setRendererMode('webgl2');
+    ed.setRenderMode('editor');
+    ed.setVoxelOutlineMode('edges');
+    ed.voxelStudioSetTool('brush');
+    ed.voxelStudioSetOptions({
+      brushMode: 'place', brushShape: 'sphere', brushRadius: 4,
+      brushPlacement: 'single', brushSpeed: 100,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const measured = ed.measure();
+    const gl = measured.renderer?.gl || {};
+    return { id: blank.id, chunks: gl.voxelChunks || 0, builds: gl.voxelChunkBuilds || 0 };
+  });
+  const growPoint = await projectVoxelLocal([0.5, 4 - 3, 0.5]);
+  await page.mouse.move(growPoint.x, growPoint.y);
+  await page.mouse.down();
+  await page.mouse.up();
+  await new Promise((resolve) => setTimeout(resolve, 550));
+  const growAfter = await page.evaluate(() => {
+    const ed = window.__scene3d;
+    const measured = ed.measure();
+    const gl = measured.renderer?.gl || {};
+    return {
+      dimensions: ed.voxelStudioState().bounds.dimensions,
+      chunks: gl.voxelChunks || 0,
+      builds: gl.voxelChunkBuilds || 0,
+    };
+  });
+  const captureGrow = async (name) => {
+    const dataUrl = await page.evaluate(async () => {
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const view = document.getElementById('view');
+      const gl = document.getElementById('gl-view');
+      const overlay = document.getElementById('overlay-view');
+      const out = document.createElement('canvas');
+      out.width = view.width;
+      out.height = view.height;
+      const context = out.getContext('2d');
+      context.drawImage(view, 0, 0);
+      if (gl && !gl.hidden) context.drawImage(gl, 0, 0);
+      if (overlay && !overlay.hidden) context.drawImage(overlay, 0, 0);
+      return out.toDataURL('image/png');
+    });
+    const bytes = Buffer.from(dataUrl.split(',')[1], 'base64');
+    writeFileSync(join(OUT, name), bytes);
+    return decodePNG(bytes);
+  };
+  const growGl = await captureGrow('grow-reuse-gl.png');
+  await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    ed.setRendererMode('cpu');
+    await new Promise((resolve) => setTimeout(resolve, 850));
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  const growCpu = await captureGrow('grow-reuse-cpu.png');
+  let growSum = 0;
+  let growOver = 0;
+  for (let i = 0; i < growGl.data.length; i += 4) {
+    const diff = Math.max(
+      Math.abs(growGl.data[i] - growCpu.data[i]),
+      Math.abs(growGl.data[i + 1] - growCpu.data[i + 1]),
+      Math.abs(growGl.data[i + 2] - growCpu.data[i + 2]),
+    );
+    growSum += diff;
+    if (diff > 12) growOver += 1;
+  }
+  const growMae = growSum / (growGl.data.length / 4);
+  const growOverPct = (growOver / (growGl.data.length / 4)) * 100;
+  const growRebuilds = growAfter.builds - growSetup.builds;
+  check(growAfter.dimensions.join('x') === '20x9x20'
+    && growAfter.chunks === growSetup.chunks && growAfter.chunks >= 4
+    && growRebuilds >= 1 && growRebuilds < growAfter.chunks
+    && growMae < 3 && growOverPct < 2,
+  `zero-shift auto-grow reuses untouched chunks and still matches the CPU reference (${JSON.stringify({ before: growSetup, after: growAfter, rebuilds: growRebuilds, mae: Math.round(growMae * 100) / 100, overPct: Math.round(growOverPct * 100) / 100 })})`);
+  await page.evaluate(async () => {
+    window.__scene3d.setRendererMode('webgl2');
+    window.__scene3d.exitVoxelStudio?.();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  });
 
   // Smooth brush wiring and undo: build a small cliff in a fresh voxel, select
   // Smooth in the real select, click the cliff top, and verify intermediate

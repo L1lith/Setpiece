@@ -474,107 +474,133 @@ function greedyQuadEdgeBoundaries(faceIndex, corners, hasCell, cellValueAt, quad
 }
 
 
+const OUTLINE_EDGE_SCRATCH = [null, null, null, null];
+function outlineEdgeScratch(index, length) {
+  let scratch = OUTLINE_EDGE_SCRATCH[index];
+  if (!scratch || scratch.length < length) {
+    scratch = new Uint8Array(Math.max(64, length));
+    OUTLINE_EDGE_SCRATCH[index] = scratch;
+  }
+  return scratch;
+}
+
 // Per-cell plane-edge status along each side of a greedy rectangle. A merged
 // rectangle can touch a hole/step on part of one side and continue a flat
 // plane on the rest; a single whole-side flag would either draw a line through
-// the flat surface or miss the real edge. Return one boolean pair per unit
-// segment and split the rectangle wherever the status changes.
-function greedyQuadEdgeSegments(faceIndex, corners, hasCell, cellValueAt, quadValue) {
+// the flat surface or miss the real edge. Scan each side once with scalar cell
+// coordinates, record transitions as rectangle cut coordinates, and emit the
+// minimum number of sub-rectangles whose outline masks are uniform per side.
+function greedyQuadOutlineQuads(dir, planeCoord, u0, v0, w, h, hasCell, cellValueAt, quadValue, emit) {
+  const faceIndex = dir.face;
   const face = FACES[faceIndex];
-  const normalAxis = face.normal.findIndex((value) => Math.abs(value) > 0.5);
-  const tangentAxes = [0, 1, 2].filter((axis) => axis !== normalAxis);
-  const mins = [Infinity, Infinity, Infinity];
-  const maxs = [-Infinity, -Infinity, -Infinity];
-  for (let corner = 0; corner < 4; corner++) {
-    for (const axis of tangentAxes) {
-      const value = corners[corner * 3 + axis];
-      if (value < mins[axis]) mins[axis] = value;
-      if (value > maxs[axis]) maxs[axis] = value;
-    }
-  }
-  const plane = corners[normalAxis];
+  const normalAxis = face.normal[0] !== 0 ? 0 : (face.normal[1] !== 0 ? 1 : 2);
   const normalSign = face.normal[normalAxis] > 0 ? 1 : 0;
-  const cellNormal = plane - normalSign;
-  const geometrySegments = [];
-  const regionSegments = [];
+  const cellNormal = planeCoord - normalSign;
+  const nx = face.normal[0];
+  const ny = face.normal[1];
+  const nz = face.normal[2];
+  const specs = FACE_EDGE_NEIGHBOURS[faceIndex];
+  const uEnd = u0 + w;
+  const vEnd = v0 + h;
+  let uCuts = null;
+  let vCuts = null;
+  const edgeCodes = [null, null, null, null];
+  const edgeVaryingStart = [0, 0, 0, 0];
   for (let edge = 0; edge < 4; edge++) {
-    const { axis: fixedAxis, delta } = FACE_EDGE_NEIGHBOURS[faceIndex][edge];
-    const varyingAxis = tangentAxes.find((axis) => axis !== fixedAxis);
-    const fixedCell = delta > 0 ? maxs[fixedAxis] - 1 : mins[fixedAxis];
-    const segGeom = [];
-    const segReg = [];
-    for (let varying = mins[varyingAxis]; varying < maxs[varyingAxis]; varying++) {
-      const cell = [0, 0, 0];
-      cell[normalAxis] = cellNormal;
-      cell[fixedAxis] = fixedCell;
-      cell[varyingAxis] = varying;
-      const neighbour = cell.slice();
-      neighbour[fixedAxis] += delta;
-      const neighbourExists = hasCell(neighbour[0], neighbour[1], neighbour[2]);
-      const covered = hasCell(
-        neighbour[0] + face.normal[0],
-        neighbour[1] + face.normal[1],
-        neighbour[2] + face.normal[2],
-      );
+    const spec = specs[edge];
+    const fixedAxis = spec.axis;
+    const varied = dir.uAxis === fixedAxis ? dir.vAxis : dir.uAxis;
+    const fixedCell = spec.delta > 0
+      ? (fixedAxis === dir.uAxis ? uEnd - 1 : vEnd - 1)
+      : (fixedAxis === dir.uAxis ? u0 : v0);
+    const varyingStart = varied === dir.uAxis ? u0 : v0;
+    const varyingEnd = varied === dir.uAxis ? uEnd : vEnd;
+    const len = varyingEnd - varyingStart;
+    const codes = outlineEdgeScratch(edge, len);
+    edgeCodes[edge] = codes;
+    edgeVaryingStart[edge] = varyingStart;
+    const fixed = fixedCell + spec.delta;
+    let previous = -1;
+    for (let k = 0; k < len; k++) {
+      const varying = varyingStart + k;
+      let cx;
+      let cy;
+      let cz;
+      if (normalAxis === 0) cx = cellNormal;
+      else if (fixedAxis === 0) cx = fixed;
+      else cx = varying;
+      if (normalAxis === 1) cy = cellNormal;
+      else if (fixedAxis === 1) cy = fixed;
+      else cy = varying;
+      if (normalAxis === 2) cz = cellNormal;
+      else if (fixedAxis === 2) cz = fixed;
+      else cz = varying;
+      const neighbourExists = hasCell(cx, cy, cz);
+      const covered = hasCell(cx + nx, cy + ny, cz + nz);
       const geom = !neighbourExists || covered;
-      const reg = geom || (cellValueAt && cellValueAt(neighbour[0], neighbour[1], neighbour[2]) !== quadValue);
-      segGeom.push(geom);
-      segReg.push(reg);
-    }
-    geometrySegments.push(segGeom);
-    regionSegments.push(segReg);
-  }
-  return { geometrySegments, regionSegments, mins, maxs, tangentAxes };
-}
-
-function greedyQuadOutlineQuads(dir, planeCoord, u0, v0, w, h, hasCell, cellValueAt, quadValue) {
-  const corners = greedyQuadCorners(dir.face, planeCoord, u0, v0, w, h);
-  const { geometrySegments, regionSegments, mins } = greedyQuadEdgeSegments(dir.face, corners, hasCell, cellValueAt, quadValue);
-  const uCuts = new Set([u0, u0 + w]);
-  const vCuts = new Set([v0, v0 + h]);
-  for (let edge = 0; edge < 4; edge++) {
-    const { axis: fixedAxis } = FACE_EDGE_NEIGHBOURS[dir.face][edge];
-    const varyingAxis = dir.uAxis === fixedAxis ? dir.vAxis : dir.uAxis;
-    const geom = geometrySegments[edge];
-    const reg = regionSegments[edge];
-    const start = mins[varyingAxis];
-    const cuts = varyingAxis === dir.uAxis ? uCuts : vCuts;
-    for (let k = 1; k < geom.length; k++) {
-      if (geom[k] !== geom[k - 1] || reg[k] !== reg[k - 1]) cuts.add(start + k);
+      const reg = geom || (cellValueAt ? cellValueAt(cx, cy, cz) !== quadValue : false);
+      const code = (geom ? 1 : 0) | (reg ? 2 : 0);
+      codes[k] = code;
+      if (previous >= 0 && code !== previous) {
+        if (varied === dir.uAxis) {
+          if (!uCuts) uCuts = [u0, uEnd];
+          uCuts.push(varying);
+        } else {
+          if (!vCuts) vCuts = [v0, vEnd];
+          vCuts.push(varying);
+        }
+      }
+      previous = code;
     }
   }
-  const us = [...uCuts].sort((a, b) => a - b);
-  const vs = [...vCuts].sort((a, b) => a - b);
-  const out = [];
+  if (!uCuts && !vCuts) {
+    const geometryEdges = [false, false, false, false];
+    const regionEdges = [false, false, false, false];
+    for (let edge = 0; edge < 4; edge++) {
+      const code = edgeCodes[edge][0] || 0;
+      geometryEdges[edge] = (code & 1) !== 0;
+      regionEdges[edge] = (code & 2) !== 0;
+    }
+    emit(greedyQuadCorners(faceIndex, planeCoord, u0, v0, w, h), quadOutlineMasks(geometryEdges, regionEdges));
+    return;
+  }
+  const sortedUnique = (values) => {
+    values.sort((a, b) => a - b);
+    const out = [values[0]];
+    for (let i = 1; i < values.length; i++) {
+      if (values[i] !== out[out.length - 1]) out.push(values[i]);
+    }
+    return out;
+  };
+  const us = sortedUnique(uCuts || [u0, uEnd]);
+  const vs = sortedUnique(vCuts || [v0, vEnd]);
   for (let ui = 0; ui < us.length - 1; ui++) {
+    const uA = us[ui];
+    const uB = us[ui + 1];
     for (let vi = 0; vi < vs.length - 1; vi++) {
-      const uA = us[ui];
-      const uB = us[ui + 1];
       const vA = vs[vi];
       const vB = vs[vi + 1];
       const geometryEdges = [false, false, false, false];
       const regionEdges = [false, false, false, false];
       for (let edge = 0; edge < 4; edge++) {
-        const { axis: fixedAxis, delta } = FACE_EDGE_NEIGHBOURS[dir.face][edge];
-        let outer = false;
-        if (fixedAxis === dir.uAxis) {
-          outer = delta > 0 ? uB === u0 + w : uA === u0;
-        } else {
-          outer = delta > 0 ? vB === v0 + h : vA === v0;
-        }
+        const spec = specs[edge];
+        const fixedAxis = spec.axis;
+        const outer = fixedAxis === dir.uAxis
+          ? (spec.delta > 0 ? uB === uEnd : uA === u0)
+          : (spec.delta > 0 ? vB === vEnd : vA === v0);
         if (!outer) continue;
-        const varyingAxis = dir.uAxis === fixedAxis ? dir.vAxis : dir.uAxis;
-        const index = (varyingAxis === dir.uAxis ? uA : vA) - mins[varyingAxis];
-        geometryEdges[edge] = Boolean(geometrySegments[edge][index]);
-        regionEdges[edge] = Boolean(regionSegments[edge][index]);
+        const varied = dir.uAxis === fixedAxis ? dir.vAxis : dir.uAxis;
+        const index = (varied === dir.uAxis ? uA : vA) - edgeVaryingStart[edge];
+        const code = edgeCodes[edge][index] || 0;
+        geometryEdges[edge] = (code & 1) !== 0;
+        regionEdges[edge] = (code & 2) !== 0;
       }
-      out.push({
-        corners: greedyQuadCorners(dir.face, planeCoord, uA, vA, uB - uA, vB - vA),
-        outlineMasks: quadOutlineMasks(geometryEdges, regionEdges),
-      });
+      emit(
+        greedyQuadCorners(faceIndex, planeCoord, uA, vA, uB - uA, vB - vA),
+        quadOutlineMasks(geometryEdges, regionEdges),
+      );
     }
   }
-  return out;
 }
 
 const WHITE_RGB = [1, 1, 1];
@@ -774,6 +800,187 @@ function analyzeVoxelVolume(volume, { collectQuads = false, blockTable = null } 
   // Only large all-cube volumes pay for the merge; smaller and mixed-shape
   // volumes keep exact per-face counts (the 672-face railing, block probes).
   if (allCubes && cells.length >= GREEDY_MIN_CELLS) {
+    const quads = collectQuads ? [] : null;
+    let quadCount = 0;
+    const gridDims = [dx, dy, dz];
+    const baseResult = {
+      cells, occupancy, dense, grid, indexGrid, indexMap, paletteKeys, paletteRenders, resolveRender,
+      allCubes, strideX, strideY, strideZ, offsets, cellSize, paletteColors, overrides,
+      hasGlobalOverrides, faceKeyDeltas, cellKeys, blockTable,
+      greedy: true, greedyQuads: quads, vertexCount: 0, faceCount: 0,
+    };
+    if (dense) {
+      // Dense volumes use the same allocation-light plane grids as the chunk
+      // mesher: palette merge ids replace string keys, only exposed face slots
+      // are listed/sorted per plane, and the padded grid answers outline edge
+      // queries without per-rectangle closures.
+      const hasCell = (x, y, z) => {
+        if (x < 0 || y < 0 || z < 0 || x >= dx || y >= dy || z >= dz) return false;
+        return grid[(x + 1) * strideX + (y + 1) * strideY + (z + 1) * strideZ] === 1;
+      };
+      const cellValueAt = (x, y, z) => {
+        if (x < 0 || y < 0 || z < 0 || x >= dx || y >= dy || z >= dz) return null;
+        const index = indexGrid[(x + 1) * strideX + (y + 1) * strideY + (z + 1) * strideZ] - 1;
+        return index >= 0 ? (paletteKeys[index] ?? null) : null;
+      };
+      const maxPlaneCells = Math.max(
+        (dx + 1) * dy * dz,
+        (dy + 1) * dx * dz,
+        (dz + 1) * dx * dy,
+      );
+      const sharedPlaneGrid = new Int32Array(maxPlaneCells);
+      for (const dir of GREEDY_DIRECTIONS) {
+        const du = gridDims[dir.uAxis];
+        const dv = gridDims[dir.vAxis];
+        const axisDim = gridDims[dir.axis];
+        const planeStride = du * dv;
+        const planeEntries = new Array(axisDim + 1).fill(null);
+        const faceDef = FACES[dir.face];
+        const faceName = faceDef.name;
+        const faceNormalKey = faceDef.normal.join(',');
+        const faceDelta = faceKeyDeltas[dir.face];
+        const mergeInfos = [null];
+        const mergeIds = new Map();
+        const paletteFaceIds = new Int32Array(Math.max(1, palette.length));
+        const internRender = (render) => {
+          const mergeKey = `${colourKeyOf(render.colour)}|${render.valueKey}`;
+          let id = mergeIds.get(mergeKey);
+          if (!id) {
+            id = mergeInfos.length;
+            mergeIds.set(mergeKey, id);
+            mergeInfos.push({
+              colour: render.colour,
+              tile: render.tile,
+              flags: render.flags,
+              translucent: render.translucent,
+              valueKey: render.valueKey,
+            });
+          }
+          return id;
+        };
+        const paletteFaceId = (paletteIndex) => {
+          let id = paletteFaceIds[paletteIndex];
+          if (id) return id;
+          id = internRender(cellFaceRender(
+            { c: paletteIndex }, faceDef, paletteRenders, resolveRender, null, null, null,
+          ));
+          paletteFaceIds[paletteIndex] = id;
+          return id;
+        };
+        const globalOverrideValue = hasGlobalOverrides && typeof overrides[faceName] === 'string'
+          ? overrides[faceName]
+          : null;
+        const globalOverrideId = globalOverrideValue
+          ? internRender(cellFaceRender(
+            { c: 0 }, faceDef, paletteRenders, resolveRender, overrides, null, overrides,
+          ))
+          : 0;
+        const singlePaletteId = palette.length === 1 && !overrides ? paletteFaceId(0) : 0;
+        const axisIndex = dir.axis;
+        const uIndex = dir.uAxis;
+        const vIndex = dir.vAxis;
+        const signOffset = dir.sign > 0 ? 1 : 0;
+        for (let i = 0; i < cells.length; i++) {
+          if (lookup(cellKeys[i] + faceDelta) !== 0) continue;
+          const cell = cells[i];
+          let id;
+          if (overrides) {
+            const entry = overrides[`${cell.x},${cell.y},${cell.z}`];
+            const cellOverride = entry && typeof entry === 'object' ? entry : null;
+            let overrideValue = null;
+            if (cellOverride) {
+              const local = cellOverride[faceName] || cellOverride[faceNormalKey];
+              if (typeof local === 'string') overrideValue = local;
+            }
+            if (!overrideValue && globalOverrideValue) {
+              id = globalOverrideId;
+            } else if (overrideValue) {
+              id = internRender(cellFaceRender(
+                cell, faceDef, paletteRenders, resolveRender, overrides, cellOverride,
+                hasGlobalOverrides ? overrides : null,
+              ));
+            } else if (cell.c >= 0 && cell.c < palette.length) {
+              id = paletteFaceId(cell.c);
+            } else {
+              id = internRender(cellFaceRender(
+                cell, faceDef, paletteRenders, resolveRender, null, null, null,
+              ));
+            }
+          } else if (singlePaletteId && cell.c === 0) {
+            id = singlePaletteId;
+          } else if (cell.c >= 0 && cell.c < palette.length) {
+            id = paletteFaceId(cell.c);
+          } else {
+            id = internRender(cellFaceRender(
+              cell, faceDef, paletteRenders, resolveRender, null, null, null,
+            ));
+          }
+          const planeCoord = ((axisIndex === 0 ? cell.x : axisIndex === 1 ? cell.y : cell.z) + signOffset);
+          const u = uIndex === 0 ? cell.x : (uIndex === 1 ? cell.y : cell.z);
+          const v = vIndex === 0 ? cell.x : (vIndex === 1 ? cell.y : cell.z);
+          const planeKey = v * du + u;
+          sharedPlaneGrid[planeCoord * planeStride + planeKey] = id;
+          let entries = planeEntries[planeCoord];
+          if (!entries) {
+            entries = [];
+            planeEntries[planeCoord] = entries;
+          }
+          entries.push(planeKey);
+        }
+        for (let planeCoord = 0; planeCoord <= axisDim; planeCoord++) {
+          const entries = planeEntries[planeCoord];
+          if (!entries) continue;
+          if (entries.length > 1) entries.sort((a, b) => a - b);
+          const planeBase = planeCoord * planeStride;
+          for (let ei = 0; ei < entries.length; ei++) {
+            const rawKey = entries[ei];
+            const id = sharedPlaneGrid[planeBase + rawKey];
+            if (!id) continue;
+            const v0 = Math.floor(rawKey / du);
+            const u0 = rawKey - v0 * du;
+            let w = 1;
+            while (u0 + w < du && sharedPlaneGrid[planeBase + rawKey + w] === id) w += 1;
+            let h = 1;
+            outer: while (v0 + h < dv) {
+              const nextRow = planeBase + (v0 + h) * du + u0;
+              for (let i = 0; i < w; i++) {
+                if (sharedPlaneGrid[nextRow + i] !== id) break outer;
+              }
+              h += 1;
+            }
+            for (let j = 0; j < h; j++) {
+              const startSlot = planeBase + (v0 + j) * du + u0;
+              sharedPlaneGrid.fill(0, startSlot, startSlot + w);
+            }
+            const info = mergeInfos[id];
+            const render = quads ? resolveRender(info.valueKey) : null;
+            const tile = quads ? tileForRender(render, faceName) : -1;
+            const tint = quads && tile >= 0 ? tintForRender(render, faceName) : null;
+            greedyQuadOutlineQuads(
+              dir, planeCoord, u0, v0, w, h, hasCell, cellValueAt, info.valueKey,
+              (corners, outlineMasks) => {
+                quadCount += 1;
+                if (!quads) return;
+                quads.push({
+                  face: dir.face,
+                  corners,
+                  colour: tint || render?.color || info.colour || WHITE_RGB,
+                  tile,
+                  flags: (tile >= 0 ? 1 : 0) | (tint ? 4 : 0),
+                  translucent: render?.translucent === true,
+                  outlineMasks,
+                });
+              },
+            );
+          }
+        }
+      }
+      baseResult.vertexCount = quadCount * 6;
+      baseResult.faceCount = quadCount;
+      return baseResult;
+    }
+    // Sparse large-coordinate volumes keep the Map path: allocating a dense
+    // plane raster for them would cost more memory than their cells.
     const colourByKey = new Map();
     const paletteColorKeys = new Array(paletteColors.length);
     for (let i = 0; i < paletteColors.length; i++) {
@@ -782,15 +989,27 @@ function analyzeVoxelVolume(volume, { collectQuads = false, blockTable = null } 
       paletteColorKeys[i] = key;
       if (!colourByKey.has(key)) colourByKey.set(key, colour);
     }
-    const quads = collectQuads ? [] : null;
-    let quadCount = 0;
-    const gridDims = [dx, dy, dz];
     for (const dir of GREEDY_DIRECTIONS) {
       const du = gridDims[dir.uAxis];
       const dv = gridDims[dir.vAxis];
       const planes = new Map();
       const mergeInfo = new Map();
       const faceDelta = faceKeyDeltas[dir.face];
+      const cellKeyAt = (x, y, z) => {
+        if (x < 0 || y < 0 || z < 0 || x >= dx || y >= dy || z >= dz) return -1;
+        return (x + 1) * strideX + (y + 1) * strideY + (z + 1) * strideZ;
+      };
+      const hasCell = (x, y, z) => {
+        const key = cellKeyAt(x, y, z);
+        if (key < 0) return false;
+        return (dense ? grid[key] : (occupancy.get(key) || 0)) === 1;
+      };
+      const cellValueAt = (x, y, z) => {
+        const key = cellKeyAt(x, y, z);
+        if (key < 0) return null;
+        const index = (dense ? indexGrid[key] : (indexMap.get(key) || 0)) - 1;
+        return index >= 0 ? (paletteKeys[index] ?? null) : null;
+      };
       for (let i = 0; i < cells.length; i++) {
         if (lookup(cellKeys[i] + faceDelta) !== 0) continue;
         const cell = cells[i];
@@ -854,58 +1073,38 @@ function analyzeVoxelVolume(volume, { collectQuads = false, blockTable = null } 
             for (let i = 0; i < w; i++) used.add((v0 + j) * du + u0 + i);
           }
           const info = mergeInfo.get(mergeKey) || { colorKey: 0, valueKey: '', colour: WHITE_RGB };
-          const cellKeyAt = (x, y, z) => {
-            if (x < 0 || y < 0 || z < 0 || x >= dx || y >= dy || z >= dz) return -1;
-            return (x + 1) * strideX + (y + 1) * strideY + (z + 1) * strideZ;
-          };
-          const hasCell = (x, y, z) => {
-            const key = cellKeyAt(x, y, z);
-            if (key < 0) return false;
-            return (dense ? grid[key] : (occupancy.get(key) || 0)) === 1;
-          };
-          const cellValueAt = (x, y, z) => {
-            const key = cellKeyAt(x, y, z);
-            if (key < 0) return null;
-            const index = (dense ? indexGrid[key] : (indexMap.get(key) || 0)) - 1;
-            return index >= 0 ? (paletteKeys[index] ?? null) : null;
-          };
-          // Greedy outline splitting can turn one merged rectangle into several
-          // pieces. Count the emitted pieces, not the pre-split rectangle: the
-          // old count under-allocated the attribute arrays and silently dropped
-          // every piece past the original rectangle count (missing faces/holes
-          // in large terrain slabs).
-          const outlined = greedyQuadOutlineQuads(
-            dir, planeCoord, u0, v0, w, h, hasCell, cellValueAt, info.valueKey,
-          );
-          quadCount += outlined.length;
+          let render = null;
+          let tile = -1;
+          let tint = null;
           if (quads) {
-            const render = resolveRender(info.valueKey);
+            render = resolveRender(info.valueKey);
             const faceName = FACES[dir.face].name;
-            const tile = tileForRender(render, faceName);
-            const tint = tile >= 0 ? tintForRender(render, faceName) : null;
-            for (const piece of outlined) {
+            tile = tileForRender(render, faceName);
+            tint = tile >= 0 ? tintForRender(render, faceName) : null;
+          }
+          greedyQuadOutlineQuads(
+            dir, planeCoord, u0, v0, w, h, hasCell, cellValueAt, info.valueKey,
+            (corners, outlineMasks) => {
+              quadCount += 1;
+              if (!quads) return;
               quads.push({
                 face: dir.face,
-                corners: piece.corners,
+                corners,
                 colour: tint || render?.color || info.colour || WHITE_RGB,
                 tile,
                 flags: (tile >= 0 ? 1 : 0) | (tint ? 4 : 0),
                 translucent: render?.translucent === true,
-                outlineMasks: piece.outlineMasks,
+                outlineMasks,
               });
-            }
-          }
+            },
+          );
         }
       }
     }
-    return {
-      cells, occupancy, dense, grid, indexGrid, indexMap, paletteKeys, paletteRenders, resolveRender,
-      allCubes, strideX, strideY, strideZ, offsets, cellSize, paletteColors, overrides,
-      hasGlobalOverrides, faceKeyDeltas, cellKeys, blockTable,
-      greedy: true, greedyQuads: quads, vertexCount: quadCount * 6, faceCount: quadCount,
-    };
+    baseResult.vertexCount = quadCount * 6;
+    baseResult.faceCount = quadCount;
+    return baseResult;
   }
-
   let vertexCount = 0;
   let faceCount = 0;
   for (let i = 0; i < cells.length; i++) {
@@ -1957,16 +2156,10 @@ export function voxelChunkMeshPacked(volume, chunk, chunkSize = 32, options = {}
   const hasGlobalOverrides = overrides
     ? FACES.some((face) => typeof overrides[face.name] === 'string')
     : false;
-  const colourByKey = new Map();
-  const paletteColorKeys = paletteColors.map((colour) => {
-    const key = colourKeyOf(colour || WHITE_RGB);
-    if (!colourByKey.has(key)) colourByKey.set(key, colour || WHITE_RGB);
-    return key;
-  });
   const base = [x0, y0, z0];
   const localDeltas = FACES.map((face) => face.normal[0] + face.normal[1] * sx + face.normal[2] * sx * sy);
-  const quads = [];
   const localDims = [cw, ch, cd];
+  const quads = [];
   const hasChunkCell = (x, y, z) => {
     const lx = x - x0;
     const ly = y - y0;
@@ -1982,90 +2175,164 @@ export function voxelChunkMeshPacked(volume, chunk, chunkSize = 32, options = {}
     const index = indexGrid[(lx + 1) + (ly + 1) * sx + (lz + 1) * sx * sy] - 1;
     return index >= 0 ? (paletteKeys[index] ?? null) : null;
   };
+  const maxPlaneCells = Math.max(
+    (cw + 1) * ch * cd,
+    (ch + 1) * cw * cd,
+    (cd + 1) * cw * ch,
+  );
+  const sharedPlaneGrid = new Int32Array(maxPlaneCells);
   for (const dir of GREEDY_DIRECTIONS) {
     const du = localDims[dir.uAxis];
     const dv = localDims[dir.vAxis];
-    const planes = new Map();
-    const mergeInfo = new Map();
-    const delta = localDeltas[dir.face];
-    for (const cell of chunkCells) {
-      const key = padKey(cell.x, cell.y, cell.z);
-      if (grid[key + delta] !== 0) continue;
-      const entry = overrides ? overrides[`${cell.x},${cell.y},${cell.z}`] : null;
-      const cellOverride = entry && typeof entry === 'object' ? entry : null;
-      const render = cellFaceRender(
-        cell, FACES[dir.face], paletteRenders, resolveRender, overrides, cellOverride,
-        hasGlobalOverrides ? overrides : null,
-      );
-      const colour = render.colour;
-      const cellValue = render.valueKey;
-      const colorKey = colourKeyOf(colour);
-      if (!colourByKey.has(colorKey)) colourByKey.set(colorKey, colour);
-      const mergeKey = `${colorKey}|${cellValue}`;
-      if (!mergeInfo.has(mergeKey)) {
-        mergeInfo.set(mergeKey, { colorKey, valueKey: cellValue, colour });
+    const axisDim = localDims[dir.axis];
+    // A dense plane raster replaces the old per-direction Map of string keys,
+    // entries arrays and used Sets. Cells are consumed by zeroing their slot
+    // during the row-major greedy scan, and merge keys become small integers.
+    const planeSize = (axisDim + 1) * du * dv;
+    const planeGrid = sharedPlaneGrid.subarray(0, planeSize);
+    const planeEntries = new Array(axisDim + 1).fill(null);
+    const faceDef = FACES[dir.face];
+    const faceName = faceDef.name;
+    const faceNormalKey = faceDef.normal.join(',');
+    const mergeInfos = [null];
+    const mergeIds = new Map();
+    const paletteFaceIds = new Int32Array(Math.max(1, palette.length));
+    const internRender = (render) => {
+      const mergeKey = `${colourKeyOf(render.colour)}|${render.valueKey}`;
+      let id = mergeIds.get(mergeKey);
+      if (!id) {
+        id = mergeInfos.length;
+        mergeIds.set(mergeKey, id);
+        mergeInfos.push({
+          colour: render.colour,
+          tile: render.tile,
+          flags: render.flags,
+          translucent: render.translucent,
+          valueKey: render.valueKey,
+        });
       }
+      return id;
+    };
+    const paletteFaceId = (paletteIndex) => {
+      let id = paletteFaceIds[paletteIndex];
+      if (id) return id;
+      const render = cellFaceRender(
+        { c: paletteIndex }, faceDef, paletteRenders, resolveRender, null, null, null,
+      );
+      id = internRender(render);
+      paletteFaceIds[paletteIndex] = id;
+      return id;
+    };
+    const globalOverrideValue = hasGlobalOverrides && typeof overrides[faceName] === 'string'
+      ? overrides[faceName]
+      : null;
+    const globalOverrideId = globalOverrideValue
+      ? internRender(cellFaceRender(
+        { c: 0 }, faceDef, paletteRenders, resolveRender, overrides, null,
+        hasGlobalOverrides ? overrides : null,
+      ))
+      : 0;
+    const singlePaletteId = palette.length === 1 && !overrides ? paletteFaceId(0) : 0;
+    const axisIndex = dir.axis;
+    const uIndex = dir.uAxis;
+    const vIndex = dir.vAxis;
+    const signOffset = dir.sign > 0 ? 1 : 0;
+    for (let ci = 0; ci < chunkCells.length; ci++) {
+      const cell = chunkCells[ci];
       const lx = cell.x - x0;
       const ly = cell.y - y0;
       const lz = cell.z - z0;
-      const local = [lx, ly, lz];
-      const planeCoord = local[dir.axis] + (dir.sign > 0 ? 1 : 0);
-      let plane = planes.get(planeCoord);
-      if (!plane) {
-        plane = new Map();
-        planes.set(planeCoord, plane);
-      }
-      plane.set(local[dir.uAxis] + local[dir.vAxis] * du, mergeKey);
-    }
-    for (const [planeCoord, plane] of planes) {
-      const entries = [...plane.entries()];
-      entries.sort((a, b) => {
-        const va = Math.floor(a[0] / du);
-        const vb = Math.floor(b[0] / du);
-        return (va - vb) || ((a[0] % du) - (b[0] % du));
-      });
-      const used = new Set();
-      for (const [rawKey, mergeKey] of entries) {
-        if (used.has(rawKey)) continue;
-        const v0 = Math.floor(rawKey / du);
-        const u0 = rawKey - v0 * du;
-        let w = 1;
-        while (u0 + w < du) {
-          const key = v0 * du + u0 + w;
-          if (plane.get(key) !== mergeKey || used.has(key)) break;
-          w += 1;
+      const pad = (lx + 1) + (ly + 1) * sx + (lz + 1) * sx * sy;
+      if (grid[pad + localDeltas[dir.face]] !== 0) continue;
+      let id;
+      if (overrides) {
+        const entry = overrides[`${cell.x},${cell.y},${cell.z}`];
+        const cellOverride = entry && typeof entry === 'object' ? entry : null;
+        let overrideValue = null;
+        if (cellOverride) {
+          const local = cellOverride[faceName] || cellOverride[faceNormalKey];
+          if (typeof local === 'string') overrideValue = local;
         }
+        if (!overrideValue && globalOverrideValue) {
+          id = globalOverrideId;
+        } else if (overrideValue) {
+          id = internRender(cellFaceRender(
+            cell, faceDef, paletteRenders, resolveRender, overrides, cellOverride,
+            hasGlobalOverrides ? overrides : null,
+          ));
+        } else if (cell.c >= 0 && cell.c < palette.length) {
+          id = paletteFaceId(cell.c);
+        } else {
+          id = internRender(cellFaceRender(
+            cell, faceDef, paletteRenders, resolveRender, null, null, null,
+          ));
+        }
+      } else if (singlePaletteId && cell.c === 0) {
+        id = singlePaletteId;
+      } else if (cell.c >= 0 && cell.c < palette.length) {
+        id = paletteFaceId(cell.c);
+      } else {
+        id = internRender(cellFaceRender(
+          cell, faceDef, paletteRenders, resolveRender, null, null, null,
+        ));
+      }
+      const planeCoord = (axisIndex === 0 ? lx : axisIndex === 1 ? ly : lz) + signOffset;
+      const u = uIndex === 0 ? lx : (uIndex === 1 ? ly : lz);
+      const v = vIndex === 0 ? lx : (vIndex === 1 ? ly : lz);
+      const planeKey = v * du + u;
+      planeGrid[planeCoord * du * dv + planeKey] = id;
+      let entries = planeEntries[planeCoord];
+      if (!entries) {
+        entries = [];
+        planeEntries[planeCoord] = entries;
+      }
+      entries.push(planeKey);
+    }
+    const planeStride = du * dv;
+    for (let planeCoord = 0; planeCoord <= axisDim; planeCoord++) {
+      const entries = planeEntries[planeCoord];
+      if (!entries) continue;
+      if (entries.length > 1) entries.sort((a, b) => a - b);
+      const planeBase = planeCoord * planeStride;
+      for (let ei = 0; ei < entries.length; ei++) {
+        const rawKey = entries[ei];
+        const id = planeGrid[planeBase + rawKey];
+        if (!id) continue;
+        const v = Math.floor(rawKey / du);
+        const u = rawKey - v * du;
+        let w = 1;
+        while (u + w < du && planeGrid[planeBase + rawKey + w] === id) w += 1;
         let h = 1;
-        outer: while (v0 + h < dv) {
+        outer: while (v + h < dv) {
+          const nextRow = planeBase + (v + h) * du + u;
           for (let i = 0; i < w; i++) {
-            const key = (v0 + h) * du + u0 + i;
-            if (plane.get(key) !== mergeKey || used.has(key)) break outer;
+            if (planeGrid[nextRow + i] !== id) break outer;
           }
           h += 1;
         }
         for (let j = 0; j < h; j++) {
-          for (let i = 0; i < w; i++) used.add((v0 + j) * du + u0 + i);
+          const start = planeBase + (v + j) * du + u;
+          planeGrid.fill(0, start, start + w);
         }
-        const info = mergeInfo.get(mergeKey) || { colorKey: 0, valueKey: '', colour: WHITE_RGB };
+        const info = mergeInfos[id];
         const globalPlane = base[dir.axis] + planeCoord;
-        const globalU = base[dir.uAxis] + u0;
-        const globalV = base[dir.vAxis] + v0;
-        const corners = greedyQuadCorners(dir.face, globalPlane, globalU, globalV, w, h);
-        const boundaries = greedyQuadEdgeBoundaries(
-          dir.face, corners, hasChunkCell, chunkCellValueAt, info.valueKey,
+        const globalU = base[dir.uAxis] + u;
+        const globalV = base[dir.vAxis] + v;
+        greedyQuadOutlineQuads(
+          dir, globalPlane, globalU, globalV, w, h,
+          hasChunkCell, chunkCellValueAt, info.valueKey,
+          (corners, outlineMasks) => {
+            quads.push({
+              face: dir.face,
+              corners,
+              colour: info.colour,
+              tile: info.tile,
+              flags: info.flags,
+              translucent: info.translucent,
+              outlineMasks,
+            });
+          },
         );
-        const render = resolveRender(info.valueKey);
-        const tile = tileForRender(render, FACES[dir.face].name);
-        const tint = tile >= 0 ? tintForRender(render, FACES[dir.face].name) : null;
-        quads.push({
-          face: dir.face,
-          corners,
-          colour: tint || render?.color || info.colour || WHITE_RGB,
-          tile,
-          flags: (tile >= 0 ? 1 : 0) | (tint ? 4 : 0),
-          translucent: render?.translucent === true,
-          outlineMasks: quadOutlineMasks(boundaries.geometry, boundaries.region),
-        });
       }
     }
   }

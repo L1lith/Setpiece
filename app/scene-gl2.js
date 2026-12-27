@@ -272,6 +272,11 @@ export function createSceneGL2Renderer(canvas, options = {}) {
   const voxelMeshes = new Map();
   let prepareCount = 0;
   let voxelChunkBuilds = 0;
+  let voxelMeshMs = 0;
+  let voxelUploadMs = 0;
+  let lastBuildMs = 0;
+  let lastBackendMs = 0;
+  let lastRenderMs = 0;
   let partUpdates = 0;
   let partUpdateMs = 0;
   let partPlans = 0;
@@ -452,15 +457,25 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     return record;
   }
 
-  // Large all-cube volumes are split into 32³ chunks. Only chunks touched by
-  // an edit are remeshed and re-uploaded; unchanged chunk buffers stay resident.
+  // All-cube volumes are split into chunks so an edit rebuilds only the chunks
+  // it touches. Small/medium volumes use smaller chunks (longest side <=16:
+  // 8³; <=32: 16³; larger: 32³) so a radius-8 brush on a compact build still
+  // updates a handful of small chunks instead of re-meshing the whole model.
   const VOXEL_CHUNK_SIZE = 32;
+  function voxelChunkSizeForDims(dims) {
+    const longest = Math.max(Number(dims?.[0]) || 1, Number(dims?.[1]) || 1, Number(dims?.[2]) || 1);
+    if (longest <= 16) return 8;
+    if (longest <= 32) return 16;
+    return VOXEL_CHUNK_SIZE;
+  }
 
   function uploadVoxelPacked(resource, data, vertexCount) {
     if (typeof backend.uploadPackedMesh !== 'function') {
       throw new Error('WebGL2 backend does not support packed voxel meshes');
     }
+    const started = performance.now();
     backend.uploadPackedMesh(resource, data, vertexCount);
+    voxelUploadMs += performance.now() - started;
   }
 
   function voxelRecordTotals(record) {
@@ -508,8 +523,43 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     }).join('|');
   }
 
+  // Return the union of dirty cell coordinates from a chain of incremental
+  // edits that started at the volume currently cached on the GPU. During a
+  // fast stroke several immutable volume versions can be created between two
+  // animation frames; matching only the immediate predecessor forced a full
+  // chunk rebuild every frame.
+  function collectVoxelEditChain(volume, cachedToken) {
+    if (!cachedToken) return null;
+    let info = voxelVolumeEditInfo(volume);
+    if (!info) return null;
+    const cells = [];
+    let hops = 0;
+    while (info) {
+      if (info.baseToken === cachedToken) {
+        if (info.all || info.mixed || !info.cells) return null;
+        for (const cell of info.cells) cells.push(cell);
+        return cells;
+      }
+      if (info.all || info.mixed || !info.cells) return null;
+      for (const cell of info.cells) cells.push(cell);
+      info = info.previous || null;
+      hops += 1;
+      if (hops > 256) return null;
+    }
+    return null;
+  }
+
   function voxelMeshResource(object, entry = null) {
+    const meshStarted = performance.now();
+    const result = voxelMeshResourceInner(object, entry);
+    voxelMeshMs += performance.now() - meshStarted;
+    return result;
+  }
+
+  function voxelMeshResourceInner(object, entry = null) {
     const volume = object.voxel;
+    const dimsForChunk = volume.dimensions || [0, 0, 0];
+    const chunkSize = voxelChunkSizeForDims(dimsForChunk);
     const renderKey = entry?.voxelRenderKey || '';
     const blockTable = entry?.voxelBlockTable || null;
     const cacheKey = `${renderKey}`;
@@ -587,45 +637,65 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       && paletteLength >= cachedPrefixLength
       && blockTablePrefixKey(blockTable, cachedPrefixLength) === (cached.paletteKey || '');
 
-    // Incremental edit path: the cached chunk set belongs to the immediate
-    // predecessor volume and the edit did not resize/reindex or introduce a
-    // partial shape, so only chunks containing touched cells (and face-adjacent
-    // chunks across a chunk border) need rebuilding.
-    if (cached?.mode === 'chunks' && cached.chunkSize === VOXEL_CHUNK_SIZE
+    // Incremental edit path: follow the immutable edit chain back to the
+    // cached volume and rebuild only chunks touched by any intermediate edit.
+    // A zero-shift auto-grow keeps every existing cell coordinate, so the old
+    // chunks can be re-centred by their vertex-position delta instead of
+    // remeshing the whole volume.
+    const editChain = cached?.mode === 'chunks' && cached.chunkSize === chunkSize
       && prefixCompatible
-      && info && !info.all && !info.mixed && info.baseToken === cached.token) {
+      ? collectVoxelEditChain(volume, cached.token)
+      : null;
+    if (editChain !== null) {
       const chunks = new Map(cached.chunks);
       const dims = volume.dimensions || [0, 0, 0];
-      const cxCount = Math.max(1, Math.ceil(dims[0] / VOXEL_CHUNK_SIZE));
-      const cyCount = Math.max(1, Math.ceil(dims[1] / VOXEL_CHUNK_SIZE));
-      const czCount = Math.max(1, Math.ceil(dims[2] / VOXEL_CHUNK_SIZE));
+      const oldDims = cached.dims || dims;
+      const cellSize = Math.max(1e-6, Number(volume.cellSize) || 1);
+      const dimsChanged = oldDims.some((value, axis) => value !== dims[axis]);
+      const offsetDelta = dimsChanged
+        ? [0, 1, 2].map((axis) => ((oldDims[axis] - dims[axis]) / 2) * cellSize)
+        : null;
+      const cxCount = Math.max(1, Math.ceil(dims[0] / chunkSize));
+      const cyCount = Math.max(1, Math.ceil(dims[1] / chunkSize));
+      const czCount = Math.max(1, Math.ceil(dims[2] / chunkSize));
       const dirty = new Map();
       const addDirty = (cx, cy, cz) => {
         if (cx < 0 || cy < 0 || cz < 0 || cx >= cxCount || cy >= cyCount || cz >= czCount) return;
         const key = voxelChunkKey(cx, cy, cz);
         if (!dirty.has(key)) dirty.set(key, { key, cx, cy, cz });
       };
-      for (const coord of info.cells || []) {
+      for (const coord of editChain) {
         const x = coord[0];
         const y = coord[1];
         const z = coord[2];
-        const cx = Math.floor(x / VOXEL_CHUNK_SIZE);
-        const cy = Math.floor(y / VOXEL_CHUNK_SIZE);
-        const cz = Math.floor(z / VOXEL_CHUNK_SIZE);
+        const cx = Math.floor(x / chunkSize);
+        const cy = Math.floor(y / chunkSize);
+        const cz = Math.floor(z / chunkSize);
         addDirty(cx, cy, cz);
-        const lx = x - cx * VOXEL_CHUNK_SIZE;
-        const ly = y - cy * VOXEL_CHUNK_SIZE;
-        const lz = z - cz * VOXEL_CHUNK_SIZE;
+        const lx = x - cx * chunkSize;
+        const ly = y - cy * chunkSize;
+        const lz = z - cz * chunkSize;
         if (lx === 0) addDirty(cx - 1, cy, cz);
-        if (lx === VOXEL_CHUNK_SIZE - 1) addDirty(cx + 1, cy, cz);
+        if (lx === chunkSize - 1) addDirty(cx + 1, cy, cz);
         if (ly === 0) addDirty(cx, cy - 1, cz);
-        if (ly === VOXEL_CHUNK_SIZE - 1) addDirty(cx, cy + 1, cz);
+        if (ly === chunkSize - 1) addDirty(cx, cy + 1, cz);
         if (lz === 0) addDirty(cx, cy, cz - 1);
-        if (lz === VOXEL_CHUNK_SIZE - 1) addDirty(cx, cy, cz + 1);
+        if (lz === chunkSize - 1) addDirty(cx, cy, cz + 1);
+      }
+      if (offsetDelta) {
+        for (const [key, chunk] of chunks) {
+          if (dirty.has(key)) continue;
+          const data = chunk.data;
+          for (let i = 0; i < data.length; i += 16) {
+            data[i] += offsetDelta[0];
+            data[i + 1] += offsetDelta[1];
+            data[i + 2] += offsetDelta[2];
+          }
+        }
       }
       for (const chunk of dirty.values()) {
         voxelChunkBuilds += 1;
-        const geometry = voxelChunkMeshPacked(volume, chunk, VOXEL_CHUNK_SIZE, { blockTable });
+        const geometry = voxelChunkMeshPacked(volume, chunk, chunkSize, { blockTable });
         if (!geometry.vertexCount) {
           chunks.delete(chunk.key);
           continue;
@@ -653,7 +723,8 @@ export function createSceneGL2Renderer(canvas, options = {}) {
         textureVersion,
         textured: Boolean(blockTable?.some?.((item) => item?.textured)),
         mode: 'chunks',
-        chunkSize: VOXEL_CHUNK_SIZE,
+        chunkSize: chunkSize,
+        dims: dimsForChunk.slice(),
         chunks,
         resource,
         data: combined.data,
@@ -675,13 +746,13 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     // Full rebuild path (first load, undo/redo, resize, copy/paste, palette
     // replace or mixed shapes): reuse available mesh buffers, then publish the
     // complete chunk set (or a single mesh for small/mixed volumes).
-    const layout = voxelChunkSignatures(volume, VOXEL_CHUNK_SIZE);
+    const layout = voxelChunkSignatures(volume, chunkSize);
     if (layout.eligible && layout.chunks.size > 1) {
       const recycle = disposeVoxelResources(cached);
       const chunks = new Map();
       for (const chunk of layout.chunks.values()) {
         voxelChunkBuilds += 1;
-        const geometry = voxelChunkMeshPacked(volume, chunk, VOXEL_CHUNK_SIZE, { blockTable });
+        const geometry = voxelChunkMeshPacked(volume, chunk, chunkSize, { blockTable });
         if (!geometry.vertexCount) continue;
         chunks.set(chunk.key, {
           key: chunk.key, cx: chunk.cx, cy: chunk.cy, cz: chunk.cz,
@@ -703,7 +774,8 @@ export function createSceneGL2Renderer(canvas, options = {}) {
         textureVersion,
         textured: Boolean(blockTable?.some?.((item) => item?.textured)),
         mode: 'chunks',
-        chunkSize: VOXEL_CHUNK_SIZE,
+        chunkSize: chunkSize,
+        dims: dimsForChunk.slice(),
         chunks,
         resource,
         data: combined.data,
@@ -1269,7 +1341,9 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     if (typeof backend.setVoxelTextures === 'function' && voxelTextures) {
       backend.setVoxelTextures(voxelTextures);
     }
+    const renderStarted = performance.now();
     const built = buildObjects(entries || [], style, { camera, width, height });
+    lastBuildMs = performance.now() - renderStarted;
     if (!built.ok) return built;
     const inverseView = M4.invert(camera.view);
     const cameraPos = inverseView
@@ -1288,7 +1362,16 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       cameraPos,
       depthTest: true,
     });
-    return { ok: true, drawCalls: result.drawCalls, frameMs: result.frameMs, objects: built.objects.length };
+    lastBackendMs = Number(result.frameMs) || 0;
+    lastRenderMs = performance.now() - renderStarted;
+    return {
+      ok: true,
+      drawCalls: result.drawCalls,
+      frameMs: lastRenderMs,
+      backendMs: lastBackendMs,
+      buildMs: lastBuildMs,
+      objects: built.objects.length,
+    };
   }
 
   function pick({ entries, camera, width, height, viewport = null, style = 'editor', x, y }) {
@@ -1401,6 +1484,11 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       prepared: prepareCount,
       voxelChunks: [...voxelMeshes.values()].reduce((sum, record) => sum + (record.mode === 'chunks' ? record.chunks.size : 0), 0),
       voxelChunkBuilds,
+      voxelMeshMs: Math.round(voxelMeshMs * 10) / 10,
+      voxelUploadMs: Math.round(voxelUploadMs * 10) / 10,
+      lastBuildMs: Math.round(lastBuildMs * 10) / 10,
+      lastBackendMs: Math.round(lastBackendMs * 10) / 10,
+      lastRenderMs: Math.round(lastRenderMs * 10) / 10,
     };
   }
 
