@@ -2686,7 +2686,7 @@ Each of these was a real bug. Do not reintroduce them.
      the engine raycast stay exact. The browser check has 134 assertions and
      covers this Add flow, blank placement, inspector re-entry and the earlier
      railing/shape/clipboard/undo suite.
-     `tools/voxel-edit-check.mjs` has 304 assertions including the world-AABB
+     `tools/voxel-edit-check.mjs` has 309 assertions including the world-AABB
      compensation, one-step brush-drag undo, slab/slope placement, mirror,
      shapes, sphere brush raise/erase, eyedropper, clipboard/stack, retained WebGL2 isolation and
      scene snapshot round-trip; a 4,368-cell mixed volume meshes in ~30 ms.
@@ -2712,7 +2712,7 @@ Each of these was a real bug. Do not reintroduce them.
      289.5 ms to 73.1 ms; shared-cell numeric sparse edits avoid the previous
      string-Map clone/sort, brush moves coalesce to one interpolated edit per
      rAF, palette DOM only rebuilds when palette content changes, and stats
-     skip per-move work. `tools/voxel-edit-check.mjs` has 304 assertions
+     skip per-move work. `tools/voxel-edit-check.mjs` has 309 assertions
      including the context menu, wall fills and 16³ edit timing; remaining
      limit is whole-volume (not yet chunked) remesh on 100k+ face volumes.
 
@@ -2745,7 +2745,7 @@ Each of these was a real bug. Do not reintroduce them.
      upload method, and the dev server sends no-store cache headers. Measured
      on the 67,629-cell operator test level under SwiftShader WebGL2: 60 FPS
      continuous and 59.5 FPS orbit (was 30.7 FPS), studio edit frame ~35 ms
-     (was ~129 ms). `tools/voxel-edit-check.mjs` has 304 assertions covering the
+     (was ~129 ms). `tools/voxel-edit-check.mjs` has 309 assertions covering the
      world/camera menus, empty-space bounds picking, chunk signatures/metadata,
      9-chunk single-draw rendering and incremental rebuild count; limits are
      mixed-shape full rebuilds, combined-buffer re-upload on edit and
@@ -2769,7 +2769,7 @@ Each of these was a real bug. Do not reintroduce them.
      `boundaryWallsFirst` are normalized in scene-schema, stored per voxel object
      in `scene.json` (legacy projects default to inside/off), included in the
      undo snapshot key, and restored when loading a project or re-entering the
-     studio. `tools/voxel-edit-check.mjs` (304 assertions) verifies ~3 inside
+     studio. `tools/voxel-edit-check.mjs` (309 assertions) verifies ~3 inside
      faces and inside placement without dimension growth, outside placement with
      one-axis growth and position compensation, None blocking boundary hits while
      occupied faces still select, Walls first overriding a block hit and turning
@@ -2899,25 +2899,29 @@ Each of these was a real bug. Do not reintroduce them.
    because the sphere brush with Place/Erase already covers raise/lower. Brush
    has separate Placement (`Automatic` / `Only while moving` /
    `Single per click`) and Speed controls; the redundant Single-cell brush
-   shape is gone, so Cube at size 0 is the default single-cell brush. The Speed slider runs from 5% to 200%
-   (lowest setting is 5% of baseline, under the requested 20% ceiling) and sits
-   beside a number input accepting arbitrary 0.1–10000% values, including
-   values between or beyond slider steps. Speed controls only stationary
-   Automatic pouring: 100% is twelve stamps/s (double the previous six/s
-   baseline, so the old 100% value is now 50%), and 10000% reaches 1200
-   stamps/s. Automatic continuously stamps while the mouse is held still under
-   the current ray (building outward or digging deeper) on a frame-delta budget
-   scaled linearly by Speed and capped against tab-switch jumps. Pointer
-   movement is never throttled by Speed in either Automatic or Only while
-   moving: each pointermove resamples the actual screen ray from the previous
-   pointer position in <=3 px steps (up to 128 samples), raycasts every sample,
-   and immediately stamps a block on every new target face/cell, even several
-   faces inside one fast mouse move. A click without movement stamps exactly
-   one block at the clicked face in every placement mode: Only while moving and
-   Single stop there, while Automatic keeps pouring after motion stops. A
-   1.5 px movement threshold ignores hand jitter so a click never sprays extra
-   blocks. Single per click never adds cells while dragging, while still
-   showing the moving preview.
+   shape is gone, so Cube at size 0 is the default single-cell brush. The
+   Speed slider runs from 5% to 200% and sits beside a number input accepting
+   arbitrary 0.1–10000% values, including values between or beyond slider
+   steps. Speed controls only stationary Automatic pouring on a quadratic curve
+   anchored at 100% = 12 stamps/s:
+   `strokeCellsPerSecond(speed) = min(1200, 12 * (speed/100)^2)`, so 5% is
+   0.03 stamps/s (one stamp every ~33 s, far below the old linear 0.6/s and
+   solving the "5% still too fast" report), 25% = 0.75/s, 50% = 3/s,
+   200% = 48/s, and high numeric values cap at 1200 stamps/s. Automatic
+   advances a frame-delta budget capped against tab-switch jumps. Single-cell
+   cube Place (radius 0) and Erase/Paint continue stamping live geometry while
+   held (building a column or digging deeper); multi-cell Place uses the
+   self-hit timer in invariant 222. Pointer movement is never throttled by
+   Speed in either Automatic or Only while moving: each pointermove resamples
+   the actual screen ray from the previous pointer position in <=3 px steps
+   (up to 128 samples), raycasts every sample, and immediately stamps a block
+   on every new target face/cell, even several faces inside one fast mouse
+   move. A click without movement stamps exactly one block at the clicked face
+   in every placement mode: Only while moving and Single stop there, while
+   single-cell Automatic keeps pouring after motion stops. A 1.5 px movement
+   threshold ignores hand jitter so a click never sprays extra blocks. Single
+   per click never adds cells while dragging, while still showing the moving
+   preview.
    Speed is visibly disabled for Only while moving and Single per click because
    those modes never use it. Both Brush Size and Paint Size sliders have numeric inputs
    accepting 0–32 while the slider stays 0–16, so exact sizes beyond the
@@ -3170,7 +3174,7 @@ Each of these was a real bug. Do not reintroduce them.
        checked, and are always suppressed in Play and every export path.
        Changing the mode requests a render and the CPU cache key includes the
        outline mode; the retained WebGL2 mesh itself stays cached and only
-       uniforms change. `tools/voxel-edit-check.mjs` (304 assertions) drives the
+       uniforms change. `tools/voxel-edit-check.mjs` (309 assertions) drives the
        real `View…` popover controls, asserts default `edges`, option order
        `off|edges|regions|blocks`, region/boundary/rendered-toggle behaviour,
        screenshot pixel differences (`outline-off/edges/regions/blocks.png`,
@@ -3441,9 +3445,34 @@ Each of these was a real bug. Do not reintroduce them.
      During a drag, stamps are spaced by half the radius and capped at 24 per
      pointer sample so large brushes stay responsive. The hover preview shows
      only the top surface cells in the footprint (cyan), not a 3D ghost sphere
-     that buries the terrain. `voxel-edit-check` (304 assertions) covers the
+     that buries the terrain. `voxel-edit-check` (309 assertions) covers the
      pure ramp/flat/determinism/no-resize checks, the real mode select, HUD
      hint, preview, click smoothing and one-step undo.
+
+222. **A Place stroke ignores its own newly created cells for a short timer.**
+     Sphere (and any radius > 0) Place stamps raycast the surface under the
+     cursor; without this, the first placed dome becomes the nearest target on
+     the next Automatic tick, each new stamp climbs toward the camera, and a
+     stationary sculpt turns into a long tendril (the operator's head-on and
+     side screenshots). `placeVoxelCells` now returns the coordinates it newly
+     occupied (not replacements/shape changes). For a `stroke.mode === 'place'`
+     stamp with `radius > 0`, `applyBrushCenters` records those keys in
+     `stroke.ownCells`/`stroke.recentCells` with a 350 ms timer and refreshes
+     the timer for the whole recent set on every new stamp; auto-grow shifts
+     both sets with the other stroke coordinates. `strokeRecentOptions` passes
+     an ignore set to `voxelRaycast` (option `ignore`, supported as a Set of
+     `"x,y,z"` keys or a predicate) via the scene host's `voxelHitAt(event,
+     object, options)`. While the pointer moves continuously the whole stroke
+     `ownCells` set stays ignored, so a slow drag still passes over earlier
+     dabs; after pausing for 350 ms the cells become targetable again, letting
+     a moving stroke double back and stack on a placed dome (verified by the
+     browser probe: 5-high dome becomes 8-high after the pause and move-back).
+     Stationary Automatic always passes `ignoreOwn: true`, so holding still
+     places one dome and never stacks or climbs even past the timer. Single-
+     cell Cube (radius 0) is deliberately exempt so its live column pour still
+     works; Paint/Erase/Apply/Smooth keep live raycasts. `voxel-edit-check`
+     (309 assertions) pins the no-tendril hold, moving pass-over, timer-expiry
+     double-back and one-step undo.
 
 ## Retained textured-plane runtime
 
@@ -4966,15 +4995,20 @@ The toolbox uses tool approximations rather than text commands:
   while keeping its own top block colour/shape; flat terrain is a no-op,
   non-wall faces still raycast the cursor, the hover preview marks the surface
   footprint in cyan, and one drag is one undo step. Speed applies only to
-  holding Automatic still: 100% equals twelve
-  stamps/s (double the earlier baseline). Pointer movement is never throttled:
-  Automatic and Only while moving resample the screen ray and stamp every new
-  face immediately, even inside one fast mouse move. A plain click stamps one
-  block at the clicked face in all modes (Only while moving and Single stop
-  there; Automatic pours on). Single per click ignores drag movement; Speed is
-  disabled in Only while moving and Single. Shift temporarily swaps Place
-  and Erase, one stroke is one undo entry. Right-drag orbits;
-  Alt/middle/Shift navigation matches the editor.
+  holding Automatic still on a quadratic curve anchored at 100% = 12 stamps/s:
+  5% = 0.03/s (one stamp every ~33 s), 25% = 0.75/s, 50% = 3/s, 200% = 48/s,
+  capped at 1200/s for high numeric inputs. Multi-cell Place stamps record
+  newly created cells and ignore them as targets for a 350 ms timer while
+  moving, so a sphere stroke passes over its own fresh dabs instead of
+  building a view-direction tendril; pausing lets you double back onto them,
+  and stationary Automatic never climbs its own cells. Pointer movement is
+  never throttled: Automatic and Only while moving resample the screen ray
+  and stamp every new face immediately, even inside one fast mouse move. A
+  plain click stamps one block at the clicked face in all modes (Only while
+  moving and Single stop there; single-cell Automatic pours on). Single per
+  click ignores drag movement; Speed is disabled in Only while moving and
+  Single. Shift temporarily swaps Place and Erase, one stroke is one undo
+  entry. Right-drag orbits; Alt/middle/Shift navigation matches the editor.
 - **Shapes:** box (solid / hollow / walls), sphere/ellipsoid, cylinder (X/Y/Z
   axis) and 3D voxelised line. Every shape uses the same press-drag-release
   gesture in either Corners origin (two opposite corners) or Center origin
@@ -5187,7 +5221,7 @@ than hidden behind a preview resolution drop:
   than using per-chunk `bufferSubData`; very sparse 100k+ face volumes still
   pay exposed-face O(n) work.
 
-Measured by `tools/voxel-edit-check.mjs` (304 assertions): cube mesh
+Measured by `tools/voxel-edit-check.mjs` (309 assertions): cube mesh
 6 faces/12 triangles/36 vertices; slab 6/12; wedge 5/8/24; mixed cube+slab
 culling gives 11 faces; a 4,368-cell mixed volume (4,697 faces, 9,364
 triangles) builds its full mesh in ~30 ms; browser studio entry isolates the
@@ -5197,8 +5231,9 @@ undoes by digest, places a `slope:-x:2` cell, drags every shape in corner and
 center origins with live previews, runs mirror, face paint, box/multi-region
 selection, copy/paste/rotate, sphere brush raise/erase, eyedropper, magic wand,
 stack, palette add/recolour, Automatic continuous hold and Only-while-moving
-placement, unthrottled fast-move face stamping at 5% speed, doubled stationary
-speed scaling, fixed-bounds clipping, manual bounds
+placement, unthrottled fast-move face stamping at 5% speed, quadratic
+speed scaling (5% = 1 click, 100% 12/s, 200% 48/s) plus self-hit
+timer hold/drag/double-back checks, fixed-bounds clipping, manual bounds
 resize/minimum/anchors/undo/redo, studio framing shortcuts, one-step
 drag-stroke undo, right-drag
 orbit without edits, restores the camera/6 entries on Done, and round-trips
@@ -5428,7 +5463,7 @@ interpretable.
   distance, default Select mode, the Extrude label, placeholder selection and
   the sliding highlight's mid-transition position.
 
-- Voxel Studio checks: `node tools/voxel-edit-check.mjs` (304 assertions) covers
+- Voxel Studio checks: `node tools/voxel-edit-check.mjs` (309 assertions) covers
   voxel outline modes (Off / Plane edges / Color-ID regions / Every block) on a 4x4x4 cube,
   greedy flat-plane masks, CPU and WebGL2 screenshots, editor-only visibility,
   preference persistence,
@@ -5442,7 +5477,7 @@ interpretable.
   retained WebGL2, slab/slope placement, drag undo, paint undo, Automatic
   continuous hold, Only-while-moving and Single-per-click placement, exactly one
   block on a click with jitter filtering, unthrottled multi-face movement even
-  at 5% speed, doubled stationary speed scaling, disabled Speed UI outside
+  at 5% speed, quadratic speed scaling plus self-hit timer hold/drag/double-back checks, disabled Speed UI outside
   Automatic, infinite-wall inside/outside strokes and toggle persistence,
   speed slider/input and brush/paint size numeric inputs, drag shapes in corner
   and center origins with live ghost

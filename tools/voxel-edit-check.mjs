@@ -68,6 +68,7 @@ import {
 import { createPhysicsWorld } from '../engine/src/collision.js';
 import { decodePNG } from '../engine/src/png-decode.js';
 import { startWorkspaceServer, launchWebGLBrowser } from './gpu-harness.mjs';
+import { strokeCellsPerSecond } from '../app/editor/voxel-studio.js';
 
 const OUT = 'out/voxel-edit-check';
 mkdirSync(OUT, { recursive: true });
@@ -270,6 +271,15 @@ check(brushCells([0, 0, 0], { shape: 'cube', radius: 1 }).length === 27, 'cube b
 check(brushCells([0, 0, 0], { shape: 'sphere', radius: 1 }).length === 19, 'sphere brush radius 1 = 19');
 check(brushCells([0, 0, 0], { shape: 'diamond', radius: 1 }).length === 7, 'diamond brush radius 1 = 7');
 check(brushCells([0, 0, 0], { shape: 'cylinder', radius: 1, axis: 'y' }).length === 27, 'cylinder brush radius 1 = 27');
+check(near(strokeCellsPerSecond(100), 12, 1e-9)
+  && near(strokeCellsPerSecond(5), 0.03, 1e-6)
+  && near(strokeCellsPerSecond(25), 0.75, 1e-6)
+  && near(strokeCellsPerSecond(50), 3, 1e-6)
+  && near(strokeCellsPerSecond(200), 48, 1e-6)
+  && near(strokeCellsPerSecond(1000), 1200, 1e-6)
+  && strokeCellsPerSecond(5) < strokeCellsPerSecond(25)
+  && strokeCellsPerSecond(25) < strokeCellsPerSecond(100),
+'quadratic Automatic speed keeps 100% at 12/s, makes 5% ~0.03/s (one stamp per 33 s) and caps high rates at 1200/s');
 // Smooth brush: WorldEdit-style heightmap blur. A cliff becomes a ramp, a flat
 // plane is a no-op, top block colours stay with their columns, and columns
 // outside the brush radius are untouched.
@@ -968,8 +978,9 @@ try {
     ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'cube', brushRadius: 0, brushPlacement: 'auto' });
   });
 
-  // 100% is now 12 stationary stamps/s (double the earlier 6/s baseline), and
-  // 1000% is proportionally faster; movement itself is never speed-limited.
+  // 100% remains 12 stationary stamps/s; the scale is quadratic in percent,
+  // so 5% can only produce the initial click in 300 ms while 200% = 48/s.
+  // Movement itself is never speed-limited.
   const holdStrokeAtSpeed = async (speed, duration = 300) => {
     await page.select('#voxel-brush-placement', 'auto');
     await page.$eval('#voxel-brush-speed-input', (el, value) => {
@@ -990,10 +1001,13 @@ try {
     await new Promise((resolve) => setTimeout(resolve, 220));
     return after - before;
   };
+  const lowestHoldCells = await holdStrokeAtSpeed(5, 300);
   const slowHoldCells = await holdStrokeAtSpeed(100, 300);
-  const fastHoldCells = await holdStrokeAtSpeed(1000, 300);
+  const fastHoldCells = await holdStrokeAtSpeed(200, 300);
+  check(lowestHoldCells === 1,
+    `5% speed only stamps the initial click in 300 ms (${lowestHoldCells} cell)`);
   check(slowHoldCells >= 2 && fastHoldCells > slowHoldCells + 2,
-    `speed scales stationary Automatic placement at the doubled baseline (${slowHoldCells} cells at 100% vs ${fastHoldCells} at 1000%)`);
+    `quadratic speed keeps 100% at 12/s and accelerates proportionally above it (${lowestHoldCells} at 5%, ${slowHoldCells} at 100%, ${fastHoldCells} at 200%)`);
   await page.$eval('#voxel-brush-speed', (el) => { el.value = '100'; el.dispatchEvent(new Event('input', { bubbles: true })); });
 
   // Bounds settings: popover values, fixed size (no outside cells), auto-grow toggle.
@@ -2813,6 +2827,148 @@ try {
     ed.setVoxelOutlineMode('edges');
     await new Promise((resolve) => setTimeout(resolve, 200));
   });
+
+  // Self-hit ignore timer: a multi-cell sphere Place stroke ignores cells it
+  // just created for STROKE_SELF_IGNORE_MS. Holding Automatic at one spot
+  // produces one dome, not a view-direction tendril; a drag passes over its
+  // own fresh dabs; after the timer expires, moving back onto a placed dome
+  // targets it again (double back/stack).
+  const timerSetup = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    ed.setRendererMode('webgl2');
+    ed.setRenderMode('editor');
+    ed.setVoxelOutlineMode('edges');
+    const blank = ed.addBlankVoxel({ dimensions: [12, 10, 12], name: 'Self-hit timer probe' });
+    const snap = await ed.sceneSnapshot();
+    const obj = snap.doc.objects.find((entry) => entry.id === blank.id);
+    const cells = [];
+    for (let z = 0; z < 12; z++) for (let x = 0; x < 12; x++) {
+      cells.push({ x, y: 0, z, c: 0 }, { x, y: 1, z, c: 0 });
+    }
+    obj.voxel = { dimensions: [12, 10, 12], palette: ['#ff9f43'], cells, cellSize: 1 };
+    ed.exitVoxelStudio?.();
+    await ed.loadSceneSnapshot(snap);
+    await new Promise((resolve) => setTimeout(resolve, 550));
+    ed.enterVoxelStudio(blank.id);
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    ed.setRendererMode('webgl2');
+    ed.setRenderMode('editor');
+    ed.setVoxelOutlineMode('edges');
+    ed.voxelStudioSetTool('brush');
+    ed.voxelStudioSetOptions({
+      brushMode: 'place', brushShape: 'sphere', brushRadius: 2,
+      brushPlacement: 'auto', brushSpeed: 100,
+    });
+    window.__timerProbeId = blank.id;
+    return { id: blank.id };
+  });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const timerHeights = () => page.evaluate(async () => {
+    const ed = window.__scene3d;
+    const snap = await ed.sceneSnapshot();
+    const obj = snap.doc.objects.find((entry) => entry.id === window.__timerProbeId);
+    const columns = new Map();
+    for (const cell of obj.voxel.cells || []) {
+      const key = `${cell.x},${cell.z}`;
+      const previous = columns.get(key);
+      if (previous == null || cell.y > previous) columns.set(key, cell.y);
+    }
+    const heights = [...columns.values()].map((y) => y + 1);
+    return { cells: obj.voxel.cells.length, columns: columns.size, max: Math.max(...heights), min: Math.min(...heights) };
+  });
+  const timerCenter = await projectVoxelLocal([0.5, -3, 0.5]);
+  await page.mouse.move(timerCenter.x, timerCenter.y);
+  await page.mouse.down();
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  const timerEarly = await timerHeights();
+  await new Promise((resolve) => setTimeout(resolve, 560));
+  const timerLate = await timerHeights();
+  await page.mouse.up();
+  await new Promise((resolve) => setTimeout(resolve, 280));
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 280));
+  const timerUndone = await timerHeights();
+  check(timerEarly.max === 5 && timerEarly.columns === 144
+    && timerLate.max === timerEarly.max && timerLate.cells === timerEarly.cells
+    && timerUndone.max === 2 && timerUndone.cells === 288,
+  `stationary Automatic sphere hold places one dome and never climbs its own cells, even past the timer (${JSON.stringify({ early: timerEarly, late: timerLate, undone: timerUndone })})`);
+
+  // Drag across the flat floor with sub-timer pauses: stamps stay on the floor
+  // surface (max height 5) because each new stamp refreshes the stroke timer.
+  await page.evaluate(() => window.__scene3d.voxelStudioSetOptions({
+    brushMode: 'place', brushShape: 'sphere', brushRadius: 2, brushPlacement: 'moving',
+  }));
+  const timerDragPoints = [];
+  for (const x of [3, 5, 7, 9]) timerDragPoints.push(await projectVoxelLocal([x - 5.5, -3, 0.5]));
+  await page.mouse.move(timerDragPoints[0].x, timerDragPoints[0].y);
+  await page.mouse.down();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  for (let i = 1; i < timerDragPoints.length; i++) {
+    await page.mouse.move(timerDragPoints[i].x, timerDragPoints[i].y, { steps: 8 });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+  }
+  await page.mouse.up();
+  await new Promise((resolve) => setTimeout(resolve, 320));
+  const timerDrag = await timerHeights();
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 280));
+  const timerDragUndone = await timerHeights();
+  check(timerDrag.max === 5 && timerDrag.columns === 144 && timerDrag.cells > 400
+    && timerDragUndone.max === 2 && timerDragUndone.cells === 288,
+  `a moving sphere stroke passes over its own fresh cells instead of stacking tendrils (${JSON.stringify({ drag: timerDrag, undone: timerDragUndone })})`);
+
+  // Wait out the timer, then move back onto the placed apex: the cells are
+  // targetable again and a second sphere stacks on the dome.
+  await page.mouse.move(timerCenter.x, timerCenter.y);
+  await page.mouse.down();
+  await new Promise((resolve) => setTimeout(resolve, 140));
+  const timerBackStart = await timerHeights();
+  await new Promise((resolve) => setTimeout(resolve, 450));
+  const timerApex = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    const snap = await ed.sceneSnapshot();
+    const obj = snap.doc.objects.find((entry) => entry.id === window.__timerProbeId);
+    const dims = obj.voxel.dimensions;
+    const cs = obj.voxel.cellSize || 1;
+    const m = obj.matrix;
+    let apex = null;
+    for (const cell of obj.voxel.cells) {
+      if (!apex || cell.y > apex.y
+        || (cell.y === apex.y && Math.abs(cell.x - 6) + Math.abs(cell.z - 6)
+          < Math.abs(apex.x - 6) + Math.abs(apex.z - 6))) apex = cell;
+    }
+    const lx = (apex.x + 0.5 - dims[0] / 2) * cs;
+    const ly = (apex.y + 1 - dims[1] / 2) * cs;
+    const lz = (apex.z + 0.5 - dims[2] / 2) * cs;
+    const wx = m[0] * lx + m[4] * ly + m[8] * lz + m[12];
+    const wy = m[1] * lx + m[5] * ly + m[9] * lz + m[13];
+    const wz = m[2] * lx + m[6] * ly + m[10] * lz + m[14];
+    const canvas = document.getElementById('view');
+    const rect = canvas.getBoundingClientRect();
+    const measured = ed.measure();
+    const projected = ed.project(wx, wy, wz);
+    const rw = measured.render?.width || canvas.width;
+    const rh = measured.render?.height || canvas.height;
+    return { x: Math.round(rect.left + projected[0] * rect.width / rw), y: Math.round(rect.top + projected[1] * rect.height / rh) };
+  });
+  await page.mouse.move(timerApex.x, timerApex.y, { steps: 8 });
+  await new Promise((resolve) => setTimeout(resolve, 240));
+  await page.mouse.up();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const timerBackAfter = await timerHeights();
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyZ');
+  await page.keyboard.up('Control');
+  await new Promise((resolve) => setTimeout(resolve, 260));
+  const timerBackUndone = await timerHeights();
+  check(timerBackStart.max === 5 && timerBackAfter.max > timerBackStart.max
+    && timerBackUndone.max === 2 && timerBackUndone.cells === 288,
+  `after the self-hit timer expires, moving back over the placed dome targets it again (${JSON.stringify({ start: timerBackStart, after: timerBackAfter, undone: timerBackUndone })})`);
+  await page.evaluate(() => window.__scene3d.exitVoxelStudio?.());
 
   // Smooth brush wiring and undo: build a small cliff in a fresh voxel, select
   // Smooth in the real select, click the cliff top, and verify intermediate

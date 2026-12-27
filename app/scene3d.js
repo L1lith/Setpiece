@@ -4813,10 +4813,10 @@ function voxelInfinitePlaneHitAtEvent(event, object, anchor, strokeMode = 'place
   };
 }
 
-function voxelHitAtEvent(event, object) {
+function voxelHitAtEvent(event, object, options = null) {
   const ray = voxelLocalRayAtEvent(event, object);
   if (!ray) return null;
-  const blockHit = voxelRaycast(object.voxel, ray.origin, ray.direction);
+  const blockHit = voxelRaycast(object.voxel, ray.origin, ray.direction, options || undefined);
   const wallsFirst = object.boundaryWallsFirst === true;
   let hit;
   if (wallsFirst) {
@@ -5118,8 +5118,8 @@ function initVoxelStudio() {
       requestRender(1);
       return true;
     },
-    voxelHitAt(event, object) {
-      return voxelHitAtEvent(event, object);
+    voxelHitAt(event, object, options = null) {
+      return voxelHitAtEvent(event, object, options);
     },
     voxelPlaneAnchor(hit, object) {
       return voxelPlaneAnchorAt(hit, object);

@@ -394,7 +394,7 @@ export function placeVoxelCells(volume, cells, {
   replace = true,
   onlyEmpty = false,
 } = {}) {
-  if (!cells || !cells.length) return { volume, localOffset: [0, 0, 0], shift: [0, 0, 0], changed: false };
+  if (!cells || !cells.length) return { volume, localOffset: [0, 0, 0], shift: [0, 0, 0], changed: false, added: [] };
   const normalizedCoordinates = cells.map((cell) => [
     Math.trunc(Number(Array.isArray(cell) ? cell[0] : cell.x) || 0),
     Math.trunc(Number(Array.isArray(cell) ? cell[1] : cell.y) || 0),
@@ -432,6 +432,7 @@ export function placeVoxelCells(volume, cells, {
   if (!grown.resized && targets.size <= 64) {
     const nextCells = baseCells.slice();
     const touched = [];
+    const added = [];
     let changed = false;
     for (const target of targets.values()) {
       const index = lowerBoundCell(nextCells, target.x, target.y, target.z);
@@ -443,19 +444,23 @@ export function placeVoxelCells(volume, cells, {
       const next = { x: target.x, y: target.y, z: target.z, c: safeColor };
       if (storedShape) next.s = storedShape;
       if (existing) nextCells[index] = next;
-      else nextCells.splice(index, 0, next);
+      else {
+        nextCells.splice(index, 0, next);
+        added.push([target.x, target.y, target.z]);
+      }
       touched.push([target.x, target.y, target.z]);
       changed = true;
     }
     if (!changed) {
-      return { volume, localOffset: grown.localOffset, shift: grown.shift, changed: false };
+      return { volume, localOffset: grown.localOffset, shift: grown.shift, changed: false, added: [] };
     }
     const out = { ...working, cells: nextCells };
     recordEditInfo(out, volume, { cells: touched, mixed: shapeCode !== 'cube' });
-    return { volume: out, localOffset: grown.localOffset, shift: grown.shift, changed: true };
+    return { volume: out, localOffset: grown.localOffset, shift: grown.shift, changed: true, added };
   }
   const nextCells = [];
   const additions = [];
+  const added = [];
   const touched = [];
   let changed = Boolean(grown.resized);
   for (const cell of baseCells) {
@@ -484,12 +489,13 @@ export function placeVoxelCells(volume, cells, {
     const next = { x: target.x, y: target.y, z: target.z, c: safeColor };
     if (storedShape) next.s = storedShape;
     additions.push(next);
+    added.push([target.x, target.y, target.z]);
     touched.push([target.x, target.y, target.z]);
     changed = true;
   }
   if (!changed) {
     if (grown.resized) recordEditInfo(base, volume, { all: true });
-    return { volume: grown.resized ? base : volume, localOffset: grown.localOffset, shift: grown.shift, changed: Boolean(grown.resized) };
+    return { volume: grown.resized ? base : volume, localOffset: grown.localOffset, shift: grown.shift, changed: Boolean(grown.resized), added: [] };
   }
   let merged = nextCells;
   if (additions.length) {
@@ -502,7 +508,7 @@ export function placeVoxelCells(volume, cells, {
     cells: grown.resized ? null : touched,
     mixed: shapeCode !== 'cube',
   });
-  return { volume: out, localOffset: grown.localOffset, shift: grown.shift, changed: true };
+  return { volume: out, localOffset: grown.localOffset, shift: grown.shift, changed: true, added };
 }
 
 /** Remove cells; never grows the volume. */

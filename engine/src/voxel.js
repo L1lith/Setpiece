@@ -2169,8 +2169,14 @@ function rayPartialShape(shape, cell, indexOrigin, indexDirection) {
 }
 
 /** DDA raycast against the sparse grid in the volume's local centred space. */
-export function voxelRaycast(volume, origin, direction) {
+export function voxelRaycast(volume, origin, direction, options = {}) {
   if (!volume?.cells?.length) return null;
+  const ignored = options?.ignore || null;
+  const isIgnored = ignored
+    ? (typeof ignored === 'function'
+      ? (x, y, z) => ignored(x, y, z)
+      : (x, y, z) => ignored.has(`${x},${y},${z}`))
+    : null;
   const dims = volume.dimensions;
   const cellSize = Math.max(1e-6, Number(volume.cellSize) || 1);
   const half = [dims[0] / 2, dims[1] / 2, dims[2] / 2];
@@ -2262,7 +2268,7 @@ export function voxelRaycast(volume, origin, direction) {
     if (cell[0] < 0 || cell[1] < 0 || cell[2] < 0
       || cell[0] >= dims[0] || cell[1] >= dims[1] || cell[2] >= dims[2]) break;
     const hit = findCell(cell[0], cell[1], cell[2]);
-    if (hit) {
+    if (hit && !(isIgnored && isIgnored(cell[0], cell[1], cell[2]))) {
       const shape = voxelShapeCode(hit);
       if (onlyCubes || shape === 'cube') {
         const distance = guard === 0 ? startT : Math.min(tNext[0], tNext[1], tNext[2]);

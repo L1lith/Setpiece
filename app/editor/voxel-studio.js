@@ -62,11 +62,29 @@ function asCell(cell) {
 }
 
 // Speed only controls how fast Automatic keeps stamping while the mouse is
-// held still. 100% is twelve stamps per second (double the earlier 6/s
-// baseline). The slider spans 5..200% while the number input accepts
-// 0.1..10000% (1200 stamps/s) for very fast stationary pours.
-const BASE_STROKE_CELLS_PER_SECOND = 12;
+// held still. 100% remains twelve stamps per second; below it the curve is
+// quadratic (speed/100)^2 so the 5% slider floor is one stamp every ~33 s
+// instead of the old linear 0.6/s, while 25% = 0.75/s, 50% = 3/s, 100% = 12/s
+// and 200% = 48/s. The numeric input still accepts 0.1..10000% and the very
+// high end caps at 1200 stamps/s to keep the per-frame budget bounded.
+export const BASE_STROKE_CELLS_PER_SECOND = 12;
+export const MAX_AUTO_STROKE_CELLS_PER_SECOND = 1200;
 const MAX_STROKE_SPEED = 10000;
+// Multi-cell Place stamps (sphere/cube radius > 0) record newly created cells
+// and hide them from target raycasts for this short window. A stroke can pass
+// over its own freshly placed dome without the next stamp climbing toward the
+// camera; after the timer expires the cells are targetable again for an
+// intentional double-back or stacked dab.
+const STROKE_SELF_IGNORE_MS = 350;
+export function strokeCellsPerSecond(speed) {
+  const value = Number(speed);
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  const clamped = Math.max(0.1, Math.min(MAX_STROKE_SPEED, value));
+  return Math.min(
+    MAX_AUTO_STROKE_CELLS_PER_SECOND,
+    BASE_STROKE_CELLS_PER_SECOND * Math.pow(clamped / 100, 2),
+  );
+}
 
 function uniqueCells(cells) {
   const seen = new Set();
@@ -1419,12 +1437,33 @@ export function createVoxelStudio(host) {
     if (!result.changed) return false;
     commitVolumeResult(result, { before: stroke.before });
     stroke.changed = true;
-    if (Array.isArray(result.shift) && result.shift.some((value) => value !== 0) && stroke.last) {
-      stroke.last = [
-        stroke.last[0] + result.shift[0],
-        stroke.last[1] + result.shift[1],
-        stroke.last[2] + result.shift[2],
-      ];
+    if (Array.isArray(result.shift) && result.shift.some((value) => value !== 0)) {
+      shiftStrokeRecentCells(stroke, result.shift);
+      if (stroke.last) {
+        stroke.last = [
+          stroke.last[0] + result.shift[0],
+          stroke.last[1] + result.shift[1],
+          stroke.last[2] + result.shift[2],
+        ];
+      }
+    }
+    if (stroke.mode === 'place' && Number(stroke.radius) > 0
+      && Array.isArray(result.added) && result.added.length) {
+      if (!(stroke.recentCells instanceof Map)) stroke.recentCells = new Map();
+      if (!(stroke.ownCells instanceof Set)) stroke.ownCells = new Set();
+      const expiry = performance.now() + STROKE_SELF_IGNORE_MS;
+      for (const cell of result.added) {
+        const x = Array.isArray(cell) ? cell[0] : cell.x;
+        const y = Array.isArray(cell) ? cell[1] : cell.y;
+        const z = Array.isArray(cell) ? cell[2] : cell.z;
+        const key = `${x},${y},${z}`;
+        stroke.ownCells.add(key);
+        stroke.recentCells.set(key, expiry);
+      }
+      // A continuous stroke keeps refreshing its own-cell timer so slow drags
+      // still pass through earlier dabs; stopping for STROKE_SELF_IGNORE_MS
+      // lets those cells become valid movement targets again (double back).
+      for (const key of stroke.recentCells.keys()) stroke.recentCells.set(key, expiry);
     }
     return true;
   }
@@ -1434,14 +1473,62 @@ export function createVoxelStudio(host) {
     return { shape: state.brushShape, radius: state.brushRadius, axis: state.brushAxis };
   }
 
+  function strokeRecentOptions(stroke, { ignoreOwn = false } = {}) {
+    const recent = stroke?.recentCells;
+    if (!recent?.size && !stroke?.ownCells?.size) return null;
+    const now = performance.now();
+    // Continuous pointer movement keeps the whole stroke's added cells hidden,
+    // even when a slow drag takes longer than the timer for an early dab.
+    // Pausing for STROKE_SELF_IGNORE_MS lets movement target the stroke's own
+    // cells again for an intentional double-back, and stationary Automatic
+    // always passes ignoreOwn so holding never climbs its own output.
+    const activeMove = (now - Number(stroke?.lastMoveAt || 0)) < STROKE_SELF_IGNORE_MS;
+    const own = ignoreOwn || activeMove ? stroke?.ownCells : null;
+    if (!recent?.size && !own?.size) return null;
+    let ignore = null;
+    if (recent?.size) {
+      for (const [key, expiry] of recent) {
+        if (expiry > now) {
+          if (!ignore) ignore = new Set();
+          ignore.add(key);
+        } else {
+          recent.delete(key);
+        }
+      }
+    }
+    if (own?.size) {
+      if (!ignore) ignore = new Set();
+      for (const key of own) ignore.add(key);
+    }
+    return ignore ? { ignore } : null;
+  }
+
+  function shiftStrokeRecentCells(stroke, shift) {
+    if (!Array.isArray(shift) || !shift.some((value) => value !== 0)) return;
+    const moveKey = (key) => {
+      const [x, y, z] = key.split(',').map(Number);
+      return `${x + shift[0]},${y + shift[1]},${z + shift[2]}`;
+    };
+    if (stroke?.recentCells?.size) {
+      const moved = new Map();
+      for (const [key, expiry] of stroke.recentCells) moved.set(moveKey(key), expiry);
+      stroke.recentCells = moved;
+    }
+    if (stroke?.ownCells?.size) {
+      const moved = new Set();
+      for (const key of stroke.ownCells) moved.add(moveKey(key));
+      stroke.ownCells = moved;
+    }
+  }
+
   function strokeHitAt(stroke, event, obj) {
     if (stroke?.planeAnchor && host.voxelInfinitePlaneHit) {
       return host.voxelInfinitePlaneHit(event, obj, stroke.planeAnchor, stroke.mode);
     }
-    return host.voxelHitAt(event, obj);
+    return host.voxelHitAt(event, obj, strokeRecentOptions(stroke));
   }
 
-  function resolveStrokeTarget(stroke, { lockPlane = true } = {}) {
+  function resolveStrokeTarget(stroke, { lockPlane = true, ignoreOwn = false } = {}) {
     const obj = object();
     if (!obj || !stroke?.pointer) return null;
     const pointerEvent = {
@@ -1451,7 +1538,7 @@ export function createVoxelStudio(host) {
     };
     const hit = lockPlane
       ? strokeHitAt(stroke, pointerEvent, obj)
-      : host.voxelHitAt(pointerEvent, obj);
+      : host.voxelHitAt(pointerEvent, obj, strokeRecentOptions(stroke, { ignoreOwn }));
     if (!hit) return null;
     state.hover = hit;
     const target = stroke.mode === 'place'
@@ -1492,6 +1579,9 @@ export function createVoxelStudio(host) {
       shape: settings.shape,
       radius: settings.radius,
       axis: settings.axis,
+      recentCells: new Map(),
+      ownCells: new Set(),
+      lastMoveAt: performance.now(),
       frame: 0,
     };
     // A click always stamps exactly one block at the clicked face in every
@@ -1724,6 +1814,7 @@ export function createVoxelStudio(host) {
       targets.push(target.slice());
     }
     stroke.prevPointer = { ...currentPointer };
+    stroke.lastMoveAt = performance.now();
     if (lastHit) state.hover = lastHit;
     if (!targets.length) return true;
     stroke.last = targets[targets.length - 1].slice();
@@ -1744,7 +1835,7 @@ export function createVoxelStudio(host) {
     const dt = Math.max(4, Math.min(250, now - previous));
     stroke.lastTime = now;
     const speed = Math.max(0.1, Math.min(MAX_STROKE_SPEED, Number(stroke.speed) || 100));
-    const cellsPerSecond = BASE_STROKE_CELLS_PER_SECOND * (speed / 100);
+    const cellsPerSecond = strokeCellsPerSecond(speed);
     // Movement resets the budget in handlePointerMove, so this accumulator only
     // advances while the pointer is held still.
     stroke.speedBudget = Math.min(120, (stroke.speedBudget || 0) + cellsPerSecond * (dt / 1000));
@@ -1752,7 +1843,11 @@ export function createVoxelStudio(host) {
     while (stroke.speedBudget >= 1 && state.stroke === stroke) {
       // Stationary Automatic keeps pouring against live geometry (building
       // outward or digging deeper) rather than repeating the locked plane cell.
-      const resolved = resolveStrokeTarget(stroke, { lockPlane: false });
+      // Stationary Automatic never climbs the cells it just placed, even after
+      // the short movement ignore timer expires: hold produces one dab per
+      // target, while pointer movement can double back over those cells once
+      // their timer has elapsed.
+      const resolved = resolveStrokeTarget(stroke, { lockPlane: false, ignoreOwn: true });
       if (!resolved) {
         stroke.speedBudget = 0;
         break;
@@ -1805,7 +1900,7 @@ export function createVoxelStudio(host) {
           state.stroke.lastTime = performance.now();
         }
       }
-      if (state.stroke?.planeAnchor) {
+      if (state.stroke && (state.stroke.planeAnchor || state.stroke.recentCells?.size)) {
         const locked = strokeHitAt(state.stroke, event, obj);
         if (locked) hit = locked;
       }
