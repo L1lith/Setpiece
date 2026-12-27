@@ -871,13 +871,17 @@ function syntheticChestElements() {
   const face = (uv, texture = '#chest') => ({ uv, texture });
   return [
     {
-      from: [1, 0, 1], to: [15, 10, 15],
+      // Body ends at the lid seam. The reference chest boxes overlap one
+      // pixel (0..10 and 9..14) and the chest renderer resolves that with its
+      // own part transform; a single merged mesh with coplanar faces z-fights
+      // across the seam (the ender chest's dark body vs green lid made the
+      // speckling obvious). Store an exact seam and drop the hidden body top.
+      from: [1, 0, 1], to: [15, 9, 15],
       faces: {
         north: face([14, 10.75, 10.5, 8.25]),
         east: face([3.5, 10.75, 0, 8.25]),
         south: face([7, 10.75, 3.5, 8.25]),
         west: face([10.5, 10.75, 7, 8.25]),
-        up: face([10.5, 4.75, 7, 8.25]),
         down: face([7, 8.25, 3.5, 4.75]),
       },
     },
@@ -889,7 +893,6 @@ function syntheticChestElements() {
         south: face([7, 4.75, 3.5, 3.5]),
         west: face([10.5, 4.75, 7, 3.5]),
         up: face([10.5, 0, 7, 3.5]),
-        down: face([7, 3.5, 3.5, 0]),
       },
     },
     {
@@ -897,7 +900,6 @@ function syntheticChestElements() {
       faces: {
         north: face([1.5, 1.25, 1, 0.25]),
         east: face([0.25, 1.25, 0, 0.25]),
-        south: face([0.75, 1.25, 0.25, 0.25]),
         west: face([1, 1.25, 0.75, 0.25]),
         up: face([1.25, 0, 0.75, 0.25]),
         down: face([0.75, 0.25, 0.25, 0]),
@@ -1375,6 +1377,15 @@ export function compileBlockModel(layers, blockId, { tint = null } = {}) {
   if (!layers?.length || !blockId) return null;
   let id = String(blockId);
   if (!id.includes(':')) id = `minecraft:${id}`;
+  const bareId = id.replace(/^[^:]+:/, '');
+  if (/^(chipped_|damaged_)?anvil$/.test(bareId)) {
+    // The bundled Invictus anvil is near-black (avg 30/255) with transparent
+    // damaged-top edges and reads as a dark lump/wireframe in the voxel view;
+    // the vanilla base template is the readable iron anvil. Uploaded packs
+    // still override it because only the built-in Invictus layer is skipped.
+    const withoutInvictus = layers.filter((layer) => !(layer.builtin && layer.id === 'invictus'));
+    if (withoutInvictus.length) layers = withoutInvictus;
+  }
   if (isDoorBlock(id)) {
     const door = compileDoorModel(layers, id);
     if (door) return door;

@@ -3198,7 +3198,7 @@ Each of these was a real bug. Do not reintroduce them.
        scrollbar to a sliver); the check asserts every entry exists, row 2
        starts at least 2 px below row 1's bottom and scrolling reaches the last
        block.
-     - Measured by `tools/voxel-blocks-check.mjs` (62 assertions): bundled pack
+     - Measured by `tools/voxel-blocks-check.mjs` (63 assertions): bundled pack
        1206 blocks / 924 referenced texture files, Java and Bedrock parser
        probes, block-ID schema round-trip, tint/skip-colour rules, UV
        orientation on every cube face, full-list scrolling/non-overlap, custom
@@ -3248,7 +3248,14 @@ Each of these was a real bug. Do not reintroduce them.
        cell above), taking the first layer whose state resolves both halves
        because Invictus omits some `*_door_top` models while its textures still
        override the faces; chests use the body/lid/latch UV unwrap from
-       `entity/chest/{normal,trapped,ender}`;
+       `entity/chest/{normal,trapped,ender}` with an exact seam at y=9/16 (the
+       reference boxes overlap one pixel and z-fight in a merged mesh; hidden
+       body-top, lid-bottom and latch-back faces are omitted, which removed the
+       speckled seam on the ender chest); anvils (`anvil`, `chipped_anvil`,
+       `damaged_anvil`) skip the built-in Invictus layer and use the readable
+       vanilla base template/textures (Invictus's anvil base averages 30/255
+       with transparent damaged-top edges and read as a dark wireframe lump;
+       uploaded packs still override it);
        bells append a bell body (posts/bar frames only exist in the block
        model) using the bell textures; signs build board/post/chain
        silhouettes from matching wood planks; banners use the colour's wool;
@@ -3281,10 +3288,10 @@ Each of these was a real bug. Do not reintroduce them.
        cell boundary and facing a full opaque neighbour are culled by their
        transformed normal/positions, fixing z-fighting where bed/stairs/rail
        bottoms sat coplanar with the floor.
-     - `tools/voxel-blocks-check.mjs` (62 assertions) covers the compiler
+     - `tools/voxel-blocks-check.mjs` (63 assertions) covers the compiler
        shapes (rails, two-block beds in two colours, two-block doors, bells,
-       stairs, fences, chests, signs, banners, conduit, campfires, pots, heads,
-       heavy core), multipart defaults, boundary culling, transparent per-block
+       stairs, fences, seam-clean chests, anvils and top variants, signs,
+       banners, conduit, campfires, pots, heads, heavy core), multipart defaults, boundary culling, transparent per-block
        grouping, animated strip cropping, water tint, and live gallery
        CPU/WebGL2 parity. Limits: multi-block door/bed extension is visual
        only — the voxel cell/collider footprint stays the anchor cell and a
@@ -5235,7 +5242,7 @@ interpretable.
   MAE 0.19, 0.23 % over 48). The comparison draws `#view`, `#gl-view` and
   `#overlay-view` inside the render frame; a headless page screenshot can return
   a blank desynchronized `#view` after a renderer switch.
-- Voxel block/texture-pack checks: `node tools/voxel-blocks-check.mjs` (62
+- Voxel block/texture-pack checks: `node tools/voxel-blocks-check.mjs` (63
   assertions) covers Java/Bedrock pack parsing, block IDs vs arbitrary colour
   palette values, per-face tiles, grayscale-only biome tints and Minecraft face
   UV orientation, the bundled Invictus manifest/license/texture files, the full

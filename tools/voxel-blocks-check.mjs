@@ -285,6 +285,9 @@ check(sampleFence && sampleFence.fullCube === false && sampleFence.quads.length 
 const sampleChest = compileBlockModel(modelLayers, 'minecraft:chest');
 const sampleTrappedChest = compileBlockModel(modelLayers, 'minecraft:trapped_chest');
 const sampleEnderChest = compileBlockModel(modelLayers, 'minecraft:ender_chest');
+const sampleAnvil = compileBlockModel(modelLayers, 'minecraft:anvil');
+const sampleChippedAnvil = compileBlockModel(modelLayers, 'minecraft:chipped_anvil');
+const sampleDamagedAnvil = compileBlockModel(modelLayers, 'minecraft:damaged_anvil');
 const sampleSign = compileBlockModel(modelLayers, 'minecraft:oak_sign');
 const sampleWallSign = compileBlockModel(modelLayers, 'minecraft:oak_wall_sign');
 const sampleHangingSign = compileBlockModel(modelLayers, 'minecraft:oak_hanging_sign');
@@ -296,10 +299,16 @@ const sampleZombieHead = compileBlockModel(modelLayers, 'minecraft:zombie_head')
 const samplePot = compileBlockModel(modelLayers, 'minecraft:decorated_pot');
 const sampleCampfire = compileBlockModel(modelLayers, 'minecraft:campfire');
 const sampleSoulCampfire = compileBlockModel(modelLayers, 'minecraft:soul_campfire');
-check(sampleChest && sampleChest.fullCube === false && sampleChest.quads.length === 18
+check(sampleChest && sampleChest.fullCube === false && sampleChest.quads.length === 15
   && sampleChest.quads.every((quad) => quad.textureRef.includes('entity/chest/normal'))
   && sampleChest.bounds[5] < 1 && sampleChest.bounds[4] > 0.8,
-'chests compile the synthetic body/lid/latch with the entity chest atlas');
+'chests compile the synthetic body/lid/latch with an exact seam and no hidden overlap faces');
+check(sampleAnvil && sampleAnvil.fullCube === false && sampleAnvil.quads.length === 21
+  && sampleAnvil.quads.every((quad) => quad.textureRef.includes('builtin:base/'))
+  && sampleAnvil.quads.some((quad) => quad.textureRef.includes('anvil_top'))
+  && sampleChippedAnvil?.quads?.some((quad) => quad.textureRef.includes('chipped_anvil_top'))
+  && sampleDamagedAnvil?.quads?.some((quad) => quad.textureRef.includes('damaged_anvil_top')),
+'anvils use the readable vanilla base template and top variants instead of the near-black Invictus anvil');
 check(sampleTrappedChest?.quads?.[0]?.textureRef.includes('entity/chest/trapped')
   && sampleEnderChest?.quads?.[0]?.textureRef.includes('entity/chest/ender'),
 'trapped and ender chests select their own entity textures');
