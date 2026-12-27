@@ -24,6 +24,8 @@ import {
   voxelMeshPacked,
   voxelMeshGroups,
   voxelRequiresGroups,
+  voxelChunkEligible,
+  voxelChunkMeshPacked,
   packVoxelGroupAttributes,
 } from '../engine/src/voxel.js';
 import {
@@ -433,6 +435,67 @@ check(grassSingleBits > 0 && grassPairBits > 0 && grassPairBits < grassSingleBit
   && glazedGeometryBits > 0 && glazedRegionBits > glazedGeometryBits
   && glazedBlockBits > glazedGeometryBits,
   `adjacent full-cube models suppress shared plane edges in edges mode while regions/blocks keep boundaries (${JSON.stringify({ grassSingleBits, grassPairBits, grassPairBlockBits, glazedGeometryBits, glazedRegionBits, glazedBlockBits })})`);
+
+// Full-cube model geometry with overlays (grass) used to emit all ten model
+// quads for every cell in the grouped mesher because same-model cutout
+// neighbours were not culled. A 2x2x2 grass cube has 24 base surface faces
+// plus 16 side-overlay faces, not 80. Large grass volumes then use the same
+// greedy chunk path as plain cubes, with overlays merged per plane and drawn
+// after the base quads (no NaN corners; real packed geometry).
+const grassCubeCells = [];
+for (let z = 0; z < 2; z++) for (let y = 0; y < 2; y++) for (let x = 0; x < 2; x++) {
+  grassCubeCells.push({ x, y, z, c: 0 });
+}
+const grassCubeVolume = {
+  dimensions: [2, 2, 2],
+  palette: ['minecraft:grass_block'],
+  cells: grassCubeCells,
+  cellSize: 1,
+};
+const grassCubeTable = buildVoxelBlockTable(grassCubeVolume, grassDefs, null);
+const grassCubeGroups = voxelMeshGroups(grassCubeVolume, { blockTable: grassCubeTable });
+check(grassCubeGroups.faces === 40 && grassCubeGroups.groups.length === 1
+  && grassCubeTable[0]?.fullCubeGeometry === true,
+`grouped full-cube grass culls same-model touching faces instead of emitting ten quads per cell (${JSON.stringify({ faces: grassCubeGroups.faces, quads: grassCubeTable[0]?.quads?.length })})`);
+
+const grassSlabCells = [];
+for (let z = 0; z < 24; z++) for (let y = 0; y < 6; y++) for (let x = 0; x < 24; x++) {
+  grassSlabCells.push({ x, y, z, c: 0 });
+}
+const grassSlabVolume = {
+  dimensions: [24, 6, 24],
+  palette: ['minecraft:grass_block'],
+  cells: grassSlabCells,
+  cellSize: 1,
+};
+const grassSlabTable = buildVoxelBlockTable(grassSlabVolume, grassDefs, null);
+check(voxelChunkEligible(grassSlabVolume, 16)
+  && voxelRequiresGroups(grassSlabVolume, grassSlabTable) === true
+  && voxelRequiresGroups(grassSlabVolume, grassSlabTable, { chunkOverlays: true }) === false,
+`full-cube grass overlays route to chunks only when the chunk mesher is available (${JSON.stringify({ eligible: voxelChunkEligible(grassSlabVolume, 16), grouped: voxelRequiresGroups(grassSlabVolume, grassSlabTable), chunked: voxelRequiresGroups(grassSlabVolume, grassSlabTable, { chunkOverlays: true }) })})`);
+const grassSlabGroups = voxelMeshGroups(grassSlabVolume, { blockTable: grassSlabTable });
+let grassSlabChunkFaces = 0;
+let grassSlabChunkVerts = 0;
+let grassSlabChunkAlpha = 0;
+let grassSlabChunkNaN = 0;
+for (let cx = 0; cx < 2; cx++) for (let cy = 0; cy < 1; cy++) for (let cz = 0; cz < 2; cz++) {
+  const chunk = voxelChunkMeshPacked(grassSlabVolume, { cx, cy, cz }, 16, { blockTable: grassSlabTable });
+  grassSlabChunkFaces += chunk.faces;
+  grassSlabChunkVerts += chunk.vertexCount;
+  grassSlabChunkAlpha = Math.max(grassSlabChunkAlpha, chunk.alphaMode || 0);
+  for (let i = 0; i < chunk.data.length; i++) if (!Number.isFinite(chunk.data[i])) grassSlabChunkNaN += 1;
+}
+const grassSlabBaseTable = [{ ...grassSlabTable[0], fullCube: true, fullCubeGeometry: false, quads: null }];
+let grassSlabBaseFaces = 0;
+for (let cx = 0; cx < 2; cx++) for (let cz = 0; cz < 2; cz++) {
+  grassSlabBaseFaces += voxelChunkMeshPacked(grassSlabVolume, { cx, cy: 0, cz }, 16, { blockTable: grassSlabBaseTable }).faces;
+}
+check(grassSlabChunkFaces > grassSlabBaseFaces
+  && grassSlabChunkFaces < grassSlabGroups.faces / 8
+  && grassSlabChunkVerts === grassSlabChunkFaces * 6
+  && grassSlabChunkNaN === 0
+  && grassSlabChunkAlpha === (grassSlabTable[0].renderType === 'cutout' ? 1 : 0),
+`chunked full-cube grass emits finite, greedily merged overlay quads after the base faces (${JSON.stringify({ groups: grassSlabGroups.faces, chunks: grassSlabChunkFaces, baseOnly: grassSlabBaseFaces, verts: grassSlabChunkVerts, alpha: grassSlabChunkAlpha, nan: grassSlabChunkNaN })})`);
 // Greedy meshing merges large all-cube planes into rectangles. Those rectangle
 // borders must not be outlined: only real plane edges (outer boundary or hole)
 // may emit geometry outline bits, while a colour change keeps region bits.
@@ -861,6 +924,69 @@ try {
     `CPU and WebGL2 agree on the textured grass cube (${JSON.stringify(grassCmp)})`);
   check(grassCmp.green > 500 && grassCmp.brown > 500,
     `grass top is biome-tinted green and sides stay textured brown (${JSON.stringify(grassCmp)})`);
+
+  // A volume large enough for the retained chunk path keeps the same grass
+  // top tint and side fringe as the grouped CPU reference. The retained path
+  // must report chunks (not one grouped draw) and finite geometry.
+  const chunkGrassInfo = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    const snap = await ed.sceneSnapshot();
+    const obj = snap.doc.objects.find((entry) => entry.kind === 'voxel');
+    const cells = [];
+    for (let z = 0; z < 24; z++) for (let y = 0; y < 6; y++) for (let x = 0; x < 24; x++) {
+      cells.push({ x, y, z, c: 0 });
+    }
+    obj.voxel = { dimensions: [24, 6, 24], palette: ['minecraft:grass_block'], cells, cellSize: 1 };
+    obj.size = [24, 6, 24];
+    ed.exitVoxelStudio?.();
+    await ed.loadSceneSnapshot(snap);
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    ed.setRendererMode('webgl2');
+    ed.setRenderMode('editor');
+    ed.setVoxelOutlineMode('off');
+    ed.setViewMode('orbit');
+    ed.home();
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    ed.setTarget(0, 0, 0);
+    ed.setView(-28, 22, 1.55);
+    for (let i = 0; i < 150; i++) {
+      const state = ed.voxelTextureState();
+      if (!state.loading && state.layers >= 3) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    ed.setVoxelAnimationTime(0);
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    const m = ed.measure();
+    return {
+      id: obj.id,
+      chunks: m.renderer?.gl?.voxelChunks || 0,
+      builds: m.renderer?.gl?.voxelChunkBuilds || 0,
+      info: ed.voxelInfo(obj.id),
+      retained: Boolean(m.render?.retained),
+      draws: m.render?.draws || 0,
+    };
+  });
+  const chunkGrassGl = await capture('grass-chunks-gl2.png');
+  await page.evaluate(async () => {
+    window.__scene3d.setRendererMode('cpu');
+    window.__scene3d.setVoxelAnimationTime(0);
+    await new Promise((r) => setTimeout(r, 1400));
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  });
+  const chunkGrassCpu = await capture('grass-chunks-cpu.png');
+  const chunkGrassCmp = compare(chunkGrassGl, chunkGrassCpu);
+  metrics.chunkGrassParity = chunkGrassCmp;
+  check(chunkGrassInfo.chunks > 0 && chunkGrassInfo.retained && chunkGrassInfo.draws === 1
+    && chunkGrassInfo.info.faces > 0 && chunkGrassInfo.info.vertices === chunkGrassInfo.info.faces * 6
+    && chunkGrassCmp.mae < 8 && chunkGrassCmp.pctOver < 3
+    && chunkGrassCmp.green > 3000 && chunkGrassCmp.brown > 3000,
+  `large grass volume uses merged chunk overlays and matches the CPU grouped reference (${JSON.stringify({ info: chunkGrassInfo, parity: chunkGrassCmp })})`);
+  await page.evaluate(async (id) => {
+    const ed = window.__scene3d;
+    ed.setRendererMode('webgl2');
+    ed.enterVoxelStudio(id);
+    await new Promise((resolve) => setTimeout(resolve, 700));
+  }, chunkGrassInfo.id);
 
   // Upload a custom Java pack through the real file input.
   const fileInput = await page.$('#voxel-pack-file');

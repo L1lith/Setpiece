@@ -221,18 +221,40 @@ function faceNameFromNormal(normal) {
   return normal[2] >= 0 ? 'front' : 'back';
 }
 
+function modelFaceQuadFor(render, name) {
+  if (!name) return null;
+  const quads = Array.isArray(render?.quads) ? render.quads
+    : (Array.isArray(render?.model?.quads) ? render.model.quads : null);
+  if (!quads?.length) return null;
+  return quads.find((quad) => quad && quad.face === name) || null;
+}
+
 function tileForRender(render, faceName, normal = null) {
-  if (!render?.tiles) return -1;
-  const name = faceName && render.tiles[faceName] != null ? faceName : (normal ? faceNameFromNormal(normal) : null);
-  if (!name) return -1;
-  const tile = render.tiles[name];
-  return Number.isInteger(tile) && tile >= 0 ? tile : -1;
+  if (render?.tiles) {
+    const name = faceName && render.tiles[faceName] != null ? faceName : (normal ? faceNameFromNormal(normal) : null);
+    if (name) {
+      const tile = render.tiles[name];
+      if (Number.isInteger(tile) && tile >= 0) return tile;
+      // Full-cube model geometry (grass top overlay variants, for example)
+      // keeps its base faces in entry.quads rather than the legacy tiles map.
+      const quad = modelFaceQuadFor(render, name);
+      if (quad && Number.isInteger(quad.tile) && quad.tile >= 0) return quad.tile;
+    }
+  }
+  return -1;
 }
 
 function tintForRender(render, faceName, normal = null) {
-  if (!render?.tints) return null;
-  const name = faceName && render.tints[faceName] ? faceName : (normal ? faceNameFromNormal(normal) : null);
-  return name ? (render.tints[name] || null) : null;
+  if (render?.tints) {
+    const name = faceName && render.tints[faceName] ? faceName : (normal ? faceNameFromNormal(normal) : null);
+    if (name) {
+      const tint = render.tints[name];
+      if (tint) return tint;
+      const quad = modelFaceQuadFor(render, name);
+      if (quad?.tint) return quad.tint;
+    }
+  }
+  return null;
 }
 
 function legacyRenderForValue(value) {
@@ -1722,20 +1744,133 @@ function neighborCell(cellMap, cell, normal) {
   return cellMap.get(groupCellKey(cell.x + normal[0], cell.y + normal[1], cell.z + normal[2])) || null;
 }
 
+const modelOverlayPlanCache = new WeakMap();
+function modelOverlayPlan(entry) {
+  if (!entry || typeof entry !== 'object') return { valid: false, overlays: null };
+  if (modelOverlayPlanCache.has(entry)) return modelOverlayPlanCache.get(entry);
+  const quads = entry.quads;
+  if (!Array.isArray(quads) || !quads.length) {
+    const invalid = { valid: false, overlays: null };
+    modelOverlayPlanCache.set(entry, invalid);
+    return invalid;
+  }
+  const byFace = new Map();
+  let valid = true;
+  for (const quad of quads) {
+    const normal = quad?.normal || [0, 0, 0];
+    const axis = Math.abs(normal[0]) >= Math.abs(normal[1]) && Math.abs(normal[0]) >= Math.abs(normal[2])
+      ? 0 : (Math.abs(normal[1]) >= Math.abs(normal[2]) ? 1 : 2);
+    const sign = normal[axis] >= 0 ? 1 : -1;
+    const boundary = sign > 0 ? 1 : 0;
+    const positions = quad?.positions || [];
+    const tangent = [0, 1, 2].filter((item) => item !== axis);
+    let fullFace = positions.length === 4;
+    if (fullFace) {
+      const min = [Infinity, Infinity];
+      const max = [-Infinity, -Infinity];
+      for (const corner of positions) {
+        if (Math.abs(corner[axis] - boundary) > 1e-4) { fullFace = false; break; }
+        for (let t = 0; t < 2; t++) {
+          const value = corner[tangent[t]];
+          if (value < min[t]) min[t] = value;
+          if (value > max[t]) max[t] = value;
+        }
+      }
+      if (fullFace) {
+        fullFace = Math.abs(min[0]) < 1e-4 && Math.abs(max[0] - 1) < 1e-4
+          && Math.abs(min[1]) < 1e-4 && Math.abs(max[1] - 1) < 1e-4;
+      }
+    }
+    if (!fullFace) { valid = false; break; }
+    const faceName = quad.face || faceNameFromNormal(normal);
+    let state = byFace.get(faceName);
+    if (!state) {
+      state = { baseSeen: false, overlays: [] };
+      byFace.set(faceName, state);
+    }
+    if (!state.baseSeen) {
+      state.baseSeen = true;
+      continue;
+    }
+    const tile = Number.isInteger(quad.tile) ? quad.tile : -1;
+    const tint = quad.tint || null;
+    state.overlays.push({
+      tile,
+      tint,
+      colour: tint || entry.color || [1, 1, 1],
+      flags: (tile >= 0 ? 1 : 0) | (tint ? 4 : 0),
+    });
+  }
+  if (valid && byFace.size < 6) valid = false;
+  const overlays = new Map();
+  if (valid) {
+    for (const [faceName, state] of byFace) {
+      if (state.overlays.length) overlays.set(faceName, state.overlays);
+    }
+  }
+  const plan = { valid, overlays };
+  modelOverlayPlanCache.set(entry, plan);
+  return plan;
+}
+
+const chunkEligibleCache = new WeakMap();
+export function voxelChunkEligible(volume, chunkSize = 32) {
+  if (!volume || typeof volume !== 'object') return false;
+  const cached = chunkEligibleCache.get(volume);
+  if (cached && cached.chunkSize === chunkSize) return cached.eligible;
+  const cells = volume.cells || [];
+  const dims = volume.dimensions || [0, 0, 0];
+  let eligible = cells.length >= GREEDY_MIN_CELLS
+    && (dims[0] > chunkSize || dims[1] > chunkSize || dims[2] > chunkSize);
+  if (eligible) {
+    for (const cell of cells) {
+      if (cell.s && !shapeIsCube(voxelShapeCode(cell))) { eligible = false; break; }
+    }
+  }
+  chunkEligibleCache.set(volume, { chunkSize, eligible });
+  return eligible;
+}
+
 /**
- * Whether a volume needs the general grouped mesher. Plain opaque full-cube
- * blocks (and legacy shapes using them) keep the fast greedy/chunk path; any
- * non-cube model or transparent block goes through grouped meshes so opaque
- * blocks stay in the opaque buffer and each transparent block gets its own
- * mesh, draw order and alpha mode.
+ * Whether a volume needs the general grouped mesher. Plain opaque/cutout
+ * full-cube blocks (including full-cube model geometry with full-face overlays,
+ * such as grass top variants) keep the fast greedy/chunk path when
+ * `chunkOverlays` is enabled; any non-cube model or translucent block goes
+ * through grouped meshes so opaque blocks stay in the opaque buffer and each
+ * transparent block gets its own mesh, draw order and alpha mode.
  */
-export function voxelRequiresGroups(volume, blockTable) {
+export function voxelRequiresGroups(volume, blockTable, { chunkOverlays = false } = {}) {
   if (!volume || !Array.isArray(blockTable)) return false;
+  const needsGroups = (entry) => {
+    if (!entry) return false;
+    const renderType = entry.renderType || 'opaque';
+    if (renderType === 'translucent' || entry.translucent === true) return true;
+    if (entry.model && entry.fullCube === false) {
+      if (chunkOverlays && entry.fullCubeGeometry === true
+        && (renderType === 'opaque' || renderType === 'cutout')) {
+        const plan = modelOverlayPlan(entry);
+        if (plan.valid) return false;
+      }
+      return true;
+    }
+    // Legacy/plain cube entries: cutout/translucent transparency keeps the
+    // established grouped path (per-block draw, alpha mode, face culling rule);
+    // only full-cube model geometry with full-face overlays opts into chunks.
+    return renderType !== 'opaque';
+  };
+  // Palette entries are normally a handful even when the library's full block
+  // table has over a thousand entries. Check the palette first so a 40k-cell
+  // scene of plain cubes does not rescan every cell on every render.
+  const paletteLength = Math.min(volume.palette?.length || 0, blockTable.length);
+  let any = false;
+  for (let index = 0; index < paletteLength; index++) {
+    if (needsGroups(blockTable[index])) { any = true; break; }
+  }
+  // The palette can keep unused block IDs from earlier brushes; scan the cells
+  // only when a palette entry could require grouping.
+  if (!any) return false;
   for (const cell of volume.cells || []) {
-    const entry = blockTable[cell.c];
-    if (!entry) continue;
-    if ((entry.renderType || 'opaque') !== 'opaque') return true;
-    if (entry.model && entry.fullCube === false) return true;
+    if (needsGroups(blockTable[cell.c])) return true;
   }
   return false;
 }
@@ -1812,7 +1947,16 @@ export function voxelMeshGroups(volume, options = {}) {
           ));
           if (neighbour && isFullCubeCell(neighbour)) {
             const nEntry = entryForCell(neighbour);
-            if ((nEntry?.renderType || 'opaque') === 'opaque') continue;
+            const nRenderType = nEntry?.renderType || 'opaque';
+            const currentRenderType = entry.renderType || 'opaque';
+            // A touching face inside the same full-cube model block (grass top
+            // overlay variants, for example) is hidden just like the fast cube
+            // path hides opaque neighbours. Without the same-value cutout case,
+            // every grass cell emitted all ten model quads (base six plus four
+            // side overlays), so a 39k-cell terrain produced 392,440 faces and
+            // multi-second frames instead of ~surface faces.
+            if (nRenderType === 'opaque') continue;
+            if (currentRenderType !== 'opaque' && nEntry?.value === entry.value) continue;
           }
         }
         let masks = [0, 0];
@@ -2110,7 +2254,7 @@ export function voxelChunkMeshPacked(volume, chunk, chunkSize = 32, options = {}
   const ch = Math.min(chunkSize, dims[1] - y0);
   const cd = Math.min(chunkSize, dims[2] - z0);
   if (cw <= 0 || ch <= 0 || cd <= 0) {
-    return { data: new Float32Array(0), vertexCount: 0, triangleCount: 0, faces: 0, voxels: 0 };
+    return { data: new Float32Array(0), vertexCount: 0, triangleCount: 0, faces: 0, alphaMode: 0, voxels: 0 };
   }
   const sx = cw + 2;
   const sy = ch + 2;
@@ -2143,7 +2287,7 @@ export function voxelChunkMeshPacked(volume, chunk, chunkSize = 32, options = {}
     }
   }
   if (!chunkCells.length) {
-    return { data: new Float32Array(0), vertexCount: 0, triangleCount: 0, faces: 0, voxels: 0 };
+    return { data: new Float32Array(0), vertexCount: 0, triangleCount: 0, faces: 0, alphaMode: 0, voxels: 0 };
   }
   const palette = Array.isArray(volume.palette) ? volume.palette : [];
   const paletteKeys = palette.map((value) => voxelValueKey(value));
@@ -2152,6 +2296,16 @@ export function voxelChunkMeshPacked(volume, chunk, chunkSize = 32, options = {}
   const paletteColors = palette.map((value, index) => (
     paletteRenders[index]?.color || voxelColorChannels(isVoxelColorValue(value) ? value : '#ffffff', '#ffffff')
   ));
+  // Full-cube model geometry can carry extra coplanar full-face quads (the
+  // grass side overlay). The base cube faces stay in the greedy pass; each
+  // exposed cell face emits its overlay quads after the base quads so cutout
+  // alpha blends over the base side texture.
+  const paletteOverlays = paletteRenders.map((entry) => (
+    entry && entry.fullCube === false && entry.fullCubeGeometry === true
+      ? (() => { const plan = modelOverlayPlan(entry); return plan.valid ? plan.overlays : null; })()
+      : null
+  ));
+  const chunkAlphaMode = paletteRenders.some((entry) => (entry?.renderType || 'opaque') === 'cutout') ? 1 : 0;
   const overrides = volume.faces && typeof volume.faces === 'object' ? volume.faces : null;
   const hasGlobalOverrides = overrides
     ? FACES.some((face) => typeof overrides[face.name] === 'string')
@@ -2160,6 +2314,7 @@ export function voxelChunkMeshPacked(volume, chunk, chunkSize = 32, options = {}
   const localDeltas = FACES.map((face) => face.normal[0] + face.normal[1] * sx + face.normal[2] * sx * sy);
   const localDims = [cw, ch, cd];
   const quads = [];
+  const overlayQuads = [];
   const hasChunkCell = (x, y, z) => {
     const lx = x - x0;
     const ly = y - y0;
@@ -2181,6 +2336,7 @@ export function voxelChunkMeshPacked(volume, chunk, chunkSize = 32, options = {}
     (cd + 1) * cw * ch,
   );
   const sharedPlaneGrid = new Int32Array(maxPlaneCells);
+  const sharedOverlayGrid = new Int32Array(maxPlaneCells);
   for (const dir of GREEDY_DIRECTIONS) {
     const du = localDims[dir.uAxis];
     const dv = localDims[dir.vAxis];
@@ -2233,6 +2389,22 @@ export function voxelChunkMeshPacked(volume, chunk, chunkSize = 32, options = {}
       ))
       : 0;
     const singlePaletteId = palette.length === 1 && !overrides ? paletteFaceId(0) : 0;
+    const overlayGrid = sharedOverlayGrid.subarray(0, planeSize);
+    overlayGrid.fill(0);
+    const overlayInfos = [null];
+    const overlayPaletteIds = new Int32Array(Math.max(1, palette.length));
+    const overlayIdFor = (paletteIndex) => {
+      let id = overlayPaletteIds[paletteIndex];
+      if (id) return id;
+      const overlays = paletteOverlays[paletteIndex]?.get(faceName);
+      if (!overlays || overlays.length !== 1) return 0;
+      const spec = overlays[0];
+      id = overlayInfos.length;
+      overlayInfos.push(spec);
+      overlayPaletteIds[paletteIndex] = id;
+      return id;
+    };
+    const planeStride = du * dv;
     const axisIndex = dir.axis;
     const uIndex = dir.uAxis;
     const vIndex = dir.vAxis;
@@ -2287,8 +2459,33 @@ export function voxelChunkMeshPacked(volume, chunk, chunkSize = 32, options = {}
         planeEntries[planeCoord] = entries;
       }
       entries.push(planeKey);
+      const overlays = paletteOverlays[cell.c]?.get(faceName);
+      if (overlays?.length === 1) {
+        const overlayId = overlayIdFor(cell.c);
+        if (overlayId) overlayGrid[planeCoord * planeStride + planeKey] = overlayId;
+      } else if (overlays?.length > 1) {
+        // Rare multi-overlay model faces cannot share one plane slot; emit
+        // their extra quads directly in flat-corner order.
+        const faceCorners = faceDef.corners;
+        const corners = [
+          cell.x + faceCorners[0][0], cell.y + faceCorners[0][1], cell.z + faceCorners[0][2],
+          cell.x + faceCorners[1][0], cell.y + faceCorners[1][1], cell.z + faceCorners[1][2],
+          cell.x + faceCorners[2][0], cell.y + faceCorners[2][1], cell.z + faceCorners[2][2],
+          cell.x + faceCorners[3][0], cell.y + faceCorners[3][1], cell.z + faceCorners[3][2],
+        ];
+        for (const overlay of overlays) {
+          overlayQuads.push({
+            face: dir.face,
+            corners,
+            colour: overlay.colour,
+            tile: overlay.tile,
+            flags: overlay.flags,
+            translucent: false,
+            outlineMasks: [0, 0],
+          });
+        }
+      }
     }
-    const planeStride = du * dv;
     for (let planeCoord = 0; planeCoord <= axisDim; planeCoord++) {
       const entries = planeEntries[planeCoord];
       if (!entries) continue;
@@ -2335,12 +2532,59 @@ export function voxelChunkMeshPacked(volume, chunk, chunkSize = 32, options = {}
         );
       }
     }
+    // Overlay faces (grass side fringe) greedily merge over exposed cells on
+    // the same plane with the same texture/tint, just like the base cube faces.
+    // They keep mask 0 because the base face's masks already draw the outlines.
+    if (overlayInfos.length > 1) {
+      for (let planeCoord = 0; planeCoord <= axisDim; planeCoord++) {
+        const planeBase = planeCoord * planeStride;
+        for (let v = 0; v < dv; v++) {
+          const rowStart = planeBase + v * du;
+          for (let u = 0; u < du; u++) {
+            const id = overlayGrid[rowStart + u];
+            if (!id) continue;
+            let w = 1;
+            while (u + w < du && overlayGrid[rowStart + u + w] === id) w += 1;
+            let h = 1;
+            outerOverlay: while (v + h < dv) {
+              const nextRow = planeBase + (v + h) * du + u;
+              for (let i = 0; i < w; i++) {
+                if (overlayGrid[nextRow + i] !== id) break outerOverlay;
+              }
+              h += 1;
+            }
+            for (let j = 0; j < h; j++) {
+              const start = planeBase + (v + j) * du + u;
+              overlayGrid.fill(0, start, start + w);
+            }
+            const info = overlayInfos[id];
+            overlayQuads.push({
+              face: dir.face,
+              corners: greedyQuadCorners(
+                dir.face,
+                base[dir.axis] + planeCoord,
+                base[dir.uAxis] + u,
+                base[dir.vAxis] + v,
+                w,
+                h,
+              ),
+              colour: info.colour,
+              tile: info.tile,
+              flags: info.flags,
+              translucent: false,
+              outlineMasks: [0, 0],
+            });
+          }
+        }
+      }
+    }
   }
-  const vertexCount = quads.length * 6;
+  const allQuads = overlayQuads.length ? quads.concat(overlayQuads) : quads;
+  const vertexCount = allQuads.length * 6;
   const data = new Float32Array(vertexCount * PACKED_FLOATS);
   const [fallbackA, fallbackB] = greedyQuadMasks();
   let dp = 0;
-  for (const quad of quads) {
+  for (const quad of allQuads) {
     const normal = FACES[quad.face].normal;
     const uvSpec = FACE_UV_SPECS[quad.face];
     const colour = quad.colour;
@@ -2372,7 +2616,8 @@ export function voxelChunkMeshPacked(volume, chunk, chunkSize = 32, options = {}
     data,
     vertexCount,
     triangleCount: vertexCount / 3,
-    faces: quads.length,
+    faces: allQuads.length,
+    alphaMode: chunkAlphaMode,
     voxels: volume.cells?.length || 0,
   };
 }

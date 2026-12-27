@@ -1656,6 +1656,8 @@ export function createVoxelStudio(host) {
       ownCells: new Set(),
       lastMoveAt: performance.now(),
       frame: 0,
+      moveFrame: 0,
+      pendingPointer: null,
     };
     // A click always stamps exactly one block at the clicked face in every
     // placement mode; Only while moving and Single simply stop there.
@@ -1667,8 +1669,20 @@ export function createVoxelStudio(host) {
     if (state.stroke && state.stroke.placement === 'auto') scheduleStrokeFlush();
   }
 
+  function cancelPendingStrokeMove(stroke) {
+    if (!stroke) return null;
+    if (stroke.moveFrame) {
+      cancelAnimationFrame(stroke.moveFrame);
+      stroke.moveFrame = 0;
+    }
+    const pending = stroke.pendingPointer;
+    stroke.pendingPointer = null;
+    return pending;
+  }
+
   function finishStroke() {
     if (!state.stroke) return;
+    cancelPendingStrokeMove(state.stroke);
     if (state.stroke.frame) {
       cancelAnimationFrame(state.stroke.frame);
       state.stroke.frame = 0;
@@ -1681,6 +1695,7 @@ export function createVoxelStudio(host) {
 
   function cancelStroke() {
     if (!state.stroke) return;
+    cancelPendingStrokeMove(state.stroke);
     if (state.stroke.frame) {
       cancelAnimationFrame(state.stroke.frame);
       state.stroke.frame = 0;
@@ -1968,26 +1983,66 @@ export function createVoxelStudio(host) {
     stroke.frame = frame;
   }
 
+  function processStrokePointerMove(stroke, event) {
+    if (!state.active || state.stroke !== stroke) return;
+    const obj = object();
+    if (!obj) return;
+    stroke.pointer = { x: Number(event.clientX) || 0, y: Number(event.clientY) || 0 };
+    stroke.shiftKey = Boolean(event.shiftKey);
+    let hit = null;
+    let moved = false;
+    if (stroke.placement !== 'single') {
+      moved = placeStrokeMovement();
+      if (state.stroke === stroke && moved) {
+        stroke.speedBudget = 0;
+        stroke.lastTime = performance.now();
+      }
+      if (moved) hit = state.hover;
+    }
+    if (!hit) {
+      hit = host.voxelHitAt(event, obj);
+      if (state.stroke === stroke && (stroke.planeAnchor || stroke.recentCells?.size)) {
+        const locked = strokeHitAt(stroke, event, obj);
+        if (locked) hit = locked;
+      }
+    }
+    state.hover = hit;
+    setPreviewForHit(state.hover);
+    updateHud();
+    host.requestRender(1);
+  }
+
   function handlePointerMove(event) {
     if (!state.active) return false;
     const obj = object();
     if (!obj) return false;
-    let hit = host.voxelHitAt(event, obj);
     if (state.stroke) {
-      state.stroke.pointer = { x: Number(event.clientX) || 0, y: Number(event.clientY) || 0 };
-      state.stroke.shiftKey = Boolean(event.shiftKey);
-      if (state.stroke.placement !== 'single') {
-        const moved = placeStrokeMovement();
-        if (state.stroke && moved) {
-          state.stroke.speedBudget = 0;
-          state.stroke.lastTime = performance.now();
-        }
+      // Brushing on a large volume can take tens of milliseconds to remesh and
+      // composite. Applying one pointer event per animation frame (sampling
+      // the path from the previous pointer to the latest one) prevents queued
+      // high-polling-rate mouse events from stacking multiple edits and renders
+      // into one long task.
+      const stroke = state.stroke;
+      stroke.pendingPointer = {
+        clientX: event.clientX,
+        clientY: event.clientY,
+        shiftKey: Boolean(event.shiftKey),
+      };
+      stroke.lastMoveAt = performance.now();
+      stroke.speedBudget = 0;
+      stroke.lastTime = performance.now();
+      if (!stroke.moveFrame) {
+        stroke.moveFrame = requestAnimationFrame(() => {
+          if (state.stroke !== stroke) return;
+          stroke.moveFrame = 0;
+          const pending = stroke.pendingPointer;
+          stroke.pendingPointer = null;
+          if (pending) processStrokePointerMove(stroke, pending);
+        });
       }
-      if (state.stroke && (state.stroke.planeAnchor || state.stroke.recentCells?.size)) {
-        const locked = strokeHitAt(state.stroke, event, obj);
-        if (locked) hit = locked;
-      }
+      return true;
     }
+    const hit = host.voxelHitAt(event, obj);
     state.hover = hit;
     setPreviewForHit(state.hover);
     updateHud();
@@ -1998,13 +2053,20 @@ export function createVoxelStudio(host) {
   function handlePointerUp(event) {
     if (!state.active) return false;
     const obj = object();
+    if (state.stroke) {
+      const stroke = state.stroke;
+      const pending = cancelPendingStrokeMove(stroke) || {
+        clientX: event?.clientX ?? stroke.pointer.x,
+        clientY: event?.clientY ?? stroke.pointer.y,
+        shiftKey: Boolean(event?.shiftKey),
+      };
+      processStrokePointerMove(stroke, pending);
+      if (state.stroke) finishStroke();
+      return true;
+    }
     if (obj && event) {
       const hit = host.voxelHitAt(event, obj);
       if (hit) state.hover = hit;
-    }
-    if (state.stroke) {
-      finishStroke();
-      return true;
     }
     if (state.shapeDrag) {
       const cells = computePreviewCells(state.hover);
@@ -2634,6 +2696,7 @@ export function createVoxelStudio(host) {
       statsFrame = 0;
     }
     if (state.stroke) {
+      cancelPendingStrokeMove(state.stroke);
       if (state.stroke.frame) cancelAnimationFrame(state.stroke.frame);
       const stroke = state.stroke;
       state.stroke = null;

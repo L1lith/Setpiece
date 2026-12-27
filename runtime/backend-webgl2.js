@@ -385,6 +385,10 @@ function meshFragmentSource(mode, lit = false) {
     if (u_voxel_outline_mode > 0.5) {
       float mask = floor(v_color.a + 0.5);
       float edgeDist = 1e9;
+      // Overlay quads and interior faces carry mask 0. Skip the derivative and
+      // barycentric distance math for them; on software GL those fwidth-heavy
+      // branches dominated every fragment even though no line could be drawn.
+      if (mask > 0.5) {
       if (u_voxel_outline_mode < 1.5) {
         if (mod(floor(mask / 64.0), 2.0) > 0.5) {
           vec2 coord = voxelFaceCoord();
@@ -428,6 +432,7 @@ function meshFragmentSource(mode, lit = false) {
         if (mod(floor(mask / 4096.0), 2.0) > 0.5) edgeDist = min(edgeDist, dist.x);
         if (mod(floor(mask / 8192.0), 2.0) > 0.5) edgeDist = min(edgeDist, dist.y);
         if (mod(floor(mask / 16384.0), 2.0) > 0.5) edgeDist = min(edgeDist, dist.z);
+      }
       }
       float strength = clamp(u_voxel_outline_width + 0.5 - edgeDist, 0.0, 1.0);
       if (strength > 0.0) {
@@ -906,6 +911,8 @@ export function createWebGL2Backend(canvas, options = {}) {
     // false from the previous frame's textured quads skipped the depth clear
     // and let the old camera's depth reject the whole next frame.
     gl.depthMask(true);
+    gl.colorMask(true, true, true, true);
+    gl.disable(gl.CULL_FACE);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     const focal = width / (2 * Math.tan((camera.fov * Math.PI) / 360));
     const orthoScale = height / Math.max(camera.orthoHeight, 1e-6);
@@ -997,18 +1004,33 @@ export function createWebGL2Backend(canvas, options = {}) {
             ? 'grid'
             : (object.material.preset === 'triplanar' ? 'triplanar' : 'checker'))
           : 'color';
+        // Opaque meshes write alpha 1; skipping the blend unit saves a per-pixel
+        // read-modify-write on large material floors (software GL measured ~1.5x
+        // faster). Semi-transparent meshes keep blending, and translucent voxel
+        // groups blend against the opaque depth buffer without writing depth.
+        const wantsBlend = object.blend === true || (Number(object.opacity ?? 1)) < 0.999;
+        if (object.cull === true) {
+          gl.enable(gl.CULL_FACE);
+          gl.cullFace(gl.BACK);
+          // Voxel face corners are authored outward in a y-down user-space
+          // convention; the retained camera maps view +Y to window +Y, so the
+          // front faces arrive clockwise and the default CCW front face was
+          // culling the visible shell instead of the hidden back faces.
+          gl.frontFace(gl.CW);
+        } else {
+          gl.disable(gl.CULL_FACE);
+        }
         useKind(`mesh-${preset}`);
+        gl.enable(gl.DEPTH_TEST);
+        // Voxel overlays (grass side fringe) are coplanar with their base
+        // face and drawn immediately after it; LEQUAL lets the overlay pass.
+        gl.depthFunc(object.voxel || depthTest ? gl.LEQUAL : gl.LESS);
         const meshUniforms = (useLit ? meshLitPrograms : meshPrograms)[preset].uniforms;
         // Without cross-object depth mode each band is depth-sorted against
         // itself only. In scene-editor depthTest mode objects in the same
         // priority group share the depth buffer (cleared per priority group).
         if (!depthTest) gl.clear(gl.DEPTH_BUFFER_BIT);
         gl.bindVertexArray(object.mesh.vao);
-        // Opaque meshes write alpha 1; skipping the blend unit saves a per-pixel
-        // read-modify-write on large material floors (software GL measured ~1.5x
-        // faster). Semi-transparent meshes keep blending, and translucent voxel
-        // groups blend against the opaque depth buffer without writing depth.
-        const wantsBlend = object.blend === true || (Number(object.opacity ?? 1)) < 0.999;
         if (wantsBlend) gl.enable(gl.BLEND);
         else gl.disable(gl.BLEND);
         gl.depthMask(object.depthWrite === false ? false : true);
@@ -1039,6 +1061,7 @@ export function createWebGL2Backend(canvas, options = {}) {
         }
         gl.drawArrays(gl.TRIANGLES, 0, object.mesh.vertexCount);
       } else {
+        gl.disable(gl.CULL_FACE);
         useKind('textured');
         const quadUniforms = useLit ? litUniforms : uniforms;
         if (depthTest) {

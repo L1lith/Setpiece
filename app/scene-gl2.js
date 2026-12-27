@@ -23,6 +23,7 @@ import { createWebGL2Backend } from '../runtime/backend-webgl2.js';
 import { buildBoxMesh } from '../engine/src/material.js';
 import {
   voxelMeshPacked,
+  voxelChunkEligible,
   voxelChunkSignatures,
   voxelChunkMeshPacked,
   voxelChunkKey,
@@ -570,10 +571,14 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     const paletteLength = Array.isArray(volume.palette) ? volume.palette.length : 0;
     const paletteKey = blockTablePrefixKey(blockTable, paletteLength);
 
-    // Non-cube block models and transparent blocks use grouped meshes: opaque
+    // Non-cube block models and translucent blocks use grouped meshes: opaque
     // geometry stays in one opaque mesh and every transparent block id gets its
     // own mesh/draw so alpha mode, blending and depth writes are per block type.
-    if (voxelRequiresGroups(volume, blockTable)) {
+    // Full-cube model overlays (grass top variants) can stay on the chunked
+    // path because the chunk mesher now emits their extra full-face quads.
+    if (voxelRequiresGroups(volume, blockTable, {
+      chunkOverlays: voxelChunkEligible(volume, chunkSize),
+    })) {
       const recycle = disposeVoxelResources(cached);
       const meshed = voxelMeshGroups(volume, { blockTable });
       const groups = [];
@@ -706,8 +711,11 @@ export function createSceneGL2Renderer(canvas, options = {}) {
           vertexCount: geometry.vertexCount,
           triangles: geometry.triangleCount,
           faces: geometry.faces,
+          alphaMode: geometry.alphaMode || 0,
         });
       }
+      let chunkAlphaMode = 0;
+      for (const chunk of chunks.values()) chunkAlphaMode = Math.max(chunkAlphaMode, chunk.alphaMode || 0);
       // One combined draw call: concatenating the cached chunk arrays is a
       // 2 MB memcpy for the 67k-cell test level, far cheaper than issuing ~40
       // extra draws per frame under software GL, and unchanged chunks are not
@@ -722,6 +730,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
         paletteKey,
         textureVersion,
         textured: Boolean(blockTable?.some?.((item) => item?.textured)),
+        voxelAlphaMode: chunkAlphaMode,
         mode: 'chunks',
         chunkSize: chunkSize,
         dims: dimsForChunk.slice(),
@@ -760,8 +769,11 @@ export function createSceneGL2Renderer(canvas, options = {}) {
           vertexCount: geometry.vertexCount,
           triangles: geometry.triangleCount,
           faces: geometry.faces,
+          alphaMode: geometry.alphaMode || 0,
         });
       }
+      let fullChunkAlphaMode = 0;
+      for (const chunk of chunks.values()) fullChunkAlphaMode = Math.max(fullChunkAlphaMode, chunk.alphaMode || 0);
       const combined = combineVoxelChunks(chunks);
       const resource = recycle.pop() || backend.createVoxelMesh();
       for (const extra of recycle) backend.deleteMesh(extra);
@@ -773,6 +785,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
         paletteKey,
         textureVersion,
         textured: Boolean(blockTable?.some?.((item) => item?.textured)),
+        voxelAlphaMode: fullChunkAlphaMode,
         mode: 'chunks',
         chunkSize: chunkSize,
         dims: dimsForChunk.slice(),
@@ -1195,7 +1208,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
           voxel: true,
           voxelTextured: mesh.textured === true,
           renderType: 'opaque',
-          voxelAlphaMode: 0,
+          voxelAlphaMode: Number(mesh.voxelAlphaMode) || 0,
           depthWrite: true,
           blend: Number(entry.displayOpacity ?? entry.object.opacity ?? 1) < 0.999,
         };

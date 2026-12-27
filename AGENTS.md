@@ -3280,19 +3280,23 @@ Each of these was a real bug. Do not reintroduce them.
        scrollbar to a sliver); the check asserts every entry exists, row 2
        starts at least 2 px below row 1's bottom and scrolling reaches the last
        block.
-     - Measured by `tools/voxel-blocks-check.mjs` (75 assertions): bundled pack
+     - Measured by `tools/voxel-blocks-check.mjs` (79 assertions): bundled pack
        1206 blocks / 924 referenced texture files, Java and Bedrock parser
        probes, block-ID schema round-trip, tint/skip-colour rules, UV
        orientation on every cube face, full-list scrolling/non-overlap, custom
        pack upload, project-file save to OPFS and reopen, snapshot reload,
        model compilation and transparent grouping (218), greedy outline
        splitting plus full top/bottom/side area coverage, overlay outline masks,
-       CPU/WebGL2 parity on the grass cube and uploaded pack, and a live
-       12x3x12 model/transparency gallery (runs, bed, bell, stairs, fence,
-       door, trapdoor, torch, chest, signs, banner, heads, pot, conduit, glass,
-       water, leaves, captured in Rendered style without editor grid/outlines):
-       MAE 3.69 / 2.96 % >48 on content pixels; grass cube parity MAE 3.15 /
-       0.054 % and uploaded custom pack 0.123 / 0.065 %. The
+       same-model grass culling (2x2x2 grass = 40 faces, not 80), chunked
+       full-cube grass overlay geometry (finite corners, greedy side overlays
+       merged after base faces), CPU/WebGL2 parity on the grass cube, the
+       chunked grass slab and uploaded pack, and a live 12x3x12
+       model/transparency gallery (runs, bed, bell, stairs, fence, door,
+       trapdoor, torch, chest, signs, banner, heads, pot, conduit, glass, water,
+       leaves, captured in Rendered style without editor grid/outlines):
+       gallery MAE 3.81 / 3.17 % >48 on content pixels; grass cube parity MAE
+       3.14 / 0.044 %, 24x6x24 chunked grass MAE 0.89 / 0.075 %, uploaded custom
+       pack MAE 4.19 / 0.26 %. The
        colour field still uses the browser's native colour input (an app-wide
        HSV picker + eyedropper is the next UI pass), runtime/Lili voxel
        rendering still ignores block textures, and UVs for arbitrary partial
@@ -3376,7 +3380,7 @@ Each of these was a real bug. Do not reintroduce them.
        cell boundary and facing a full opaque neighbour are culled by their
        transformed normal/positions, fixing z-fighting where bed/stairs/rail
        bottoms sat coplanar with the floor.
-     - `tools/voxel-blocks-check.mjs` (75 assertions) covers the compiler
+     - `tools/voxel-blocks-check.mjs` (79 assertions) covers the compiler
        shapes (rails, two-block beds in two colours, two-block doors, bells,
        stairs, fences, seam-clean chests, anvils and top variants, signs,
        banners, conduit, campfires, pots, heads, heavy core), multipart defaults, boundary culling, transparent per-block
@@ -3541,6 +3545,63 @@ Each of these was a real bug. Do not reintroduce them.
      `previewShape: { shape, radius, center, axis }` and hover previews at
      radius 8 render as a clear sphere while radius 5 stays the exact cell
      ghost. The brush still places the exact voxel `brushCells` shape.
+
+225. **Full-cube model overlays use the chunked path, same-model cutout faces
+     cull, and voxel back faces are culled clockwise.** The operator's
+     "Minecraft test build" world (57×62×50, 39,244 cells, every cell
+     `minecraft:grass_block`) exposed three compounding faults:
+     - **Every grass cell emitted all ten model quads.** Invictus
+       `grass_block` compiles as six base full-cube faces plus four tinted
+       `grass_block_side_overlay` faces (`fullCube:false`,
+       `fullCubeGeometry:true`), so `voxelRequiresGroups` routed the entire
+       39k-cell volume through the grouped mesher. The grouped general-model
+       branch culled a touching face only when its neighbour was *opaque*;
+       grass's overlay texture makes it `cutout`, so adjacent grass cells never
+       culled each other and the volume produced 392,440 faces / 2,354,640
+       vertices (10 faces per cell). The general-model culling rule now matches
+       the cube branch: cull against opaque full-cube neighbours **and** against
+       a same-value non-opaque full-cube neighbour; the same volume drops to
+       21,982 grouped faces.
+     - **Full-cube model geometry now stays on the greedy chunk path when the
+       volume is chunk-eligible.** `voxelRequiresGroups(volume, table,
+       { chunkOverlays: true })` permits opaque/cutout `fullCubeGeometry`
+       models whose every quad is a full-face cube-boundary square
+       (`modelOverlayPlan` validates and caches the face list); plain cutout
+       cube blocks (glass/leaves) and translucent blocks keep the grouped
+       path, and small/non-chunk-eligible volumes keep groups so CPU and UI
+       paths never lose overlays. `tileForRender` / `tintForRender` now fall
+       back to the first matching `entry.quads` face because full-cube model
+       entries have `tiles` = -1. `voxelChunkMeshPacked` emits extra overlay
+       quads into a separate list appended after all base quads, greedily
+       merged per plane by tile/tint (outline masks `[0,0]`, since the base
+       greedy masks already draw geometry edges), using flat 12-float corners
+       (nested corner arrays produced NaN vertices and vanished overlays; the
+       check asserts every packed float is finite). Palette cutout entries set
+       the chunk record `voxelAlphaMode: 1` so the shader discards transparent
+       overlay texels. The operator world becomes 15,070 faces / 90,420
+       vertices; the retained initial build falls from ~2.4-3.0 s to ~0.4-0.5 s
+       (Node chunk build 203 ms), a brush stroke only rebuilds dirty chunks,
+       and a 24×6×24 grass slab matches the grouped CPU render at MAE 0.89 /
+       0.075 % >48 (green and brown pixels both >3k). Orbit frames on the
+       operator world at 1108×900 SwiftShader fall from ~2,400 ms to roughly
+       66-83 ms; at 408×450 the p50 is 16.7 ms.
+     - **Voxel back-face culling needed clockwise front faces.** The WebGL2
+       mesh path ignored `object.cull`. Opaque voxel chunks/single meshes set
+       `cull: true`; enabling `gl.CULL_FACE` with `gl.frontFace(gl.CW)` (the
+       voxel corner contract is outward in y-down user space, so the retained
+       camera maps front faces clockwise) cut the full-viewport SwiftShader
+       orbit frame from ~100 ms to ~66 ms. A depth prepass was tested and
+       rejected: the voxel fragment shader's cutout `discard` prevents early-z
+       on SwiftShader, so the extra depth draw measured slower (83 ms vs
+       66 ms). The outline shader also skips all fwidth/barycentric distance
+       math when the fragment's mask is 0 (overlay quads and unoutlined
+       interior fragments). Stroke pointer moves are coalesced to one edit per
+       animation frame (`stroke.pendingPointer` / `moveFrame`; pointerup
+       flushes the final pointer) so high-polling-rate mouse events cannot
+       queue multiple edits and renders into one long task.
+     - `tools/voxel-blocks-check.mjs` now has 79 assertions including grouped
+       grass culling (2×2×2 = 40 faces), grass overlay chunk routing and finite
+       packing, and the medium-volume browser grass parity above.
 
 ## Retained textured-plane runtime
 
@@ -5504,11 +5565,12 @@ interpretable.
   MAE 0.19, 0.23 % over 48). The comparison draws `#view`, `#gl-view` and
   `#overlay-view` inside the render frame; a headless page screenshot can return
   a blank desynchronized `#view` after a renderer switch.
-- Voxel block/texture-pack checks: `node tools/voxel-blocks-check.mjs` (71
+- Voxel block/texture-pack checks: `node tools/voxel-blocks-check.mjs` (79
   assertions) covers Java/Bedrock pack parsing, block IDs vs arbitrary colour
   palette values, per-face tiles, grayscale-only biome tints (including muted
   model faces that stay untinted when the model's tintindex is authoritative)
-  and Minecraft face UV orientation, the bundled Invictus manifest/license/texture files, the full
+  and Minecraft face UV orientation, grouped full-cube grass face culling,
+  chunked full-cube overlay packing and browser grass-chunk parity, the bundled Invictus manifest/license/texture files, the full
   block library scroll/non-overlap layout, Voxel Studio search and selection,
   textured WebGL2/CPU parity, real file-input upload of a Java pack zip,
   voxel-packs/project-file persistence and snapshot reload restoring the pack,
