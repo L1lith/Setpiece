@@ -519,12 +519,11 @@ function rotatePointMulti(p, origin, rotation) {
   return out;
 }
 
-function applyModelRotation(p, rotation) {
+function applyModelRotationAt(p, rotation, origin) {
   const x = rotation?.x ?? 0;
   const y = rotation?.y ?? 0;
   const z = rotation?.z ?? 0;
   if (!x && !y && !z) return p;
-  const origin = [0.5, 0.5, 0.5];
   let out = p;
   // Reference uses Euler(-x,-y,z,"ZYX"): Rx(-x) first, then Ry(-y), then Rz(z).
   if (x) out = rotatePointAxis(out, origin, 'x', -x);
@@ -533,9 +532,15 @@ function applyModelRotation(p, rotation) {
   return out;
 }
 
+function applyModelRotation(p, rotation) {
+  return applyModelRotationAt(p, rotation, [0.5, 0.5, 0.5]);
+}
+
 function rotateNormal(p, rotation) {
-  // Rotation around block center has no effect on directions, so use origin 0.
-  return applyModelRotation(p, rotation);
+  // Normals are directions: rotating around the block centre would first
+  // translate them and produce non-unit normals like [0, 0, 2] on 90-degree
+  // variant rotations; keep the origin at zero.
+  return applyModelRotationAt(p, rotation, [0, 0, 0]);
 }
 
 function elementRescale(rotation) {
@@ -1221,6 +1226,264 @@ function withSyntheticBlockEntityGeometry(layers, blockId, chain) {
   return chain;
 }
 
+
+const MODEL_QUAD_OUTLINE_EDGES = [[0, 1], [0, 2], [3, 1], [2, 3]];
+
+function modelPointKey(point) {
+  return `${Math.round((point?.[0] || 0) * 2000)},${Math.round((point?.[1] || 0) * 2000)},${Math.round((point?.[2] || 0) * 2000)}`;
+}
+
+function modelEdgeKey(a, b) {
+  const ka = modelPointKey(a);
+  const kb = modelPointKey(b);
+  return ka < kb ? `${ka}|${kb}` : `${kb}|${ka}`;
+}
+
+function modelQuadIsFire(quad) {
+  const file = String(quad?.textureRef || '').split('/').pop() || '';
+  return /(?:^|_)(?:soul_)?fire(?:_\d+)?\.png$/i.test(file);
+}
+
+// Split coplanar model quads at one another's edge coordinates so a large
+// element face (the lower stair slab side, y 0..0.5, z 0..1) shares exact
+// edges with the overlapping upper step face (y 0.5..1, z 0..0.5). Without
+// the split, the shared seam only covers part of the large quad's edge and the
+// whole edge stays outlined as a horizontal line through the middle of the
+// stair's flush side. Axis-aligned boxes keep the 2x2 corner order
+// (p0, p1, p2, p3) where p1 is +U and p2 is +V, so splitting is bilinear in
+// position and UV.
+function splitCoplanarModelQuads(quads) {
+  if (!Array.isArray(quads) || quads.length < 2) return quads;
+  const groups = new Map();
+  for (let i = 0; i < quads.length; i++) {
+    const quad = quads[i];
+    const points = quad?.positions;
+    if (!quad || points?.length !== 4) continue;
+    const normal = quad.normal || [0, 0, 0];
+    const axis = Math.abs(normal[0]) >= Math.abs(normal[1]) && Math.abs(normal[0]) >= Math.abs(normal[2])
+      ? 0 : (Math.abs(normal[1]) >= Math.abs(normal[2]) ? 1 : 2);
+    if (Math.abs(normal[axis]) < 0.5) continue;
+    if (!points.every((point) => Math.abs(point[axis] - points[0][axis]) < 1e-4)) continue;
+    const key = `${axis}:${Math.round(points[0][axis] * 2000)}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = { axis, tangent: [0, 1, 2].filter((item) => item !== axis), quads: [] };
+      groups.set(key, group);
+    }
+    group.quads.push(i);
+  }
+  let changed = false;
+  const out = [];
+  const handled = new Set();
+  for (const group of groups.values()) {
+    if (group.quads.length < 2) continue;
+    const [axisA, axisB] = group.tangent;
+    const cutA = new Set();
+    const cutB = new Set();
+    for (const index of group.quads) {
+      const points = quads[index].positions;
+      let minA = Infinity;
+      let maxA = -Infinity;
+      let minB = Infinity;
+      let maxB = -Infinity;
+      for (const point of points) {
+        minA = Math.min(minA, point[axisA]); maxA = Math.max(maxA, point[axisA]);
+        minB = Math.min(minB, point[axisB]); maxB = Math.max(maxB, point[axisB]);
+      }
+      cutA.add(Math.round(minA * 1e4) / 1e4);
+      cutA.add(Math.round(maxA * 1e4) / 1e4);
+      cutB.add(Math.round(minB * 1e4) / 1e4);
+      cutB.add(Math.round(maxB * 1e4) / 1e4);
+    }
+    for (const index of group.quads) {
+      const quad = quads[index];
+      const points = quad.positions;
+      const p0 = points[0];
+      const p1 = points[1];
+      const p2 = points[2];
+      const uAxis = Math.abs(p1[axisA] - p0[axisA]) > Math.abs(p1[axisB] - p0[axisB]) ? axisA : axisB;
+      const vAxis = uAxis === axisA ? axisB : axisA;
+      const u0 = p0[uAxis];
+      const u1 = p1[uAxis];
+      const v0 = p0[vAxis];
+      const v1 = p2[vAxis];
+      if (Math.abs(u1 - u0) < 1e-5 || Math.abs(v1 - v0) < 1e-5) continue;
+      const minU = Math.min(u0, u1);
+      const maxU = Math.max(u0, u1);
+      const minV = Math.min(v0, v1);
+      const maxV = Math.max(v0, v1);
+      const cutsU = uAxis === axisA ? cutA : cutB;
+      const cutsV = vAxis === axisA ? cutA : cutB;
+      const us = [minU, ...[...cutsU].filter((value) => value > minU + 1e-4 && value < maxU - 1e-4).sort((a, b) => a - b), maxU];
+      const vs = [minV, ...[...cutsV].filter((value) => value > minV + 1e-4 && value < maxV - 1e-4).sort((a, b) => a - b), maxV];
+      if (us.length <= 2 && vs.length <= 2) continue;
+      const uvs = quad.uvs || [[0, 0], [1, 0], [0, 1], [1, 1]];
+      const pointAt = (u, v) => {
+        const tu = (u - u0) / (u1 - u0);
+        const tv = (v - v0) / (v1 - v0);
+        const point = [0, 1, 2].map((axis) => p0[axis] + (p1[axis] - p0[axis]) * tu + (p2[axis] - p0[axis]) * tv);
+        const uv = [0, 1].map((component) => (
+          (uvs[0][component] * (1 - tu) + uvs[1][component] * tu) * (1 - tv)
+          + (uvs[2][component] * (1 - tu) + uvs[3][component] * tu) * tv
+        ));
+        return { point, uv };
+      };
+      for (let ui = 0; ui < us.length - 1; ui++) {
+        for (let vi = 0; vi < vs.length - 1; vi++) {
+          const corners = [
+            pointAt(us[ui], vs[vi]),
+            pointAt(us[ui + 1], vs[vi]),
+            pointAt(us[ui], vs[vi + 1]),
+            pointAt(us[ui + 1], vs[vi + 1]),
+          ];
+          out.push({
+            ...quad,
+            positions: corners.map((entry) => entry.point),
+            uvs: corners.map((entry) => entry.uv),
+          });
+        }
+      }
+      changed = true;
+      handled.add(index);
+    }
+    if (!handled.size) continue;
+  }
+  if (!changed) return quads;
+  for (let i = 0; i < quads.length; i++) if (!handled.has(i)) out.push(quads[i]);
+  return out;
+}
+
+// Compile-time outline metadata for arbitrary block models. The fragment
+// shader outlines quad perimeters, which turns every box element and every
+// adjacent grass/glazed cube into a rectangle grid. Store which edges are
+// coplanar element seams (suppressed) and which lie on a cell boundary (so
+// the mesher can test whether the neighbouring block continues the plane).
+function decorateModelQuads(quads) {
+  if (!Array.isArray(quads) || !quads.length) return quads;
+  const split = splitCoplanarModelQuads(quads);
+  if (split !== quads) {
+    quads.length = 0;
+    quads.push(...split);
+  }
+  const normals = quads.map((quad) => quad?.normal || [0, 0, 0]);
+  const points = quads.map((quad) => quad?.positions || []);
+  const seenGeometry = new Map();
+  const active = [];
+  for (let i = 0; i < quads.length; i++) {
+    const quad = quads[i];
+    if (!quad || points[i].length !== 4) continue;
+    if (modelQuadIsFire(quad)) {
+      quad.noOutline = true;
+      continue;
+    }
+    const normalKey = normals[i].map((value) => Math.round(value * 1000)).join(',');
+    const cornerKey = points[i].map(modelPointKey).sort().join('|');
+    const geometryKey = `${cornerKey}|${normalKey}`;
+    if (seenGeometry.has(geometryKey)) {
+      // Overlay faces (grass side overlay, etc.) reuse the base cube quad's
+      // exact corners and normal; only the base quad owns the outline.
+      quad.noOutline = true;
+      continue;
+    }
+    seenGeometry.set(geometryKey, i);
+    active.push(i);
+  }
+  const edgeMap = new Map();
+  const suppress = new Map();
+  for (const index of active) {
+    const normal = normals[index];
+    const corners = points[index];
+    for (let edge = 0; edge < 4; edge++) {
+      const [aIndex, bIndex] = MODEL_QUAD_OUTLINE_EDGES[edge];
+      const key = modelEdgeKey(corners[aIndex], corners[bIndex]);
+      const list = edgeMap.get(key) || [];
+      for (const other of list) {
+        const otherNormal = normals[other.index];
+        const dot = normal[0] * otherNormal[0] + normal[1] * otherNormal[1] + normal[2] * otherNormal[2];
+        if (Math.abs(dot) < 0.999) continue;
+        const dx = corners[0][0] - points[other.index][0][0];
+        const dy = corners[0][1] - points[other.index][0][1];
+        const dz = corners[0][2] - points[other.index][0][2];
+        if (Math.abs(normal[0] * dx + normal[1] * dy + normal[2] * dz) > 1e-4) continue;
+        suppress.set(index, (suppress.get(index) || 0) | (1 << edge));
+        suppress.set(other.index, (suppress.get(other.index) || 0) | (1 << other.edge));
+      }
+      list.push({ index, edge });
+      edgeMap.set(key, list);
+    }
+  }
+  for (let i = 0; i < quads.length; i++) {
+    const quad = quads[i];
+    if (!quad) continue;
+    quad.outlineSuppress = suppress.get(i) || 0;
+    if (quad.noOutline) continue;
+    const normal = normals[i];
+    const corners = points[i];
+    const axis = Math.abs(normal[0]) >= Math.abs(normal[1]) && Math.abs(normal[0]) >= Math.abs(normal[2])
+      ? 0 : (Math.abs(normal[1]) >= Math.abs(normal[2]) ? 1 : 2);
+    if (Math.abs(normal[axis]) < 0.5) { quad.outlineSuppress = 15; continue; }
+    let multiCell = false;
+    for (const corner of corners) {
+      for (const value of corner) {
+        if (value < -1e-4 || value > 1 + 1e-4) { multiCell = true; break; }
+      }
+      if (multiCell) break;
+    }
+    if (multiCell) {
+      quad.edgeBounds = [null, null, null, null];
+      continue;
+    }
+    const tangentAxes = [0, 1, 2].filter((item) => item !== axis);
+    const bounds = [];
+    for (let edge = 0; edge < 4; edge++) {
+      const [aIndex, bIndex] = MODEL_QUAD_OUTLINE_EDGES[edge];
+      const a = corners[aIndex];
+      const b = corners[bIndex];
+      const fixedAxis = tangentAxes.find((item) => Math.abs(a[item] - b[item]) < 1e-4);
+      if (fixedAxis == null) { bounds.push(null); continue; }
+      const fixed = a[fixedAxis];
+      if (Math.abs(fixed) < 1e-4) bounds.push([fixedAxis, -1]);
+      else if (Math.abs(fixed - 1) < 1e-4) bounds.push([fixedAxis, 1]);
+      else bounds.push(null);
+    }
+    quad.edgeBounds = bounds;
+  }
+  return quads;
+}
+
+function modelHasFullCubeGeometry(quads) {
+  if (!Array.isArray(quads) || !quads.length) return false;
+  const sides = [
+    [0, 1, 1], [0, -1, 0],
+    [1, 1, 1], [1, -1, 0],
+    [2, 1, 1], [2, -1, 0],
+  ];
+  for (const [axis, sign, boundary] of sides) {
+    const tangent = [0, 1, 2].filter((item) => item !== axis);
+    const found = quads.some((quad) => {
+      const normal = quad?.normal || [0, 0, 0];
+      const other = tangent.some((item) => Math.abs(normal[item]) > 0.5);
+      if (other || normal[axis] * sign < 0.5) return false;
+      const corners = quad?.positions || [];
+      if (corners.length !== 4) return false;
+      if (!corners.every((corner) => Math.abs(corner[axis] - boundary) < 1e-4)) return false;
+      const min = [Infinity, Infinity];
+      const max = [-Infinity, -Infinity];
+      for (const corner of corners) {
+        for (let t = 0; t < 2; t++) {
+          const value = corner[tangent[t]];
+          if (value < min[t]) min[t] = value;
+          if (value > max[t]) max[t] = value;
+        }
+      }
+      return Math.abs(min[0]) < 1e-4 && Math.abs(max[0] - 1) < 1e-4
+        && Math.abs(min[1]) < 1e-4 && Math.abs(max[1] - 1) < 1e-4;
+    });
+    if (!found) return false;
+  }
+  return true;
+}
+
 function compileSingleModel(layers, blockId, modelEntry, chain) {
   const elements = chain.elements;
   const modelRotation = {
@@ -1345,6 +1608,7 @@ function compileDoorModel(layers, blockId) {
         positions: quad.positions.map(([x, y, z]) => [x, y + 1, z]),
       })),
     ];
+    decorateModelQuads(quads);
     const bounds = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
     for (const quad of quads) {
       for (const p of quad.positions) {
@@ -1356,6 +1620,7 @@ function compileDoorModel(layers, blockId) {
     }
     return {
       fullCube: false,
+      fullCubeGeometry: false,
       cubeFaces: null,
       quads,
       bounds: Number.isFinite(bounds[0]) ? bounds : [0, 0, 0, 1, 2, 1],
@@ -1420,6 +1685,8 @@ export function compileBlockModel(layers, blockId, { tint = null } = {}) {
     quads.push(...(compiled.quads || []));
   }
   if (!fullCube && !quads.length) return null;
+  if (!fullCube) decorateModelQuads(quads);
+  const fullCubeGeometry = !fullCube && modelHasFullCubeGeometry(quads);
   const bounds = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
   for (const quad of quads) {
     for (const p of quad.positions) {
@@ -1431,6 +1698,7 @@ export function compileBlockModel(layers, blockId, { tint = null } = {}) {
   }
   return {
     fullCube,
+    fullCubeGeometry,
     cubeFaces: fullCube ? cubeFaces : null,
     quads,
     bounds: Number.isFinite(bounds[0]) ? bounds : [0, 0, 0, 1, 1, 1],

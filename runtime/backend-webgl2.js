@@ -432,7 +432,7 @@ function meshFragmentSource(mode, lit = false) {
       float strength = clamp(u_voxel_outline_width + 0.5 - edgeDist, 0.0, 1.0);
       if (strength > 0.0) {
         float lum = dot(v_color.rgb, vec3(0.299, 0.587, 0.114));
-        vec3 outlineColour = lum > 0.42 ? vec3(0.025, 0.03, 0.035) : vec3(0.96, 0.97, 0.98);
+        vec3 outlineColour = lum > 0.16 ? vec3(0.025, 0.03, 0.035) : vec3(0.96, 0.97, 0.98);
         colour = mix(colour, outlineColour, strength);
       }
       if (u_voxel_alpha_mode < 1.5) alpha = u_opacity;
@@ -711,6 +711,7 @@ export function createWebGL2Backend(canvas, options = {}) {
   // single sampler2DArray lookup handles top/side/bottom/all face tiles.
   let voxelTextureArray = null;
   let voxelTextureVersion = -1;
+  let voxelTextureLayerFrames = [];
   let dummyVoxelTexture = null;
   function makeVoxelTextureArray(set) {
     const layers = set?.layers || [];
@@ -741,14 +742,38 @@ export function createWebGL2Backend(canvas, options = {}) {
   }
   function setVoxelTextures(set) {
     const version = Number(set?.version) || 0;
-    if (voxelTextureArray && version === voxelTextureVersion) return;
-    if (!set?.layers?.length) {
+    const layers = set?.layers || [];
+    if (voxelTextureArray && version === voxelTextureVersion) {
+      if (!layers.length || voxelTextureLayerFrames.length !== layers.length) return;
+      let dirty = false;
+      for (let i = 0; i < layers.length; i++) {
+        if ((layers[i]?.currentFrame ?? 0) !== voxelTextureLayerFrames[i]) { dirty = true; break; }
+      }
+      if (!dirty) return;
+      const size = Math.max(1, Number(set?.layerSize) || 1);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, voxelTextureArray);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      for (let i = 0; i < layers.length; i++) {
+        const layer = layers[i];
+        const frame = layer?.currentFrame ?? 0;
+        if (frame === voxelTextureLayerFrames[i]) continue;
+        if (layer?.data?.length === size * size * 4) {
+          gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, i, size, size, 1, gl.RGBA, gl.UNSIGNED_BYTE, layer.data);
+        }
+        voxelTextureLayerFrames[i] = frame;
+      }
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+      return;
+    }
+    if (!layers.length) {
       voxelTextureVersion = version;
+      voxelTextureLayerFrames = [];
       return;
     }
     if (voxelTextureArray) gl.deleteTexture(voxelTextureArray);
     voxelTextureArray = makeVoxelTextureArray(set);
     voxelTextureVersion = version;
+    voxelTextureLayerFrames = layers.map((layer) => layer?.currentFrame ?? 0);
   }
 
   function deleteMesh(resource) {

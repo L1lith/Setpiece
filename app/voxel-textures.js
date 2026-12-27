@@ -110,29 +110,33 @@ function averageColour(image) {
 }
 
 // Animated Java block textures (water_still, lava_still, fire_0,
-// campfire_fire, portal, ...) are vertical strips of square frames. Sampling
-// the whole strip into one square smears every frame together; use the first
-// square frame instead, matching the model UVs which cover one 16x16 frame.
-function firstTextureFrame(image) {
+// campfire_fire, portal, ...) are vertical strips of square frames. Keep every
+// frame and animate by swapping the layer's active frame; sampling the whole
+// strip into one square smears them together.
+function textureFrameInfo(image) {
   const width = Math.max(1, Number(image?.width) || 0);
   const height = Math.max(1, Number(image?.height) || 0);
   if (height > width && height % width === 0) {
+    return { frameCount: height / width, frameHeight: width, frameWidth: width };
+  }
+  return { frameCount: 1, frameHeight: height, frameWidth: width };
+}
+
+function firstTextureFrame(image) {
+  const info = textureFrameInfo(image);
+  if (info.frameCount > 1) {
     return {
-      width,
-      height: width,
-      data: image.data.subarray(0, width * width * 4),
-      frames: height / width,
+      width: info.frameWidth,
+      height: info.frameHeight,
+      data: image.data.subarray(0, info.frameWidth * info.frameHeight * 4),
+      frames: info.frameCount,
     };
   }
   return image;
 }
 
-function resampleFlippedY(image, size) {
+function resampleFlippedYFrame(src, sw, sh, size) {
   const out = new Uint8ClampedArray(size * size * 4);
-  const frame = firstTextureFrame(image);
-  const sw = Math.max(1, frame.width);
-  const sh = Math.max(1, frame.height);
-  const src = frame.data;
   for (let y = 0; y < size; y++) {
     const sy = Math.min(sh - 1, Math.floor(((size - 1 - y) * sh) / size));
     for (let x = 0; x < size; x++) {
@@ -146,6 +150,11 @@ function resampleFlippedY(image, size) {
     }
   }
   return out;
+}
+
+function resampleFlippedY(image, size) {
+  const info = textureFrameInfo(image);
+  return resampleFlippedYFrame(image.data, info.frameWidth, info.frameHeight, size);
 }
 
 /**
@@ -167,9 +176,18 @@ export async function buildVoxelTextureSet(refs, {
       const bytes = await loadBytes(ref);
       if (!bytes) continue;
       const decoded = await decodeVoxelTextureBytes(bytes);
-      const image = firstTextureFrame(decoded);
-      const stats = averageColour(image);
-      pixelCache.set(ref, { ...image, avg: stats.avg, chroma: stats.chroma, alphaMode: stats.alphaMode });
+      const info = textureFrameInfo(decoded);
+      const firstFrame = firstTextureFrame(decoded);
+      const stats = averageColour(firstFrame);
+      pixelCache.set(ref, {
+        ...decoded,
+        frameCount: info.frameCount,
+        frameWidth: info.frameWidth,
+        frameHeight: info.frameHeight,
+        avg: stats.avg,
+        chroma: stats.chroma,
+        alphaMode: stats.alphaMode,
+      });
     } catch (error) {
       console.warn('voxel texture failed', ref, error?.message || error);
       pixelCache.set(ref, { failed: true });
@@ -185,11 +203,24 @@ export async function buildVoxelTextureSet(refs, {
   const byKey = new Map();
   available.forEach((ref, index) => {
     const image = pixelCache.get(ref);
+    const info = textureFrameInfo(image);
+    const frameBytes = info.frameWidth * info.frameHeight * 4;
+    const frames = [];
+    for (let frame = 0; frame < info.frameCount; frame++) {
+      const source = info.frameCount > 1
+        ? image.data.subarray(frame * frameBytes, (frame + 1) * frameBytes)
+        : image.data;
+      frames.push(resampleFlippedYFrame(source, info.frameWidth, info.frameHeight, layerSize));
+    }
     const layer = {
       ref,
       index,
       size: layerSize,
-      data: resampleFlippedY(image, layerSize),
+      data: frames[0],
+      frames,
+      frameCount: info.frameCount,
+      currentFrame: 0,
+      frameMs: 80,
       avg: image.avg,
       chroma: image.chroma,
       alphaMode: image.alphaMode || 'opaque',
@@ -203,4 +234,28 @@ export async function buildVoxelTextureSet(refs, {
     layers,
     byKey,
   };
+}
+
+/** Advance every animated layer to the frame for `timeMs`. */
+export function advanceVoxelTextureAnimation(set, timeMs) {
+  const layers = set?.layers;
+  if (!Array.isArray(layers) || !layers.length) return false;
+  let changed = false;
+  const time = Math.max(0, Number(timeMs) || 0);
+  for (const layer of layers) {
+    const frames = layer?.frames;
+    if (!Array.isArray(frames) || frames.length < 2) continue;
+    const frameMs = Math.max(10, Number(layer.frameMs) || 80);
+    const frame = Math.floor(time / frameMs) % frames.length;
+    if (layer.currentFrame !== frame || layer.data !== frames[frame]) {
+      layer.currentFrame = frame;
+      layer.data = frames[frame];
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+export function hasAnimatedVoxelTextures(set) {
+  return Boolean(set?.layers?.some((layer) => Array.isArray(layer.frames) && layer.frames.length > 1));
 }

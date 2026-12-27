@@ -231,6 +231,9 @@ export function buildVoxelBlockTable(volume, blockTypes = {}, textureSet = null)
               tile: layer ? layer.index : -1,
               tint: quad.tint || fallbackTint,
               face: quad.face,
+              noOutline: quad.noOutline === true,
+              outlineSuppress: Number(quad.outlineSuppress) || 0,
+              edgeBounds: Array.isArray(quad.edgeBounds) ? quad.edgeBounds : null,
             });
           }
           const hint = definition?.renderTypeHint || model.renderTypeHint || null;
@@ -276,6 +279,7 @@ export function buildVoxelBlockTable(volume, blockTypes = {}, textureSet = null)
       translucent: definition?.translucent === true,
       model,
       fullCube,
+      fullCubeGeometry: model?.fullCubeGeometry === true,
       renderType,
       quads,
       cubeFaces: model?.fullCube ? model.cubeFaces : null,

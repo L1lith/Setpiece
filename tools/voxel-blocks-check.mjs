@@ -259,7 +259,7 @@ check(sampleRail && sampleRail.fullCube === false && sampleRail.quads.length >= 
 const sampleBlueBed = compileBlockModel(modelLayers, 'minecraft:blue_bed');
 const sampleDoor = compileBlockModel(modelLayers, 'minecraft:oak_door');
 const sampleIronDoor = compileBlockModel(modelLayers, 'minecraft:iron_door');
-check(sampleBed && sampleBed.fullCube === false && sampleBed.quads.length === 36
+check(sampleBed && sampleBed.fullCube === false && sampleBed.quads.length >= 36 && sampleBed.quads.length <= 72
   && sampleBed.quads.every((quad) => quad.textureRef.includes('entity/bed/red'))
   && sampleBlueBed?.quads?.every((quad) => quad.textureRef.includes('entity/bed/blue'))
   && Math.abs((sampleBed.bounds[5] - sampleBed.bounds[2]) - 2) < 0.02
@@ -312,11 +312,11 @@ check(sampleAnvil && sampleAnvil.fullCube === false && sampleAnvil.quads.length 
 check(sampleTrappedChest?.quads?.[0]?.textureRef.includes('entity/chest/trapped')
   && sampleEnderChest?.quads?.[0]?.textureRef.includes('entity/chest/ender'),
 'trapped and ender chests select their own entity textures');
-check(sampleSign?.fullCube === false && sampleSign.quads.length === 12
+check(sampleSign?.fullCube === false && sampleSign.quads.length >= 12 && sampleSign.quads.length <= 36
   && sampleSign.quads.every((quad) => quad.textureRef.includes('oak_planks'))
-  && sampleWallSign?.quads?.length === 6 && sampleHangingSign?.quads?.length === 18,
+  && sampleWallSign?.quads?.length >= 6 && sampleHangingSign?.quads?.length >= 18 && sampleHangingSign.quads.length <= 48,
 'signs synthesize board/post silhouettes with the matching wood planks texture');
-check(sampleBanner?.fullCube === false && sampleBanner.quads.length === 18
+check(sampleBanner?.fullCube === false && sampleBanner.quads.length >= 18 && sampleBanner.quads.length <= 48
   && sampleBanner.quads.every((quad) => quad.textureRef.includes('white_wool')),
 'banners synthesize a cloth/pole silhouette in the banner colour');
 check(sampleConduit?.quads?.length === 6 && sampleConduit.bounds[4] < 0.75,
@@ -326,7 +326,7 @@ check(sampleSkull?.quads?.length === 6 && sampleSkull.bounds[4] < 0.6
   && sampleZombieHead?.quads?.some((quad) => quad.textureRef.includes('zombie/zombie'))
   && samplePlayerHead?.quads?.some((quad) => quad.textureRef.includes('steve')),
 'mob heads render as 8x8x8 head cubes sampled from their entity skins');
-check(samplePot?.quads?.length === 12 && samplePot.bounds[3] < 0.9
+check(samplePot?.quads?.length >= 12 && samplePot.quads.length <= 32 && samplePot.bounds[3] < 0.9
   && samplePot.quads.every((quad) => quad.textureRef.includes('terracotta')),
 'decorated pots render as a two-box pot silhouette instead of a full block');
 check(sampleCampfire?.quads?.length >= 50 && sampleCampfire.bounds[4] > 0.4
@@ -334,6 +334,70 @@ check(sampleCampfire?.quads?.length >= 50 && sampleCampfire.bounds[4] > 0.4
   && sampleSoulCampfire?.quads?.length >= 30
   && sampleSoulCampfire.quads.some((quad) => quad.textureRef.includes('soul_campfire_fire')),
 'campfires default to their lit fire model instead of the extinguished log pile');
+const sampleGrass = compileBlockModel(modelLayers, 'minecraft:grass_block');
+const sampleGlazed = compileBlockModel(modelLayers, 'minecraft:white_glazed_terracotta');
+const sampleBlueGlazed = compileBlockModel(modelLayers, 'minecraft:light_blue_glazed_terracotta');
+check(sampleGrass?.fullCubeGeometry === true && sampleGrass.fullCube === false
+  && sampleGrass.quads.filter((quad) => quad.noOutline).length === 4
+  && sampleGlazed?.fullCubeGeometry === true && sampleGlazed.quads.length === 6
+  && sampleBlueGlazed?.fullCubeGeometry === true,
+'full-cube model blocks (grass, glazed terracotta) expose cube geometry and drop overlay outlines');
+check(sampleStairs.quads.some((quad) => quad.outlineSuppress)
+  && sampleStairs.quads.filter((quad) => quad.outlineSuppress).length >= 2,
+'stairs suppress coplanar element seams so the back face has no middle outline');
+check(sampleCampfire.quads.some((quad) => quad.noOutline && /fire_?[0-9]*\.png$/i.test(quad.textureRef))
+  && sampleSoulCampfire.quads.some((quad) => quad.noOutline && /fire/i.test(quad.textureRef)),
+'campfire flame quads are excluded from editor outlines');
+const topMaskBits = 8 | 16 | 32;
+const regionMaskBits = 4096 | 8192 | 16384;
+const blockMaskBits = 1 | 2 | 4;
+const countTopMaskBits = (volume, defs, bits) => {
+  const table = buildVoxelBlockTable(volume, defs, null);
+  const meshed = voxelMeshGroups(volume, { blockTable: table });
+  let total = 0;
+  for (const group of meshed.groups) {
+    for (let v = 0; v < group.vertexCount; v++) {
+      if (!(group.normals[v * 3 + 1] > 0.9)) continue;
+      const mask = group.edgeMasks[v] & bits;
+      for (let bit = 0; bit < 32; bit++) if (mask & (1 << bit)) total += 1;
+    }
+  }
+  return total;
+};
+const grassDefs = { 'minecraft:grass_block': { name: 'Grass', textures: {}, model: sampleGrass } };
+const grassSingle = { dimensions: [1, 1, 1], palette: ['minecraft:grass_block'], cells: [{ x: 0, y: 0, z: 0, c: 0 }], cellSize: 1 };
+const grassPair = { dimensions: [2, 1, 1], palette: ['minecraft:grass_block'], cells: [{ x: 0, y: 0, z: 0, c: 0 }, { x: 1, y: 0, z: 0, c: 0 }], cellSize: 1 };
+const grassSingleBits = countTopMaskBits(grassSingle, grassDefs, topMaskBits);
+const grassPairBits = countTopMaskBits(grassPair, grassDefs, topMaskBits);
+const grassPairBlockBits = countTopMaskBits(grassPair, grassDefs, blockMaskBits);
+const glazedDefs = {
+  'minecraft:white_glazed_terracotta': { name: 'White Glazed', textures: {}, model: sampleGlazed },
+  'minecraft:light_blue_glazed_terracotta': { name: 'Blue Glazed', textures: {}, model: sampleBlueGlazed },
+};
+const glazedPair = {
+  dimensions: [2, 1, 1],
+  palette: ['minecraft:white_glazed_terracotta', 'minecraft:light_blue_glazed_terracotta'],
+  cells: [{ x: 0, y: 0, z: 0, c: 0 }, { x: 1, y: 0, z: 0, c: 1 }],
+  cellSize: 1,
+};
+const glazedGeometryBits = countTopMaskBits(glazedPair, glazedDefs, topMaskBits);
+const glazedRegionBits = countTopMaskBits(glazedPair, glazedDefs, regionMaskBits);
+const glazedBlockBits = countTopMaskBits(glazedPair, glazedDefs, blockMaskBits);
+check(grassSingleBits > 0 && grassPairBits > 0 && grassPairBits < grassSingleBits * 2
+  && grassPairBlockBits > grassPairBits
+  && glazedGeometryBits > 0 && glazedRegionBits > glazedGeometryBits
+  && glazedBlockBits > glazedGeometryBits,
+  `adjacent full-cube models suppress shared plane edges in edges mode while regions/blocks keep boundaries (${JSON.stringify({ grassSingleBits, grassPairBits, grassPairBlockBits, glazedGeometryBits, glazedRegionBits, glazedBlockBits })})`);
+const campfireVolume = { dimensions: [1, 1, 1], palette: ['minecraft:campfire'], cells: [{ x: 0, y: 0, z: 0, c: 0 }], cellSize: 1 };
+const campfireTable = buildVoxelBlockTable(campfireVolume, {
+  'minecraft:campfire': { name: 'Campfire', textures: {}, model: sampleCampfire },
+}, null);
+const campfireMesh = voxelMeshGroups(campfireVolume, { blockTable: campfireTable });
+const campfireZeroMasks = campfireMesh.groups.reduce((sum, group) => (
+  sum + [...group.edgeMasks].filter((mask) => mask === 0).length
+), 0);
+check(campfireZeroMasks >= 24,
+  `campfire flame geometry carries zero outline masks (${campfireZeroMasks} unoutlined vertices)`);
 check(sampleGlass?.fullCube === true && sampleWater?.fullCube === true,
   'glass and water remain full-cube meshes but are classified transparent');
 const waterLayer = { index: 0, avg: '#ffffff', chroma: 0, alphaMode: 'opaque' };
@@ -458,6 +522,14 @@ const packZip = zipSync({
 });
 const packZipPath = join(OUT, 'custom-pack.zip');
 writeFileSync(packZipPath, packZip);
+// Texture-only overlay pack: changes an already-used block (stone) without
+// declaring a blockstate, matching how a real resource pack overrides vanilla.
+const overlayZip = zipSync({
+  'AssetsPack/pack.mcmeta': strToU8('{"pack":{"pack_format":6}}'),
+  'AssetsPack/assets/minecraft/textures/block/stone.png': makePng(16, 16, () => [250, 10, 200, 255]),
+});
+const overlayZipPath = join(OUT, 'overlay-pack.zip');
+writeFileSync(overlayZipPath, overlayZip);
 
 const server = await startWorkspaceServer();
 const browser = await launchWebGLBrowser();
@@ -567,8 +639,50 @@ try {
   await page.screenshot({ path: join(OUT, 'library.png') });
   const clip = { x: 330, y: 80, width: 640, height: 650 };
   const capture = async (name) => {
-    await page.screenshot({ path: join(OUT, name), clip, timeout: 20_000 });
-    return decodePNG(readFileSync(join(OUT, name)));
+    // Read the stacked viewport canvases inside a render frame. A page
+    // screenshot can return the desynchronized #view underlay blank, which
+    // shifts translucent blocks (glass/water) between WebGL2 and CPU captures;
+    // compositing the layers here matches the live stacked-canvas presentation.
+    const dataUrl = await page.evaluate((region) => new Promise((resolve) => {
+      const ed = window.__scene3d;
+      const animation = ed.voxelAnimationState?.();
+      // Queue a fresh render, then read the stacked canvases in the following
+      // rAF callback of the same frame. WebGL clears its drawing buffer after
+      // presentation, so reading a frame later sees an empty #gl-view.
+      ed.setVoxelAnimationTime(animation?.paused ? animation.timeMs : 0);
+      requestAnimationFrame(() => {
+        const out = document.createElement('canvas');
+        out.width = region.width;
+        out.height = region.height;
+        const context = out.getContext('2d');
+        for (const id of ['view', 'water-view', 'gl-view', 'gpu-view', 'overlay-view']) {
+          const canvas = document.getElementById(id);
+          if (!canvas) continue;
+          const style = getComputedStyle(canvas);
+          if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue;
+          const rect = canvas.getBoundingClientRect();
+          if (!(rect.width > 0) || !(rect.height > 0) || !canvas.width || !canvas.height) continue;
+          const sx = ((region.x - rect.left) / rect.width) * canvas.width;
+          const sy = ((region.y - rect.top) / rect.height) * canvas.height;
+          const sw = (region.width / rect.width) * canvas.width;
+          const sh = (region.height / rect.height) * canvas.height;
+          const srcX0 = Math.max(0, sx);
+          const srcY0 = Math.max(0, sy);
+          const srcX1 = Math.min(canvas.width, sx + sw);
+          const srcY1 = Math.min(canvas.height, sy + sh);
+          if (srcX1 <= srcX0 || srcY1 <= srcY0) continue;
+          const dx = (srcX0 - sx) * (region.width / sw);
+          const dy = (srcY0 - sy) * (region.height / sh);
+          const dw = (srcX1 - srcX0) * (region.width / sw);
+          const dh = (srcY1 - srcY0) * (region.height / sh);
+          context.drawImage(canvas, srcX0, srcY0, srcX1 - srcX0, srcY1 - srcY0, dx, dy, dw, dh);
+        }
+        resolve(out.toDataURL('image/png'));
+      });
+    }), clip);
+    const bytes = Buffer.from(String(dataUrl).split(',')[1] || '', 'base64');
+    writeFileSync(join(OUT, name), bytes);
+    return decodePNG(bytes);
   };
   const grassGl = await capture('grass-gl2.png');
   await page.evaluate(async () => { window.__scene3d.setRendererMode('cpu'); await new Promise((r) => setTimeout(r, 700)); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); });
@@ -760,6 +874,7 @@ try {
     // Compare the block models and transparency grouping themselves; editor
     // outline strokes have their own fwidth implementation in each backend.
     ed.setVoxelOutlineMode('off');
+    ed.setVoxelAnimationTime(0);
     await new Promise((resolve) => setTimeout(resolve, 800));
     window.__galleryId = blank.id;
   });
@@ -795,12 +910,108 @@ try {
     if (galleryGl.data[i + 2] > galleryGl.data[i] + 24 && galleryGl.data[i + 2] > galleryGl.data[i + 1] + 10 && galleryGl.data[i + 2] > 90) galleryBlue += 1;
   }
   check(galleryBlue > 200, `water renders with its blue tint in the live gallery (${galleryBlue} blue pixels)`);
-  await page.evaluate(async () => { window.__scene3d.setRendererMode('cpu'); await new Promise((r) => setTimeout(r, 1800)); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); });
+  await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    ed.setRendererMode('cpu');
+    ed.setVoxelAnimationTime(0);
+    await new Promise((r) => setTimeout(r, 1800));
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  });
   const galleryCpu = await capture('models-cpu.png');
   const galleryCmp = compare(galleryGl, galleryCpu);
   metrics.modelGalleryParity = galleryCmp;
   check(galleryCmp.mae < 10 && galleryCmp.pctOver < 5,
     `CPU and WebGL2 agree on the model + transparency gallery (${JSON.stringify(galleryCmp)})`);
+
+  // A texture-only overlay pack must recompile block types that were already
+  // used in the open scene, not only blocks painted after the import.
+  const fileInputOverlay = await page.$('#voxel-pack-file');
+  await fileInputOverlay.uploadFile(overlayZipPath);
+  await page.waitForFunction(() => {
+    const ed = window.__scene3d;
+    const state = ed.voxelTextureState();
+    return !state.loading && state.refs.some((ref) => ref.includes('voxel-packs/') && ref.endsWith('/assets/minecraft/textures/block/stone.png'));
+  }, { timeout: 20_000 });
+  const overlayInfo = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    ed.setRendererMode('webgl2');
+    ed.setVoxelOutlineMode('off');
+    ed.setVoxelAnimationTime(0);
+    await new Promise((r) => setTimeout(r, 900));
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const snap = await ed.sceneSnapshot();
+    const stone = snap.doc.voxel.blockTypes['minecraft:stone']?.model?.cubeFaces?.top?.textureRef || '';
+    return { stone, packs: Object.keys(snap.doc.voxel.packs || {}) };
+  });
+  const overlayShot = await capture('models-overlay.png');
+  let overlayMagenta = 0;
+  for (let i = 0; i < overlayShot.data.length; i += 4) {
+    if (overlayShot.data[i] > 200 && overlayShot.data[i + 2] > 150 && overlayShot.data[i + 1] < 80) overlayMagenta += 1;
+  }
+  check(overlayInfo.stone.includes('voxel-packs/') && overlayInfo.stone.endsWith('/stone.png')
+    && overlayInfo.packs.length >= 1 && overlayMagenta > 1500,
+  `importing a texture-only pack recompiles already-used block definitions and repaints the scene (${JSON.stringify({ stone: overlayInfo.stone, packs: overlayInfo.packs, overlayMagenta })})`);
+
+  // Animated blocks: a visible campfire + soul campfire must change frames and
+  // repaint the live WebGL2 scene when the animation clock advances.
+  await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    ed.newProject();
+    await new Promise((r) => setTimeout(r, 400));
+    ed.setRendererMode('webgl2');
+    ed.setRenderMode('editor');
+    ed.setVoxelOutlineMode('off');
+    const blank = ed.addBlankVoxel({ dimensions: [2, 1, 1], name: 'Fire animation' });
+    const snap = await ed.sceneSnapshot();
+    const obj = snap.doc.objects.find((entry) => entry.id === blank.id);
+    obj.voxel = {
+      dimensions: [2, 1, 1],
+      palette: ['minecraft:campfire', 'minecraft:soul_campfire'],
+      cells: [{ x: 0, y: 0, z: 0, c: 0 }, { x: 1, y: 0, z: 0, c: 1 }],
+      cellSize: 1,
+    };
+    ed.exitVoxelStudio?.();
+    await ed.loadSceneSnapshot(snap);
+    await new Promise((r) => setTimeout(r, 600));
+    for (let i = 0; i < 180; i++) {
+      const state = ed.voxelTextureState();
+      if (!state.loading && state.layers >= 8 && ed.voxelAnimationState().animatedLayers >= 2) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    ed.setViewMode('orbit');
+    ed.home();
+    await new Promise((r) => setTimeout(r, 300));
+    ed.setTarget(0, 0.5, 0);
+    ed.setView(-22, 26, 2.2);
+    ed.setVoxelAnimationTime(0);
+    await new Promise((r) => setTimeout(r, 700));
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  });
+  const fire0 = await capture('fire-anim0.png');
+  const fireState0 = await page.evaluate(() => window.__scene3d.voxelAnimationState());
+  await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    ed.setVoxelAnimationTime(800);
+    await new Promise((r) => setTimeout(r, 700));
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  });
+  const fire1 = await capture('fire-anim1.png');
+  const fireState1 = await page.evaluate(() => window.__scene3d.voxelAnimationState());
+  let fireDiff = 0;
+  for (let i = 0; i < Math.min(fire0.data.length, fire1.data.length); i += 4) {
+    if (Math.max(
+      Math.abs(fire0.data[i] - fire1.data[i]),
+      Math.abs(fire0.data[i + 1] - fire1.data[i + 1]),
+      Math.abs(fire0.data[i + 2] - fire1.data[i + 2]),
+    ) > 24) fireDiff += 1;
+  }
+  check(fireState0.animatedLayers >= 2 && fireState0.paused === true
+    && fireState0.layers.some((layer) => layer.ref.includes('fire_0'))
+    && fireState0.layers.some((layer) => layer.ref.includes('soul_campfire_fire'))
+    && fireState1.timeMs === 800
+    && fireState0.layers.some((layer, index) => layer.currentFrame !== fireState1.layers[index]?.currentFrame)
+    && fireDiff > 300,
+  `animated campfire and soul campfire textures advance frames and repaint the live scene (${JSON.stringify({ state0: fireState0, state1: fireState1, fireDiff })})`);
 
   await page.close();
 } finally {

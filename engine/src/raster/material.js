@@ -371,14 +371,7 @@ function renderMaterialMeshInto(mesh, {
               if (outlineMask & 16384) edgeDist = Math.min(edgeDist, w2 / outlineGrad[2]);
             }
             const strength = Math.max(0, Math.min(1, outlineWidth + 0.5 - edgeDist));
-            if (strength > 0) {
-              const lum = 0.299 * r + 0.587 * g + 0.114 * bl;
-              const dark = lum > 0.42;
-              outlineStrength = strength;
-              outlineR = dark ? 0.025 : 0.96;
-              outlineG = dark ? 0.03 : 0.97;
-              outlineB = dark ? 0.035 : 0.98;
-            }
+            if (strength > 0) outlineStrength = strength;
           }
           if (texLayer && uv0 && uv1 && uv2) {
             const u = uv0[0] * wa + uv1[0] * wb + uv2[0] * wc;
@@ -404,6 +397,15 @@ function renderMaterialMeshInto(mesh, {
             }
           }
           if (outlineStrength > 0) {
+            // Match the WebGL2 shader: the contrast choice uses the final
+            // (texture-sampled, tinted) colour. CPU previously looked at the
+            // vertex colour before sampling, so dark textures such as glazed
+            // terracotta appeared white-outlined only on the GPU.
+            const lum = 0.299 * r + 0.587 * g + 0.114 * bl;
+            const dark = lum > 0.16;
+            const outlineR = dark ? 0.025 : 0.96;
+            const outlineG = dark ? 0.03 : 0.97;
+            const outlineB = dark ? 0.035 : 0.98;
             r += (outlineR - r) * outlineStrength;
             g += (outlineG - g) * outlineStrength;
             bl += (outlineB - bl) * outlineStrength;

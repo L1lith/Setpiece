@@ -229,7 +229,7 @@ import {
   normalizeVoxelPaletteValue,
   voxelBlockTableSignature,
 } from '../engine/src/voxel-blocks.js';
-import { builtinVoxelPackUrl, buildVoxelTextureSet } from './voxel-textures.js';
+import { builtinVoxelPackUrl, buildVoxelTextureSet, advanceVoxelTextureAnimation, hasAnimatedVoxelTextures } from './voxel-textures.js';
 import {
   blockSummaryFromLayers,
   blockIdsFromLayers,
@@ -647,6 +647,10 @@ state.voxelPackBlobUrls = new Map();
 state.voxelTextureRefsKey = '';
 state.voxelTextureLoading = null;
 state.voxelTextureEpoch = 0;
+state.voxelAnimationPaused = false;
+state.voxelAnimationTimeMs = 0;
+state.voxelAnimationAnchor = 0;
+state.voxelAnimationTimer = null;
 state.voxelPackSeq = 0;
 state.builtinVoxelPacks = new Map();
 state.builtinVoxelLayers = [];
@@ -882,6 +886,10 @@ async function loadBuiltinVoxelPacks() {
       });
       state.builtinVoxelLayers = [baseLayer, invLayer];
       state.voxelCatalogMeta = new Map((invManifest?.blocks || []).map((block) => [block.id, block]));
+      if (recompileLayerBlockTypes()) {
+        invalidateVoxelRenderCaches();
+        scheduleVoxelTextureSync();
+      }
       const manifest = normalizeVoxelPackManifest({
         ...(invManifest || { id: 'invictus', name: 'Invictus - Vanilla', license: 'CC BY-NC-SA 4.0' }),
         id: 'invictus',
@@ -1066,6 +1074,116 @@ function invalidateVoxelRenderCaches() {
   for (const object of state.objects) object.renderCacheMap?.clear?.();
 }
 
+// Recompile cached block definitions whenever the model-layer stack changes
+// (base/Invictus loaded, texture pack imported/restored). Without this an
+// existing scene keeps its old compiled texture refs and a newly imported pack
+// appears to do nothing until the block is painted again.
+function recompileLayerBlockTypes() {
+  const layers = voxelModelLayers();
+  if (!layers.length) return false;
+  const section = ensureVoxelSection();
+  const ids = new Set(blockIdsFromLayers(layers));
+  let changed = false;
+  for (const [id, existing] of Object.entries(section.blockTypes || {})) {
+    if (!ids.has(id)) continue;
+    const compiled = compileBlockModel(layers, id);
+    if (!compiled) continue;
+    const next = normalizeVoxelBlockDefinition(id, {
+      ...existing,
+      textures: {},
+      model: compiled,
+      renderTypeHint: compiled.renderTypeHint || existing?.renderTypeHint || null,
+    });
+    if (!next) continue;
+    section.blockTypes[id] = next;
+    changed = true;
+  }
+  return changed;
+}
+
+function voxelAnimationNow() {
+  return Math.max(0, performance.now() - (state.voxelAnimationAnchor || 0));
+}
+
+function voxelAnimationShouldRun() {
+  if (state.voxelAnimationPaused) return false;
+  if (!hasAnimatedVoxelTextures(state.voxelTextureSet)) return false;
+  return state.objects.some((object) => object.kind === 'voxel' && object.voxel);
+}
+
+function stopVoxelAnimationTimer() {
+  if (state.voxelAnimationTimer) {
+    clearTimeout(state.voxelAnimationTimer);
+    state.voxelAnimationTimer = null;
+  }
+}
+
+function scheduleVoxelAnimationTick(delay = 80) {
+  if (state.voxelAnimationTimer || !voxelAnimationShouldRun()) return;
+  state.voxelAnimationTimer = setTimeout(() => {
+    state.voxelAnimationTimer = null;
+    if (!voxelAnimationShouldRun()) return;
+    const now = voxelAnimationNow();
+    state.voxelAnimationTimeMs = now;
+    if (advanceVoxelTextureAnimation(state.voxelTextureSet, now)) {
+      invalidateVoxelRenderCaches();
+      requestRender(1);
+    }
+    scheduleVoxelAnimationTick(80);
+  }, delay);
+}
+
+function syncVoxelAnimationLoop() {
+  if (!voxelAnimationShouldRun()) {
+    stopVoxelAnimationTimer();
+    return;
+  }
+  scheduleVoxelAnimationTick(80);
+}
+
+function setVoxelAnimationPaused(paused) {
+  const next = Boolean(paused);
+  if (next) {
+    state.voxelAnimationTimeMs = voxelAnimationNow();
+    state.voxelAnimationAnchor = performance.now() - state.voxelAnimationTimeMs;
+    state.voxelAnimationPaused = true;
+    stopVoxelAnimationTimer();
+  } else {
+    state.voxelAnimationAnchor = performance.now() - state.voxelAnimationTimeMs;
+    state.voxelAnimationPaused = false;
+    syncVoxelAnimationLoop();
+  }
+  return state.voxelAnimationPaused;
+}
+
+function setVoxelAnimationTime(timeMs, { pause = true } = {}) {
+  const time = Math.max(0, Number(timeMs) || 0);
+  state.voxelAnimationTimeMs = time;
+  state.voxelAnimationAnchor = performance.now() - time;
+  state.voxelAnimationPaused = Boolean(pause);
+  if (state.voxelAnimationPaused) stopVoxelAnimationTimer();
+  const changed = advanceVoxelTextureAnimation(state.voxelTextureSet, time);
+  invalidateVoxelRenderCaches();
+  if (!state.voxelAnimationPaused) syncVoxelAnimationLoop();
+  requestRender(1);
+  return { timeMs: time, paused: state.voxelAnimationPaused, changed };
+}
+
+function voxelAnimationState() {
+  const layers = state.voxelTextureSet?.layers || [];
+  return {
+    paused: state.voxelAnimationPaused === true,
+    timeMs: state.voxelAnimationPaused ? state.voxelAnimationTimeMs : voxelAnimationNow(),
+    animatedLayers: layers.filter((layer) => layer.frames?.length > 1).length,
+    layers: layers.filter((layer) => layer.frames?.length > 1).map((layer) => ({
+      ref: layer.ref,
+      frameCount: layer.frames.length,
+      currentFrame: layer.currentFrame || 0,
+      frameMs: layer.frameMs || 80,
+    })),
+  };
+}
+
 function scheduleVoxelTextureSync() {
   const refs = voxelTextureRefsNeeded();
   const missing = refs.filter((ref) => !state.voxelTexturePixelCache.has(ref));
@@ -1093,6 +1211,7 @@ function scheduleVoxelTextureSync() {
     state.voxelTextureLoading = null;
     invalidateVoxelRenderCaches();
     rebuildVoxelBlockLibrary();
+    syncVoxelAnimationLoop();
     requestRender(1);
     return set;
   }).catch((error) => {
@@ -1163,6 +1282,10 @@ async function importVoxelPackFile(file) {
   manifest.folder = folder;
   section.packs[id] = manifest;
   state.voxelUploadedLayers.set(id, layer);
+  if (recompileLayerBlockTypes()) {
+    invalidateVoxelRenderCaches();
+    scheduleVoxelTextureSync();
+  }
   markProjectDirty();
   rebuildVoxelBlockLibrary();
   requestRender(1);
@@ -22808,6 +22931,10 @@ async function applySceneDocument(input, sources = {}) {
   rebuildVoxelBlockLibrary();
   if (builtObjects.some((object) => object.kind === 'voxel')) {
     await loadBuiltinVoxelPacks();
+    if (recompileLayerBlockTypes()) {
+      invalidateVoxelRenderCaches();
+      rebuildVoxelBlockLibrary();
+    }
     scheduleVoxelTextureSync();
   }
   state.play = sections.play;
@@ -24813,6 +24940,15 @@ window.__scene3d = {
   },
   setVoxelOutlineMode(mode) {
     return setVoxelOutlineMode(mode);
+  },
+  setVoxelAnimationPaused(paused) {
+    return setVoxelAnimationPaused(paused);
+  },
+  setVoxelAnimationTime(timeMs, options) {
+    return setVoxelAnimationTime(timeMs, options);
+  },
+  voxelAnimationState() {
+    return voxelAnimationState();
   },
   setVoxelOutlinesInRendered(enabled) {
     return setVoxelOutlinesInRendered(enabled);

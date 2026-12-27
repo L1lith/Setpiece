@@ -3119,11 +3119,43 @@ Each of these was a real bug. Do not reintroduce them.
        continuous local coordinate, `edges` draws only plane boundaries (and
        uses the continuous cell-side flags for cube faces so adjacent cell
        quads do not produce derivative glitches). The outline colour switches
-       between near-black and near-white by the face's sRGB luminance
-       (`0.42` threshold), so it contrasts with the block colour on both dark
-       and light palettes. `engine/src/raster/material.js` mirrors the same
-       masks, cell coordinates and contrast rule for the CPU oracle; the
-       browser check compares CPU on/off screenshots as well as WebGL2.
+       between near-black and near-white by the **final sampled/tinted pixel
+       luminance** (`0.16` threshold), so glazed terracotta, grass and other
+       mid/dark textures keep the same dark outline instead of flickering white
+       per pixel, while truly dark blocks still get a light outline. CPU
+       previously read the vertex colour before sampling with a `0.42`
+       threshold, so dark textures outlined differently on CPU and GPU; both
+       paths now choose the colour after texture sampling. `engine/src/raster/material.js`
+       mirrors the same masks, cell coordinates and contrast rule for the CPU
+       oracle; the browser check compares CPU on/off screenshots as well as
+       WebGL2.
+     - Complex model quads carry compile-time outline metadata (`noOutline`,
+       `outlineSuppress`, `edgeBounds`). `splitCoplanarModelQuads` first cuts
+       axis-aligned quads at coplanar neighbours' edge coordinates so partial
+       overlaps (the lower stair slab side ending under the upper step) produce
+       exact shared edges instead of one large rectangle whose whole edge stayed
+       outlined; it also splits overlapping panels on beds/signs/banners/
+       campfires (e.g. stairs 12->15, campfire 54->67 quads). `decorateModelQuads`
+       then suppresses coplanar edges shared by touching model elements (stairs'
+       back face no longer draws a mid-height box seam; chest body/lid front
+       merges at y=9/16), marks duplicate overlay faces (grass side overlay) and
+       fire-texture quads (`fire_0`, `soul_campfire_fire`, ...) as
+       `noOutline`. `modelHasFullCubeGeometry` detects models that still fill a
+       full cube even though they need quads (grass_block, glazed terracotta);
+       the grouped mesher then uses cube-style face culling and neighbour
+       plane-continuation, so adjacent grass/glazed tops and stacked full-cube
+       models do not draw per-cell rectangular outlines in `edges` mode while
+       `regions` and `blocks` keep ID/block boundaries. Model quad masks keep
+       the barycentric triangle-edge layout (triangle A corners 0,2,1; triangle
+       B 2,3,1) instead of the old all-perimeter `MODEL_QUAD_MASK_A/B`.
+       Rotated model normals previously rotated around the block centre
+       (`[0,0,2]` on a 90-degree stair variant); `rotateNormal` now rotates
+       around origin 0. Partials still test only full-cube/full-cube-geometry
+       neighbours for plane continuation (stacked/adjacent partial models can
+       show a cell-boundary line). The browser check composites the stacked
+       viewport canvases in the same render frame, because a headless page
+       screenshot can lose the desynchronized `#view` underlay behind
+       translucent blocks.
      - Visibility is gated in `sceneEntriesForCamera`: outlines show while
        Voxel Studio is active or in the scene editor's `Editor` style, are
        hidden in `Rendered` style unless `Show in Rendered mode`
@@ -3168,7 +3200,14 @@ Each of these was a real bug. Do not reintroduce them.
        into project snapshots, bundles and folder projects; `applySceneDocument`
        reloads folder `voxel-packs/` files and snapshot/bundle files so a
        reloaded project restores the pack, block types and textures. Block
-       library thumbnails use the same refs.
+       library thumbnails use the same refs. Importing or restoring a layer
+       runs `recompileLayerBlockTypes()`: every cached block definition whose
+       ID exists in the layer stack is recompiled, so a texture-only overlay
+       pack (like Ashen, whose archive supplies textures/overrides but few base
+       models) updates blocks already used in the open scene instead of only
+       blocks painted after the import. The synthetic overlay-pack check proves
+       an already-used stone block swaps to `voxel-packs/.../stone.png` and
+       repaints magenta.
      - Textured rendering: `buildVoxelBlockTable` resolves each palette entry
        once per frame into flat fallback colour, six face tile indices and
        optional tint arrays. The mesher emits 16-float vertices (position 0-2,
@@ -3182,7 +3221,15 @@ Each of these was a real bug. Do not reintroduce them.
        flips Y to match v=0 at the bottom, records average colour and chroma,
        and packs a `sampler2DArray` with NEAREST/REPEAT; WebGL2 uploads it once
        per texture-set version and CPU `renderMaterialMesh` samples the same
-       flipped layer bytes. Grayscale textures for grass/leaves/vines/water get
+       flipped layer bytes. Animated strips keep every square frame in
+       `layer.frames`; `advanceVoxelTextureAnimation(set, timeMs)` swaps
+       `layer.data` at `frameMs = 80`, WebGL2 uploads only changed layers with
+       `texSubImage3D` (same set version), and a timer loop in `scene3d` ticks
+       and repaints while visible voxel objects have animated layers.
+       `setVoxelAnimationTime(ms, { pause })`, `setVoxelAnimationPaused` and
+       `voxelAnimationState()` expose a deterministic frozen frame for tests
+       and exports; the visible campfire check verifies `fire_0` (30 frames)
+       and `soul_campfire_fire` (8 frames) both advance and repaint. Grayscale textures for grass/leaves/vines/water get
        a default biome tint (grass top `#79c05a`, foliage `#77ab2f`, water
        `#3f76e4`) only when their average chroma is below 0.13; packs that bake
        colour into leaves stay untouched. Texture version, block table and
@@ -3198,7 +3245,7 @@ Each of these was a real bug. Do not reintroduce them.
        scrollbar to a sliver); the check asserts every entry exists, row 2
        starts at least 2 px below row 1's bottom and scrolling reaches the last
        block.
-     - Measured by `tools/voxel-blocks-check.mjs` (63 assertions): bundled pack
+     - Measured by `tools/voxel-blocks-check.mjs` (70 assertions): bundled pack
        1206 blocks / 924 referenced texture files, Java and Bedrock parser
        probes, block-ID schema round-trip, tint/skip-colour rules, UV
        orientation on every cube face, full-list scrolling/non-overlap, custom
@@ -3207,7 +3254,8 @@ Each of these was a real bug. Do not reintroduce them.
        and a live 12x3x12 model/transparency gallery (runs, bed, bell, stairs,
        fence, door, trapdoor, torch, chest, signs, banner, heads, pot, conduit,
        glass, water, leaves, captured in Rendered style without editor
-       grid/outlines): MAE 3.55 / 2.59 % >48 on content pixels. The
+       grid/outlines): MAE 3.50 / 2.56 % >48 on content pixels; grass cube
+       parity MAE 3.22 / 0.187 % and uploaded custom pack 0.123 / 0.065 %. The
        colour field still uses the browser's native colour input (an app-wide
        HSV picker + eyedropper is the next UI pass), runtime/Lili voxel
        rendering still ignores block textures, and UVs for arbitrary partial
@@ -3266,10 +3314,12 @@ Each of these was a real bug. Do not reintroduce them.
        uploaded packs persist only those entity textures they supply.
      - Animated Java textures (`water_still`, `lava_still`, `fire_0`,
        `campfire_fire`, portals) are vertical frame strips; the texture packer
-       crops the first square frame instead of squashing the whole strip into
-       one layer. Water/lava have no `tintindex`, so the block table applies the
-       fixed render-layer tint (water `#3f76e4`) only when the sampled texture
-       chroma is below 0.13, the same grayscale gate as leaves/grass.
+       keeps every square frame (instead of squashing the strip into one layer)
+       and plays them at 80 ms/frame. Water/lava have no `tintindex`, so the
+       block table applies the fixed render-layer tint (water `#3f76e4`) only
+       when the sampled texture chroma is below 0.13, the same grayscale gate
+       as leaves/grass. The frame crop also feeds the average-colour/chroma
+       statistics, keeping animated water low-chroma and tinted.
      - **Transparent grouping is per block ID and separated from opaque.**
        `voxelRequiresGroups` routes any volume containing a non-opaque block or
        a non-cube model through `voxelMeshGroups`; all-opaque full-cube volumes
@@ -3288,7 +3338,7 @@ Each of these was a real bug. Do not reintroduce them.
        cell boundary and facing a full opaque neighbour are culled by their
        transformed normal/positions, fixing z-fighting where bed/stairs/rail
        bottoms sat coplanar with the floor.
-     - `tools/voxel-blocks-check.mjs` (63 assertions) covers the compiler
+     - `tools/voxel-blocks-check.mjs` (70 assertions) covers the compiler
        shapes (rails, two-block beds in two colours, two-block doors, bells,
        stairs, fences, seam-clean chests, anvils and top variants, signs,
        banners, conduit, campfires, pots, heads, heavy core), multipart defaults, boundary culling, transparent per-block
@@ -3299,7 +3349,7 @@ Each of these was a real bug. Do not reintroduce them.
        not yet switch blockstates (adjacent fences/walls/panes do not connect,
        slabs/stairs keep one default state), double chests are not assembled,
        signs carry a blank planks face, banners are plain wool without
-       patterns, and animated strips show only frame 0.
+       patterns, and frames ignore per-texture `.mcmeta` timing (fixed 80 ms).
 
 ## Retained textured-plane runtime
 
@@ -5242,7 +5292,7 @@ interpretable.
   MAE 0.19, 0.23 % over 48). The comparison draws `#view`, `#gl-view` and
   `#overlay-view` inside the render frame; a headless page screenshot can return
   a blank desynchronized `#view` after a renderer switch.
-- Voxel block/texture-pack checks: `node tools/voxel-blocks-check.mjs` (63
+- Voxel block/texture-pack checks: `node tools/voxel-blocks-check.mjs` (70
   assertions) covers Java/Bedrock pack parsing, block IDs vs arbitrary colour
   palette values, per-face tiles, grayscale-only biome tints and Minecraft face
   UV orientation, the bundled Invictus manifest/license/texture files, the full
@@ -5251,11 +5301,14 @@ interpretable.
   voxel-packs/project-file persistence and snapshot reload restoring the pack,
   block definitions and textures. It also compiles representative complex
   models and block-entity synthetics (rails, beds, bells, stairs, fences, doors,
-  chests, signs, banners, campfires, pots, conduit, heads), checks animated
-  strip cropping and water tint, verifies opaque-face retention and per-block
-  transparent grouping in the mesher, and renders a 12x3x12 live gallery of
-  blocks, glass, water and a stone wall behind them with CPU/WebGL2 parity
-  (MAE 3.55, 2.59 % >48 on content pixels, Rendered style without editor grid/outlines).
+  chests, signs, banners, campfires, pots, conduit, heads, anvils), checks
+  full-cube-model outline geometry, coplanar seam and fire-quad outline
+  suppression, animated campfire frame playback and repaint, texture-only
+  overlay-pack recompilation of already-used blocks, and water tint, verifies
+  opaque-face retention and per-block transparent grouping in the mesher, and
+  renders a 12x3x12 live gallery of blocks, glass, water and a stone wall
+  behind them with same-frame canvas-composited CPU/WebGL2 parity (MAE 3.50,
+  2.56 % >48 on content pixels, Rendered style without editor grid/outlines).
 
 - Embedded-raster SVG checks: `node tools/svg-image-check.mjs` uploads
   `corpus/user/1796935015205-bluemountain.svg` into the scene editor and loads

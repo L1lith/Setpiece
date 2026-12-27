@@ -1220,8 +1220,34 @@ export function voxelMeshPacked(volume, options = {}) {
   return mesh;
 }
 
-const MODEL_QUAD_MASK_A = 2 | 4 | 16 | 32 | 8192 | 16384;
-const MODEL_QUAD_MASK_B = 1 | 4 | 8 | 32 | 4096 | 16384;
+// Model quad outer-edge bis mapping (see decorateModelQuads in
+// voxel-models.js): quad edges are 0: corner0-1, 1: corner0-2, 2: corner3-1,
+// 3: corner2-3. Triangle A orders corners [0, 2, 1]; triangle B [2, 3, 1].
+function modelQuadOutlineMasks(blockEdges, geometryEdges, regionEdges) {
+  let maskA = 0;
+  let maskB = 0;
+  if (blockEdges[0]) maskA |= 2;
+  if (blockEdges[1]) maskA |= 4;
+  if (blockEdges[2]) maskB |= 1;
+  if (blockEdges[3]) maskB |= 4;
+  if (geometryEdges[0]) maskA |= 16;
+  if (geometryEdges[1]) maskA |= 32;
+  if (geometryEdges[2]) maskB |= 8;
+  if (geometryEdges[3]) maskB |= 32;
+  if (regionEdges[0]) maskA |= 8192;
+  if (regionEdges[1]) maskA |= 16384;
+  if (regionEdges[2]) maskB |= 4096;
+  if (regionEdges[3]) maskB |= 16384;
+  return [maskA, maskB];
+}
+
+function cellHasFullCubeGeometry(cell, table) {
+  if (!cell) return false;
+  const shape = cell.s ? voxelShapeCode(cell) : 'cube';
+  if (shape !== 'cube') return false;
+  const entry = table?.[cell.c];
+  return Boolean(entry && (entry.fullCube !== false || entry.fullCubeGeometry === true));
+}
 
 function groupCellKey(x, y, z) {
   return `${x},${y},${z}`;
@@ -1241,11 +1267,12 @@ function cubeFaceGroupMask(cell, faceIndex, cellMap, table, entry) {
     if (neighbour) {
       const nEntry = table[neighbour.c];
       const nShape = neighbour.s ? voxelShapeCode(neighbour) : 'cube';
-      if (nShape === 'cube' && nEntry && nEntry.fullCube !== false) {
+      if (nShape === 'cube' && nEntry && (nEntry.fullCube !== false || nEntry.fullCubeGeometry === true)) {
         const ahead = cellMap.get(groupCellKey(nx + normal[0], ny + normal[1], nz + normal[2]));
         const aheadEntry = ahead ? table[ahead.c] : null;
         const aheadFullOpaque = Boolean(ahead && (!ahead.s || voxelShapeCode(ahead) === 'cube')
-          && aheadEntry && aheadEntry.fullCube !== false && (aheadEntry.renderType || 'opaque') === 'opaque');
+          && aheadEntry && (aheadEntry.fullCube !== false || aheadEntry.fullCubeGeometry === true)
+          && (aheadEntry.renderType || 'opaque') === 'opaque');
         if (!aheadFullOpaque) {
           geometryEdge = false;
           regionEdge = nEntry.value !== entry.value;
@@ -1415,14 +1442,25 @@ export function voxelMeshGroups(volume, options = {}) {
   const shapeCache = new Map();
   let totalFaces = 0;
 
-  const isFullCubeCell = (cell) => {
-    if (!cell) return false;
-    const shape = cell.s ? voxelShapeCode(cell) : 'cube';
-    if (shape !== 'cube') return false;
-    const entry = table[cell.c];
-    return Boolean(entry && entry.fullCube !== false);
-  };
+  const isFullCubeCell = (cell) => cellHasFullCubeGeometry(cell, table);
   const entryForCell = (cell) => (cell ? table[cell.c] : null);
+  const neighbourContinuesModelPlane = (cell, normal, bound, entry) => {
+    if (!bound) return null;
+    const [axis, delta] = bound;
+    const nx = cell.x + (axis === 0 ? delta : 0);
+    const ny = cell.y + (axis === 1 ? delta : 0);
+    const nz = cell.z + (axis === 2 ? delta : 0);
+    const neighbour = cellMap.get(groupCellKey(nx, ny, nz));
+    if (!neighbour || !isFullCubeCell(neighbour)) return null;
+    const nEntry = entryForCell(neighbour);
+    if (!nEntry) return null;
+    const ahead = cellMap.get(groupCellKey(nx + normal[0], ny + normal[1], nz + normal[2]));
+    if (ahead) {
+      const aheadEntry = entryForCell(ahead);
+      if (aheadEntry && isFullCubeCell(ahead) && (aheadEntry.renderType || 'opaque') === 'opaque') return null;
+    }
+    return { value: nEntry.value, filled: true };
+  };
 
   for (const cell of cells) {
     const entry = table[cell.c];
@@ -1466,6 +1504,32 @@ export function voxelMeshGroups(volume, options = {}) {
             if ((nEntry?.renderType || 'opaque') === 'opaque') continue;
           }
         }
+        let masks = [0, 0];
+        if (!quad.noOutline) {
+          const bounds = Array.isArray(quad.edgeBounds) ? quad.edgeBounds : null;
+          const suppress = Number(quad.outlineSuppress) || 0;
+          const geometryEdges = [false, false, false, false];
+          const regionEdges = [false, false, false, false];
+          const blockEdges = [false, false, false, false];
+          for (let e = 0; e < 4; e++) {
+            const bound = bounds?.[e] || null;
+            const suppressed = (suppress & (1 << e)) !== 0;
+            let geom = !suppressed;
+            let region = !suppressed;
+            const block = !suppressed && (geom || Boolean(bound));
+            if (geom && bound) {
+              const continuation = neighbourContinuesModelPlane(cell, normal, bound, entry);
+              if (continuation) {
+                geom = false;
+                region = continuation.value !== entry.value;
+              }
+            }
+            geometryEdges[e] = geom;
+            regionEdges[e] = region;
+            blockEdges[e] = block;
+          }
+          masks = modelQuadOutlineMasks(blockEdges, geometryEdges, regionEdges);
+        }
         if (quad.tile < 0 && !quad.tint) {
           // Untextured fallback model face still draws its fallback colour.
         }
@@ -1481,7 +1545,7 @@ export function voxelMeshGroups(volume, options = {}) {
         const bary = [[1, 0], [0, 1], [0, 0], [1, 0], [0, 1], [0, 0]];
         for (let k = 0; k < 6; k++) {
           const corner = order[k];
-          const mask = k < 3 ? MODEL_QUAD_MASK_A : MODEL_QUAD_MASK_B;
+          const mask = k < 3 ? masks[0] : masks[1];
           pushVertex(group, points[corner], normal, uvs[corner], bary[k], color, mask, quad.tile, flags);
         }
         group.faces += 1;
@@ -1497,7 +1561,7 @@ export function voxelMeshGroups(volume, options = {}) {
         if (neighbour) {
           const nEntry = entryForCell(neighbour);
           const nShape = neighbour.s ? voxelShapeCode(neighbour) : 'cube';
-          const nFullCube = nShape === 'cube' && nEntry && nEntry.fullCube !== false;
+          const nFullCube = nShape === 'cube' && nEntry && (nEntry.fullCube !== false || nEntry.fullCubeGeometry === true);
           if (nFullCube) {
             const nRenderType = nEntry.renderType || 'opaque';
             const currentRenderType = entry.renderType || 'opaque';
