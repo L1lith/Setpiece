@@ -190,10 +190,27 @@ function voxelValueKey(value) {
   return text;
 }
 
-const FACE_AXES = FACES.map((face) => {
-  const normalAxis = face.normal.findIndex((value) => Math.abs(value) > 0.5);
-  return normalAxis === 0 ? [1, 2] : (normalAxis === 1 ? [0, 2] : [0, 1]);
-});
+// Minecraft-style face UVs: side textures stay upright (u horizontal, v up)
+// and each face is un-mirrored when viewed from outside the cube. Order matches
+// FACES: front, back, right, left, top, bottom. Top's v decreases toward -Z so
+// the image top points north, matching Minecraft's top-face orientation.
+const FACE_UV_SPECS = [
+  { uAxis: 0, uSign: 1, vAxis: 1, vSign: 1 },   // front +Z
+  { uAxis: 0, uSign: -1, vAxis: 1, vSign: 1 },  // back -Z
+  { uAxis: 2, uSign: -1, vAxis: 1, vSign: 1 },  // right +X
+  { uAxis: 2, uSign: 1, vAxis: 1, vSign: 1 },   // left -X
+  { uAxis: 0, uSign: 1, vAxis: 2, vSign: -1 },  // top +Y
+  { uAxis: 0, uSign: 1, vAxis: 2, vSign: 1 },   // bottom -Y
+];
+
+function uvSpecForNormal(normal) {
+  const ax = Math.abs(normal[0]);
+  const ay = Math.abs(normal[1]);
+  const az = Math.abs(normal[2]);
+  if (ay >= ax && ay >= az) return normal[1] >= 0 ? FACE_UV_SPECS[4] : FACE_UV_SPECS[5];
+  if (ax >= az) return normal[0] >= 0 ? FACE_UV_SPECS[2] : FACE_UV_SPECS[3];
+  return normal[2] >= 0 ? FACE_UV_SPECS[0] : FACE_UV_SPECS[1];
+}
 
 function faceNameFromNormal(normal) {
   const ax = Math.abs(normal[0]);
@@ -276,24 +293,23 @@ function cellFaceRender(cell, face, paletteRenders, resolveRender, overrides, ce
 }
 
 function shapeFaceUvs(face) {
-  const normal = face.normal;
-  const normalAxis = Math.abs(normal[0]) >= Math.abs(normal[1]) && Math.abs(normal[0]) >= Math.abs(normal[2])
-    ? 0
-    : (Math.abs(normal[1]) >= Math.abs(normal[2]) ? 1 : 2);
-  const axes = normalAxis === 0 ? [1, 2] : (normalAxis === 1 ? [0, 2] : [0, 1]);
+  const spec = uvSpecForNormal(face.normal);
+  const signed = face.vertices.map((vertex) => [
+    vertex[spec.uAxis] * spec.uSign,
+    vertex[spec.vAxis] * spec.vSign,
+  ]);
   const min = [Infinity, Infinity];
   const max = [-Infinity, -Infinity];
-  for (const vertex of face.vertices) {
+  for (const pair of signed) {
     for (let a = 0; a < 2; a++) {
-      const value = vertex[axes[a]];
-      if (value < min[a]) min[a] = value;
-      if (value > max[a]) max[a] = value;
+      if (pair[a] < min[a]) min[a] = pair[a];
+      if (pair[a] > max[a]) max[a] = pair[a];
     }
   }
   const span = [Math.max(1e-6, max[0] - min[0]), Math.max(1e-6, max[1] - min[1])];
-  return face.vertices.map((vertex) => [
-    (vertex[axes[0]] - min[0]) / span[0],
-    (vertex[axes[1]] - min[1]) / span[1],
+  return signed.map((pair) => [
+    (pair[0] - min[0]) / span[0],
+    (pair[1] - min[1]) / span[1],
   ]);
 }
 
@@ -829,7 +845,7 @@ function fillGreedyAttribute(analysis) {
   let vertex = 0;
   for (const quad of greedyQuads) {
     const normal = FACES[quad.face].normal;
-    const axes = FACE_AXES[quad.face];
+    const uvSpec = FACE_UV_SPECS[quad.face];
     const colour = quad.colour;
     const [maskA, maskB] = quad.outlineMasks || [fallbackA, fallbackB];
     const tile = Number.isInteger(quad.tile) ? quad.tile : -1;
@@ -848,8 +864,8 @@ function fillGreedyAttribute(analysis) {
       colors[cp + 2] = colour[2];
       colors[cp + 3] = 1;
       cp += 4;
-      uvs[up] = quad.corners[base + axes[0]];
-      uvs[up + 1] = quad.corners[base + axes[1]];
+      uvs[up] = quad.corners[base + uvSpec.uAxis] * uvSpec.uSign;
+      uvs[up + 1] = quad.corners[base + uvSpec.vAxis] * uvSpec.vSign;
       up += 2;
       barys[bp] = QUAD_BARY[o][0];
       barys[bp + 1] = QUAD_BARY[o][1];
@@ -870,7 +886,7 @@ function fillGreedyPacked(analysis) {
   let dp = 0;
   for (const quad of greedyQuads) {
     const normal = FACES[quad.face].normal;
-    const axes = FACE_AXES[quad.face];
+    const uvSpec = FACE_UV_SPECS[quad.face];
     const colour = quad.colour;
     const [maskA, maskB] = quad.outlineMasks || [fallbackA, fallbackB];
     const tile = Number.isInteger(quad.tile) ? quad.tile : -1;
@@ -883,8 +899,8 @@ function fillGreedyPacked(analysis) {
       data[dp + 3] = normal[0];
       data[dp + 4] = normal[1];
       data[dp + 5] = normal[2];
-      data[dp + 6] = quad.corners[base + axes[0]];
-      data[dp + 7] = quad.corners[base + axes[1]];
+      data[dp + 6] = quad.corners[base + uvSpec.uAxis] * uvSpec.uSign;
+      data[dp + 7] = quad.corners[base + uvSpec.vAxis] * uvSpec.vSign;
       data[dp + 8] = colour[0];
       data[dp + 9] = colour[1];
       data[dp + 10] = colour[2];
@@ -945,7 +961,7 @@ function fillAttributeGeometry(analysis) {
         );
         const corners = face.corners;
         const normal = face.normal;
-        const axes = FACE_AXES[f];
+        const uvSpec = FACE_UV_SPECS[f];
         const cellValue = paletteKeys[cell.c] || voxelValueKey(render.valueKey);
         edgeCtx.cellValue = cellValue;
         const boundaries = cubeFaceEdgeBoundaries(f, key, edgeCtx);
@@ -965,8 +981,8 @@ function fillAttributeGeometry(analysis) {
           colors[cp + 2] = render.colour[2];
           colors[cp + 3] = 1;
           cp += 4;
-          uvs[up] = cellCoord[axes[0]] + corner[axes[0]];
-          uvs[up + 1] = cellCoord[axes[1]] + corner[axes[1]];
+          uvs[up] = (cellCoord[uvSpec.uAxis] + corner[uvSpec.uAxis]) * uvSpec.uSign;
+          uvs[up + 1] = (cellCoord[uvSpec.vAxis] + corner[uvSpec.vAxis]) * uvSpec.vSign;
           up += 2;
           barys[bp] = QUAD_BARY[o][0];
           barys[bp + 1] = QUAD_BARY[o][1];
@@ -1067,7 +1083,7 @@ function fillPackedGeometry(analysis) {
         );
         const corners = face.corners;
         const normal = face.normal;
-        const axes = FACE_AXES[f];
+        const uvSpec = FACE_UV_SPECS[f];
         const cellValue = paletteKeys[cell.c] || voxelValueKey(render.valueKey);
         edgeCtx.cellValue = cellValue;
         const boundaries = cubeFaceEdgeBoundaries(f, key, edgeCtx);
@@ -1081,8 +1097,8 @@ function fillPackedGeometry(analysis) {
           data[dp + 3] = normal[0];
           data[dp + 4] = normal[1];
           data[dp + 5] = normal[2];
-          data[dp + 6] = cellCoord[axes[0]] + corner[axes[0]];
-          data[dp + 7] = cellCoord[axes[1]] + corner[axes[1]];
+          data[dp + 6] = (cellCoord[uvSpec.uAxis] + corner[uvSpec.uAxis]) * uvSpec.uSign;
+          data[dp + 7] = (cellCoord[uvSpec.vAxis] + corner[uvSpec.vAxis]) * uvSpec.vSign;
           data[dp + 8] = render.colour[0];
           data[dp + 9] = render.colour[1];
           data[dp + 10] = render.colour[2];
@@ -1472,7 +1488,7 @@ export function voxelChunkMeshPacked(volume, chunk, chunkSize = 32, options = {}
   let dp = 0;
   for (const quad of quads) {
     const normal = FACES[quad.face].normal;
-    const axes = FACE_AXES[quad.face];
+    const uvSpec = FACE_UV_SPECS[quad.face];
     const colour = quad.colour;
     const [maskA, maskB] = quad.outlineMasks || [fallbackA, fallbackB];
     const tile = Number.isInteger(quad.tile) ? quad.tile : -1;
@@ -1485,8 +1501,8 @@ export function voxelChunkMeshPacked(volume, chunk, chunkSize = 32, options = {}
       data[dp + 3] = normal[0];
       data[dp + 4] = normal[1];
       data[dp + 5] = normal[2];
-      data[dp + 6] = quad.corners[corner + axes[0]];
-      data[dp + 7] = quad.corners[corner + axes[1]];
+      data[dp + 6] = quad.corners[corner + uvSpec.uAxis] * uvSpec.uSign;
+      data[dp + 7] = quad.corners[corner + uvSpec.vAxis] * uvSpec.vSign;
       data[dp + 8] = colour[0];
       data[dp + 9] = colour[1];
       data[dp + 10] = colour[2];

@@ -691,20 +691,25 @@ function voxelTexturePrefix(pack, builtin) {
 
 function libraryEntriesForPack(pack, builtin = false) {
   const prefix = voxelTexturePrefix(pack, builtin);
-  return (pack.blocks || []).map((block) => ({
-    id: block.id,
-    name: block.name || block.id,
-    color: block.color || null,
-    textures: Object.fromEntries(Object.entries(block.textures || {}).map(([face, ref]) => [
+  return (pack.blocks || []).map((block) => {
+    const textures = Object.fromEntries(Object.entries(block.textures || {}).map(([face, ref]) => [
       face,
       /^[a-z][a-z0-9+.-]*:/i.test(ref) ? ref : `${prefix}${String(ref).replace(/^\/+/, '')}`,
-    ])),
-    tints: block.tints && typeof block.tints === 'object' ? { ...block.tints } : undefined,
-    packId: pack.id,
-    packName: pack.name || pack.id,
-    packLicense: pack.license || null,
-    builtin,
-  }));
+    ]));
+    const thumbRef = textures.front || textures.all || textures.top || Object.values(textures)[0] || null;
+    return {
+      id: block.id,
+      name: block.name || block.id,
+      color: block.color || null,
+      textures,
+      tints: block.tints && typeof block.tints === 'object' ? { ...block.tints } : undefined,
+      thumbnail: voxelTextureUrlSync(thumbRef),
+      packId: pack.id,
+      packName: pack.name || pack.id,
+      packLicense: pack.license || null,
+      builtin,
+    };
+  });
 }
 
 function rebuildVoxelBlockLibrary() {
@@ -734,6 +739,7 @@ function rebuildVoxelBlockLibrary() {
       color: definition.color || null,
       textures: { ...(definition.textures || {}) },
       tints: definition.tints ? { ...definition.tints } : undefined,
+      thumbnail: voxelTextureUrlSync(blockFaceTexture(definition, 'front') || blockFaceTexture(definition, 'all')),
       packId: definition.packId || null,
       packName: definition.packId || 'Project blocks',
       packLicense: definition.license || null,

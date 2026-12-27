@@ -156,6 +156,45 @@ const tintPacked = voxelMeshPacked(tintVolume, { blockTable: tintTable });
 check(tintPacked.data.length === tintMesh.vertexCount * 16 && tintPacked.data[14] >= 0,
   'packed textured mesh uses the 16-float layout with tile indices');
 
+// UV orientation: every side face's texture V must follow world Y (upright),
+// and the top face's V must decrease toward +Z (north-up Minecraft convention).
+const orientVolume = {
+  dimensions: [2, 2, 2],
+  palette: ['minecraft:oak_planks'],
+  cells: [{ x: 0, y: 0, z: 0, c: 0 }],
+  cellSize: 1,
+};
+const orientTable = buildVoxelBlockTable(orientVolume, {
+  'minecraft:oak_planks': { name: 'Oak', color: '#b18f5e', textures: { all: 'planks.png' } },
+}, textureSet);
+const orientMesh = voxelMesh(orientVolume, { blockTable: orientTable });
+let sideUpright = true;
+let topNorthUp = true;
+for (let faceStart = 0; faceStart < orientMesh.vertexCount; faceStart += 6) {
+  const ny = orientMesh.normals[faceStart * 3 + 1];
+  const vertices = [];
+  for (let k = 0; k < 6; k++) {
+    const index = faceStart + k;
+    vertices.push({
+      x: orientMesh.positions[index * 3],
+      y: orientMesh.positions[index * 3 + 1],
+      z: orientMesh.positions[index * 3 + 2],
+      u: orientMesh.uvs[index * 2],
+      v: orientMesh.uvs[index * 2 + 1],
+    });
+  }
+  if (Math.abs(ny) < 0.5) {
+    const bottom = vertices.reduce((a, b) => (b.y < a.y ? b : a));
+    const top = vertices.reduce((a, b) => (b.y > a.y ? b : a));
+    if (!near(top.v - bottom.v, top.y - bottom.y, 1e-5) || !(top.v > bottom.v)) sideUpright = false;
+  } else if (ny > 0.5) {
+    const north = vertices.reduce((a, b) => (b.z < a.z ? b : a));
+    const south = vertices.reduce((a, b) => (b.z > a.z ? b : a));
+    if (!near(north.v - south.v, south.z - north.z, 1e-5) || !(north.v > south.v)) topNorthUp = false;
+  }
+}
+check(sideUpright && topNorthUp, 'side textures stay upright and top textures point north on every face');
+
 const blockSchema = migrateSceneDocument({
   format: 'setpiece.scene', version: 1, name: 'Blocks',
   objects: [{
@@ -259,16 +298,48 @@ try {
     for (let i = 0; i < 100 && ed.voxelBlockLibrary().length < 1000; i++) await new Promise((resolve) => setTimeout(resolve, 100));
     window.__blockCubeId = cube.id;
   });
-  const libraryInitial = await page.evaluate(() => ({
-    count: window.__scene3d.voxelBlockLibrary().length,
-    packs: window.__scene3d.voxelTextureState().builtinPacks,
-    license: document.getElementById('voxel-pack-license').textContent,
-    filterOptions: [...document.querySelectorAll('#voxel-block-pack-filter option')].map((o) => o.textContent),
-    swatches: document.querySelectorAll('#voxel-block-library .voxel-block-swatch').length,
-  }));
+  const libraryInitial = await page.evaluate(() => {
+    const library = document.getElementById('voxel-block-library');
+    const buttons = [...library.querySelectorAll('.voxel-block-swatch')];
+    const first = buttons[0]?.getBoundingClientRect();
+    const secondRow = buttons[5]?.getBoundingClientRect();
+    const last = buttons[buttons.length - 1]?.getBoundingClientRect();
+    const rect = library.getBoundingClientRect();
+    return {
+      count: window.__scene3d.voxelBlockLibrary().length,
+      packs: window.__scene3d.voxelTextureState().builtinPacks,
+      license: document.getElementById('voxel-pack-license').textContent,
+      filterOptions: [...document.querySelectorAll('#voxel-block-pack-filter option')].map((o) => o.textContent),
+      swatches: buttons.length,
+      scrollHeight: library.scrollHeight,
+      clientHeight: library.clientHeight,
+      libraryHeight: rect.height,
+      firstTop: first?.top,
+      firstBottom: first?.bottom,
+      secondRowTop: secondRow?.top,
+      lastBottom: last?.bottom,
+      countText: document.getElementById('voxel-library-count').textContent,
+    };
+  });
   check(libraryInitial.count > 1000 && libraryInitial.packs.includes('invictus')
-    && libraryInitial.license.includes('CC BY-NC-SA 4.0') && libraryInitial.swatches > 10,
-  `Voxel Studio library lists the bundled Invictus pack with license (${JSON.stringify(libraryInitial)})`);
+    && libraryInitial.license.includes('CC BY-NC-SA 4.0') && libraryInitial.swatches === libraryInitial.count
+    && libraryInitial.scrollHeight > libraryInitial.clientHeight * 2
+    && libraryInitial.secondRowTop >= libraryInitial.firstBottom + 2
+    && libraryInitial.libraryHeight >= 280
+    && libraryInitial.countText === `${libraryInitial.count} blocks`,
+  `Voxel Studio library lists every Invictus block with no overlapping rows and a real scroll range (${JSON.stringify(libraryInitial)})`);
+  const libraryScrolled = await page.evaluate(() => {
+    const library = document.getElementById('voxel-block-library');
+    library.scrollTop = library.scrollHeight;
+    const last = library.querySelector('.voxel-block-swatch:last-child');
+    const rect = library.getBoundingClientRect();
+    const lastRect = last.getBoundingClientRect();
+    return { scrollTop: library.scrollTop, lastVisible: lastRect.bottom <= rect.bottom + 2 && lastRect.top >= rect.top - 2 };
+  });
+  check(libraryScrolled.scrollTop > 1000 && libraryScrolled.lastVisible,
+    `block library scrolls through to the last block (${JSON.stringify(libraryScrolled)})`);
+  await page.evaluate(() => { document.getElementById('voxel-block-library').scrollTop = 0; });
+  await page.screenshot({ path: join(OUT, 'library-full.png') });
 
   await page.type('#voxel-block-search', 'grass_block');
   await new Promise((resolve) => setTimeout(resolve, 250));

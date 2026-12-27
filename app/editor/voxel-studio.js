@@ -297,7 +297,7 @@ export function createVoxelStudio(host) {
     if (dom.colorInput) dom.colorInput.value = colorHex();
     syncPaletteSelection();
     renderPalette();
-    renderBlockLibrary();
+    syncLibrarySelection();
     refreshPreview();
   }
 
@@ -306,21 +306,33 @@ export function createVoxelStudio(host) {
     return host.getVoxelBlockLibrary() || [];
   }
 
-  function blockSwatchContent(button, value) {
-    const info = isVoxelColorValue(value) ? null : host.getVoxelBlockInfo?.(value);
+  function blockSwatchContent(button, value, knownEntry = null) {
+    const info = knownEntry || (isVoxelColorValue(value) ? null : host.getVoxelBlockInfo?.(value));
+    const thumb = document.createElement('span');
+    thumb.className = 'voxel-block-thumb';
     if (info?.thumbnail) {
       const image = document.createElement('img');
       image.src = info.thumbnail;
       image.alt = '';
       image.loading = 'lazy';
+      image.decoding = 'async';
       image.draggable = false;
-      button.appendChild(image);
+      thumb.appendChild(image);
     } else {
       const fallback = document.createElement('span');
       fallback.className = 'voxel-block-fallback';
       const colour = isVoxelColorValue(value) ? normalizeVoxelHex(value) : (info?.color || '#9aa0a6');
       fallback.style.background = colour;
-      button.appendChild(fallback);
+      thumb.appendChild(fallback);
+    }
+    button.appendChild(thumb);
+  }
+
+  function syncLibrarySelection() {
+    if (!dom.blockLibrary) return;
+    const active = blockValue();
+    for (const button of dom.blockLibrary.querySelectorAll('.voxel-block-swatch')) {
+      button.classList.toggle('selected', button.dataset.blockId === active);
     }
   }
 
@@ -345,7 +357,7 @@ export function createVoxelStudio(host) {
     dropdown.replaceChildren();
     const all = document.createElement('option');
     all.value = 'all';
-    all.textContent = `All blocks (${entries.length})`;
+    all.textContent = `All (${entries.length})`;
     dropdown.appendChild(all);
     for (const pack of packs.values()) {
       const option = document.createElement('option');
@@ -362,14 +374,17 @@ export function createVoxelStudio(host) {
           ? `${pack.name} · ${pack.license}`
           : `${pack.name} · ${pack.count} blocks`;
       } else {
-        const total = entries.length;
-        const license = entries.find((entry) => entry.builtin && entry.packLicense)?.packLicense || null;
-        dom.packLicense.textContent = total ? `${total} blocks${license ? ` · bundled pack: ${license}` : ''}` : '';
+        const bundled = entries.find((entry) => entry.builtin && entry.packLicense);
+        if (bundled) {
+          dom.packLicense.textContent = `Bundled: ${bundled.packName || 'texture pack'} · ${bundled.packLicense}`;
+        } else {
+          dom.packLicense.textContent = entries.length ? `${entries.length} blocks` : '';
+        }
       }
     }
   }
 
-  function renderBlockLibrary() {
+  function renderBlockLibrary({ resetScroll = false } = {}) {
     if (!dom.blockLibrary) return;
     const entries = state.libraryEntries || [];
     const query = String(state.libraryQuery || '').trim().toLowerCase();
@@ -380,33 +395,37 @@ export function createVoxelStudio(host) {
       return String(entry.name || '').toLowerCase().includes(query)
         || String(entry.id || '').toLowerCase().includes(query);
     });
-    const limit = query ? 240 : state.libraryLimit;
-    const shown = filtered.slice(0, limit);
     const active = blockValue();
+    const previousScroll = resetScroll ? 0 : dom.blockLibrary.scrollTop;
     dom.blockLibrary.replaceChildren();
-    if (!shown.length) {
+    if (!filtered.length) {
       const empty = document.createElement('div');
       empty.className = 'voxel-library-empty';
       empty.textContent = entries.length ? 'No matching blocks' : 'Loading blocks…';
       dom.blockLibrary.appendChild(empty);
     }
-    for (const entry of shown) {
+    for (const entry of filtered) {
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'voxel-block-swatch';
       button.title = `${entry.name || entry.id} · ${entry.id}`;
       button.dataset.blockId = entry.id;
       if (entry.id === active) button.classList.add('selected');
-      blockSwatchContent(button, entry.id);
+      blockSwatchContent(button, entry.id, entry);
       button.addEventListener('click', () => pickLibraryBlock(entry));
       dom.blockLibrary.appendChild(button);
     }
     if (dom.libraryCount) {
       if (!filtered.length) dom.libraryCount.textContent = '';
-      else if (filtered.length > shown.length) dom.libraryCount.textContent = `${shown.length} of ${filtered.length} blocks — search to narrow`;
-      else dom.libraryCount.textContent = `${filtered.length} block${filtered.length === 1 ? '' : 's'}`;
+      else if (filtered.length !== entries.length) {
+        dom.libraryCount.textContent = `${filtered.length} of ${entries.length} blocks`;
+      } else {
+        dom.libraryCount.textContent = `${entries.length} block${entries.length === 1 ? '' : 's'}`;
+      }
     }
+    dom.blockLibrary.scrollTop = previousScroll;
   }
+
 
   function pickLibraryBlock(entry) {
     if (!entry?.id) return;
@@ -420,7 +439,7 @@ export function createVoxelStudio(host) {
     if (v) state.paletteSignature = (v.palette || []).join('|');
     syncPaletteSelection();
     renderPalette();
-    renderBlockLibrary();
+    syncLibrarySelection();
     updateStats();
     refreshPreview();
     host.requestRender(1);
@@ -2140,7 +2159,7 @@ export function createVoxelStudio(host) {
       state.colorHex = state.blockValue;
       syncPaletteSelection();
       renderPalette();
-      renderBlockLibrary();
+      syncLibrarySelection();
       refreshPreview();
     });
     dom.colorInput?.addEventListener('change', () => {
@@ -2148,7 +2167,7 @@ export function createVoxelStudio(host) {
       state.colorHex = state.blockValue;
       syncPaletteSelection();
       renderPalette();
-      renderBlockLibrary();
+      syncLibrarySelection();
     });
     dom.colorAdd?.addEventListener('click', addColor);
     dom.colorRecolor?.addEventListener('click', recolorSwatch);
@@ -2163,7 +2182,7 @@ export function createVoxelStudio(host) {
         if (manifest?.id) {
           state.libraryPack = manifest.id;
           updateLibraryPackFilter(state.libraryEntries);
-          renderBlockLibrary();
+          renderBlockLibrary({ resetScroll: true });
         }
         host.notify?.(`Imported ${manifest?.name || file.name} (${manifest?.blocks?.length || 0} blocks)`);
       } catch (error) {
@@ -2172,12 +2191,12 @@ export function createVoxelStudio(host) {
     });
     dom.blockSearch?.addEventListener('input', () => {
       state.libraryQuery = dom.blockSearch.value || '';
-      renderBlockLibrary();
+      renderBlockLibrary({ resetScroll: true });
     });
     dom.blockPackFilter?.addEventListener('change', () => {
       state.libraryPack = dom.blockPackFilter.value || 'all';
       updateLibraryPackFilter(state.libraryEntries);
-      renderBlockLibrary();
+      renderBlockLibrary({ resetScroll: true });
     });
     dom.selectBox?.addEventListener('click', () => { state.selectionMode = 'box'; state.selectDrag = null; state.anchor = null; syncControls(); refreshPreview(); });
     dom.selectWand?.addEventListener('click', () => { state.selectionMode = 'wand'; state.selectDrag = null; state.anchor = null; syncControls(); refreshPreview(); });

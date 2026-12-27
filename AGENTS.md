@@ -3174,7 +3174,10 @@ Each of these was a real bug. Do not reintroduce them.
        optional tint arrays. The mesher emits 16-float vertices (position 0-2,
        normal 3-5, texture UV 6-7, colour+mask 8-11, barycentric 12-13, tile
        14, flags 15; flags bit 1 = textured, bit 2 = translucent candidate, bit
-       4 = grayscale biome tint). `app/voxel-textures.js` decodes textures,
+       4 = grayscale biome tint). Cube face UVs follow Minecraft orientation:
+       every side face uses `v = +y` (upright grass/side strips on front, back,
+       right and left; u mirrors correctly per face view), the top face uses
+       `v = -z` so its image top points north, and the bottom uses `v = +z`. `app/voxel-textures.js` decodes textures,
        resamples all layers to a common power-of-two size (capped at 256),
        flips Y to match v=0 at the bottom, records average colour and chroma,
        and packs a `sampler2DArray` with NEAREST/REPEAT; WebGL2 uploads it once
@@ -3186,13 +3189,23 @@ Each of these was a real bug. Do not reintroduce them.
        palette length are in mesh/cache keys; appending a palette entry keeps
        untouched chunk meshes, while a texture-set version change rebuilds
        them.
-     - Measured by `tools/voxel-blocks-check.mjs` (32 assertions): bundled pack
+     - The Voxel Studio library renders the full filtered catalogue (all 1206
+       Invictus entries when no search or pack filter is active) inside one
+       scrolling grid. Each swatch button is a square through its own
+       `padding-bottom: 100%` box with an absolutely positioned thumbnail,
+       rather than button `aspect-ratio` or a padded child (both collapsed row
+       height in WebKit and overlapped every thumbnail while shrinking the
+       scrollbar to a sliver); the check asserts every entry exists, row 2
+       starts at least 2 px below row 1's bottom and scrolling reaches the last
+       block.
+     - Measured by `tools/voxel-blocks-check.mjs` (34 assertions): bundled pack
        1206 blocks / 931 PNGs on disk, Java and Bedrock parser probes, block-ID
-       schema round-trip, tint/skip-colour rules, custom pack upload and
-       snapshot reload, CPU/WebGL2 parity MAE 0.124 / 0.020 % >48 on the grass
-       cube and MAE 0.102 / 0.054 % >48 on the uploaded checker/blue custom
-       pack. Remaining limits: the color field still uses the browser's native
-       colour input (an app-wide HSV picker + eyedropper is the next UI pass),
+       schema round-trip, tint/skip-colour rules, UV orientation on every cube
+       face, full-list scrolling/non-overlap, custom pack upload and snapshot
+       reload, CPU/WebGL2 parity MAE 0.127 / 0.028 % >48 on the grass cube and
+       MAE 1.001 / 0.056 % >48 on the uploaded checker/blue custom pack.
+       Remaining limits: the color field still uses the browser's native colour
+       input (an app-wide HSV picker + eyedropper is the next UI pass),
        runtime/Lili voxel rendering still ignores block textures, and UVs for
        arbitrary partial shapes stretch one tile across each face instead of
        using world-scale tiling.
@@ -5138,14 +5151,15 @@ interpretable.
   MAE 0.19, 0.23 % over 48). The comparison draws `#view`, `#gl-view` and
   `#overlay-view` inside the render frame; a headless page screenshot can return
   a blank desynchronized `#view` after a renderer switch.
-- Voxel block/texture-pack checks: `node tools/voxel-blocks-check.mjs` (32
+- Voxel block/texture-pack checks: `node tools/voxel-blocks-check.mjs` (34
   assertions) covers Java/Bedrock pack parsing, block IDs vs arbitrary colour
-  palette values, per-face tiles and grayscale-only biome tints, the bundled
-  Invictus manifest/license/texture files, Voxel Studio library search and
-  selection, textured WebGL2/CPU parity (grass MAE 0.124 / 0.020 % >48; custom
-  pack MAE 0.102 / 0.054 % >48), real file-input upload of a Java pack zip,
-  voxel-packs/ project-file persistence and snapshot reload restoring the pack,
-  block definitions and textures.
+  palette values, per-face tiles, grayscale-only biome tints and Minecraft face
+  UV orientation, the bundled Invictus manifest/license/texture files, the full
+  block library scroll/non-overlap layout, Voxel Studio search and selection,
+  textured WebGL2/CPU parity (grass MAE 0.127 / 0.028 % >48; custom pack MAE
+  1.001 / 0.056 % >48), real file-input upload of a Java pack zip, voxel-packs/
+  project-file persistence and snapshot reload restoring the pack, block
+  definitions and textures.
 
 - Embedded-raster SVG checks: `node tools/svg-image-check.mjs` uploads
   `corpus/user/1796935015205-bluemountain.svg` into the scene editor and loads
