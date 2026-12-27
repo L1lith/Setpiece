@@ -92,7 +92,8 @@ const grassPack = parseVoxelTexturePack(new Map([
   ['assets/minecraft/textures/block/dirt.png', new Uint8Array([3])],
 ]), { id: 'grass' });
 const grassBlock = grassPack.blocks.find((block) => block.id === 'minecraft:grass_block');
-check(grassBlock?.tints?.top === '#79c05a', 'grass block carries a top biome tint');
+check(grassBlock && grassBlock.tints === undefined,
+  'pack manifests no longer generate automatic biome tint maps');
 
 check(normalizeVoxelPaletteValue('minecraft:oak_planks') === 'minecraft:oak_planks'
   && normalizeVoxelPaletteValue('#ABC') === '#aabbcc'
@@ -135,9 +136,9 @@ check(table[0].tiles.top === 0 && table[0].tinted === false,
   'coloured texture layers are never multiplied by a biome tint');
 check(table[1].tiles.top === -1 && table[1].colorHex === '#ff8800',
   'textureless colour palette entries stay flat-coloured');
-check(table[2].tiles.top === 1 && table[2].tiles.bottom === 3 && table[2].tinted === true
-  && near(table[2].tints.top[0], 0x79 / 255, 0.002) && table[2].tints.bottom === null,
-'grass block resolves distinct per-face tiles and tints only its grayscale top');
+check(table[2].tiles.top === 1 && table[2].tiles.bottom === 3 && table[2].tinted === false
+  && table[2].tints.top === null && table[2].tints.bottom === null,
+'legacy face textures resolve distinct tiles without applying automatic biome tints');
 // Model faces: a muted multi-colour pack texture (Ashen's grass side is
 // green/brown at ~0.1 chroma) must not inherit the grass tint just because a
 // different face of the same model has tintindex. Only untinted near-gray
@@ -173,8 +174,8 @@ const mutedTable = buildVoxelBlockTable(
 const mutedQuads = Object.fromEntries((mutedTable[0]?.quads || []).map((quad) => [quad.face, quad]));
 check(mutedQuads.right?.tint == null && mutedQuads.bottom?.tint == null
   && mutedQuads.top?.tint != null
-  && mutedQuads.front?.tint != null,
-`model tintindex faces stay authoritative while muted coloured faces are never biome-tinted (${JSON.stringify({ top: mutedQuads.top?.tint, right: mutedQuads.right?.tint, bottom: mutedQuads.bottom?.tint, grayOverlay: mutedQuads.front?.tint })})`);
+  && mutedQuads.front?.tint == null,
+`model tintindex faces stay authoritative while untinted and muted faces get no automatic biome tint (${JSON.stringify({ top: mutedQuads.top?.tint, right: mutedQuads.right?.tint, bottom: mutedQuads.bottom?.tint, grayOverlay: mutedQuads.front?.tint })})`);
 
 const tintVolume = {
   dimensions: [1, 1, 1],
@@ -191,14 +192,14 @@ for (let v = 0; v < tintMesh.vertexCount; v++) {
   const ny = tintMesh.positions[v * 3 + 1];
   if (ny > 0.4) {
     topSeen = true;
-    if (tintMesh.tileIndices[v] !== 1 || (tintMesh.flags[v] & 4) === 0) topSeen = false;
+    if (tintMesh.tileIndices[v] !== 1 || (tintMesh.flags[v] & 4) !== 0) topSeen = false;
   }
   if (ny < -0.4) {
     bottomSeen = true;
     if (tintMesh.tileIndices[v] !== 3 || (tintMesh.flags[v] & 4) !== 0) bottomSeen = false;
   }
 }
-check(topSeen && bottomSeen, 'textured mesh assigns per-face tiles and tint flags');
+check(topSeen && bottomSeen, 'textured mesh assigns per-face tiles without automatic tint flags');
 const tintPacked = voxelMeshPacked(tintVolume, { blockTable: tintTable });
 check(tintPacked.data.length === tintMesh.vertexCount * 16 && tintPacked.data[14] >= 0,
   'packed textured mesh uses the 16-float layout with tile indices');
@@ -379,6 +380,10 @@ check(sampleGrass?.fullCubeGeometry === true && sampleGrass.fullCube === false
   && sampleGlazed?.fullCubeGeometry === true && sampleGlazed.quads.length === 6
   && sampleBlueGlazed?.fullCubeGeometry === true,
 'full-cube model blocks (grass, glazed terracotta) expose cube geometry and drop overlay outlines');
+check(sampleGrass.quads.filter((quad) => quad.tint).length === 5
+  && sampleGrass.quads.some((quad) => quad.face === 'right' && quad.tint == null)
+  && sampleGrass.quads.some((quad) => quad.face === 'top' && quad.tint != null),
+'compiled model tintindex still paints the grass top/overlay green while side faces stay untinted');
 check(sampleStairs.quads.some((quad) => quad.outlineSuppress)
   && sampleStairs.quads.filter((quad) => quad.outlineSuppress).length >= 2,
 'stairs suppress coplanar element seams so the back face has no middle outline');
@@ -425,6 +430,72 @@ check(grassSingleBits > 0 && grassPairBits > 0 && grassPairBits < grassSingleBit
   && glazedGeometryBits > 0 && glazedRegionBits > glazedGeometryBits
   && glazedBlockBits > glazedGeometryBits,
   `adjacent full-cube models suppress shared plane edges in edges mode while regions/blocks keep boundaries (${JSON.stringify({ grassSingleBits, grassPairBits, grassPairBlockBits, glazedGeometryBits, glazedRegionBits, glazedBlockBits })})`);
+// Greedy meshing merges large all-cube planes into rectangles. Those rectangle
+// borders must not be outlined: only real plane edges (outer boundary or hole)
+// may emit geometry outline bits, while a colour change keeps region bits.
+const greedyCells = [];
+for (let z = 0; z < 40; z++) {
+  for (let x = 0; x < 40; x++) {
+    if (x >= 14 && x < 24 && z >= 12 && z < 22) continue;
+    greedyCells.push({ x, y: 0, z, c: x < 20 ? 0 : 1 });
+  }
+}
+const greedyMesh = voxelMesh({
+  dimensions: [40, 1, 40],
+  palette: ['#ff9f43', '#f58a2e'],
+  cells: greedyCells,
+  cellSize: 1,
+}, { renderKey: 'greedy-outline-regression' });
+let greedyInterior = 0;
+let greedyRegionOnly = 0;
+let greedyColorBoundary = 0;
+for (let q = 0; q < greedyMesh.vertexCount; q += 6) {
+  if (greedyMesh.normals[q * 3 + 1] < 0.9) continue;
+  const pts = [];
+  for (let k = 0; k < 6; k++) {
+    const i = q + k;
+    pts.push([
+      greedyMesh.positions[i * 3] + 20,
+      greedyMesh.positions[i * 3 + 1] + 0.5,
+      greedyMesh.positions[i * 3 + 2] + 20,
+    ]);
+  }
+  const corners = [pts[0], pts[1], pts[2], pts[5]];
+  const maskA = greedyMesh.edgeMasks[q];
+  const maskB = greedyMesh.edgeMasks[q + 3];
+  const geom = [];
+  if (maskA & 8) geom.push(1);
+  if (maskA & 32) geom.push(0);
+  if (maskB & 8) geom.push(2);
+  if (maskB & 16) geom.push(3);
+  const reg = [];
+  if (maskA & 4096) reg.push(1);
+  if (maskA & 16384) reg.push(0);
+  if (maskB & 4096) reg.push(2);
+  if (maskB & 8192) reg.push(3);
+  for (const edge of geom) {
+    const a = corners[edge];
+    const b = corners[(edge + 1) % 4];
+    const mx = (a[0] + b[0]) / 2;
+    const mz = (a[2] + b[2]) / 2;
+    const outer = Math.abs(mx) < 0.01 || Math.abs(mx - 40) < 0.01
+      || Math.abs(mz) < 0.01 || Math.abs(mz - 40) < 0.01;
+    const onHoleX = (Math.abs(mx - 14) < 0.01 || Math.abs(mx - 24) < 0.01)
+      && mz >= 11.99 && mz <= 22.01;
+    const onHoleZ = (Math.abs(mz - 12) < 0.01 || Math.abs(mz - 22) < 0.01)
+      && mx >= 13.99 && mx <= 24.01;
+    if (!outer && !onHoleX && !onHoleZ) greedyInterior += 1;
+  }
+  for (const edge of reg) {
+    if (geom.includes(edge)) continue;
+    greedyRegionOnly += 1;
+    const a = corners[edge];
+    const b = corners[(edge + 1) % 4];
+    if (Math.abs((a[0] + b[0]) / 2 - 20) < 0.01) greedyColorBoundary += 1;
+  }
+}
+check(greedyInterior === 0 && greedyColorBoundary > 0 && greedyRegionOnly >= 4,
+  `greedy mesh emits no interior rectangle outlines on a large flat plane while preserving region colour boundaries (${JSON.stringify({ vertices: greedyMesh.vertexCount, interior: greedyInterior, regionOnly: greedyRegionOnly, colorBoundary: greedyColorBoundary })})`);
 const campfireVolume = { dimensions: [1, 1, 1], palette: ['minecraft:campfire'], cells: [{ x: 0, y: 0, z: 0, c: 0 }], cellSize: 1 };
 const campfireTable = buildVoxelBlockTable(campfireVolume, {
   'minecraft:campfire': { name: 'Campfire', textures: {}, model: sampleCampfire },
@@ -444,9 +515,9 @@ const waterTable = buildVoxelBlockTable(
   { 'minecraft:water': { color: '#ffffff', model: sampleWater } },
   waterTextureSet,
 );
-check(waterTable[0]?.renderType === 'translucent' && waterTable[0].tinted
-  && Math.abs(waterTable[0].tints.top[2] - 0xe4 / 255) < 0.01,
-`water gets the fixed blue render-layer tint even though its model has no tintindex (${JSON.stringify(waterTable[0]?.tints?.top)})`);
+check(waterTable[0]?.renderType === 'translucent' && waterTable[0].tinted === false
+  && waterTable[0].tints.top === null,
+`water stays translucent with its raw texture while automatic biome tinting is disabled (${JSON.stringify(waterTable[0]?.tints?.top)})`);
 check(blockSummaryFromLayers(modelLayers, 'minecraft:oak_planks')?.textureRef?.includes('oak_planks'),
   'block summary resolves a thumbnail texture through the model chain');
 const modelIds = new Set([...Object.keys(baseData.states), ...Object.keys(invData.states)]);
@@ -858,6 +929,63 @@ try {
     && reloaded.render.retained === true,
   `reloading the project restores uploaded pack blocks and rendered textures (${JSON.stringify(reloaded)})`);
 
+  // Uploaded resource packs are project files. Saving must write the pack's
+  // blockstate/model/texture files under voxel-packs/ in the project folder,
+  // and a clean reopen from that folder must bring the pack back.
+  const savedPackProject = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    await ed.saveProject({ backend: 'opfs', name: 'voxel-pack-save-check' });
+    const root = await navigator.storage.getDirectory();
+    const dir = await root.getDirectoryHandle('voxel-pack-save-check');
+    const paths = [];
+    const walk = async (directory, prefix) => {
+      for await (const [name, handle] of directory.entries()) {
+        const path = prefix ? `${prefix}/${name}` : name;
+        if (handle.kind === 'directory') await walk(handle, path);
+        else paths.push(path);
+      }
+    };
+    await walk(dir, '');
+    return {
+      scene: paths.includes('scene.json'),
+      packFiles: paths.filter((path) => path.startsWith('voxel-packs/pack1/')),
+      total: paths.length,
+      state: ed.projectState(),
+    };
+  });
+  check(savedPackProject.scene && savedPackProject.total >= 6
+    && savedPackProject.packFiles.length >= 4
+    && savedPackProject.packFiles.some((path) => path.endsWith('/models/block/custom_check.json'))
+    && savedPackProject.packFiles.some((path) => path.endsWith('/textures/block/check_top.png')),
+  `saving the project writes uploaded pack files into project storage (${JSON.stringify({ scene: savedPackProject.scene, total: savedPackProject.total, packFiles: savedPackProject.packFiles })})`);
+  const reopenedPackProject = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    ed.newProject();
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    await ed.openProject({ backend: 'opfs', name: 'voxel-pack-save-check', force: true });
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    for (let i = 0; i < 100; i++) {
+      const state = ed.voxelTextureState();
+      if (!state.loading && state.refs.some((ref) => ref.includes('voxel-packs/pack1/'))) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    ed.setRendererMode('webgl2');
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const snap = await ed.sceneSnapshot();
+    const cube = snap.doc.objects.find((entry) => entry.id === window.__blockCubeId);
+    return {
+      hasCube: Boolean(cube),
+      palette: cube?.voxel?.palette || null,
+      libraryHasBlock: ed.voxelBlockLibrary().some((entry) => entry.id === 'minecraft:custom_check'),
+      textures: ed.voxelTextureState(),
+      state: ed.projectState(),
+    };
+  });
+  check(reopenedPackProject.hasCube && reopenedPackProject.palette?.includes('minecraft:custom_check')
+    && reopenedPackProject.libraryHasBlock
+    && reopenedPackProject.textures.refs.some((ref) => ref.includes('voxel-packs/pack1/')),
+  `reopening the saved project restores uploaded pack files, blocks and textures (${JSON.stringify({ hasCube: reopenedPackProject.hasCube, palette: reopenedPackProject.palette, library: reopenedPackProject.libraryHasBlock, refs: reopenedPackProject.textures.refs.filter((ref) => ref.includes('voxel-packs/')) })})`);
+
   // Complex block models + transparency grouping in one live volume:
   // rails, bed, bell, stairs, fence, door, trapdoor, torch, glass, water,
   // leaves and stone behind glass. Both backends must agree.
@@ -942,11 +1070,6 @@ try {
     && galleryInfo.retained && galleryInfo.draws >= 10 && !galleryInfo.fallback,
   `model gallery compiles rails/beds/bells/chests/signs plus transparent groups as separate draws (${JSON.stringify({ blockTypes: galleryInfo.blockTypes.length, draws: galleryInfo.draws, layers: galleryInfo.textures.layers, fallback: galleryInfo.fallback })})`);
   const galleryGl = await capture('models-gl2.png');
-  let galleryBlue = 0;
-  for (let i = 0; i < galleryGl.data.length; i += 4) {
-    if (galleryGl.data[i + 2] > galleryGl.data[i] + 24 && galleryGl.data[i + 2] > galleryGl.data[i + 1] + 10 && galleryGl.data[i + 2] > 90) galleryBlue += 1;
-  }
-  check(galleryBlue > 200, `water renders with its blue tint in the live gallery (${galleryBlue} blue pixels)`);
   await page.evaluate(async () => {
     const ed = window.__scene3d;
     ed.setRendererMode('cpu');

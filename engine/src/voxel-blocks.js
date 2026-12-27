@@ -7,8 +7,6 @@
 // The mesher and the CPU/GPU renderers all consume the table built here, so
 // colours and textures follow the same rules in every backend.
 
-import { blockTintForId } from './voxel-models.js';
-
 const FACE_NAMES = ['top', 'bottom', 'front', 'back', 'left', 'right'];
 
 function normaliseHex(value, fallback = '#000000') {
@@ -184,7 +182,6 @@ export function buildVoxelBlockTable(volume, blockTypes = {}, textureSet = null)
         let decodedAny = false;
         if (fullCube && model.cubeFaces) {
           faceColors = {};
-          const fixedTint = blockTintForId(key);
           for (const face of FACE_NAMES) {
             const source = model.cubeFaces[face];
             if (!source) continue;
@@ -195,13 +192,10 @@ export function buildVoxelBlockTable(volume, blockTypes = {}, textureSet = null)
               alphaMode = combineAlpha(alphaMode, layer.alphaMode || 'opaque');
               if (definition?.color == null) colorHex = normaliseHex(layer.avg, colorHex);
             }
+            // Only tintindex colours baked into the compiled model apply.
+            // Automatic biome-colour fallbacks are intentionally disabled
+            // until terrain generation supplies actual biomes.
             if (source.tint) tints[face] = source.tint;
-            else if (fixedTint && layer && (layer.chroma == null || layer.chroma < 0.13)) {
-              // Water and similar fixed-tint blocks have no tintindex in the
-              // model; their still textures are grayscale and the biome/environment
-              // tint comes from the render layer.
-              tints[face] = voxelColorChannels(fixedTint);
-            }
             faceColors[face] = tints[face] || null;
           }
           const hintBlock = definition?.renderTypeHint || model.renderTypeHint || null;
@@ -213,16 +207,6 @@ export function buildVoxelBlockTable(volume, blockTypes = {}, textureSet = null)
         } else {
           fullCube = false;
           quads = [];
-          const fixedTint = blockTintForId(key);
-          // A model that declares tintindex already carries its face tints in
-          // quad.tint. Its untinted faces must not inherit a biome tint just
-          // because a muted pack texture has low average chroma: Ashen's
-          // grass_block_side is green/brown at ~0.1 chroma, and applying the
-          // grass tint to it turned the dirt half dark olive green. Only
-          // genuinely grayscale untinted model faces may use the render-layer
-          // fallback there; models with no tintindex keep the wider 0.13 gate.
-          const modelHasTint = (model.quads || []).some((quad) => quad?.tint);
-          const fallbackChroma = modelHasTint ? 0.05 : 0.13;
           for (const quad of model.quads || []) {
             const layer = layerFor(quad.textureRef);
             if (layer) {
@@ -230,15 +214,15 @@ export function buildVoxelBlockTable(volume, blockTypes = {}, textureSet = null)
               alphaMode = combineAlpha(alphaMode, layer.alphaMode || 'opaque');
               if (definition?.color == null) colorHex = normaliseHex(layer.avg, colorHex);
             }
-            const fallbackTint = fixedTint && layer && (layer.chroma == null || layer.chroma < fallbackChroma)
-              ? voxelColorChannels(fixedTint)
-              : null;
+            // quad.tint is authored by the model's tintindex (grass top and
+            // overlay). Untinted model faces keep their real texture colours;
+            // no automatic biome tint is applied until terrain generation.
             quads.push({
               positions: quad.positions,
               normal: quad.normal,
               uvs: quad.uvs,
               tile: layer ? layer.index : -1,
-              tint: quad.tint || fallbackTint,
+              tint: quad.tint || null,
               face: quad.face,
               noOutline: quad.noOutline === true,
               outlineSuppress: Number(quad.outlineSuppress) || 0,
@@ -254,17 +238,16 @@ export function buildVoxelBlockTable(volume, blockTypes = {}, textureSet = null)
         }
       } else {
         // Legacy face-texture definition (saved scenes and old manifest blocks):
-        // build a cube entry with per-face tiles and grayscale-gated tints.
+        // build a cube entry from per-face tiles. Explicit legacy tints are not
+        // applied: the old manifests filled them automatically, and the
+        // operator asked for biome tinting to stay off until terrain
+        // generation; model tintindex colours above remain supported.
         for (const face of FACE_NAMES) {
           const ref = blockFaceTexture(definition, face);
           const layer = layerFor(ref);
           if (layer) {
             tiles[face] = layer.index;
             if (definition?.color == null) colorHex = normaliseHex(layer.avg, colorHex);
-            const tintHex = definition?.tints?.[face] || definition?.tints?.all || null;
-            if (tintHex && (layer.chroma == null || layer.chroma < 0.13)) {
-              tints[face] = voxelColorChannels(tintHex, '#77ab2f');
-            }
           }
         }
         const hint = blockRenderTypeHintFor(definition, key, null);

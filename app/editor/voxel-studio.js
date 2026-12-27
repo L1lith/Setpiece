@@ -932,7 +932,7 @@ export function createVoxelStudio(host) {
     const infiniteWalls = dom.boundsInfiniteWalls ? Boolean(dom.boundsInfiniteWalls.checked) : state.infiniteWalls !== false;
     const anchors = dom.boundsAnchors?.length ? anchorsFromBoundsUi() : state.boundsAnchors;
     const wallText = infiniteWalls
-      ? ' Infinite walls continues strokes on the wall or face they started on, past the bounds and other walls.'
+      ? ' Infinite walls continues strokes on the boundary wall they started on, past the bounds and other walls.'
       : ' Infinite walls off: strokes stop at the finite walls.';
     const anchorText = ` Size anchors: ${describeAnchors(anchors)}.`;
     dom.boundsHint.textContent = (autoGrow

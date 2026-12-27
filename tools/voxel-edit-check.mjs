@@ -1929,6 +1929,57 @@ try {
       await new Promise((resolve) => setTimeout(resolve, 220));
     }
     await page.evaluate(() => window.__scene3d.voxelStudioSetBoundaryMode('inside'));
+
+    // Infinite walls must only lock strokes that start on a boundary wall.
+    // Painting on occupied solid faces has to keep raycasting the surface
+    // under the pointer; previously the stroke started on a solid face stayed
+    // glued to that face's axis plane until Infinite walls was switched off.
+    await page.evaluate(() => {
+      const ed = window.__scene3d;
+      ed.voxelStudioSetTool('select');
+      ed.voxelStudioAction('selectAll');
+      ed.voxelStudioSetOptions({ fillMode: 'solid' });
+      ed.voxelStudioAction('fill');
+    });
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    const solidFaces = [];
+    for (const local of [[0, 4, 0], [0, -4, 0], [4, 0, 0], [-4, 0, 0], [0, 0, 4], [0, 0, -4]]) {
+      const screen = await projectVoxelLocal(local);
+      if (!screen) continue;
+      await page.mouse.move(screen.x, screen.y);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const hover = await page.evaluate(() => window.__scene3d.voxelStudioState().hover);
+      if (!hover || hover.empty || !hover.normal) continue;
+      const axis = hover.normal.findIndex((value) => Math.abs(value) > 0.5);
+      if (axis >= 0 && !solidFaces.some((entry) => entry.axis === axis)) {
+        solidFaces.push({ axis, screen, hover });
+      }
+    }
+    let solidTargetOk = false;
+    let solidDuring = null;
+    if (solidFaces.length >= 2) {
+      await page.evaluate(() => window.__scene3d.voxelStudioSetTool('paint'));
+      const start = solidFaces[0];
+      const end = solidFaces[1];
+      const endAxis = end.hover.normal.findIndex((value) => Math.abs(value) > 0.5);
+      await page.mouse.move(start.screen.x, start.screen.y);
+      await page.mouse.down();
+      await new Promise((resolve) => setTimeout(resolve, 110));
+      await page.mouse.move(end.screen.x, end.screen.y, { steps: 8 });
+      await new Promise((resolve) => setTimeout(resolve, 180));
+      solidDuring = await page.evaluate(() => window.__scene3d.voxelStudioState().hover);
+      await page.mouse.up();
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      const duringAxis = solidDuring?.normal?.findIndex((value) => Math.abs(value) > 0.5) ?? -1;
+      solidTargetOk = Boolean(solidDuring && !solidDuring.empty && !solidDuring.infinite
+        && duringAxis === endAxis);
+    }
+    await page.keyboard.down('Control');
+    await page.keyboard.press('KeyZ');
+    await page.keyboard.up('Control');
+    await new Promise((resolve) => setTimeout(resolve, 240));
+    check(solidTargetOk,
+      `painting on solid faces follows the hovered surface instead of locking to the started axis plane (${JSON.stringify({ faces: solidFaces.map((entry) => entry.axis), during: solidDuring })})`);
   }
   await page.click('#voxel-done');
   await new Promise((resolve) => setTimeout(resolve, 400));

@@ -2985,37 +2985,40 @@ Each of these was a real bug. Do not reintroduce them.
     not create a modal, `Home` restores the studio camera's target/distance/zoom,
     and double-click reframes the voxel rather than the scene.
 
-211. **Infinite walls keep a stroke on the face it started on, past the bounds
-   and behind other walls.** Bounds settings has an `Infinite walls` checkbox
-   (`#voxel-bounds-infinite-walls`) and the topbar has a synced `Infinite`
-   quick toggle (`#voxel-infinite-walls`), both default on, persisted as
-   `infiniteWalls` on the voxel object, normalized in scene-schema, included in
-   the history digest, measured and restored by undo/redo. Toggling only
-   Infinite preserves Auto-grow, Minimum and anchors because
-   `setBoundsSettings` now treats omitted fields as unchanged instead of
-   rebuilding their defaults. When it is on, a stroke captures the
-   starting face's plane in world space through `voxelPlaneAnchorAt`:
-   `{ point, normal, axis, outward, kind: 'boundary'|'solid', mode }`. The
-   anchor is world-space so auto-grow's matrix compensation cannot drag the
-   drawing plane along with the grid; `voxelInfinitePlaneHitAtEvent` transforms
-   it back through the current object matrix, intersects the pointer ray with
+211. **Infinite walls keep a stroke on the boundary wall it started on, past
+   the bounds and behind other walls — never on a solid face.** Bounds settings
+   has an `Infinite walls` checkbox (`#voxel-bounds-infinite-walls`) and the
+   topbar has a synced `Infinite` quick toggle (`#voxel-infinite-walls`), both
+   default on, persisted as `infiniteWalls` on the voxel object, normalized in
+   scene-schema, included in the history digest, measured and restored by
+   undo/redo. Toggling only Infinite preserves Auto-grow, Minimum and anchors
+   because `setBoundsSettings` now treats omitted fields as unchanged instead
+   of rebuilding their defaults. When it is on, a stroke that starts on a
+   **boundary wall** (`hit.empty && hit.boundaryFace`) captures that wall's
+   plane in world space through `voxelPlaneAnchorAt`:
+   `{ point, normal, axis, outward, kind: 'boundary', mode }`. The anchor is
+   world-space so auto-grow's matrix compensation cannot drag the drawing
+   plane along with the grid; `voxelInfinitePlaneHitAtEvent` transforms it
+   back through the current object matrix, intersects the pointer ray with
    that infinite plane, and deliberately ignores occupied blocks and every
-   other boundary wall. That makes a stroke started on the floor keep drawing
-   toward the floor's invisible extension instead of transferring to a nearer
-   wall or a newly placed block. Target layers follow the started face: boundary
-   `inside` keeps the cell just inside the plane (`line - (outward > 0 ? 1 : 0)`),
-   boundary `outside` and solid `place` take the cell just outside it
-   (`outward > 0 ? line : line - 1`), and solid erase/paint/reshape take the
-   inside layer. Lateral cell indices are unclamped, so placing there grows the
-   volume when auto-grow is on and clips through `clipVoxelCellsToBounds` when
-   fixed. A stationary Automatic hold still raycasts live geometry (not the
-   locked plane) so pouring can build outward; movement and the initial click
-   use the locked plane. With the toggle off the old finite-wall behaviour
-   returns. `tools/voxel-edit-check.mjs` proves inside and outside strokes grow
-   laterally while the started face axis stays fixed, that switching Infinite
-   walls off stops the same drag from leaving the finite volume, that undo
-   restores the toggle, syncs both toggles both ways, and captures
-   `out/voxel-edit-check/infinite-walls.png`.
+   other boundary wall. A stroke started on a solid (non-wall) face never gets
+   a plane anchor: every pointer sample raycasts the actual occupied surface
+   under the cursor. Previously `voxelPlaneAnchorAt` also anchored solid faces,
+   so painting on a non-wall surface locked the brush target to the started
+   face's axis plane and it stayed stuck until Infinite walls was switched
+   off. Target layers follow the started face: boundary `inside` keeps the cell
+   just inside the plane (`line - (outward > 0 ? 1 : 0)`), boundary `outside`
+   takes the cell just outside it (`outward > 0 ? line : line - 1`). Lateral
+   cell indices are unclamped, so placing there grows the volume when auto-grow
+   is on and clips through `clipVoxelCellsToBounds` when fixed. A stationary
+   Automatic hold still raycasts live geometry so pouring can build outward.
+   With the toggle off the finite-wall behaviour returns.
+   `tools/voxel-edit-check.mjs` proves inside and outside boundary strokes grow
+   laterally while the started wall axis stays fixed, that painting on solid
+   faces while moving follows the hovered surface and its normal instead of
+   reporting a locked infinite plane hit, that switching Infinite walls off
+   stops the same drag from leaving the finite volume, and that undo restores
+   the toggle and syncs both toggles both ways.
 
 212. **GitHub Pages deploys version every relative module URL.** Pages serves
    static files with `Cache-Control: max-age=600`, and ES modules are cached by
@@ -3106,8 +3109,12 @@ Each of these was a real bug. Do not reintroduce them.
        plus local cell coordinates, non-greedy cube faces carry the four local
        cell-side flags, partial shapes carry triangle perimeter masks, and greedy
        quads compute their four side flags from occupancy so coplanar colour
-       changes do not become outlines. A uniform 4x4x4 cube marks exactly 96
-       outer face sides (12 cube edges, 4 cells each, 2 adjacent faces); a 12^3
+       changes do not become outlines. Greedy rectangles with a mixed side
+       (part real plane edge, part flat continuation) are split at every
+       boundary/region status transition before masking, so merged rectangle
+       borders never draw lines across a large flat plane (invariant 219). A
+       uniform 4x4x4 cube marks exactly 96 outer face sides (12 cube edges, 4
+       cells each, 2 adjacent faces); a 12^3
        uniform greedy cube has 6 quads and 24 edge bits, while a 12^3
        checkerboard greedy cube has 864 quads but still only 288 edge bits (12
        edges x 12 segments x 2 faces). The packed WebGL2 voxel mesh is 16 floats
@@ -3193,14 +3200,22 @@ Each of these was a real bug. Do not reintroduce them.
        manifest from a resource-pack checkout and refuses to write an empty
        catalogue.
      - `app/editor/voxel-pack-import.js` unzips a `.zip`/`.mcpack`/`.mcaddon`
-       in the browser, stores every referenced texture under
-       `voxel-packs/packN/...` in `state.extraFiles`, records the pack in
+       in the browser, stores every referenced texture/model/blockstate file
+       under `voxel-packs/packN/...` in `state.extraFiles`, records the pack in
        `state.voxel.packs`, and exposes its blocks through the Voxel Studio
-       library/filter/search UI. `serializeSceneDocument` writes those files
-       into project snapshots, bundles and folder projects; `applySceneDocument`
-       reloads folder `voxel-packs/` files and snapshot/bundle files so a
-       reloaded project restores the pack, block types and textures. Block
-       library thumbnails use the same refs. Importing or restoring a layer
+       library/filter/search UI. `serializeSceneDocument` writes every one of
+       those pack files into project snapshots, exported bundles and folder
+       projects through `saveProject` (FSA/OPFS/IndexedDB), and marks the
+       project dirty so the normal autosave/debounce picks it up; a pack upload
+       is therefore a real project file, not an in-memory-only overlay.
+       `applySceneDocument` and `loadProjectIntoEditor` reload folder
+       `voxel-packs/` files and snapshot/bundle files so a clean reopened
+       project restores the pack, block types and textures. `voxel-blocks-check`
+       saves a custom pack project to OPFS, walks the project directory to
+       confirm `scene.json` plus the pack blockstate/model/texture files were
+       written, clears the editor, reopens that OPFS project and checks the
+       block and texture refs returned. Block library thumbnails use the same
+       refs. Importing or restoring a layer
        runs `recompileLayerBlockTypes()`: every cached block definition whose
        ID exists in the layer stack is recompiled, so a texture-only overlay
        pack (like Ashen, whose archive supplies textures/overrides but few base
@@ -3229,21 +3244,29 @@ Each of these was a real bug. Do not reintroduce them.
        `setVoxelAnimationTime(ms, { pause })`, `setVoxelAnimationPaused` and
        `voxelAnimationState()` expose a deterministic frozen frame for tests
        and exports; the visible campfire check verifies `fire_0` (30 frames)
-       and `soul_campfire_fire` (8 frames) both advance and repaint. Grayscale textures for grass/leaves/vines/water get
-       a default biome tint (grass top `#79c05a`, foliage `#77ab2f`, water
-       `#3f76e4`) only when their average chroma is below 0.13; packs that bake
-       colour into leaves stay untouched. For **model quads**, a model that
-       declares `tintindex` is authoritative: only its tinted faces carry the
-       tint, while untinted faces fall back to the biome tint only at truly
-       grayscale chroma (<0.05). Without that split, Invictus (grass side
-       chroma 0.23-0.28) looked right, but a muted pack such as Ashen has
-       `grass_block_side` (green fringe + brown dirt) below 0.13 chroma and the
-       fallback multiplied the whole side by grass green, turning the dirt dark
-       olive; `voxel-blocks-check` now pins a muted-side model fixture where the
-       tinted top/overlay keep their tint and the side/bottom stay untinted. Texture version, block table and
-       palette length are in mesh/cache keys; appending a palette entry keeps
-       untouched chunk meshes, while a texture-set version change rebuilds
-       them.
+       and `soul_campfire_fire` (8 frames) both advance and repaint.
+       **Biome tinting is intentionally off until terrain generation supplies
+       real biomes, except for colours authored by a model's `tintindex`.**
+       Model-compiled `tintindex` faces keep their fixed tint (`blockTintForId`:
+       grass top `#79c05a`, foliage `#77ab2f`, water `#3f76e4`), so grayscale
+       Ashen and Invictus grass tops/overlays still paint green. Everything
+       without a model `tintindex` renders its raw texture or colour: untinted
+       model faces, legacy face-texture definitions, synthetic fallback cubes
+       and resource-pack manifests get no automatic biome-tint fallback. The
+       pack parser no longer writes `defaultBlockTints`, and `buildVoxelBlockTable`
+       ignores legacy/explicit tint maps until terrain generation returns.
+       This was verified against the actual Ashen 16x v1.18.1 archive (download
+       kept in `/tmp`, never committed): `grass_block_side.png` averages
+       `[73,67,48]` at 0.116 chroma, `dirt.png` `[80,63,53]`, while
+       `grass_block_top.png` and `grass_block_side_overlay.png` are grayscale
+       (0.001 chroma) and carry `tintindex: 0` in `grass_block.json`. The side
+       and bottom stay raw brown dirt/green fringe while only the tinted top
+       and overlay take the grass tint; `voxel-blocks-check` pins the muted
+       model fixture (tintindex top non-null, untinted side/bottom/overlay
+       null) and the legacy fallback check (no tint without tintindex). Texture
+       version, block table and palette length are in mesh/cache keys;
+       appending a palette entry keeps untouched chunk meshes, while a
+       texture-set version change rebuilds them.
      - The Voxel Studio library renders the full filtered catalogue (all 1206
        Invictus entries when no search or pack filter is active) inside one
        scrolling grid. Each swatch button is a square through its own
@@ -3253,16 +3276,17 @@ Each of these was a real bug. Do not reintroduce them.
        scrollbar to a sliver); the check asserts every entry exists, row 2
        starts at least 2 px below row 1's bottom and scrolling reaches the last
        block.
-     - Measured by `tools/voxel-blocks-check.mjs` (71 assertions): bundled pack
+     - Measured by `tools/voxel-blocks-check.mjs` (74 assertions): bundled pack
        1206 blocks / 924 referenced texture files, Java and Bedrock parser
        probes, block-ID schema round-trip, tint/skip-colour rules, UV
        orientation on every cube face, full-list scrolling/non-overlap, custom
-       pack upload and snapshot reload, model compilation and transparent
-       grouping (218), CPU/WebGL2 parity on the grass cube and uploaded pack,
-       and a live 12x3x12 model/transparency gallery (runs, bed, bell, stairs,
+       pack upload, project-file save to OPFS and reopen, snapshot reload,
+       model compilation and transparent grouping (218), greedy outline
+       splitting, CPU/WebGL2 parity on the grass cube and uploaded pack, and a
+       live 12x3x12 model/transparency gallery (runs, bed, bell, stairs,
        fence, door, trapdoor, torch, chest, signs, banner, heads, pot, conduit,
        glass, water, leaves, captured in Rendered style without editor
-       grid/outlines): MAE 3.50 / 2.56 % >48 on content pixels; grass cube
+       grid/outlines): MAE 3.69 / 2.96 % >48 on content pixels; grass cube
        parity MAE 3.22 / 0.187 % and uploaded custom pack 0.123 / 0.065 %. The
        colour field still uses the browser's native colour input (an app-wide
        HSV picker + eyedropper is the next UI pass), runtime/Lili voxel
@@ -3323,11 +3347,12 @@ Each of these was a real bug. Do not reintroduce them.
      - Animated Java textures (`water_still`, `lava_still`, `fire_0`,
        `campfire_fire`, portals) are vertical frame strips; the texture packer
        keeps every square frame (instead of squashing the strip into one layer)
-       and plays them at 80 ms/frame. Water/lava have no `tintindex`, so the
-       block table applies the fixed render-layer tint (water `#3f76e4`) only
-       when the sampled texture chroma is below 0.13, the same grayscale gate
-       as leaves/grass. The frame crop also feeds the average-colour/chroma
-       statistics, keeping animated water low-chroma and tinted.
+       and plays them at 80 ms/frame. Water/lava have no `tintindex`, so they
+       render with their raw texture colours while automatic biome tinting is
+       disabled (the block table no longer applies the old fixed `#3f76e4`
+       fallback; reintroduce it with the biome/terrain colour system). The
+       frame crop still feeds the average-colour/chroma statistics used for
+       fallback colour selection.
      - **Transparent grouping is per block ID and separated from opaque.**
        `voxelRequiresGroups` routes any volume containing a non-opaque block or
        a non-cube model through `voxelMeshGroups`; all-opaque full-cube volumes
@@ -3346,11 +3371,11 @@ Each of these was a real bug. Do not reintroduce them.
        cell boundary and facing a full opaque neighbour are culled by their
        transformed normal/positions, fixing z-fighting where bed/stairs/rail
        bottoms sat coplanar with the floor.
-     - `tools/voxel-blocks-check.mjs` (71 assertions) covers the compiler
+     - `tools/voxel-blocks-check.mjs` (74 assertions) covers the compiler
        shapes (rails, two-block beds in two colours, two-block doors, bells,
        stairs, fences, seam-clean chests, anvils and top variants, signs,
        banners, conduit, campfires, pots, heads, heavy core), multipart defaults, boundary culling, transparent per-block
-       grouping, animated strip cropping, water tint, and live gallery
+       grouping, animated strip cropping, raw water without automatic tint, and live gallery
        CPU/WebGL2 parity. Limits: multi-block door/bed extension is visual
        only — the voxel cell/collider footprint stays the anchor cell and a
        separate adjacent opaque cell can intersect the extension; neighbours do
@@ -3358,6 +3383,22 @@ Each of these was a real bug. Do not reintroduce them.
        slabs/stairs keep one default state), double chests are not assembled,
        signs carry a blank planks face, banners are plain wool without
        patterns, and frames ignore per-texture `.mcmeta` timing (fixed 80 ms).
+
+219. **Greedy rectangle borders are not plane edges.** All-cube volumes with at
+     least 1024 cells greedy-merge coplanar same-colour cube faces into maximal
+     rectangles. The old greedy outline mask marked the entire perimeter of
+     each merged rectangle, so a large plain orange building showed black
+     seams across flat surfaces that never appeared on smaller volumes (the
+     greedy threshold was the scale dependency). `greedyQuadOutlineQuads` in
+     `engine/src/voxel.js` now scans each rectangle side per unit cell, splits
+     the rectangle at every transition in geometry-edge or region-edge status
+     (internal cut sides emit no outline bit), and lets only actual plane
+     boundaries keep geometry bits. A 40x40 floor with a 10x10 hole and a
+     two-colour split yields 0 interior geometry edges and 4 region-only
+     colour-boundary edges; a uniform 12^3 cube still yields exactly 6 greedy
+     quads, so the merge saving remains. `tools/voxel-blocks-check.mjs` pins
+     the counts, and the large-orange editor probe confirms flat decks outline
+     only their real perimeter, holes and steps.
 
 ## Retained textured-plane runtime
 
@@ -4910,8 +4951,9 @@ The toolbox uses tool approximations rather than text commands:
   per-axis Keep side fixed anchors (`-X/Center/+X`, etc.), Infinite walls and
   Auto-grow settings. Anchors keep the chosen plane fixed in world space when
   resizing the opposite side. Infinite walls (default on) locks a stroke to the
-  boundary wall or solid face it started on, letting it continue past the
-  bounds and behind other walls; turning it off restores finite wall hits.
+  boundary wall it started on, letting it continue past the bounds and behind
+  other walls; solid non-wall faces never lock and always follow the hovered
+  surface. Turning it off restores finite wall hits.
   Fixed bounds (Auto-grow off) clip edits/previews and disable Outside boundary
   and Trim; minimum size clamps manual resizing and Trim. Bounds settings
   undo/redo and persist in scene.json.

@@ -473,6 +473,110 @@ function greedyQuadEdgeBoundaries(faceIndex, corners, hasCell, cellValueAt, quad
   return { geometry: geometryEdges, region: regionEdges };
 }
 
+
+// Per-cell plane-edge status along each side of a greedy rectangle. A merged
+// rectangle can touch a hole/step on part of one side and continue a flat
+// plane on the rest; a single whole-side flag would either draw a line through
+// the flat surface or miss the real edge. Return one boolean pair per unit
+// segment and split the rectangle wherever the status changes.
+function greedyQuadEdgeSegments(faceIndex, corners, hasCell, cellValueAt, quadValue) {
+  const face = FACES[faceIndex];
+  const normalAxis = face.normal.findIndex((value) => Math.abs(value) > 0.5);
+  const tangentAxes = [0, 1, 2].filter((axis) => axis !== normalAxis);
+  const mins = [Infinity, Infinity, Infinity];
+  const maxs = [-Infinity, -Infinity, -Infinity];
+  for (let corner = 0; corner < 4; corner++) {
+    for (const axis of tangentAxes) {
+      const value = corners[corner * 3 + axis];
+      if (value < mins[axis]) mins[axis] = value;
+      if (value > maxs[axis]) maxs[axis] = value;
+    }
+  }
+  const plane = corners[normalAxis];
+  const normalSign = face.normal[normalAxis] > 0 ? 1 : 0;
+  const cellNormal = plane - normalSign;
+  const geometrySegments = [];
+  const regionSegments = [];
+  for (let edge = 0; edge < 4; edge++) {
+    const { axis: fixedAxis, delta } = FACE_EDGE_NEIGHBOURS[faceIndex][edge];
+    const varyingAxis = tangentAxes.find((axis) => axis !== fixedAxis);
+    const fixedCell = delta > 0 ? maxs[fixedAxis] - 1 : mins[fixedAxis];
+    const segGeom = [];
+    const segReg = [];
+    for (let varying = mins[varyingAxis]; varying < maxs[varyingAxis]; varying++) {
+      const cell = [0, 0, 0];
+      cell[normalAxis] = cellNormal;
+      cell[fixedAxis] = fixedCell;
+      cell[varyingAxis] = varying;
+      const neighbour = cell.slice();
+      neighbour[fixedAxis] += delta;
+      const neighbourExists = hasCell(neighbour[0], neighbour[1], neighbour[2]);
+      const covered = hasCell(
+        neighbour[0] + face.normal[0],
+        neighbour[1] + face.normal[1],
+        neighbour[2] + face.normal[2],
+      );
+      const geom = !neighbourExists || covered;
+      const reg = geom || (cellValueAt && cellValueAt(neighbour[0], neighbour[1], neighbour[2]) !== quadValue);
+      segGeom.push(geom);
+      segReg.push(reg);
+    }
+    geometrySegments.push(segGeom);
+    regionSegments.push(segReg);
+  }
+  return { geometrySegments, regionSegments, mins, maxs, tangentAxes };
+}
+
+function greedyQuadOutlineQuads(dir, planeCoord, u0, v0, w, h, hasCell, cellValueAt, quadValue) {
+  const corners = greedyQuadCorners(dir.face, planeCoord, u0, v0, w, h);
+  const { geometrySegments, regionSegments, mins } = greedyQuadEdgeSegments(dir.face, corners, hasCell, cellValueAt, quadValue);
+  const uCuts = new Set([u0, u0 + w]);
+  const vCuts = new Set([v0, v0 + h]);
+  for (let edge = 0; edge < 4; edge++) {
+    const { axis: fixedAxis } = FACE_EDGE_NEIGHBOURS[dir.face][edge];
+    const varyingAxis = dir.uAxis === fixedAxis ? dir.vAxis : dir.uAxis;
+    const geom = geometrySegments[edge];
+    const reg = regionSegments[edge];
+    const start = mins[varyingAxis];
+    const cuts = varyingAxis === dir.uAxis ? uCuts : vCuts;
+    for (let k = 1; k < geom.length; k++) {
+      if (geom[k] !== geom[k - 1] || reg[k] !== reg[k - 1]) cuts.add(start + k);
+    }
+  }
+  const us = [...uCuts].sort((a, b) => a - b);
+  const vs = [...vCuts].sort((a, b) => a - b);
+  const out = [];
+  for (let ui = 0; ui < us.length - 1; ui++) {
+    for (let vi = 0; vi < vs.length - 1; vi++) {
+      const uA = us[ui];
+      const uB = us[ui + 1];
+      const vA = vs[vi];
+      const vB = vs[vi + 1];
+      const geometryEdges = [false, false, false, false];
+      const regionEdges = [false, false, false, false];
+      for (let edge = 0; edge < 4; edge++) {
+        const { axis: fixedAxis, delta } = FACE_EDGE_NEIGHBOURS[dir.face][edge];
+        let outer = false;
+        if (fixedAxis === dir.uAxis) {
+          outer = delta > 0 ? uB === u0 + w : uA === u0;
+        } else {
+          outer = delta > 0 ? vB === v0 + h : vA === v0;
+        }
+        if (!outer) continue;
+        const varyingAxis = dir.uAxis === fixedAxis ? dir.vAxis : dir.uAxis;
+        const index = (varyingAxis === dir.uAxis ? uA : vA) - mins[varyingAxis];
+        geometryEdges[edge] = Boolean(geometrySegments[edge][index]);
+        regionEdges[edge] = Boolean(regionSegments[edge][index]);
+      }
+      out.push({
+        corners: greedyQuadCorners(dir.face, planeCoord, uA, vA, uB - uA, vB - vA),
+        outlineMasks: quadOutlineMasks(geometryEdges, regionEdges),
+      });
+    }
+  }
+  return out;
+}
+
 const WHITE_RGB = [1, 1, 1];
 const voxelMeshCache = new WeakMap();
 const shapeFaceCache = new Map();
@@ -768,20 +872,24 @@ function analyzeVoxelVolume(volume, { collectQuads = false, blockTable = null } 
               const index = (dense ? indexGrid[key] : (indexMap.get(key) || 0)) - 1;
               return index >= 0 ? (paletteKeys[index] ?? null) : null;
             };
-            const boundaries = greedyQuadEdgeBoundaries(dir.face, corners, hasCell, cellValueAt, info.valueKey);
             const render = resolveRender(info.valueKey);
             const faceName = FACES[dir.face].name;
             const tile = tileForRender(render, faceName);
             const tint = tile >= 0 ? tintForRender(render, faceName) : null;
-            quads.push({
-              face: dir.face,
-              corners,
-              colour: tint || render?.color || info.colour || WHITE_RGB,
-              tile,
-              flags: (tile >= 0 ? 1 : 0) | (tint ? 4 : 0),
-              translucent: render?.translucent === true,
-              outlineMasks: quadOutlineMasks(boundaries.geometry, boundaries.region),
-            });
+            const outlined = greedyQuadOutlineQuads(
+              dir, planeCoord, u0, v0, w, h, hasCell, cellValueAt, info.valueKey,
+            );
+            for (const piece of outlined) {
+              quads.push({
+                face: dir.face,
+                corners: piece.corners,
+                colour: tint || render?.color || info.colour || WHITE_RGB,
+                tile,
+                flags: (tile >= 0 ? 1 : 0) | (tint ? 4 : 0),
+                translucent: render?.translucent === true,
+                outlineMasks: piece.outlineMasks,
+              });
+            }
           }
         }
       }

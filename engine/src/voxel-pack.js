@@ -203,15 +203,6 @@ function collectModels(node, output = []) {
   return output;
 }
 
-function defaultBlockTints(blockId) {
-  const name = String(blockId || '').split(':').pop();
-  if (name === 'grass_block' || name === 'grass_path') return { top: '#79c05a' };
-  if (/(^|_)leaves$/.test(name)) return { all: '#77ab2f' };
-  if (/^(vine|short_grass|tall_grass|fern|large_fern|sugar_cane|lily_pad)$/.test(name)) return { all: '#77ab2f' };
-  if (name === 'water' || name === 'flowing_water') return { all: '#3f76e4' };
-  return null;
-}
-
 function prettyName(id) {
   return String(id)
     .replace(/^[^:]+:/, '')
@@ -291,8 +282,6 @@ export function parseVoxelTexturePack(rawEntries, {
       color: colorOf(representative),
       textures,
     };
-    const tints = defaultBlockTints(blockId);
-    if (tints) block.tints = tints;
     return block;
   };
 

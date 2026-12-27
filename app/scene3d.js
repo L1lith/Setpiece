@@ -4714,19 +4714,18 @@ function voxelGridHitAtRay(object, ray) {
   };
 }
 
-// Lock the plane of the face a stroke starts on. The stored anchor is in world
-// space so auto-growing the grid during the stroke cannot drag the drawing
-// plane along with it; transforming back through the current object matrix
-// keeps the same physical floor/wall under the cursor even after re-indexing.
+// Lock the plane of the boundary wall a stroke starts on. Only true boundary
+// wall hits get an infinite-plane anchor: painting or placing on an occupied
+// solid face must keep raycasting the actual surface under the pointer instead
+// of dragging a ghost target across an axis-aligned plane until Infinite walls
+// is switched off. The stored anchor is in world space so auto-growing the grid
+// during the stroke cannot drag the drawing plane along with it.
 function voxelPlaneAnchorAt(hit, object) {
   if (!hit?.point || !hit?.normal || !object?.voxel || !state.lastCamera) return null;
-  const nonzero = [0, 1, 2].filter((axis) => Math.abs(hit.normal[axis]) > 1e-6);
   const isBoundary = Boolean(hit.empty && hit.boundaryFace);
-  if (!isBoundary && nonzero.length !== 1) return null;
-  const axis = isBoundary ? hit.boundaryFace.axis : nonzero[0];
-  const outward = isBoundary
-    ? (hit.boundaryFace.outward > 0 ? 1 : -1)
-    : (hit.normal[axis] > 0 ? 1 : -1);
+  if (!isBoundary) return null;
+  const axis = hit.boundaryFace.axis;
+  const outward = hit.boundaryFace.outward > 0 ? 1 : -1;
   const root = objectDisplayMatrix(object, state.lastCamera);
   const worldPoint = M4.transformPoint(root, hit.point[0], hit.point[1], hit.point[2]);
   const n = hit.normal;
@@ -4740,8 +4739,8 @@ function voxelPlaneAnchorAt(hit, object) {
     normal: [dx / len, dy / len, dz / len],
     axis,
     outward,
-    kind: isBoundary ? 'boundary' : 'solid',
-    mode: isBoundary ? normalizeVoxelBoundaryMode(hit.boundaryMode) : null,
+    kind: 'boundary',
+    mode: normalizeVoxelBoundaryMode(hit.boundaryMode),
   };
 }
 
@@ -4789,24 +4788,16 @@ function voxelInfinitePlaneHitAtEvent(event, object, anchor, strokeMode = 'place
   const axis = anchor.axis;
   const outward = anchor.outward;
   const line = Math.round(gridPoint[axis]);
-  let layer;
-  if (anchor.kind === 'boundary') {
-    const mode = anchor.mode === 'outside' ? 'outside' : 'inside';
-    layer = mode === 'inside'
-      ? line - (outward > 0 ? 1 : 0)
-      : (outward > 0 ? line : line - 1);
-  } else if (strokeMode === 'place') {
-    layer = outward > 0 ? line : line - 1;
-  } else {
-    layer = line - (outward > 0 ? 1 : 0);
-  }
+  const mode = anchor.mode === 'outside' ? 'outside' : 'inside';
+  const layer = mode === 'inside'
+    ? line - (outward > 0 ? 1 : 0)
+    : (outward > 0 ? line : line - 1);
   const cell = [0, 0, 0];
   for (let i = 0; i < 3; i++) {
     cell[i] = i === axis ? layer : Math.floor(gridPoint[i]);
   }
   const normal = [0, 0, 0];
-  const boundaryInside = anchor.kind === 'boundary' && anchor.mode !== 'outside';
-  normal[axis] = boundaryInside ? -outward : outward;
+  normal[axis] = mode === 'inside' ? -outward : outward;
   return {
     hit: true,
     cell,
@@ -4814,9 +4805,7 @@ function voxelInfinitePlaneHitAtEvent(event, object, anchor, strokeMode = 'place
     shape: 'empty',
     empty: true,
     infinite: true,
-    boundaryMode: anchor.kind === 'boundary'
-      ? anchor.mode
-      : normalizeVoxelBoundaryMode(object.boundaryMode),
+    boundaryMode: mode,
     boundaryFace: { axis, outward },
     colour: v.palette?.[0] || '#ff9f43',
     point,
