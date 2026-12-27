@@ -257,10 +257,22 @@ check(sampleRail && sampleRail.fullCube === false && sampleRail.quads.length >= 
   && sampleRail.bounds[4] < 0.2,
 `rails compile as a thin non-cube model (${sampleRail?.quads?.length} quads, height ${sampleRail?.bounds?.[4]})`);
 const sampleBlueBed = compileBlockModel(modelLayers, 'minecraft:blue_bed');
+const sampleDoor = compileBlockModel(modelLayers, 'minecraft:oak_door');
+const sampleIronDoor = compileBlockModel(modelLayers, 'minecraft:iron_door');
 check(sampleBed && sampleBed.fullCube === false && sampleBed.quads.length === 36
   && sampleBed.quads.every((quad) => quad.textureRef.includes('entity/bed/red'))
-  && sampleBlueBed?.quads?.every((quad) => quad.textureRef.includes('entity/bed/blue')),
-'beds compress the two-block entity model into one cell and keep their colour atlas');
+  && sampleBlueBed?.quads?.every((quad) => quad.textureRef.includes('entity/bed/blue'))
+  && Math.abs((sampleBed.bounds[5] - sampleBed.bounds[2]) - 2) < 0.02
+  && Math.abs((sampleBed.bounds[3] - sampleBed.bounds[0]) - 1) < 0.02,
+'beds keep the full two-block entity model length (foot one cell, head one cell) and their colour atlas');
+check(sampleDoor && sampleDoor.fullCube === false && sampleDoor.quads.length >= 10
+  && Math.abs((sampleDoor.bounds[4] - sampleDoor.bounds[1]) - 2) < 0.02
+  && sampleDoor.bounds[5] - sampleDoor.bounds[2] < 0.25
+  && sampleDoor.quads.some((quad) => quad.textureRef.includes('oak_door_bottom'))
+  && sampleDoor.quads.some((quad) => quad.textureRef.includes('oak_door_top'))
+  && sampleIronDoor?.quads?.length >= 10
+  && Math.abs((sampleIronDoor.bounds[4] - sampleIronDoor.bounds[1]) - 2) < 0.02,
+'doors synthesize both stacked halves into a two-block-tall door instead of one missing half');
 check(sampleBell && sampleBell.fullCube === false && sampleBell.quads.length >= 30
   && sampleBell.bounds[3] - sampleBell.bounds[0] < 1.01
   && sampleBell.quads.some((quad) => quad.textureRef.includes('bell_side'))

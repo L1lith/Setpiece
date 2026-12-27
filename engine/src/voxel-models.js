@@ -728,10 +728,12 @@ function sameFullUv(face) {
 
 
 function syntheticBedElements() {
-  // Compressed two-block bed mapped into one voxel cell: z -16..16 -> 0..16,
-  // with the atlas UV rectangles from the standard 64x64 entity bed unwrap.
+  // The standard bed is a two-block structure (foot -16..0, head 0..16). Keep
+  // its full length in the model: the anchor cell holds the head half and the
+  // foot extends one cell toward -Z, so the result reads as a two-block bed
+  // instead of a 1:1 compressed slab.
   const face = (uv, rotation) => ({ uv, texture: '#bed', ...(rotation ? { rotation } : {}) });
-  const z = (value) => (value + 16) / 2;
+  const z = (value) => value;
   return [
     {
       from: [13, 0, z(13)], to: [16, 3, z(16)],
@@ -1293,6 +1295,77 @@ function compileSingleModel(layers, blockId, modelEntry, chain) {
   };
 }
 
+function isDoorBlock(blockId) {
+  const bare = String(blockId || '').replace(/^[^:]+:/, '');
+  return bare.endsWith('_door');
+}
+
+function variantPick(state, wanted) {
+  if (!state?.variants || typeof state.variants !== 'object') return null;
+  for (const [key, value] of Object.entries(state.variants)) {
+    const props = parseVariantKey(key);
+    if (wanted.facing && props.facing !== wanted.facing) continue;
+    if (wanted.half && props.half !== wanted.half) continue;
+    if (wanted.hinge && props.hinge !== wanted.hinge) continue;
+    if (wanted.open && props.open !== wanted.open) continue;
+    const picked = pickFirstWeighted(value);
+    if (picked?.model) return picked;
+  }
+  return null;
+}
+
+/**
+ * A door item places two blocks tall. Voxel cells carry one block type ID, so
+ * render both halves from the anchor cell: the lower half in the anchor cell
+ * and the upper half one cell above. Use the first layer whose door state has
+ * both halves resolvable (Invictus omits some `*_door_top` models, so the
+ * vanilla base layer supplies the complete pair while Invictus textures still
+ * override the faces).
+ */
+function compileDoorModel(layers, blockId) {
+  for (let i = layers.length - 1; i >= 0; i--) {
+    const state = layers[i]?.states?.[blockId];
+    if (!state?.variants) continue;
+    const lowerEntry = variantPick(state, { facing: 'north', half: 'lower', hinge: 'left', open: 'false' });
+    const upperEntry = variantPick(state, { facing: 'north', half: 'upper', hinge: 'left', open: 'false' });
+    if (!lowerEntry || !upperEntry) continue;
+    const lowerChain = loadModelChain(layers, lowerEntry.model);
+    const upperChain = loadModelChain(layers, upperEntry.model);
+    if (!Array.isArray(lowerChain?.elements) || !lowerChain.elements.length
+      || !Array.isArray(upperChain?.elements) || !upperChain.elements.length) continue;
+    const lower = compileSingleModel(layers, blockId, lowerEntry, lowerChain);
+    const upper = compileSingleModel(layers, blockId, upperEntry, upperChain);
+    if (!lower?.quads?.length || !upper?.quads?.length) continue;
+    const quads = [
+      ...lower.quads,
+      ...upper.quads.map((quad) => ({
+        ...quad,
+        positions: quad.positions.map(([x, y, z]) => [x, y + 1, z]),
+      })),
+    ];
+    const bounds = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+    for (const quad of quads) {
+      for (const p of quad.positions) {
+        for (let axis = 0; axis < 3; axis++) {
+          if (p[axis] < bounds[axis]) bounds[axis] = p[axis];
+          if (p[axis] > bounds[axis + 3]) bounds[axis + 3] = p[axis];
+        }
+      }
+    }
+    return {
+      fullCube: false,
+      cubeFaces: null,
+      quads,
+      bounds: Number.isFinite(bounds[0]) ? bounds : [0, 0, 0, 1, 2, 1],
+      renderType: null,
+      renderTypeHint: lowerChain.render_type || upperChain.render_type || null,
+      fallbackCube: false,
+      stateProperties: { facing: 'north', half: 'lower+upper', hinge: 'left', open: 'false' },
+    };
+  }
+  return null;
+}
+
 /**
  * Compile one block ID against layered model/texture maps.
  * `layers` are ordered low -> high priority; each has `states`, `models` and
@@ -1302,6 +1375,10 @@ export function compileBlockModel(layers, blockId, { tint = null } = {}) {
   if (!layers?.length || !blockId) return null;
   let id = String(blockId);
   if (!id.includes(':')) id = `minecraft:${id}`;
+  if (isDoorBlock(id)) {
+    const door = compileDoorModel(layers, id);
+    if (door) return door;
+  }
   const state = findLayerValue(layers, id, 'states');
   if (!state) return null;
   const selection = selectStateModels(state, id);
