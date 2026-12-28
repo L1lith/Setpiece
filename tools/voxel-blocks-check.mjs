@@ -615,9 +615,15 @@ const waterTable = buildVoxelBlockTable(
   { 'minecraft:water': { color: '#ffffff', model: sampleWater } },
   waterTextureSet,
 );
-check(waterTable[0]?.renderType === 'translucent' && waterTable[0].tinted === false
-  && waterTable[0].tints.top === null,
-`water stays translucent with its raw texture while automatic biome tinting is disabled (${JSON.stringify(waterTable[0]?.tints?.top)})`);
+{
+  const waterTint = waterTable[0]?.tints?.top;
+  check(waterTable[0]?.renderType === 'translucent' && waterTable[0].tinted === true
+    && Array.isArray(waterTint)
+    && Math.abs(waterTint[0] - 0x3f / 255) < 1e-4
+    && Math.abs(waterTint[1] - 0x76 / 255) < 1e-4
+    && Math.abs(waterTint[2] - 0xe4 / 255) < 1e-4,
+  `water stays translucent and carries the fixed Minecraft #3f76e4 tint (${JSON.stringify(waterTint)})`);
+}
 check(blockSummaryFromLayers(modelLayers, 'minecraft:oak_planks')?.textureRef?.includes('oak_planks'),
   'block summary resolves a thumbnail texture through the model chain');
 const modelIds = new Set([...Object.keys(baseData.states), ...Object.keys(invData.states)]);

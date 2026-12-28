@@ -195,6 +195,51 @@ check(Object.values(defaults).every(Boolean)
   check(cellAt(normalizedFlow, 1, 1, 0)?.f === 1, 'scene schema normalization preserves flowing cell levels');
 }
 
+// Water rendering: the grayscale strip is tinted Minecraft blue, adjacent
+// water cells emit no interior panes, and unequal levels meet in a sloped
+// corner height shared by both cells.
+{
+  const waterDef = defs['minecraft:water'];
+  const tint = waterDef?.model?.cubeFaces?.top?.tint;
+  check(Array.isArray(tint)
+    && Math.abs(tint[0] - 0x3f / 255) < 1e-4
+    && Math.abs(tint[1] - 0x76 / 255) < 1e-4
+    && Math.abs(tint[2] - 0xe4 / 255) < 1e-4,
+  `water fallback cube carries Minecraft's fixed #3f76e4 tint (${JSON.stringify(tint)})`);
+
+  const pair = {
+    dimensions: [2, 1, 1],
+    palette: ['minecraft:stone', 'minecraft:water'],
+    cells: [{ x: 0, y: 0, z: 0, c: 1 }, { x: 1, y: 0, z: 0, c: 1 }],
+    cellSize: 1,
+  };
+  const pairMesh = voxelMeshGroups(pair, { blockTable: tableFor(pair) });
+  const pairWater = pairMesh.groups.find((group) => group.blockValue === 'minecraft:water');
+  check(pairWater && pairWater.faces === 10,
+    `two adjacent water sources share no interior faces (${pairWater?.faces} faces: 2 tops, 2 bottoms, 6 outer sides)`);
+
+  const slope = {
+    dimensions: [2, 2, 1],
+    palette: ['minecraft:stone', 'minecraft:water'],
+    cells: [
+      { x: 0, y: 0, z: 0, c: 0 }, { x: 1, y: 0, z: 0, c: 0 },
+      { x: 0, y: 1, z: 0, c: 1 }, { x: 1, y: 1, z: 0, c: 1, f: 2 },
+    ],
+    cellSize: 1,
+  };
+  const slopeMesh = voxelMeshGroups(slope, { blockTable: tableFor(slope) });
+  const slopeWater = slopeMesh.groups.find((group) => group.blockValue === 'minecraft:water');
+  const ys = new Set();
+  for (let index = 1; index < slopeWater.positions.length; index += 3) ys.add(Math.round(slopeWater.positions[index] * 1e4) / 1e4);
+  const shared = (8 / 9 + 6 / 9) / 2;
+  check(slopeWater && slopeWater.faces === 8
+    && [...ys].some((y) => Math.abs(y - 8 / 9) < 1e-3)
+    && [...ys].some((y) => Math.abs(y - 6 / 9) < 1e-3)
+    && [...ys].some((y) => Math.abs(y - shared) < 1e-3)
+    && Math.max(...slopeWater.flags) & 4,
+  `a source beside level-2 water slopes through a shared averaged corner height and stays tinted (${JSON.stringify({ faces: slopeWater?.faces, ys: [...ys].sort((a, b) => a - b), flags: slopeWater?.flags?.[0] })})`);
+}
+
 // Connections: models resolve arms from neighbour properties and the mesher
 // consumes those per-cell models.
 {
@@ -346,6 +391,7 @@ try {
       lavaFlow: at(2, 1, 8), lava2: at(3, 1, 8),
       storedRules: Boolean(snap.doc.objects.find((entry) => entry.id === window.__mcObjectId)?.minecraftRules),
       faces: ed.voxelInfo(window.__mcObjectId)?.faces,
+      matrix: obj.matrix.slice(),
     };
   });
   check(rulesPopoverVisible && rulesOffState.grassToDirt === false
@@ -359,6 +405,95 @@ try {
     && afterRules.storedRules,
   `Rules toggles drive fluid flow, infinite water, lava spread and grass-to-dirt and persist in scene.json (${JSON.stringify({ grass: afterRules.grass, flow1: afterRules.flow1, flow3: afterRules.flow3, infinite: afterRules.infinite, lava: [afterRules.lavaFlow, afterRules.lava2] })})`);
   await page.click('#voxel-rules-close');
+  await new Promise((resolve) => setTimeout(resolve, 150));
+
+  // Picker icons: tinted blue water and a composed campfire (logs + fire), not
+  // a bare log texture. Both are generated as data URLs and painted into the
+  // live library and palette swatches.
+  await page.waitForFunction(() => {
+    const water = document.querySelector('.voxel-block-swatch[data-block-id="minecraft:water"] img');
+    const campfire = document.querySelector('.voxel-block-swatch[data-block-id="minecraft:campfire"] img');
+    return water?.src.startsWith('data:image/png') && campfire?.src.startsWith('data:image/png');
+  }, { timeout: 15_000 });
+  const icons = await page.evaluate(async () => {
+    const sample = async (selector) => {
+      const image = document.querySelector(selector);
+      const canvas = document.createElement('canvas');
+      canvas.width = 64;
+      canvas.height = 64;
+      const context = canvas.getContext('2d');
+      context.drawImage(image, 0, 0, 64, 64);
+      const pixels = context.getImageData(0, 0, 64, 64).data;
+      let r = 0; let g = 0; let b = 0; let a = 0; let n = 0;
+      let firePixels = 0; let logPixels = 0;
+      for (let y = 0; y < 64; y++) {
+        for (let x = 0; x < 64; x++) {
+          const i = (y * 64 + x) * 4;
+          const pr = pixels[i]; const pg = pixels[i + 1]; const pb = pixels[i + 2]; const pa = pixels[i + 3];
+          r += pr; g += pg; b += pb; a += pa; n += 1;
+          if (pa > 80 && pr > 120 && pr > pg + 25 && pg > pb + 10) firePixels += 1;
+          if (pa > 80 && pr < 150 && pg < 140 && pb < 120 && pr > pb - 10) logPixels += 1;
+        }
+      }
+      return { src: image.src.slice(0, 22), avg: [r / n, g / n, b / n, a / n].map(Math.round), firePixels, logPixels };
+    };
+    return {
+      water: await sample('.voxel-block-swatch[data-block-id="minecraft:water"] img'),
+      campfire: await sample('.voxel-block-swatch[data-block-id="minecraft:campfire"] img'),
+      paletteWater: document.querySelector('.voxel-swatch[data-color="minecraft:water"] img')?.src.startsWith('data:image/png') || false,
+    };
+  });
+  check(icons.water.src.startsWith('data:image/png') && icons.water.avg[3] > 15
+    && icons.water.avg[2] > icons.water.avg[0] + 10
+    && icons.paletteWater === true,
+  `water picker icon is a blue tinted texture in the library and palette (${JSON.stringify(icons.water)})`);
+  check(icons.campfire.src.startsWith('data:image/png') && icons.campfire.firePixels > 60
+    && icons.campfire.logPixels > 80,
+  `campfire picker icon composites logs and flames instead of a bare log texture (${JSON.stringify(icons.campfire)})`);
+
+  // Sample the rendered water surface itself: it must be blue rather than raw
+  // gray, and the source/flow surface pixels must carry the water tint.
+  const waterPixel = await page.evaluate(({ matrix }) => new Promise((resolve) => {
+    const ed = window.__scene3d;
+    const local = [-2.5, -1.5 + 8 / 9, -2.5];
+    const wx = matrix[0] * local[0] + matrix[4] * local[1] + matrix[8] * local[2] + matrix[12];
+    const wy = matrix[1] * local[0] + matrix[5] * local[1] + matrix[9] * local[2] + matrix[13];
+    const wz = matrix[2] * local[0] + matrix[6] * local[1] + matrix[10] * local[2] + matrix[14];
+    const projected = ed.project(wx, wy, wz);
+    const rect = document.getElementById('gl-view').getBoundingClientRect();
+    const measured = ed.measure();
+    const x = Math.round(projected[0] * rect.width / measured.render.width);
+    const y = Math.round(projected[1] * rect.height / measured.render.height);
+    const animation = ed.voxelAnimationState?.();
+    ed.setVoxelAnimationTime(animation?.timeMs || 0, { pause: true });
+    requestAnimationFrame(() => {
+      const out = document.createElement('canvas');
+      out.width = Math.max(1, Math.round(rect.width));
+      out.height = Math.max(1, Math.round(rect.height));
+      const context = out.getContext('2d');
+      for (const id of ['view', 'water-view', 'gl-view', 'gpu-view']) {
+        const canvas = document.getElementById(id);
+        if (!canvas) continue;
+        const style = getComputedStyle(canvas);
+        if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue;
+        if (!canvas.width || !canvas.height) continue;
+        context.drawImage(canvas, 0, 0, out.width, out.height);
+      }
+      let r = 0; let g = 0; let b = 0; let a = 0; let n = 0;
+      const left = Math.max(0, x - 2);
+      const top = Math.max(0, y - 2);
+      const data = context.getImageData(left, top, 5, 5).data;
+      for (let i = 0; i < data.length; i += 4) {
+        r += data[i]; g += data[i + 1]; b += data[i + 2]; a += data[i + 3]; n += 1;
+      }
+      resolve({ x, y, rgba: [r / n, g / n, b / n, a / n].map(Math.round) });
+    });
+  }), { matrix: afterRules.matrix });
+  check(waterPixel.rgba[2] > waterPixel.rgba[0] + 12,
+    `rendered water surface is blue in the viewport (${JSON.stringify(waterPixel)})`);
+  metrics.waterPixel = waterPixel.rgba;
+  metrics.icons = { water: icons.water.avg, campfire: { fire: icons.campfire.firePixels, log: icons.campfire.logPixels } };
+
   await new Promise((resolve) => setTimeout(resolve, 150));
   await page.screenshot({ path: join(OUT, 'minecraft-rules-editor.png') });
 

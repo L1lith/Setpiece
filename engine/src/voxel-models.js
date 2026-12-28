@@ -725,14 +725,20 @@ function fallbackCubeFaces(layers, blockId, chain, tint) {
   };
   const cubeFaces = {};
   let count = 0;
+  // Water's grayscale animated strip is multiplied by Minecraft's fixed water
+  // tint, exactly as the Java renderer does for the water layer. Without this
+  // the fallback cube painted raw gray because the model has no tintindex face.
+  const bare = String(blockId || '').replace(/^[^:]+:/, '').toLowerCase();
+  const waterTint = (bare === 'water' || bare === 'flowing_water' || bare === 'bubble_column')
+    ? hexChannels(blockTintForId(bare) || '#3f76e4') : null;
   for (const [face, value] of Object.entries(faceRefs)) {
     if (!value) { cubeFaces[face] = null; continue; }
-    cubeFaces[face] = { textureRef: value.file, textureKey: value.key, tint: null };
+    cubeFaces[face] = { textureRef: value.file, textureKey: value.key, tint: waterTint };
     count += 1;
   }
   if (!count && all) {
     for (const face of ['top', 'bottom', 'front', 'back', 'left', 'right']) {
-      cubeFaces[face] = { textureRef: all.file, textureKey: all.key, tint: null };
+      cubeFaces[face] = { textureRef: all.file, textureKey: all.key, tint: waterTint };
     }
   }
   return cubeFaces;
@@ -1807,7 +1813,7 @@ export function blockSummaryFromLayers(layers, blockId) {
   if (!id.includes(':')) id = `minecraft:${id}`;
   const state = findLayerValue(layers, id, 'states');
   if (!state) return null;
-  const selection = selectStateModels(state);
+  const selection = selectStateModels(state, id);
   for (const modelEntry of selection.models) {
     if (!modelEntry?.model) continue;
     const chain = loadModelChain(layers, modelEntry.model);

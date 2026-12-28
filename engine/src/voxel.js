@@ -2003,48 +2003,85 @@ export function voxelMeshGroups(volume, options = {}) {
     ];
     const cellCoord = [cell.x, cell.y, cell.z];
 
-    if (shape === 'cube' && entry.fluid && Number(cell.f) > 0) {
-      // Flowing fluid renders as a lowered box matching its distance level
-      // (source blocks have no f and keep the full-cube path). Sides use the
-      // source texture; faces hidden by an equal/higher fluid surface or an
-      // opaque full cube are culled.
-      const level = Math.max(1, Math.min(7, Math.trunc(Number(cell.f))));
-      const above = neighborCell(cellMap, cell, [0, 1, 0]);
-      const fallingColumn = Boolean(above && entryForCell(above)?.fluid === entry.fluid);
-      const height = fallingColumn ? 1 : Math.max(1 / 8, (8 - level) / 8);
-      const fluidHeightOf = (other) => (
-        other && Number(other.f) > 0
-          ? Math.max(1 / 8, (8 - Math.min(7, Math.trunc(Number(other.f)))) / 8)
-          : 1
-      );
+    if (shape === 'cube' && entry.fluid) {
+      // Unified fluid surface: sources and flowing cells share one pass. The
+      // top vertices average the same-fluid height of the 2x2 cells touching
+      // each corner, so adjacent levels meet in a continuous slope instead of
+      // vertical block panes. Interior faces between same-fluid cells are
+      // never emitted, and the sides/back of a waterfall column stay full.
+      const fluidKind = entry.fluid;
+      const fluidInfoAt = (x, y, z) => {
+        const other = cellMap.get(groupCellKey(x, y, z));
+        if (!other) return null;
+        const otherEntry = entryForCell(other);
+        if (!otherEntry || otherEntry.fluid !== fluidKind) return null;
+        return { cell: other, entry: otherEntry };
+      };
+      const heightCache = new Map();
+      const ownHeightOf = (other) => {
+        const key = groupCellKey(other.x, other.y, other.z);
+        if (heightCache.has(key)) return heightCache.get(key);
+        let height;
+        if (fluidInfoAt(other.x, other.y + 1, other.z) || fluidInfoAt(other.x, other.y - 1, other.z)) {
+          // Stacked fluid (a falling column or deliberately stacked sources)
+          // fills the block so waterfalls have no slats.
+          height = 1;
+        } else if (Number(other.f) > 0) {
+          const level = Math.max(1, Math.min(7, Math.trunc(Number(other.f))));
+          height = Math.max(1 / 9, (8 - level) / 9);
+        } else {
+          height = 8 / 9;
+        }
+        heightCache.set(key, height);
+        return height;
+      };
+      const cornerHeight = (other, corner) => {
+        const vx = other.x + (corner[0] ? 1 : 0);
+        const vz = other.z + (corner[2] ? 1 : 0);
+        let sum = 0;
+        let count = 0;
+        // Fixed order gives adjacent cells identical corner heights, so the
+        // shared top edge is watertight and slopes in both directions.
+        for (const ox of [vx - 1, vx]) {
+          for (const oz of [vz - 1, vz]) {
+            const neighbourFluid = fluidInfoAt(ox, other.y, oz);
+            if (!neighbourFluid) continue;
+            sum += ownHeightOf(neighbourFluid.cell);
+            count += 1;
+          }
+        }
+        return count ? sum / count : ownHeightOf(other);
+      };
       for (let f = 0; f < FACES.length; f++) {
         const face = FACES[f];
         const neighbour = neighborCell(cellMap, cell, face.normal);
         if (neighbour) {
           const nEntry = entryForCell(neighbour);
           const nShape = neighbour.s ? voxelShapeCode(neighbour) : 'cube';
+          // No face between two cells of the same fluid: the sloped top skin
+          // is the visible surface and the sides stop at the outer shoreline.
+          if (nEntry?.fluid === fluidKind) continue;
           const nFullOpaque = nShape === 'cube' && nEntry && !nEntry.fluid
             && (nEntry.fullCube !== false || nEntry.fullCubeGeometry === true)
             && (nEntry.renderType || 'opaque') === 'opaque';
           if (nFullOpaque) continue;
-          if (nEntry?.fluid === entry.fluid) {
-            if (face.normal[1] > 0.5) continue;
-            if (face.normal[1] < -0.5) continue;
-            if (fluidHeightOf(neighbour) >= height - 1e-5) continue;
-          }
         }
         const render = cubeFaceRenderInfo(cell, face, entry, table, overrides);
-        if (entry.fluid && entry.fluidFlowTile >= 0) {
+        if (Number(cell.f) > 0) {
+          if (entry.fluidFlowTile >= 0) render.tile = entry.fluidFlowTile;
+        } else if (entry.fluidSourceAnimated === false && entry.fluidFlowTile >= 0) {
+          // Invictus lava_still is a single frame; use its animated flow
+          // strip for source lava too so it still moves like the game.
           render.tile = entry.fluidFlowTile;
-          render.flags = 1 | (render.tint ? 4 : 0);
         }
+        render.flags = (render.tile >= 0 ? 1 : 0) | (render.tint ? 4 : 0);
         const uvSpec = FACE_UV_SPECS[f];
         const corners = face.corners;
         for (const o of QUAD_ORDER) {
           const corner = corners[o];
           const y = Math.abs(face.normal[1]) > 0.5
-            ? (face.normal[1] > 0 ? height : 0)
-            : corner[1] * height;
+            ? (face.normal[1] > 0 ? cornerHeight(cell, corner) : 0)
+            : (corner[1] ? cornerHeight(cell, corner) : 0);
           const position = [
             base[0] + corner[0] * cellSize,
             base[1] + y * cellSize,

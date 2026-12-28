@@ -239,6 +239,7 @@ import { builtinVoxelPackUrl, buildVoxelTextureSet, advanceVoxelTextureAnimation
 import {
   blockSummaryFromLayers,
   blockIdsFromLayers,
+  blockTintForId,
   compileBlockModel,
   createConnectionModelResolver,
   parseVoxelModelPack,
@@ -805,6 +806,138 @@ function voxelModelLayers() {
   return layers;
 }
 
+const voxelLibraryIconCache = new Map();
+
+function loadVoxelLibraryImage(url) {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    image.decoding = 'async';
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error(`voxel icon image failed: ${url}`));
+    image.src = url;
+  });
+}
+
+function voxelTextureFrameCanvas(image, size = 64) {
+  const frameWidth = Math.max(1, image.naturalWidth || image.width || 1);
+  const frameHeight = Math.max(1, image.naturalHeight || image.height || 1);
+  const frame = Math.min(frameWidth, frameHeight);
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const context = canvas.getContext('2d');
+  context.imageSmoothingEnabled = false;
+  context.clearRect(0, 0, size, size);
+  context.drawImage(image, 0, 0, frame, frame, 0, 0, size, size);
+  return { canvas, context, frame };
+}
+
+function tintedVoxelIconDataUrl(image, tintHex, size = 64) {
+  const { canvas, context } = voxelTextureFrameCanvas(image, size);
+  if (tintHex) {
+    const int = parseInt(String(tintHex).slice(1), 16);
+    const tr = ((int >> 16) & 255) / 255;
+    const tg = ((int >> 8) & 255) / 255;
+    const tb = (int & 255) / 255;
+    const pixels = context.getImageData(0, 0, size, size);
+    const data = pixels.data;
+    for (let index = 0; index < data.length; index += 4) {
+      data[index] = Math.round(data[index] * tr);
+      data[index + 1] = Math.round(data[index + 1] * tg);
+      data[index + 2] = Math.round(data[index + 2] * tb);
+      // Water strips are ~30% alpha for in-world blending; that reads as a
+      // dim navy square on the dark picker tile, so lift the icon's alpha to
+      // keep the blue water colour legible without touching world opacity.
+      data[index + 3] = Math.min(255, Math.round(data[index + 3] * 2.4));
+    }
+    context.putImageData(pixels, 0, 0);
+  }
+  return canvas.toDataURL('image/png');
+}
+
+function campfireVoxelIconDataUrl(logImage, fireImage) {
+  const size = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const context = canvas.getContext('2d');
+  context.imageSmoothingEnabled = false;
+  context.clearRect(0, 0, size, size);
+  const logFrame = Math.max(1, Math.min(logImage.naturalWidth || logImage.width || 1, logImage.naturalHeight || logImage.height || 1));
+  const drawLog = (angle) => {
+    context.save();
+    context.translate(32, 43);
+    context.rotate(angle);
+    context.drawImage(logImage, 0, 0, logFrame, logFrame, -22, -6, 44, 12);
+    context.restore();
+  };
+  drawLog(-0.58);
+  drawLog(0.58);
+  const fireFrame = Math.max(1, Math.min(fireImage.naturalWidth || fireImage.width || 1, fireImage.naturalHeight || fireImage.height || 1));
+  context.drawImage(fireImage, 0, 0, fireFrame, fireFrame, 8, 0, 48, 46);
+  return canvas.toDataURL('image/png');
+}
+
+async function decorateVoxelBlockLibraryThumbnails(entries) {
+  if (typeof document === 'undefined' || typeof Image === 'undefined' || !entries?.length) return;
+  const waterIds = new Set(['minecraft:water', 'minecraft:flowing_water', 'minecraft:bubble_column']);
+  const campfires = new Map([
+    ['minecraft:campfire', {
+      log: 'builtin:base/textures/block/campfire_log_lit.png',
+      fire: 'builtin:invictus/assets/minecraft/textures/block/fire_0.png',
+    }],
+    ['minecraft:soul_campfire', {
+      log: 'builtin:base/textures/block/soul_campfire_log_lit.png',
+      fire: 'builtin:base/textures/block/soul_campfire_fire.png',
+    }],
+  ]);
+  const updated = new Map();
+  await Promise.all(entries.map(async (entry) => {
+    if (entry.builtin === false) return;
+    try {
+      if (waterIds.has(entry.id) && entry.thumbnail && !entry.thumbnail.startsWith('data:')) {
+        const key = `water:${entry.id}:${entry.thumbnail}`;
+        let dataUrl = voxelLibraryIconCache.get(key);
+        if (!dataUrl) {
+          const image = await loadVoxelLibraryImage(entry.thumbnail);
+          dataUrl = tintedVoxelIconDataUrl(image, blockTintForId(entry.id) || '#3f76e4');
+          voxelLibraryIconCache.set(key, dataUrl);
+        }
+        updated.set(entry.id, dataUrl);
+      } else if (campfires.has(entry.id)) {
+        const key = `campfire:${entry.id}`;
+        let dataUrl = voxelLibraryIconCache.get(key);
+        if (!dataUrl) {
+          const sources = campfires.get(entry.id);
+          const [logImage, fireImage] = await Promise.all([
+            loadVoxelLibraryImage(voxelTextureUrlSync(sources.log)),
+            loadVoxelLibraryImage(voxelTextureUrlSync(sources.fire)),
+          ]);
+          dataUrl = campfireVoxelIconDataUrl(logImage, fireImage);
+          voxelLibraryIconCache.set(key, dataUrl);
+        }
+        updated.set(entry.id, dataUrl);
+      }
+    } catch (error) {
+      console.warn('could not build voxel block icon', entry.id, error);
+    }
+  }));
+  if (!updated.size) return;
+  for (const [id, dataUrl] of updated) {
+    const live = state.voxelBlockLibrary.find((entry) => entry.id === id);
+    if (live) live.thumbnail = dataUrl;
+  }
+  for (const button of document.querySelectorAll('.voxel-block-swatch, .voxel-swatch')) {
+    const id = button.dataset.blockId || button.dataset.color;
+    if (!id || !updated.has(id)) continue;
+    const image = button.querySelector('img');
+    if (image) {
+      image.loading = 'eager';
+      image.src = updated.get(id);
+    }
+  }
+}
+
 function rebuildVoxelBlockLibrary() {
   const layers = voxelModelLayers();
   const section = ensureVoxelSection();
@@ -861,6 +994,7 @@ function rebuildVoxelBlockLibrary() {
   entries.sort((a, b) => a.id.localeCompare(b.id));
   state.voxelBlockLibrary = entries;
   voxelStudio?.refreshLibrary?.();
+  decorateVoxelBlockLibraryThumbnails(entries).catch(() => {});
   return entries;
 }
 
@@ -963,7 +1097,9 @@ function voxelBlockEntryForValue(value) {
   }
   const section = ensureVoxelSection();
   const definition = section.blockTypes[key] || null;
-  const libraryEntry = definition ? null : state.voxelBlockLibrary.find((entry) => entry.id === key);
+  // Keep the library entry even when the block definition exists: its
+  // decorated picker icon (blue water, composite campfire) lives there.
+  const libraryEntry = state.voxelBlockLibrary.find((entry) => entry.id === key) || null;
   let ref = null;
   if (definition?.model?.cubeFaces) {
     ref = Object.values(definition.model.cubeFaces).find((face) => face?.textureRef)?.textureRef || null;

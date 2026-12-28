@@ -3259,13 +3259,18 @@ Each of these was a real bug. Do not reintroduce them.
        `soul_campfire_fire` (8 frames), `nether_portal` (25 frames), water_still
        (64 frames), lava_flow/water_flow and campfire/portal repaint.
        **Biome tinting is intentionally off until terrain generation supplies
-       real biomes, except for colours authored by a model's `tintindex`.**
+       real biomes, except for colours authored by a model's `tintindex` and
+       the Minecraft water render tint.**
        Model-compiled `tintindex` faces keep their fixed tint (`blockTintForId`:
        grass top `#79c05a`, foliage `#77ab2f`, water `#3f76e4`), so grayscale
-       Ashen and Invictus grass tops/overlays still paint green. Everything
-       without a model `tintindex` renders its raw texture or colour: untinted
-       model faces, legacy face-texture definitions, synthetic fallback cubes
-       and resource-pack manifests get no automatic biome-tint fallback. The
+       Ashen and Invictus grass tops/overlays still paint green. Water,
+       flowing water and bubble column fallback models also carry the fixed
+       `#3f76e4` water tint (the same constant the Java water layer uses), so
+       Invictus's grayscale `water_still` / `water_flow` strips render blue
+       instead of gray. Everything else without a model `tintindex` renders
+       its raw texture or colour: untinted model faces, legacy face-texture
+       definitions, other synthetic fallback cubes and resource-pack manifests
+       get no automatic biome-tint fallback. The
        pack parser no longer writes `defaultBlockTints`, and `buildVoxelBlockTable`
        ignores legacy/explicit tint maps until terrain generation returns.
        This was verified against the actual Ashen 16x v1.18.1 archive (download
@@ -3303,7 +3308,7 @@ Each of these was a real bug. Do not reintroduce them.
        model/transparency gallery (runs, bed, bell, stairs, fence, door,
        trapdoor, torch, chest, signs, banner, heads, pot, conduit, glass, water,
        leaves, captured in Rendered style without editor grid/outlines):
-       gallery MAE 3.81 / 3.17 % >48 on content pixels; grass cube parity MAE
+       gallery MAE 3.59 / 2.79 % >48 on content pixels; grass cube parity MAE
        3.14 / 0.044 %, 24x6x24 chunked grass MAE 0.89 / 0.075 %, uploaded custom
        pack MAE 4.19 / 0.26 %. The
        colour field still uses the browser's native colour input (an app-wide
@@ -3365,12 +3370,11 @@ Each of these was a real bug. Do not reintroduce them.
      - Animated Java textures (`water_still`, `lava_still`, `fire_0`,
        `campfire_fire`, portals) are vertical frame strips; the texture packer
        keeps every square frame (instead of squashing the strip into one layer)
-       and plays them at 80 ms/frame. Water/lava have no `tintindex`, so they
-       render with their raw texture colours while automatic biome tinting is
-       disabled (the block table no longer applies the old fixed `#3f76e4`
-       fallback; reintroduce it with the biome/terrain colour system). The
-       frame crop still feeds the average-colour/chroma statistics used for
-       fallback colour selection.
+       and plays them at 80 ms/frame. Water's grayscale strip is multiplied by
+       the fixed `#3f76e4` water render tint (not a biome colour), matching the
+       Java water layer and the Invictus grayscale strip; lava keeps its raw
+       orange strip. The frame crop still feeds the average-colour/chroma
+       statistics used for fallback colour selection.
      - **Transparent grouping is per block ID and separated from opaque.**
        `voxelRequiresGroups` routes any volume containing a non-opaque block or
        a non-cube model through `voxelMeshGroups`; all-opaque full-cube volumes
@@ -3393,12 +3397,13 @@ Each of these was a real bug. Do not reintroduce them.
        shapes (rails, two-block beds in two colours, two-block doors, bells,
        stairs, fences, seam-clean chests, anvils and top variants, signs,
        banners, conduit, campfires, pots, heads, heavy core), multipart defaults, boundary culling, transparent per-block
-       grouping, animated strip cropping, raw water without automatic tint, and live gallery
+       grouping, animated strip cropping, fixed blue water tint, and live gallery
        CPU/WebGL2 parity. Limits: multi-block door/bed extension is visual
        only — the voxel cell/collider footprint stays the anchor cell and a
-       separate adjacent opaque cell can intersect the extension; neighbours do
-       not yet switch blockstates (adjacent fences/walls/panes do not connect,
-       slabs/stairs keep one default state), double chests are not assembled,
+       separate adjacent opaque cell can intersect the extension; fences,
+       walls and gates connect through the Minecraft rule pass (invariant 226),
+       while glass panes and redstone wire still keep one default state;
+       slabs/stairs keep one default state, double chests are not assembled,
        signs carry a blank planks face, banners are plain wool without
        patterns, and frames ignore per-texture `.mcmeta` timing (fixed 80 ms).
 
@@ -3627,7 +3632,7 @@ Each of these was a real bug. Do not reintroduce them.
        `setVoxelRules(patch, objectId)` expose the same model. Enabling a flow /
        infinite-water / grass rule immediately propagates it through the rule
        pass; toggling it off leaves existing cells untouched. Pure and browser
-       checks: `tools/voxel-minecraft-check.mjs` (32 assertions) plus the
+       checks: `tools/voxel-minecraft-check.mjs` (38 assertions) plus the
        existing 315 editor and 79 block checks.
      - **Water and lava flow.** `applyVoxelMinecraftRules` recomputes derived
        flowing cells from source cells (cells with no `f`) to a fixed point
@@ -3637,15 +3642,25 @@ Each of these was a real bug. Do not reintroduce them.
        flowing cells carry `f` (1..7) while source cells carry no `f`. Removing
        or covering a source drains/relocates its stream; placing a solid into
        the path reroutes it; `flowingWater:false` / `flowingLava:false` keeps
-       the corresponding fluid static. Fluid cells render through the grouped
-       mesher with `voxelRequiresGroups` true: flowing cells are lowered boxes
-       of height `max(1/8, (8-f)/8)` (except stacked falling columns, which
-       render full height so waterfalls have no slats) with culled hidden
-       neighbours, source cells keep the full cube; flowing water/lava sample the frame-animated
-       `water_flow` / `lava_flow` strips (and source lava falls back to the
-       animated flow texture when the still strip is static). Fluid levels
-       survive schema normalisation, clone/copy/paste, digest/history and
-       project round-trips.
+       the corresponding fluid static. Fluid cells render through one unified
+       grouped-mesher pass (`voxelRequiresGroups` true) covering sources and
+       flowing cells: surface height is `8/9` for a source, `(8-f)/9` for
+       flow level `f` (minimum 1/9), and full height `1` for stacked cells
+       (falling columns and stacked sources). Each top/side vertex averages
+       the same-fluid heights of the 2x2 cells around that corner in fixed
+       order, so unequal levels meet in a continuous slope with matching
+       shared vertices; interior faces between same-fluid cells are never
+       emitted (two adjacent sources emit 10 faces instead of 12, a
+       source+f2 pair emits 8 with y values 8/9, 6/9 and averaged 7/9 at the
+       shared edge), eliminating the per-block vertical panes. Side faces
+       against opaque full cubes and same-fluid cells are culled; top faces
+       under same-fluid cells are culled. Water's grayscale `water_still` /
+       `water_flow` strips multiply by the fixed `#3f76e4` tint (verified in
+       the browser viewport and picker); lava keeps its orange strips and uses
+       the animated `lava_flow` strip even for source cells when Invictus's
+       still strip is a single frame. Fluid levels survive schema
+       normalisation, clone/copy/paste, digest/history and project
+       round-trips.
      - **Infinite water.** With `infiniteWater` on, a water cell with at least
        two horizontally adjacent source neighbours and support below (solid
        block, source water, or the volume floor y=0) becomes a source; the flow
@@ -3667,9 +3682,10 @@ Each of these was a real bug. Do not reintroduce them.
        Z axis when only north/south neighbours connect, setting `in_wall` when
        a side neighbour is a wall. `voxelBlockTableForObject` attaches the
        resolver and nulls it when `blockConnections` is off, so the toggle
-       falls back to each block's single post model (studio fixture mesh 658
-       faces connected vs 610 disconnected / off -> on restored 658; flowing
-       fluid faces are included). Fence and wall models keep their textures
+       falls back to each block's single post model (studio fixture mesh 573
+       faces connected vs 525 disconnected / off -> on restored 573 after the
+       unified sloped fluid surface removed interior panes; fluid faces are
+       included). Fence and wall models keep their textures
        through `attachVoxelModelTiles`.
      - **Rule edits run through the real pipeline.** `applyVoxelVolumeResult`
        runs `simulateVoxelObjectRules` after every accepted studio edit and
@@ -3701,13 +3717,34 @@ Each of these was a real bug. Do not reintroduce them.
      restores those overlays and outlines, and the chosen mode persists after
      leaving the studio. `voxel-minecraft-check` captures campfire, nether
      portal and water/lava frames at fixed times through a same-render-frame
-     stacked-canvas composite (4080 changed pixels at t=0 -> 800 ms), checks
+     stacked-canvas composite (3879 changed pixels at t=0 -> 800 ms), checks
      frame-size layer packing (128 px for the flowing-fluid/portal strips),
      verifies Pause/Play/Stop frame locks and
      the animations-off control disable, checks Rendered has
      `outline.visible === false` while Editor has `true`, and checks the main
      toolbar's aria-pressed state stays in sync.
 
+228. **Voxel picker icons follow the rendered material, not a raw particle
+     texture.** `rebuildVoxelBlockLibrary` now kicks off
+     `decorateVoxelBlockLibraryThumbnails`: water / flowing_water /
+     bubble_column entries load their thumbnail strip, crop the first square
+     frame, multiply by the fixed `#3f76e4` water tint and raise icon alpha
+     2.4x so the blue reads on the dark picker tile (world opacity is
+     unchanged); campfire and soul_campfire compose a 64 px data-URL icon from
+     the lit log and fire strips (crossed logs + flame frame) instead of the
+     model's `particle`/oak-log texture. `blockSummaryFromLayers` passes the
+     block ID into `selectStateModels`, so the summary for a campfire selects
+     the lit `campfire` model instead of `campfire_off`. Generated data URLs
+     update both the library entries and every matching `.voxel-block-swatch`
+     / `.voxel-swatch` image, and `voxelBlockEntryForValue` now keeps the
+     library entry even when a block definition exists so the palette swatch
+     gets the decorated icon too. `voxel-minecraft-check` samples the live
+     library water icon (avg `[50, 92, 179, 185]`, blue > red by 129) and
+     campfire icon (795 orange/flame pixels plus 126 log pixels), and checks
+     the rendered viewport water pixel is blue (`[97, 108, 129]` at the
+     fixture's source surface). The remaining picker icons keep the Invictus
+     catalogue textures (fences, walls, gates already ship icon-like side
+     textures).
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
@@ -5670,15 +5707,17 @@ interpretable.
   MAE 0.19, 0.23 % over 48). The comparison draws `#view`, `#gl-view` and
   `#overlay-view` inside the render frame; a headless page screenshot can return
   a blank desynchronized `#view` after a renderer switch.
-- Minecraft voxel rules checks: `node tools/voxel-minecraft-check.mjs` (32
+- Minecraft voxel rules checks: `node tools/voxel-minecraft-check.mjs` (38
   assertions) covers default-on rule normalisation, water flow levels/fall/
   drain, lava three-cell spread, infinite water source creation and toggle,
-  grass-to-dirt with opaque covers and transparent exclusions, fluid cell
-  schema round-trip, fence/wall/gate neighbour geometry and live face counts,
-  studio Rules popover and rule persistence/undo, animation Pause/Play/Stop and
-  animations-rule gating, campfire/portal/water/lava frame repaint,
-  Editor/Rendered controls with Rendered outline suppression and an actual
-  studio pointer edit running flow + grass rules.
+  grass-to-dirt with opaque covers and transparent exclusions, water's fixed
+  `#3f76e4` tint, continuous sloped water corners and absent interior panes,
+  fluid cell schema round-trip, fence/wall/gate neighbour geometry and live
+  face counts, blue water / composite campfire picker icons, the rendered
+  blue water pixel, studio Rules popover and rule persistence/undo,
+  animation Pause/Play/Stop and animations-rule gating, campfire/portal/water/
+  lava frame repaint, Editor/Rendered controls with Rendered outline
+  suppression and an actual studio pointer edit running flow + grass rules.
 - Voxel block/texture-pack checks: `node tools/voxel-blocks-check.mjs` (79
   assertions) covers Java/Bedrock pack parsing, block IDs vs arbitrary colour
   palette values, per-face tiles, grayscale-only biome tints (including muted
