@@ -7,6 +7,8 @@
 // The mesher and the CPU/GPU renderers all consume the table built here, so
 // colours and textures follow the same rules in every backend.
 
+import { voxelBlockLightInfo, voxelBlockMaterialCode } from './voxel-light.js';
+
 const FACE_NAMES = ['top', 'bottom', 'front', 'back', 'left', 'right'];
 
 function normaliseHex(value, fallback = '#000000') {
@@ -288,6 +290,8 @@ export function buildVoxelBlockTable(volume, blockTypes = {}, textureSet = null,
     const fluidKind = voxelFluidKind(key);
     const fluidFlowLayer = fluidKind && model?.fluidFlowTextureRef ? layerFor(model.fluidFlowTextureRef) : null;
     const stillLayer = fluidKind && model?.cubeFaces?.top ? layerFor(model.cubeFaces.top.textureRef) : null;
+    const lightInfo = voxelBlockLightInfo({ value: key, model });
+    const materialCode = voxelBlockMaterialCode({ value: key, model });
     const entry = {
       value: key,
       color: voxelColorChannels(colorHex, '#9aa0a6'),
@@ -307,6 +311,9 @@ export function buildVoxelBlockTable(volume, blockTypes = {}, textureSet = null,
       fluidFlowTile: fluidFlowLayer ? fluidFlowLayer.index : -1,
       fluidSourceAnimated: Boolean(stillLayer && Array.isArray(stillLayer.frames) && stillLayer.frames.length > 1),
       connectionKind: model?.connectionKind || definition?.connectionKind || null,
+      lightEmission: lightInfo.emission,
+      lightColor: lightInfo.colorIndex,
+      materialCode,
     };
     cache.set(key, entry);
     return entry;
@@ -341,7 +348,7 @@ export function voxelBlockTableSignature(table, textureVersion = 0) {
     const tints = entry.tints || {};
     const tintKey = (rgb) => (rgb ? rgb.map((value) => Math.round(value * 255)).join(',') : '');
     const quadKey = entry.quads ? `q${entry.quads.length}:${entry.quads.map((quad) => `${quad.tile}/${quad.tint ? tintKey(quad.tint) : ''}`).join(',')}` : '';
-    parts.push(`${entry.value}:${entry.colorHex}:${tiles.top},${tiles.bottom},${tiles.front},${tiles.back},${tiles.left},${tiles.right}:${tintKey(tints.top)};${tintKey(tints.bottom)};${tintKey(tints.front)};${tintKey(tints.back)};${tintKey(tints.left)};${tintKey(tints.right)}:${entry.renderType}:${entry.fluid || ''}:${entry.fluidFlowTile ?? -1}:${entry.fluidSourceAnimated ? 1 : 0}:${entry.connectionKind || ''}:${quadKey}`);
+    parts.push(`${entry.value}:${entry.colorHex}:${tiles.top},${tiles.bottom},${tiles.front},${tiles.back},${tiles.left},${tiles.right}:${tintKey(tints.top)};${tintKey(tints.bottom)};${tintKey(tints.front)};${tintKey(tints.back)};${tintKey(tints.left)};${tintKey(tints.right)}:${entry.renderType}:${entry.fluid || ''}:${entry.fluidFlowTile ?? -1}:${entry.fluidSourceAnimated ? 1 : 0}:${entry.connectionKind || ''}:${entry.lightEmission || 0}:${entry.lightColor || 0}:${entry.materialCode || 0}:${quadKey}`);
   }
   return parts.join('|');
 }

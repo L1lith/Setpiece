@@ -124,7 +124,7 @@ export function prepareLighting(world = {}, environment = null, options = {}) {
       range: Math.max(1, finite(emitter.range, 500)),
       cosOuter: -1,
       cosInner: -1,
-      source: 'emitter',
+      source: emitter.source || 'emitter',
     });
   }
   return {
@@ -197,6 +197,7 @@ export function lightingUniforms(lighting) {
   if (active?.envSH) {
     active.envSH.forEach((coeff, index) => env.set(coeff, index * 3));
   }
+  const voxelStart = lights.findIndex((light) => light.source === 'voxel');
   return {
     enabled: active ? 1 : 0,
     envEnabled: active?.envSH ? 1 : 0,
@@ -204,6 +205,8 @@ export function lightingUniforms(lighting) {
     ambient: active?.ambient || [1, 1, 1],
     env,
     lightCount: lights.length,
+    baseLightCount: voxelStart >= 0 ? voxelStart : lights.length,
+    voxelLightCount: voxelStart >= 0 ? lights.length - voxelStart : 0,
     pos, dir, color, params,
   };
 }

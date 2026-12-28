@@ -13,6 +13,9 @@ import {
   LIGHTING_UNIFORMS_GLSL,
   lightingUniforms,
 } from '../engine/src/lighting.js';
+import { VOXEL_LIGHT_COLORS_GLSL } from '../engine/src/voxel-light.js';
+import { createShaderPackRenderer } from './shader-pack-gl.js';
+import { invert as invertMatrix } from '../engine/src/mat4.js';
 
 const LIT_VERTEX_SOURCE = `#version 300 es
   layout(location = 0) in vec2 a_position;
@@ -242,8 +245,11 @@ const MESH_LIT_VERTEX_SOURCE = `#version 300 es
   out vec3 v_local;
   out vec3 v_local_normal;
   out vec3 v_light;
+  out vec3 v_block_light;
+  out vec3 v_block_emission;
   ${LIGHTING_UNIFORMS_GLSL}
   ${LIGHTING_FUNCTIONS_GLSL}
+  ${VOXEL_LIGHT_COLORS_GLSL}
 
   void main() {
     vec4 world = u_model * vec4(a_position, 1.0);
@@ -275,9 +281,22 @@ const MESH_LIT_VERTEX_SOURCE = `#version 300 es
     v_voxel = a_voxel;
     v_local = a_position;
     v_local_normal = a_normal;
+    // Voxel light is packed into the high bits of the per-vertex flag float
+    // (see engine/src/voxel-light.js): block level bits 3-6, self emission
+    // 7-10, colour index 11-14, material 15-18, sky 19-22. Adding the block
+    // light directly to v_light lets it behave like an unshadowed isotropic
+    // term; the flood-fill field already accounts for block occlusion.
+    float voxelFlags = a_voxel.y;
+    float blockLevel = mod(floor(voxelFlags / 8.0), 16.0);
+    float emissionLevel = mod(floor(voxelFlags / 128.0), 16.0);
+    float lightColorIndex = mod(floor(voxelFlags / 2048.0), 16.0);
+    vec3 voxelLight = voxelLightColor(lightColorIndex);
+    vec3 blockLight = voxelLight * pow(blockLevel / 15.0, 1.25) * 1.25;
+    v_block_light = blockLight;
+    v_block_emission = voxelLight * (emissionLevel / 15.0) * 1.4;
     vec3 worldNormal = normalize(mat3(u_model) * a_normal);
     vec3 viewDir = normalize(u_camera_pos - world.xyz);
-    v_light = lightingFactor(world.xyz, worldNormal, viewDir, u_roughness, u_metallic);
+    v_light = lightingFactor(world.xyz, worldNormal, viewDir, u_roughness, u_metallic) + blockLight;
     vec3 an = abs(mat3(u_model) * a_normal);
     vec2 p;
     if (an.y >= an.x && an.y >= an.z) p = vec2(world.x, world.z);
@@ -295,6 +314,7 @@ function meshFragmentSource(mode, lit = false) {
     ? `#version 300 es
   precision highp float;
   precision highp sampler2DArray;
+  precision highp sampler3D;
   uniform float u_opacity;
   uniform float u_tile_size;
   uniform float u_rot_cos;
@@ -311,6 +331,14 @@ function meshFragmentSource(mode, lit = false) {
   uniform float u_voxel_textured;
   uniform float u_voxel_alpha_mode;
   uniform sampler2DArray u_voxel_textures;
+  uniform vec3 u_camera_pos;
+  uniform int u_rt_enabled;
+  uniform int u_rt_shadows;
+  uniform int u_rt_reflections;
+  uniform sampler3D u_rt_volume;
+  uniform vec3 u_rt_dims;
+  uniform vec3 u_rt_light_dir;
+  uniform mat4 u_rt_inv_model;
   in vec2 v_bary;
   in vec2 v_voxel;
   in vec3 v_local;
@@ -321,14 +349,89 @@ function meshFragmentSource(mode, lit = false) {
   in vec2 v_matuv;
   in vec4 v_color;
   in vec3 v_light;
+  in vec3 v_block_emission;
   out vec4 outColor;
   vec3 outputEncode(vec3 c) {
     return sqrt(clamp(c, 0.0, 1.0));
   }
+  // Ray/voxel DDA over the packed RGBA8 3D texture (see
+  // engine/src/voxel-raytrace.js). Cell (x,y,z) spans [x,x+1)^3 in local-grid
+  // coordinates. Empty cells have alpha 0; occupied cells alpha >= 16/255.
+  bool rtTraceRay(vec3 origin, vec3 direction, out vec4 hit) {
+    hit = vec4(0.0);
+    vec3 d = direction;
+    float len = length(d);
+    if (len < 1e-5) return false;
+    d /= len;
+    ivec3 dims = ivec3(u_rt_dims + 0.5);
+    if (dims.x < 1 || dims.y < 1 || dims.z < 1) return false;
+    vec3 pos = origin;
+    ivec3 cell = ivec3(floor(pos));
+    ivec3 stepDir = ivec3(d.x > 0.0 ? 1 : (d.x < 0.0 ? -1 : 0),
+                          d.y > 0.0 ? 1 : (d.y < 0.0 ? -1 : 0),
+                          d.z > 0.0 ? 1 : (d.z < 0.0 ? -1 : 0));
+    vec3 absD = abs(d);
+    vec3 tDelta = vec3(
+      absD.x < 1e-5 ? 1e9 : 1.0 / absD.x,
+      absD.y < 1e-5 ? 1e9 : 1.0 / absD.y,
+      absD.z < 1e-5 ? 1e9 : 1.0 / absD.z);
+    vec3 nextBoundary = vec3(cell) + max(vec3(stepDir), vec3(0.0));
+    vec3 tMax = vec3(
+      absD.x < 1e-5 ? 1e9 : (nextBoundary.x - pos.x) / d.x,
+      absD.y < 1e-5 ? 1e9 : (nextBoundary.y - pos.y) / d.y,
+      absD.z < 1e-5 ? 1e9 : (nextBoundary.z - pos.z) / d.z);
+    for (int i = 0; i < 96; i++) {
+      bool inside = cell.x >= 0 && cell.y >= 0 && cell.z >= 0
+        && cell.x < dims.x && cell.y < dims.y && cell.z < dims.z;
+      if (!inside) {
+        if ((cell.x < 0 && stepDir.x < 0) || (cell.x >= dims.x && stepDir.x > 0)
+          || (cell.y < 0 && stepDir.y < 0) || (cell.y >= dims.y && stepDir.y > 0)
+          || (cell.z < 0 && stepDir.z < 0) || (cell.z >= dims.z && stepDir.z > 0)) return false;
+      } else {
+        vec4 tex = texture(u_rt_volume, (vec3(cell) + 0.5) / vec3(dims));
+        if (tex.a > 0.004) { hit = tex; return true; }
+      }
+      if (tMax.x <= tMax.y && tMax.x <= tMax.z) {
+        cell.x += stepDir.x; tMax.x += tDelta.x;
+      } else if (tMax.y <= tMax.z) {
+        cell.y += stepDir.y; tMax.y += tDelta.y;
+      } else {
+        cell.z += stepDir.z; tMax.z += tDelta.z;
+      }
+    }
+    return false;
+  }
   vec4 finishMeshColor(vec3 baseSrgb, float alpha) {
     vec3 base = baseSrgb * baseSrgb;
-    vec3 emission = u_emission * u_emission;
-    return vec4(outputEncode(base * v_light + emission), alpha);
+    vec3 emission = u_emission * u_emission + v_block_emission;
+    float shadow = 1.0;
+    vec3 tracedReflection = vec3(0.0);
+    if (u_rt_enabled == 1 && u_voxel_mesh > 0.5 && u_rt_dims.x > 0.5) {
+      vec3 N = normalize(v_normal);
+      vec3 V = normalize(u_camera_pos - v_world);
+      vec3 localNormal = normalize(v_local_normal);
+      vec3 gridStart = v_local / max(u_voxel_cell_size, 1e-4) + u_rt_dims * 0.5 + localNormal * 0.06;
+      vec4 hit;
+      if (u_rt_shadows == 1) {
+        vec3 Lw = normalize(u_rt_light_dir);
+        if (max(dot(N, Lw), 0.0) > 0.001) {
+          vec3 localL = mat3(u_rt_inv_model) * Lw;
+          if (rtTraceRay(gridStart, normalize(localL), hit)) shadow = 0.28;
+        }
+      }
+      if (u_rt_reflections == 1) {
+        vec3 R = reflect(-V, N);
+        vec3 localR = mat3(u_rt_inv_model) * R;
+        if (rtTraceRay(gridStart, normalize(localR), hit)) {
+          vec3 hitLinear = hit.rgb * hit.rgb;
+          float hitEmission = clamp((hit.a * 255.0 - 16.0) / 239.0, 0.0, 1.0);
+          float fresnel = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 3.0);
+          tracedReflection = hitLinear * (0.45 + hitEmission * 3.2) * (0.35 + fresnel * 0.65);
+        }
+      }
+    }
+    vec3 lit = base * v_light * shadow + emission + tracedReflection;
+    return vec4(outputEncode(lit), alpha);
   }
 `
     : `#version 300 es
@@ -512,6 +615,8 @@ export function createWebGL2Backend(canvas, options = {}) {
     powerPreference: 'high-performance',
   });
   if (!gl) throw new Error('WebGL2 is required by the runtime');
+  let shaderPackRenderer = null;
+  const packState = { info: null, error: null };
 
   function linkProgram(vertexSource, fragmentSource) {
     const program = gl.createProgram();
@@ -568,6 +673,13 @@ export function createWebGL2Backend(canvas, options = {}) {
       voxelTextured: gl.getUniformLocation(program, 'u_voxel_textured'),
       voxelAlphaMode: gl.getUniformLocation(program, 'u_voxel_alpha_mode'),
       voxelTextures: gl.getUniformLocation(program, 'u_voxel_textures'),
+      rayEnabled: gl.getUniformLocation(program, 'u_rt_enabled'),
+      rayShadows: gl.getUniformLocation(program, 'u_rt_shadows'),
+      rayReflections: gl.getUniformLocation(program, 'u_rt_reflections'),
+      rayVolume: gl.getUniformLocation(program, 'u_rt_volume'),
+      rayDims: gl.getUniformLocation(program, 'u_rt_dims'),
+      rayLightDir: gl.getUniformLocation(program, 'u_rt_light_dir'),
+      rayInvModel: gl.getUniformLocation(program, 'u_rt_inv_model'),
     };
   }
 
@@ -628,7 +740,7 @@ export function createWebGL2Backend(canvas, options = {}) {
   const clear = options.clearColor || [0.05, 0.055, 0.06, 1];
   gl.clearColor(clear[0], clear[1], clear[2], clear[3]);
 
-  const state = { drawCalls: 0, frameMs: 0, bakeMs: 0 };
+  const state = { drawCalls: 0, frameMs: 0, bakeMs: 0, raytracing: null };
 
   // One VAO + VBO per extrusion band. The buffer is reused across depth-drag
   // rebuilds (bufferData replaces the contents) because a drag rebuilds the
@@ -781,6 +893,54 @@ export function createWebGL2Backend(canvas, options = {}) {
     voxelTextureLayerFrames = layers.map((layer) => layer?.currentFrame ?? 0);
   }
 
+  const rayVolumes = new Map();
+  let dummyRayVolume = null;
+  function ensureDummyRayVolume() {
+    if (dummyRayVolume) return dummyRayVolume;
+    dummyRayVolume = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_3D, dummyRayVolume);
+    gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, 1, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+    return dummyRayVolume;
+  }
+  function ensureRayVolumeTexture(object) {
+    const data = object?.raytrace?.data;
+    if (!data || !(data.width > 0 && data.height > 0 && data.depth > 0)) return null;
+    const id = object.objectId || 'voxel';
+    const key = `${id}|${object.raytrace.key}`;
+    const cached = rayVolumes.get(id);
+    if (cached && cached.key === key && cached.width === data.width && cached.height === data.height && cached.depth === data.depth) {
+      return cached;
+    }
+    if (cached?.texture) gl.deleteTexture(cached.texture);
+    const texture = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_3D, texture);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage3D(
+      gl.TEXTURE_3D, 0, gl.RGBA8,
+      data.width, data.height, data.depth, 0,
+      gl.RGBA, gl.UNSIGNED_BYTE, data.data,
+    );
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+    const record = {
+      key, texture,
+      width: data.width, height: data.height, depth: data.depth,
+      occupied: data.occupied || 0, emissive: data.emissive || 0,
+    };
+    rayVolumes.set(id, record);
+    return record;
+  }
+
   function deleteMesh(resource) {
     if (!resource) return;
     gl.deleteBuffer(resource.buffer);
@@ -896,8 +1056,38 @@ export function createWebGL2Backend(canvas, options = {}) {
     return null;
   }
 
-  function render({ objects, view, camera, width, height, viewport = null, flipY = false, clearColor = null, lighting = null, cameraPos = null, depthTest = false }) {
+  function render({ objects, view, camera, width, height, viewport = null, flipY = false, clearColor = null, lighting = null, cameraPos = null, depthTest = false, shaderPack = null, voxelTextures = null, raytracing = null }) {
     const started = performance.now();
+    if (shaderPack?.pack) {
+      if (!shaderPackRenderer) shaderPackRenderer = createShaderPackRenderer(gl);
+      try {
+        const packed = shaderPackRenderer.render({
+          objects, view, camera, width, height, viewport, flipY, clearColor,
+          lighting, cameraPos, voxelTextures, shaderPack,
+        });
+        if (packed?.ok) {
+          packState.info = packed.info || null;
+          packState.error = null;
+          state.drawCalls = packed.drawCalls || 0;
+          state.frameMs = Number(packed.frameMs) || 0;
+          state.shaderPack = packState.info;
+          state.shaderPackError = null;
+          return { drawCalls: packed.drawCalls || 0, frameMs: state.frameMs, shaderPack: packState.info };
+        }
+        packState.error = packed?.error || 'shader pack did not render';
+      } catch (error) {
+        packState.error = String(error?.message || error);
+      }
+      // Fall through to the standard retained renderer so a pack that fails
+      // to compile or link still displays the scene and reports the reason.
+      state.shaderPack = null;
+      state.shaderPackError = packState.error;
+    } else {
+      packState.info = null;
+      packState.error = null;
+      state.shaderPack = null;
+      state.shaderPackError = null;
+    }
     if (Array.isArray(clearColor) && clearColor.length >= 4) {
       gl.clearColor(Number(clearColor[0]) || 0, Number(clearColor[1]) || 0, Number(clearColor[2]) || 0, Number(clearColor[3]) || 0);
     }
@@ -917,7 +1107,22 @@ export function createWebGL2Backend(canvas, options = {}) {
     const focal = width / (2 * Math.tan((camera.fov * Math.PI) / 360));
     const orthoScale = height / Math.max(camera.orthoHeight, 1e-6);
     const preparedLighting = lightingUniforms(lighting);
-    const useLit = preparedLighting.enabled === 1;
+    const raytraceRequested = Boolean(raytracing?.enabled);
+    const rtShadows = raytraceRequested && raytracing.shadows !== false;
+    const rtReflections = raytraceRequested && raytracing.reflections !== false;
+    const raytraceStats = raytraceRequested
+      ? { enabled: true, mode: 'webgl2', shadows: rtShadows, reflections: rtReflections, volumes: 0, draws: 0, voxels: 0, emissiveVoxels: 0 }
+      : null;
+    const liveRayIds = new Set();
+    const rayVolumeSeen = new Set();
+    const rayLightSource = Array.isArray(raytracing?.lightDir) ? raytracing.lightDir : [0.45, 0.82, 0.36];
+    const rayLightLength = Math.hypot(rayLightSource[0], rayLightSource[1], rayLightSource[2]) || 1;
+    const rayLightDir = [
+      rayLightSource[0] / rayLightLength,
+      rayLightSource[1] / rayLightLength,
+      rayLightSource[2] / rayLightLength,
+    ];
+    const useLit = preparedLighting.enabled === 1 || raytraceRequested;
     if (useLit) ensureLightingPrograms();
     const resolvedCameraPos = cameraPos || camera.position || [0, 0, 0];
     let activeKind = null;
@@ -1049,6 +1254,45 @@ export function createWebGL2Backend(canvas, options = {}) {
         if (meshUniforms.voxelMesh != null) gl.uniform1f(meshUniforms.voxelMesh, object.voxel ? 1 : 0);
         if (meshUniforms.voxelTextured != null) gl.uniform1f(meshUniforms.voxelTextured, object.voxelTextured ? 1 : 0);
         if (meshUniforms.voxelAlphaMode != null) gl.uniform1f(meshUniforms.voxelAlphaMode, Number(object.voxelAlphaMode) || 0);
+        if (meshUniforms.rayVolume != null) {
+          const rayTexture = raytraceRequested && object.voxel && object.raytrace?.data
+            ? ensureRayVolumeTexture(object)
+            : null;
+          if (rayTexture) {
+            liveRayIds.add(object.objectId || 'voxel');
+            if (!rayVolumeSeen.has(object.raytrace.key)) {
+              rayVolumeSeen.add(object.raytrace.key);
+              raytraceStats.volumes += 1;
+              raytraceStats.voxels = Math.max(raytraceStats.voxels, rayTexture.occupied);
+              raytraceStats.emissiveVoxels = Math.max(raytraceStats.emissiveVoxels, rayTexture.emissive);
+            }
+          }
+          gl.activeTexture(gl.TEXTURE2);
+          gl.bindTexture(gl.TEXTURE_3D, rayTexture ? rayTexture.texture : ensureDummyRayVolume());
+          gl.uniform1i(meshUniforms.rayVolume, 2);
+          if (meshUniforms.rayEnabled != null) gl.uniform1i(meshUniforms.rayEnabled, rayTexture ? 1 : 0);
+          if (meshUniforms.rayShadows != null) gl.uniform1i(meshUniforms.rayShadows, rayTexture && rtShadows ? 1 : 0);
+          if (meshUniforms.rayReflections != null) gl.uniform1i(meshUniforms.rayReflections, rayTexture && rtReflections ? 1 : 0);
+          if (meshUniforms.rayDims != null) gl.uniform3fv(meshUniforms.rayDims, rayTexture ? [rayTexture.width, rayTexture.height, rayTexture.depth] : [0, 0, 0]);
+          if (meshUniforms.rayLightDir != null) gl.uniform3fv(meshUniforms.rayLightDir, rayLightDir);
+          if (meshUniforms.rayInvModel != null) {
+            const inverse = rayTexture
+              ? (invertMatrix(object.model) || [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
+              : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+            gl.uniformMatrix4fv(meshUniforms.rayInvModel, false, new Float32Array(inverse));
+          }
+        }
+        if (meshUniforms.lightCount != null) {
+          // Voxel surfaces get their emitters from the flood-fill light field,
+          // not from the shared point-light array; non-voxel objects still
+          // receive those emitters as ordinary world point lights.
+          gl.uniform1i(
+            meshUniforms.lightCount,
+            object.voxel && preparedLighting.baseLightCount != null
+              ? preparedLighting.baseLightCount
+              : preparedLighting.lightCount,
+          );
+        }
         if (object.material) {
           const colours = materialColors(object.material);
           const angle = (Number(object.material.rotation) || 0) * Math.PI / 180;
@@ -1060,6 +1304,9 @@ export function createWebGL2Backend(canvas, options = {}) {
           gl.uniform3fv(meshUniforms.materialAccent, colours.accent);
         }
         gl.drawArrays(gl.TRIANGLES, 0, object.mesh.vertexCount);
+        if (raytraceStats && meshUniforms.rayVolume != null && raytraceRequested && object.voxel && object.raytrace?.data) {
+          raytraceStats.draws += 1;
+        }
       } else {
         gl.disable(gl.CULL_FACE);
         useKind('textured');
@@ -1072,6 +1319,7 @@ export function createWebGL2Backend(canvas, options = {}) {
         gl.enable(gl.BLEND);
         gl.bindVertexArray(vao);
         gl.uniformMatrix4fv(quadUniforms.model, false, new Float32Array(object.model));
+        if (quadUniforms.lightCount != null) gl.uniform1i(quadUniforms.lightCount, preparedLighting.lightCount);
         gl.uniform1f(quadUniforms.opacity, object.opacity);
         gl.uniform1f(quadUniforms.alphaClip, 0);
         if (quadUniforms.roughness != null) gl.uniform1f(quadUniforms.roughness, object.lighting?.roughness ?? 0.55);
@@ -1087,8 +1335,16 @@ export function createWebGL2Backend(canvas, options = {}) {
     gl.disable(gl.DEPTH_TEST);
     gl.depthMask(false);
     gl.useProgram(program);
+    state.raytracing = raytraceStats;
+    if (raytraceRequested) {
+      for (const [id, record] of rayVolumes) {
+        if (liveRayIds.has(id)) continue;
+        if (record.texture) gl.deleteTexture(record.texture);
+        rayVolumes.delete(id);
+      }
+    }
     state.frameMs = performance.now() - started;
-    return { drawCalls: state.drawCalls, frameMs: state.frameMs };
+    return { drawCalls: state.drawCalls, frameMs: state.frameMs, raytracing: state.raytracing };
   }
 
   function flush() {
@@ -1108,12 +1364,25 @@ export function createWebGL2Backend(canvas, options = {}) {
       vectorFills: 0,
       vectorSegments: 0,
       fallbackReasons: [],
+      shaderPack: state.shaderPack || packState.info || null,
+      shaderPackError: state.shaderPackError || packState.error || null,
+      raytracing: state.raytracing || null,
       lost: false,
     };
   }
 
   function dispose() {
     try {
+      for (const record of rayVolumes.values()) {
+        if (record.texture) gl.deleteTexture(record.texture);
+      }
+      rayVolumes.clear();
+      if (dummyRayVolume) gl.deleteTexture(dummyRayVolume);
+      dummyRayVolume = null;
+      if (shaderPackRenderer) {
+        shaderPackRenderer.dispose();
+        shaderPackRenderer = null;
+      }
       const lose = gl.getExtension('WEBGL_lose_context');
       if (lose) lose.loseContext();
     } catch {

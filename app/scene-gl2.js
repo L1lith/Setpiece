@@ -33,6 +33,8 @@ import {
   packVoxelGroupAttributes,
 } from '../engine/src/voxel.js';
 import { voxelVolumeEditInfo, voxelVolumeToken } from '../engine/src/voxel-edit.js';
+import { voxelLightFieldKey } from '../engine/src/voxel-light.js';
+import { buildVoxelRaytraceData, voxelRaytraceKey } from '../engine/src/voxel-raytrace.js';
 import {
   ZERO_PADDING,
   normalizePadding,
@@ -271,6 +273,8 @@ export function createSceneGL2Renderer(canvas, options = {}) {
   const meshes = new Map();
   const boxMeshes = new Map();
   const voxelMeshes = new Map();
+  const raytraceVolumeCache = new Map();
+  let lastRaytracing = null;
   let prepareCount = 0;
   let voxelChunkBuilds = 0;
   let voxelMeshMs = 0;
@@ -563,9 +567,11 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     const chunkSize = voxelChunkSizeForDims(dimsForChunk);
     const renderKey = entry?.voxelRenderKey || '';
     const blockTable = entry?.voxelBlockTable || null;
-    const cacheKey = `${renderKey}`;
+    const lightField = entry?.voxelLightField || null;
+    const lightKey = voxelLightFieldKey(lightField);
+    const cacheKey = `${renderKey}|L:${lightKey}`;
     const cached = voxelMeshes.get(object.id);
-    if (cached && cached.volume === volume && cached.renderKey === cacheKey) return cached;
+    if (cached && cached.volume === volume && cached.renderKey === cacheKey && (cached.lightKey || 'none') === lightKey) return cached;
     const info = voxelVolumeEditInfo(volume);
     const textureVersion = Number(entry?.voxelTextureVersion) || 0;
     const paletteLength = Array.isArray(volume.palette) ? volume.palette.length : 0;
@@ -580,7 +586,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       chunkOverlays: voxelChunkEligible(volume, chunkSize),
     })) {
       const recycle = disposeVoxelResources(cached);
-      const meshed = voxelMeshGroups(volume, { blockTable });
+      const meshed = voxelMeshGroups(volume, { blockTable, lightField });
       const groups = [];
       for (const group of meshed.groups) {
         if (!group.vertexCount) continue;
@@ -612,6 +618,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       const record = {
         volume,
         renderKey: cacheKey,
+        lightKey,
         paletteLength,
         paletteKey,
         textureVersion,
@@ -639,6 +646,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     const cachedPrefixLength = Number(cached?.paletteLength) || 0;
     const prefixCompatible = Boolean(cached)
       && cached.textureVersion === textureVersion
+      && (cached.lightKey || 'none') === lightKey
       && paletteLength >= cachedPrefixLength
       && blockTablePrefixKey(blockTable, cachedPrefixLength) === (cached.paletteKey || '');
 
@@ -700,7 +708,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       }
       for (const chunk of dirty.values()) {
         voxelChunkBuilds += 1;
-        const geometry = voxelChunkMeshPacked(volume, chunk, chunkSize, { blockTable });
+        const geometry = voxelChunkMeshPacked(volume, chunk, chunkSize, { blockTable, lightField });
         if (!geometry.vertexCount) {
           chunks.delete(chunk.key);
           continue;
@@ -726,6 +734,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       const record = {
         volume,
         renderKey: cacheKey,
+        lightKey,
         paletteLength,
         paletteKey,
         textureVersion,
@@ -761,7 +770,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       const chunks = new Map();
       for (const chunk of layout.chunks.values()) {
         voxelChunkBuilds += 1;
-        const geometry = voxelChunkMeshPacked(volume, chunk, chunkSize, { blockTable });
+        const geometry = voxelChunkMeshPacked(volume, chunk, chunkSize, { blockTable, lightField });
         if (!geometry.vertexCount) continue;
         chunks.set(chunk.key, {
           key: chunk.key, cx: chunk.cx, cy: chunk.cy, cz: chunk.cz,
@@ -781,6 +790,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       const record = {
         volume,
         renderKey: cacheKey,
+        lightKey,
         paletteLength,
         paletteKey,
         textureVersion,
@@ -808,8 +818,9 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     }
     const geometry = voxelMeshPacked(volume, {
       blockTable,
-      renderKey: entry?.voxelRenderKey || '',
+      renderKey,
       textureVersion,
+      lightField,
     });
     const recycle = disposeVoxelResources(cached);
     const resource = recycle.pop() || backend.createVoxelMesh();
@@ -818,6 +829,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     const record = {
       volume,
       renderKey: cacheKey,
+      lightKey,
       paletteLength,
       paletteKey,
       textureVersion,
@@ -1156,8 +1168,22 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     return true;
   }
 
+  function voxelRaytraceFor(object, entry) {
+    const volume = object?.voxel;
+    if (!volume) return null;
+    const blockTable = entry?.voxelBlockTable || null;
+    const key = voxelRaytraceKey(volume, blockTable);
+    const cached = raytraceVolumeCache.get(object.id);
+    if (cached && cached.volume === volume && cached.key === key) return cached;
+    const built = buildVoxelRaytraceData(volume, blockTable);
+    const record = { volume, key: built.key, data: built };
+    raytraceVolumeCache.set(object.id, record);
+    return record;
+  }
+
   function buildObjects(entries, style, context = {}) {
     const objects = [];
+    const wantRaytrace = Boolean(context.raytracing);
     for (const entry of entries) {
       if (entry.object.kind === 'svg') entry.object.partPlanActive = false;
       const reason = unsupportedReason(entry.object, style);
@@ -1188,9 +1214,12 @@ export function createSceneGL2Renderer(canvas, options = {}) {
         const volume = entry.object.voxel || {};
         const dims = volume.dimensions || [0, 0, 0];
         const cellSize = Math.max(1e-6, Number(volume.cellSize) || 1);
+        const raytrace = wantRaytrace ? voxelRaytraceFor(entry.object, entry) : null;
         const shared = {
+          kind: 'voxel',
           objectId: entry.object.id,
           model: entry.root,
+          raytrace,
           opacity: clamp(Number(entry.displayOpacity ?? entry.object.opacity ?? 1), 0, 1),
           cull: true,
           lighting: objectLighting(entry.object),
@@ -1337,7 +1366,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     return { ok: true, objects };
   }
 
-  function render({ entries, camera, width, height, viewport = null, style = 'editor', clearColor = null, lighting = null, voxelTextures = null }) {
+  function render({ entries, camera, width, height, viewport = null, style = 'editor', clearColor = null, lighting = null, voxelTextures = null, shaderPack = null, raytracing = null }) {
     if (camera.type === 'fisheye' || camera.nearClip === false) {
       return { ok: false, reason: 'fisheye' };
     }
@@ -1355,7 +1384,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       backend.setVoxelTextures(voxelTextures);
     }
     const renderStarted = performance.now();
-    const built = buildObjects(entries || [], style, { camera, width, height });
+    const built = buildObjects(entries || [], style, { camera, width, height, raytracing: Boolean(raytracing?.enabled) });
     lastBuildMs = performance.now() - renderStarted;
     if (!built.ok) return built;
     const inverseView = M4.invert(camera.view);
@@ -1374,9 +1403,14 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       lighting,
       cameraPos,
       depthTest: true,
+      shaderPack,
+      voxelTextures,
+      raytracing,
     });
+    lastRaytracing = result.raytracing || null;
     lastBackendMs = Number(result.frameMs) || 0;
     lastRenderMs = performance.now() - renderStarted;
+    const backendInfo = typeof backend.measure === 'function' ? backend.measure() : null;
     return {
       ok: true,
       drawCalls: result.drawCalls,
@@ -1384,6 +1418,9 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       backendMs: lastBackendMs,
       buildMs: lastBuildMs,
       objects: built.objects.length,
+      shaderPack: result.shaderPack || backendInfo?.shaderPack || null,
+      shaderPackError: backendInfo?.shaderPackError || null,
+      raytracing: result.raytracing || lastRaytracing,
     };
   }
 
@@ -1499,6 +1536,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       voxelChunkBuilds,
       voxelMeshMs: Math.round(voxelMeshMs * 10) / 10,
       voxelUploadMs: Math.round(voxelUploadMs * 10) / 10,
+      raytracing: lastRaytracing,
       lastBuildMs: Math.round(lastBuildMs * 10) / 10,
       lastBackendMs: Math.round(lastBackendMs * 10) / 10,
       lastRenderMs: Math.round(lastRenderMs * 10) / 10,

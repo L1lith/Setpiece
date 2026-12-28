@@ -11,6 +11,7 @@ import {
   srgbChannelToLinear,
   linearChannelToSrgb,
 } from '../lighting.js';
+import { voxelBlockLightRgb, voxelEmissionRgb } from '../voxel-light.js';
 
 function clipTriangleNear(vertices, near) {
   const out = [];
@@ -35,6 +36,12 @@ function clipTriangleNear(vertices, near) {
         tile: a.tile,
         flags: a.flags,
         edgeMask: a.edgeMask,
+        blockLight: a.blockLight
+          ? a.blockLight.map((value, axis) => value + (b.blockLight[axis] - value) * t)
+          : null,
+        blockEmission: a.blockEmission
+          ? a.blockEmission.map((value, axis) => value + (b.blockEmission[axis] - value) * t)
+          : null,
       });
     }
   }
@@ -152,6 +159,11 @@ function renderMaterialMeshInto(mesh, {
     ? outline.halfExtent
     : [0, 0, 0];
   const textureLayers = voxelTextures?.layers || (Array.isArray(voxelTextures) ? voxelTextures : null);
+  // Voxel meshes already carry their own flood-filled block light; do not add
+  // the same voxel emitters again as point lights on those surfaces.
+  const surfaceLighting = lighting?.enabled && mesh.flags && lighting.lights?.some((light) => light.source === 'voxel')
+    ? { ...lighting, lights: lighting.lights.filter((light) => light.source !== 'voxel') }
+    : lighting;
   const transformed = [];
   for (let index = 0; index < vertexCount; index++) {
     const local = [positions[index * 3], positions[index * 3 + 1], positions[index * 3 + 2]];
@@ -179,6 +191,8 @@ function renderMaterialMeshInto(mesh, {
       tile: mesh.tileIndices ? mesh.tileIndices[index] : -1,
       flags: mesh.flags ? mesh.flags[index] : 0,
       edgeMask: mesh.edgeMasks ? mesh.edgeMasks[index] : 0,
+      blockLight: mesh.flags ? voxelBlockLightRgb(mesh.flags[index]) : null,
+      blockEmission: mesh.flags ? voxelEmissionRgb(mesh.flags[index]) : null,
     });
   }
   const indices = mesh.indices || new Uint16Array(
@@ -421,6 +435,23 @@ function renderMaterialMeshInto(mesh, {
               cameraEye[1] - wy,
               cameraEye[2] - wz,
             ];
+            const baseBlock = v0.blockLight || [0, 0, 0];
+            const baseEmission = v0.blockEmission || [0, 0, 0];
+            const v1Block = v1.blockLight || baseBlock;
+            const v2Block = v2.blockLight || baseBlock;
+            const v1Emission = v1.blockEmission || baseEmission;
+            const v2Emission = v2.blockEmission || baseEmission;
+            const blockRgb = [
+              baseBlock[0] * wa + v1Block[0] * wb + v2Block[0] * wc,
+              baseBlock[1] * wa + v1Block[1] * wb + v2Block[1] * wc,
+              baseBlock[2] * wa + v1Block[2] * wb + v2Block[2] * wc,
+            ];
+            const blockEmit = [
+              baseEmission[0] * wa + v1Emission[0] * wb + v2Emission[0] * wc,
+              baseEmission[1] * wa + v1Emission[1] * wb + v2Emission[1] * wc,
+              baseEmission[2] * wa + v1Emission[2] * wb + v2Emission[2] * wc,
+            ];
+            const materialEmission = material?.emission || [0, 0, 0];
             const shaded = shadeSurface({
               baseColor: linear,
               normal: [nx, ny, nz],
@@ -428,12 +459,16 @@ function renderMaterialMeshInto(mesh, {
               viewDir: dir,
               roughness: Number(material?.roughness ?? 0.6),
               metallic: Number(material?.metallic ?? 0),
-              emission: material?.emission || [0, 0, 0],
-              lighting,
+              emission: [
+                (materialEmission[0] || 0) + blockEmit[0],
+                (materialEmission[1] || 0) + blockEmit[1],
+                (materialEmission[2] || 0) + blockEmit[2],
+              ],
+              lighting: surfaceLighting,
             });
-            r = linearChannelToSrgb(shaded[0]);
-            g = linearChannelToSrgb(shaded[1]);
-            bl = linearChannelToSrgb(shaded[2]);
+            r = linearChannelToSrgb(shaded[0] + linear[0] * blockRgb[0]);
+            g = linearChannelToSrgb(shaded[1] + linear[1] * blockRgb[1]);
+            bl = linearChannelToSrgb(shaded[2] + linear[2] * blockRgb[2]);
           }
           const offset = pixelIndex * 4;
           if (voxelRenderType === 'translucent') {

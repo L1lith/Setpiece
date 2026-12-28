@@ -19,6 +19,45 @@ import {
   buildVoxelBlockTable,
   voxelBlockTableSignature,
 } from './voxel-blocks.js';
+import {
+  VOXEL_EMISSION_SHIFT,
+  VOXEL_MATERIAL_SHIFT,
+  packVoxelVertexLight,
+  sampleVoxelCellLight,
+  sampleVoxelFaceIndexVertexLight,
+  sampleVoxelGridVertexLight,
+  voxelBlockLightInfo,
+  voxelBlockMaterialCode,
+} from './voxel-light.js';
+
+function staticLightBitsForRender(render) {
+  const emission = Number.isFinite(render?.lightEmission)
+    ? render.lightEmission
+    : voxelBlockLightInfo(render).emission;
+  const material = Number.isFinite(render?.materialCode)
+    ? render.materialCode
+    : voxelBlockMaterialCode(render);
+  return ((emission & 15) << VOXEL_EMISSION_SHIFT)
+    | ((material & 15) << VOXEL_MATERIAL_SHIFT);
+}
+
+function lightCubeFaceVertex(flags, lightField, faceIndex, cell, corner) {
+  if (!lightField || (!lightField.levels && !lightField.skyLevels)) return flags;
+  const light = sampleVoxelFaceIndexVertexLight(lightField, faceIndex, cell, corner);
+  return packVoxelVertexLight(flags, { blockLevel: light.level, colorIndex: light.color, skyLevel: light.sky });
+}
+
+function lightGridVertex(flags, lightField, faceIndex, cornerGrid) {
+  if (!lightField || (!lightField.levels && !lightField.skyLevels)) return flags;
+  const light = sampleVoxelGridVertexLight(lightField, faceIndex, cornerGrid);
+  return packVoxelVertexLight(flags, { blockLevel: light.level, colorIndex: light.color, skyLevel: light.sky });
+}
+
+function lightCellVertex(flags, lightField, cell) {
+  if (!lightField || (!lightField.levels && !lightField.skyLevels)) return flags;
+  const light = sampleVoxelCellLight(lightField, cell.x, cell.y, cell.z);
+  return packVoxelVertexLight(flags, { blockLevel: light.level, colorIndex: light.color, skyLevel: light.sky });
+}
 
 // Maximum edited grid extent per axis. Sparse cell storage keeps this cheap;
 // larger coordinates would overflow the numeric sparse-cell key packing.
@@ -308,7 +347,7 @@ function cellFaceRender(cell, face, paletteRenders, resolveRender, overrides, ce
   return {
     colour: tint || render?.color || WHITE_RGB,
     tile,
-    flags: (tile >= 0 ? 1 : 0) | (tint ? 4 : 0),
+    flags: (tile >= 0 ? 1 : 0) | (tint ? 4 : 0) | staticLightBitsForRender(render),
     translucent: render?.translucent === true,
     valueKey: render?.value || voxelValueKey(cell?.c ?? ''),
   };
@@ -766,7 +805,7 @@ function greedyQuadCorners(faceIndex, plane, u0, v0, w, h) {
   return [u0, plane, v0, u1, plane, v0, u1, plane, v1, u0, plane, v1];
 }
 
-function analyzeVoxelVolume(volume, { collectQuads = false, blockTable = null } = {}) {
+function analyzeVoxelVolume(volume, { collectQuads = false, blockTable = null, lightField = null } = {}) {
   const dims = volume?.dimensions || [0, 0, 0];
   const dx = Math.max(1, Math.ceil(Number(dims[0]) || 0));
   const dy = Math.max(1, Math.ceil(Number(dims[1]) || 0));
@@ -828,7 +867,7 @@ function analyzeVoxelVolume(volume, { collectQuads = false, blockTable = null } 
     const baseResult = {
       cells, occupancy, dense, grid, indexGrid, indexMap, paletteKeys, paletteRenders, resolveRender,
       allCubes, strideX, strideY, strideZ, offsets, cellSize, paletteColors, overrides,
-      hasGlobalOverrides, faceKeyDeltas, cellKeys, blockTable,
+      hasGlobalOverrides, faceKeyDeltas, cellKeys, blockTable, lightField,
       greedy: true, greedyQuads: quads, vertexCount: 0, faceCount: 0,
     };
     if (dense) {
@@ -988,7 +1027,8 @@ function analyzeVoxelVolume(volume, { collectQuads = false, blockTable = null } 
                   corners,
                   colour: tint || render?.color || info.colour || WHITE_RGB,
                   tile,
-                  flags: (tile >= 0 ? 1 : 0) | (tint ? 4 : 0),
+                  flags: (tile >= 0 ? 1 : 0) | (tint ? 4 : 0)
+                    | staticLightBitsForRender(render || info),
                   translucent: render?.translucent === true,
                   outlineMasks,
                 });
@@ -1114,7 +1154,8 @@ function analyzeVoxelVolume(volume, { collectQuads = false, blockTable = null } 
                 corners,
                 colour: tint || render?.color || info.colour || WHITE_RGB,
                 tile,
-                flags: (tile >= 0 ? 1 : 0) | (tint ? 4 : 0),
+                flags: (tile >= 0 ? 1 : 0) | (tint ? 4 : 0)
+                  | staticLightBitsForRender(render || info),
                 translucent: render?.translucent === true,
                 outlineMasks,
               });
@@ -1155,20 +1196,20 @@ function analyzeVoxelVolume(volume, { collectQuads = false, blockTable = null } 
   return {
     cells, occupancy, dense, grid, indexGrid, indexMap, paletteKeys, paletteRenders, resolveRender,
     allCubes, strideX, strideY, strideZ, offsets, cellSize, paletteColors, overrides,
-    hasGlobalOverrides, faceKeyDeltas, cellKeys, blockTable,
+    hasGlobalOverrides, faceKeyDeltas, cellKeys, blockTable, lightField,
     greedy: false, greedyQuads: null, vertexCount, faceCount,
   };
 }
 
 function fillGreedyAttribute(analysis) {
-  const { greedyQuads, offsets, cellSize, vertexCount } = analysis;
+  const { greedyQuads, offsets, cellSize, vertexCount, lightField } = analysis;
   const positions = new Float32Array(vertexCount * 3);
   const normals = new Float32Array(vertexCount * 3);
   const colors = new Float32Array(vertexCount * 4);
   const uvs = new Float32Array(vertexCount * 2);
   const barys = new Float32Array(vertexCount * 2);
   const tileIndices = new Float32Array(vertexCount);
-  const flags = new Uint8Array(vertexCount);
+  const flags = new Uint32Array(vertexCount);
   const edgeMasks = new Uint32Array(vertexCount);
   const [fallbackA, fallbackB] = greedyQuadMasks();
   let vp = 0;
@@ -1204,7 +1245,10 @@ function fillGreedyAttribute(analysis) {
       barys[bp + 1] = QUAD_BARY[o][1];
       bp += 2;
       tileIndices[vertex] = tile;
-      flags[vertex] = quadFlags;
+      flags[vertex] = lightGridVertex(
+        quadFlags, lightField, quad.face,
+        [quad.corners[base], quad.corners[base + 1], quad.corners[base + 2]],
+      );
       edgeMasks[vertex] = o < 3 ? maskA : maskB;
       vertex += 1;
     }
@@ -1213,7 +1257,7 @@ function fillGreedyAttribute(analysis) {
 }
 
 function fillGreedyPacked(analysis) {
-  const { greedyQuads, offsets, cellSize, vertexCount } = analysis;
+  const { greedyQuads, offsets, cellSize, vertexCount, lightField } = analysis;
   const data = new Float32Array(vertexCount * PACKED_FLOATS);
   const [fallbackA, fallbackB] = greedyQuadMasks();
   let dp = 0;
@@ -1241,7 +1285,10 @@ function fillGreedyPacked(analysis) {
       data[dp + 12] = QUAD_BARY[o][0];
       data[dp + 13] = QUAD_BARY[o][1];
       data[dp + 14] = tile;
-      data[dp + 15] = quadFlags;
+      data[dp + 15] = lightGridVertex(
+        quadFlags, lightField, quad.face,
+        [quad.corners[base], quad.corners[base + 1], quad.corners[base + 2]],
+      );
       dp += PACKED_FLOATS;
     }
   }
@@ -1253,7 +1300,7 @@ function fillAttributeGeometry(analysis) {
   const {
     cells, occupancy, dense, grid, indexGrid, indexMap, paletteKeys, paletteRenders, resolveRender,
     allCubes, strideX, strideY, strideZ, offsets, cellSize,
-    paletteColors, overrides, hasGlobalOverrides, faceKeyDeltas, vertexCount,
+    paletteColors, overrides, hasGlobalOverrides, faceKeyDeltas, vertexCount, lightField,
   } = analysis;
   const positions = new Float32Array(vertexCount * 3);
   const normals = new Float32Array(vertexCount * 3);
@@ -1261,7 +1308,7 @@ function fillAttributeGeometry(analysis) {
   const uvs = new Float32Array(vertexCount * 2);
   const barys = new Float32Array(vertexCount * 2);
   const tileIndices = new Float32Array(vertexCount);
-  const flags = new Uint8Array(vertexCount);
+  const flags = new Uint32Array(vertexCount);
   const edgeMasks = new Uint32Array(vertexCount);
   const cellIndexAtKey = (key) => (dense ? indexGrid[key] : (indexMap.get(key) || 0)) - 1;
   const edgeCtx = { dense, grid, occupancy, strideX, strideY, strideZ, faceKeyDeltas, paletteKeys, cellIndexAtKey };
@@ -1321,7 +1368,7 @@ function fillAttributeGeometry(analysis) {
           barys[bp + 1] = QUAD_BARY[o][1];
           bp += 2;
           tileIndices[vertex] = render.tile;
-          flags[vertex] = faceFlags;
+          flags[vertex] = lightCubeFaceVertex(faceFlags, lightField, f, cell, corner);
           edgeMasks[vertex] = mask;
           vertex += 1;
         }
@@ -1369,7 +1416,7 @@ function fillAttributeGeometry(analysis) {
           barys[bp + 1] = QUAD_BARY[k][1];
           bp += 2;
           tileIndices[vertex] = render.tile;
-          flags[vertex] = faceFlags;
+          flags[vertex] = lightCellVertex(faceFlags, lightField, cell);
           edgeMasks[vertex] = mask;
           vertex += 1;
         }
@@ -1384,7 +1431,7 @@ function fillPackedGeometry(analysis) {
   const {
     cells, occupancy, dense, grid, indexGrid, indexMap, paletteKeys, paletteRenders, resolveRender,
     allCubes, strideX, strideY, strideZ, offsets, cellSize,
-    paletteColors, overrides, hasGlobalOverrides, faceKeyDeltas, vertexCount,
+    paletteColors, overrides, hasGlobalOverrides, faceKeyDeltas, vertexCount, lightField,
   } = analysis;
   const cellIndexAtKey = (key) => (dense ? indexGrid[key] : (indexMap.get(key) || 0)) - 1;
   const edgeCtx = { dense, grid, occupancy, strideX, strideY, strideZ, faceKeyDeltas, paletteKeys, cellIndexAtKey };
@@ -1439,7 +1486,7 @@ function fillPackedGeometry(analysis) {
           data[dp + 12] = QUAD_BARY[o][0];
           data[dp + 13] = QUAD_BARY[o][1];
           data[dp + 14] = render.tile;
-          data[dp + 15] = faceFlags;
+          data[dp + 15] = lightCubeFaceVertex(faceFlags, lightField, f, cell, corner);
           dp += PACKED_FLOATS;
         }
       }
@@ -1482,7 +1529,7 @@ function fillPackedGeometry(analysis) {
           data[dp + 12] = QUAD_BARY[k][0];
           data[dp + 13] = QUAD_BARY[k][1];
           data[dp + 14] = render.tile;
-          data[dp + 15] = faceFlags;
+          data[dp + 15] = lightCellVertex(faceFlags, lightField, cell);
           dp += PACKED_FLOATS;
         }
       }
@@ -1507,7 +1554,7 @@ export function voxelMesh(volume, options = {}) {
   const renderKey = options.renderKey || (blockTable ? voxelBlockTableSignature(blockTable, options.textureVersion || 0) : '');
   const cached = meshCacheGet(attributeMeshCache, texturedAttributeCache, volume, renderKey);
   if (cached) return cached;
-  const analysis = analyzeVoxelVolume(volume, { collectQuads: true, blockTable });
+  const analysis = analyzeVoxelVolume(volume, { collectQuads: true, blockTable, lightField: options.lightField || null });
   const attributes = fillAttributeGeometry(analysis);
   const stats = cacheStats(volume, analysis);
   const mesh = {
@@ -1539,7 +1586,7 @@ export function voxelMeshPacked(volume, options = {}) {
   const renderKey = options.renderKey || (blockTable ? voxelBlockTableSignature(blockTable, options.textureVersion || 0) : '');
   const cached = meshCacheGet(packedMeshCache, texturedPackedCache, volume, renderKey);
   if (cached) return cached;
-  const analysis = analyzeVoxelVolume(volume, { collectQuads: true, blockTable });
+  const analysis = analyzeVoxelVolume(volume, { collectQuads: true, blockTable, lightField: options.lightField || null });
   const data = fillPackedGeometry(analysis);
   const stats = cacheStats(volume, analysis);
   const mesh = {
@@ -1716,7 +1763,7 @@ function cubeFaceRenderInfo(cell, face, entry, table, overrides) {
     tile,
     tint,
     color,
-    flags: (tile >= 0 ? 1 : 0) | (tint ? 4 : 0),
+    flags: (tile >= 0 ? 1 : 0) | (tint ? 4 : 0) | staticLightBitsForRender(source),
   };
 }
 
@@ -1736,7 +1783,7 @@ function shapeFaceRenderInfo(face, entry) {
     tile,
     tint,
     color,
-    flags: (tile >= 0 ? 1 : 0) | (tint ? 4 : 0),
+    flags: (tile >= 0 ? 1 : 0) | (tint ? 4 : 0) | staticLightBitsForRender(entry),
   };
 }
 
@@ -1877,6 +1924,7 @@ export function voxelRequiresGroups(volume, blockTable, { chunkOverlays = false 
 }
 
 export function voxelMeshGroups(volume, options = {}) {
+  const lightField = options.lightField || null;
   const dims = volume?.dimensions || [0, 0, 0];
   const cellSize = Math.max(1e-6, Number(volume?.cellSize) || 1);
   const offsets = [dims[0] / 2, dims[1] / 2, dims[2] / 2];
@@ -2074,7 +2122,7 @@ export function voxelMeshGroups(volume, options = {}) {
           // strip for source lava too so it still moves like the game.
           render.tile = entry.fluidFlowTile;
         }
-        render.flags = (render.tile >= 0 ? 1 : 0) | (render.tint ? 4 : 0);
+        render.flags = (render.tile >= 0 ? 1 : 0) | (render.tint ? 4 : 0) | staticLightBitsForRender(entry);
         const uvSpec = FACE_UV_SPECS[f];
         const corners = face.corners;
         for (const o of QUAD_ORDER) {
@@ -2092,7 +2140,11 @@ export function voxelMeshGroups(volume, options = {}) {
             (cellCoord[uvSpec.vAxis] + corner[uvSpec.vAxis]) * uvSpec.vSign,
           ];
           const bary = QUAD_BARY[QUAD_ORDER.indexOf(o) >= 0 ? QUAD_ORDER.indexOf(o) : 0];
-          pushVertex(group, position, face.normal, uv, bary, render.color, 0, render.tile, render.flags);
+          const flags = lightGridVertex(
+            render.flags, lightField, f,
+            [cell.x + corner[0], cell.y + corner[1], cell.z + corner[2]],
+          );
+          pushVertex(group, position, face.normal, uv, bary, render.color, 0, render.tile, flags);
         }
         group.faces += 1;
         totalFaces += 1;
@@ -2165,7 +2217,8 @@ export function voxelMeshGroups(volume, options = {}) {
           // Untextured fallback model face still draws its fallback colour.
         }
         const color = quad.tint || entry.color || [1, 1, 1];
-        const flags = (quad.tile >= 0 ? 1 : 0) | (quad.tint ? 4 : 0);
+        const baseFlags = (quad.tile >= 0 ? 1 : 0) | (quad.tint ? 4 : 0) | staticLightBitsForRender(entry);
+        const flags = lightCellVertex(baseFlags, lightField, cell);
         const points = quad.positions.map((p) => [
           base[0] + p[0] * cellSize,
           base[1] + p[1] * cellSize,
@@ -2211,7 +2264,7 @@ export function voxelMeshGroups(volume, options = {}) {
         const render = cubeFaceRenderInfo(cell, face, entry, table, overrides);
         if (entry.fluid && entry.fluidSourceAnimated === false && entry.fluidFlowTile >= 0) {
           render.tile = entry.fluidFlowTile;
-          render.flags = 1 | (render.tint ? 4 : 0);
+          render.flags = 1 | (render.tint ? 4 : 0) | staticLightBitsForRender(entry);
         }
         const groupMask = cubeFaceGroupMask(cell, f, cellMap, table, entry);
         const uvSpec = FACE_UV_SPECS[f];
@@ -2228,7 +2281,8 @@ export function voxelMeshGroups(volume, options = {}) {
             (cellCoord[uvSpec.vAxis] + corner[uvSpec.vAxis]) * uvSpec.vSign,
           ];
           const bary = QUAD_BARY[QUAD_ORDER.indexOf(o) >= 0 ? QUAD_ORDER.indexOf(o) : 0];
-          pushVertex(group, position, face.normal, uv, bary, render.color, groupMask, render.tile, render.flags);
+          const flags = lightCubeFaceVertex(render.flags, lightField, f, cell, corner);
+          pushVertex(group, position, face.normal, uv, bary, render.color, groupMask, render.tile, flags);
         }
         group.faces += 1;
         totalFaces += 1;
@@ -2263,7 +2317,7 @@ export function voxelMeshGroups(volume, options = {}) {
             base[1] + corner[1] * cellSize,
             base[2] + corner[2] * cellSize,
           ];
-          pushVertex(group, position, normal, faceUvs[vertexIndex], QUAD_BARY[k], render.color, mask, render.tile, render.flags);
+          pushVertex(group, position, normal, faceUvs[vertexIndex], QUAD_BARY[k], render.color, mask, render.tile, lightCellVertex(render.flags, lightField, cell));
         }
         group.faces += 1;
         totalFaces += 1;
@@ -2424,6 +2478,7 @@ export function voxelChunkSignatures(volume, chunkSize = 32) {
  * centring and cell size, so chunk meshes line up exactly with a full mesh.
  */
 export function voxelChunkMeshPacked(volume, chunk, chunkSize = 32, options = {}) {
+  const lightField = options.lightField || null;
   const dims = volume?.dimensions || [0, 0, 0];
   const cellSize = Math.max(1e-6, Number(volume?.cellSize) || 1);
   const offsets = [dims[0] / 2, dims[1] / 2, dims[2] / 2];
@@ -2788,7 +2843,10 @@ export function voxelChunkMeshPacked(volume, chunk, chunkSize = 32, options = {}
       data[dp + 12] = QUAD_BARY[o][0];
       data[dp + 13] = QUAD_BARY[o][1];
       data[dp + 14] = tile;
-      data[dp + 15] = quadFlags;
+      data[dp + 15] = lightGridVertex(
+        quadFlags, lightField, quad.face,
+        [quad.corners[corner], quad.corners[corner + 1], quad.corners[corner + 2]],
+      );
       dp += PACKED_FLOATS;
     }
   }

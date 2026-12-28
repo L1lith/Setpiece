@@ -184,6 +184,20 @@ export function defaultWorldSection() {
       emitterStrength: 4,
       lights: [],
     },
+    shaderPack: {
+      enabled: false,
+      asset: null,
+      name: null,
+      dimension: 'overworld',
+    },
+    raytracing: {
+      // Hardware ray tracing is not available in WebGL2; this enables the
+      // renderer's deterministic voxel ray-tracing pass for shadows, traced
+      // reflections and emissive block lighting. Off by default.
+      enabled: false,
+      reflections: true,
+      shadows: true,
+    },
   };
 }
 
@@ -192,6 +206,8 @@ function normalizeWorldSection(world = {}) {
   const hdri = world && typeof world.hdri === 'object' ? world.hdri : {};
   const lighting = world && typeof world.lighting === 'object' ? world.lighting : {};
   const lights = Array.isArray(lighting.lights) ? lighting.lights : [];
+  const shaderPack = world && typeof world.shaderPack === 'object' ? world.shaderPack : {};
+  const raytracing = world && typeof world.raytracing === 'object' ? world.raytracing : {};
   const legacyIntensity = Math.max(0, finiteNumber(hdri.intensity, base.hdri.intensity));
   const lightingIntensity = hdri.lightingIntensity == null
     ? legacyIntensity
@@ -230,6 +246,19 @@ function normalizeWorldSection(world = {}) {
           coneAngle: Math.max(1, Math.min(89, finiteNumber(light.coneAngle, 35))),
           penumbra: Math.max(0, Math.min(1, finiteNumber(light.penumbra, 0.45))),
         })),
+    },
+    shaderPack: {
+      enabled: Boolean(shaderPack.enabled),
+      asset: typeof shaderPack.asset === 'string' && shaderPack.asset ? shaderPack.asset : null,
+      name: typeof shaderPack.name === 'string' && shaderPack.name ? shaderPack.name : null,
+      dimension: shaderPack.dimension === 'nether' || shaderPack.dimension === 'end'
+        ? shaderPack.dimension
+        : 'overworld',
+    },
+    raytracing: {
+      enabled: Boolean(raytracing.enabled),
+      reflections: raytracing.reflections !== false,
+      shadows: raytracing.shadows !== false,
     },
   };
 }

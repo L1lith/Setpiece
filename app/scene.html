@@ -2672,6 +2672,21 @@
           <button type="button" class="world-btn" id="world-light-add">Add light</button>
         </div>
       </div>
+      <div class="world-sep"></div>
+      <div class="world-section-title">Shader Pack</div>
+      <div class="world-file-row">
+        <input type="file" id="world-shader-pack-file" accept=".zip,application/zip">
+        <button type="button" class="world-btn" id="world-shader-pack-clear" title="Remove the shader pack">Clear</button>
+      </div>
+      <div class="world-hdri-meta" id="world-shader-pack-meta">No shader pack loaded</div>
+      <label class="world-check" title="Applies the uploaded OptiFine/Iris shader pack in Rendered mode using the WebGL2 retained renderer."><input id="world-shader-pack-enabled" type="checkbox"> Enable shader pack</label>
+      <div class="world-sep"></div>
+      <div class="world-section-title">Ray Tracing</div>
+      <label class="world-check" title="Off by default. Traces voxel primary, shadow and reflection rays for emissive block lighting and water reflections in Rendered mode."><input id="world-raytracing-enabled" type="checkbox"> Enable ray tracing</label>
+      <div id="world-raytracing-fields">
+        <label class="world-check" title="Trace reflected rays for water and glossy voxel surfaces."><input id="world-raytracing-reflections" type="checkbox" checked> Traced reflections</label>
+        <label class="world-check" title="Cast ray-traced shadow rays toward the world light direction."><input id="world-raytracing-shadows" type="checkbox" checked> Traced shadows</label>
+      </div>
     </div>
   </div>
   <input type="file" id="project-import-input" accept=".zip,.setpiece,.json,application/zip,application/json" hidden>

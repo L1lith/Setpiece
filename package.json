@@ -48,7 +48,10 @@
     "check:voxel-minecraft": "node tools/voxel-minecraft-check.mjs",
     "check:voxel-blocks": "node tools/voxel-blocks-check.mjs",
     "check:files-script": "node tools/files-script-check.mjs",
-    "check:home": "node tools/home-check.mjs"
+    "check:home": "node tools/home-check.mjs",
+    "check:voxel-light": "node tools/voxel-light-check.mjs",
+    "check:raytrace": "node tools/raytrace-check.mjs",
+    "check:shader-pack": "node tools/shader-pack-check.mjs"
   },
   "engines": {
     "node": ">=22"

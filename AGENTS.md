@@ -67,10 +67,14 @@ engine/src/            shared core, plain ESM, zero dependencies
   voxel.js             palette voxels: image import, face-culled mesh, shape raycast
   voxel-shapes.js      cube/slab/slope block shapes, faces, heights and collision boxes
   voxel-edit.js        immutable voxel edits, brushes, shapes, selections, clipboard, digest
+  voxel-light.js       Minecraft emission table, block/sky light BFS, packed vertex flags
+  voxel-raytrace.js    packed RGBA8 voxel 3D texture layout + deterministic DDA reference
+  shader-pack.js       OptiFine/Iris pack parser, preprocessor and GLSL ES 3.00 translator
   webm.js              EBML/WebM muxer for WebCodecs chunks
   mp4.js               ISO BMFF/MP4 muxer for WebCodecs H.264 chunks
   png.js / png-decode.js
 backends/webgpu/       retained-geometry WebGPU backend
+runtime/shader-pack-gl.js  WebGL2 deferred OptiFine/Iris shader pack renderer
   rasterizer.wgsl      banded analytic-winding coverage (ProGPU reference)
   composite.wgsl       coverage -> premultiplied float object buffer
   finalize.wgsl        float buffer -> straight rgba8unorm texture
@@ -83,7 +87,8 @@ app/vendor/lux-pad.js       vendored Lux-Pad 0.2.0 ESM bundle + MIT/SDL notices
 app/                   2D viewer (index.html + viewer.js), part editor
                        (3d.html + viewer3d.js), scene editor
                        (scene.html + scene3d.js + scene-gpu.js + scene-gl2.js), project storage
-                       (project.js), browser SVG image decoding
+                       (project.js), shader pack archive loader
+                       (shader-pack-loader.js), browser SVG image decoding
                        (svg-images.js), vendored zip codec
                        (vendor/fflate.js), and Rete graph source
                        (graph/editor.jsx + built graph-editor.bundle.js), with the
@@ -193,6 +198,9 @@ node tools/material-check.mjs                  # world-space material + CPU/WebG
 node tools/lilis-check.mjs                     # Lili plugin stack + exported project parity
 node tools/video-check.mjs                     # deterministic PNG-ZIP, Play parity, WebM/MP4
 node tools/world-check.mjs                     # HDRI, world lights, emitters, graph composites
+node tools/voxel-light-check.mjs               # block emission table, BFS light, mesher flags
+node tools/raytrace-check.mjs                  # packed raytrace volume + DDA reference
+node tools/shader-pack-check.mjs               # upload/persist addon pack, voxel lighting/raytracing
 node tools/voxel-check.mjs                     # voxel import, mesh, pick, collision, parity
 node tools/voxel-edit-check.mjs               # Voxel Studio: shapes, slabs, slopes, brushes, undo
 node tools/demo-check.mjs                      # /demo and /play startup paths, slice gameplay
@@ -3745,6 +3753,87 @@ Each of these was a real bug. Do not reintroduce them.
      fixture's source surface). The remaining picker icons keep the Invictus
      catalogue textures (fences, walls, gates already ship icon-like side
      textures).
+229. **Block light is a deterministic voxel field, not a list of point lights
+     guessed from shapes.** `engine/src/voxel-light.js` carries vanilla 1.21.1
+     luminance levels (torch 14, glowstone/lava/campfire/sea_lantern 15,
+     soul_lantern/soul_torch/soul_campfire 10, nether_portal 11, redstone_torch
+     7, ...; model states such as `lit=true` / `charge=1` resolve, redstone_lamp
+     defaults unlit, lava_cauldron/flowing_lava stay 15) and runs descending
+     bucket BFS over voxel cells, so opaque cells block/attenuate and coloured
+     emitters tint adjacent surfaces. Each vertex packs flags into 32 bits:
+     render flags 0-2, block level 3-6, self emission 7-10, colour index 11-14,
+     material code 15-18, sky level 19-22; meshers sample the six face vertices
+     for smooth per-vertex block light and self-emission. Retained WebGL2 decodes
+     those flags in the lit vertex shader and adds block light + emission;
+     non-voxel objects receive voxel emitters through the ordinary lighting
+     emitter list, capped by `baseLightCount` so voxel meshes do not double-count
+     their own field. `tools/voxel-light-check.mjs` (12 assertions) pins the
+     emission table, stateful blocks, colours/materials, BFS falloff and
+     occlusion, sky fill, packed flags, mesher sampling and deterministic output;
+     `tools/shader-pack-check.mjs` verifies the live voxel frame changes when
+     world lighting is toggled (MAE 5.53 on the probe) and restores.
+     `tools/voxel-minecraft-check.mjs` (38 assertions), `tools/voxel-blocks-check.mjs`
+     (79) and `tools/voxel-edit-check.mjs` (315) still pass.
+
+230. **OptiFine/Iris shader packs are translated, not executed as native GL.**
+     `engine/src/shader-pack.js` reads the `shaders/` ZIP root, `shaders.properties`,
+     `program(s)/*.glsl`, `world0|world-1|world1/*.vsh|.fsh`, custom `tex/`
+     images, `DRAWBUFFERS`, legacy GLSL 1.20 fixed-function symbols, `gl_FragData`,
+     `gl_TextureMatrix`, `mc_Entity`, block/sky lightmap and `gtexture`, and
+     rewrites them to GLSL ES 3.00 for WebGL2. `runtime/shader-pack-gl.js` runs
+     the deferred chain: shadow map, sky background, pack geometry into
+     `colortexN`, then enabled deferred/composite/final passes with ping-pong
+     buffers. Four traps were measured while bringing Solas and BSL up without
+     committing either pack: (a) `shaders.properties` has its own
+     `#ifdef/#ifndef/#else/#endif` conditionals; ignoring them made Solas'
+     `#ifndef SSAO` block disable `deferred`/AO permanently and leave colortex5
+     black, so property toggles are stored as `{key,value,condition}` entries and
+     evaluated with the pack's final defines; (b) pack math is Minecraft-block
+     sized and OpenGL `-Z` view space, so the renderer scales model + camera eye
+     by `worldScale` (default logo 0.095, voxel probe 1), uses a standard
+     perspective/orthographic projection with near/far 0.05/512 in that scaled
+     space, flips the camera Z basis for `gbufferModelView`, and runs the shadow
+     pass from camera-relative world coordinates; (c) any texture creation or
+     one-time upload must bind through a scratch unit - creating a new
+     `colortex1` while binding Solas `composite1` on unit 1 clobbered
+     `colortex0` and turned the frame grey/black, the same unit-clobber class as
+     the earlier noise/shadow upload bug; (d) packs like Solas' `final` write only
+     `.rgb`, so the editor's alpha-enabled canvas needs its viewport cleared to
+     alpha 1 and alpha masked during the final quad, otherwise the entire frame
+     is transparent over the underlay. The local compatibility check compiled and
+     linked every used program from current BSL v10.1.10 and Solas 3.10 archives
+     (54 programs across the BSL/Solas smoke test; 11 draw calls each in the
+     scene editor), and both produce visible lit logo and voxel frames; those
+     archives stay under ignored `out/shader-packs/` and are never committed.
+     `tools/shader-pack-check.mjs` (38 assertions) generates a synthetic
+     OptiFine-style pack, uploads it through the real `#world-shader-pack-file`
+     input, verifies the conditional pass chain, saves the `application/zip`
+     asset into `scene.json` + `assets/` and reloads it, and confirms the
+     uploaded pack survives project round-trip.
+
+231. **Ray tracing is opt-in deterministic voxel DDA in WebGL2, off by default.**
+     `world.raytracing` defaults `{ enabled:false, reflections:true, shadows:true }`
+     and is exposed in the World popover; when enabled in Rendered mode it routes
+     to retained WebGL2 and reports `worldState().raytracing.info`. Each voxel
+     volume packs into one RGBA8 3D texture (`engine/src/voxel-raytrace.js`:
+     rgb block colour, alpha 0 empty or 16..255 occupancy + emission), and the
+     lit mesh fragment shader (`runtime/backend-webgl2.js`) casts DDA rays in
+     object-local cell space: a shadow ray toward the primary directional light
+     (0.28 multiplier on occlusion) and one reflected ray sampled for emitted
+     voxel colour. The inverse model matrix maps world ray directions into each
+     volume's local grid; textures are cached by object id + volume key and freed
+     when the object/volume disappears. Reports include `mode`, `shadows`,
+     `reflections`, `volumes`, `draws`, `voxels`, `emissiveVoxels`; shader-pack
+     frames report `mode:'shader-pack'` ownership instead of silently pretending
+     the voxel DDA ran. The 3D texture stays on unit 2 and lit programs bind a
+     1x1x1 dummy when ray tracing is off so WebGL validation never sees an
+     unbound sampler3D. `tools/raytrace-check.mjs` pins the packed layout, DDA
+     hit/miss/occlusion/diagonal ray/local mapping and determinism (9 checks);
+     `tools/shader-pack-check.mjs` verifies toggling ray tracing changes the
+     voxel frame (MAE 1.072), shadow-only (0.539), reflection-only (0.857), the
+     two modes differ, disabling clears info, and lighting off/on changes and
+     restores the frame.
+
 ## Retained textured-plane runtime
 
 `runtime/` is the first game-facing renderer, deliberately separate from the
@@ -4946,6 +5035,27 @@ emitter strength 4 vs 0 changes 37,982 px; Rendered viewport export includes the
 HDRI (100 % of the background patch vs Editor export); runtime lit vs unlit
 changes 84,955 px; continuous rendering measured 60 editor / 60 Rendered HDRI /
 59 lit FPS.
+
+### Block light, shader packs and ray tracing
+
+The World popover also owns `world.shaderPack` and `world.raytracing`.
+Voxel emitters feed `engine/src/voxel-light.js` (vanilla luminance table,
+descending BFS block light and sky light, coloured light, packed per-vertex
+flags) and appear on non-voxel objects as ordinary point lights; with lighting
+enabled the voxel probe visibly glows around glowstone/lava (invariant 229).
+Upload a `.zip` OptiFine/Iris shader pack through `#world-shader-pack-file`;
+the archive is parsed and preprocessed by `engine/src/shader-pack.js`, stored as
+a normal `application/zip` project asset, and rendered by
+`runtime/shader-pack-gl.js` through the pack's deferred/composite/final chain
+(invariant 230). **Enable ray tracing** is off by default, persists in
+`scene.json`, and when enabled in Rendered mode runs a deterministic WebGL2
+voxel DDA pass for directional shadows and reflected voxel colour
+(`engine/src/voxel-raytrace.js`, invariant 231); `Traced reflections` and
+`Traced shadows` are independent toggles. `window.__scene3d` exposes
+`loadWorldShaderPackFromUrl()`, `setWorldShaderPackEnabled()`,
+`clearWorldShaderPack()`, `setRaytracing()` and `worldState()`, whose
+`shaderPack` / `raytracing` blocks report loaded pack, pass list, errors and
+ray-tracing volume/draw stats.
 
 ## Material graph v2: generalized outputs and composites
 

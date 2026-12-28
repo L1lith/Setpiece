@@ -55,6 +55,7 @@ import {
   writeSceneFile,
 } from './project.js';
 import { zipSync, zip as zipAsync, strToU8 } from './vendor/fflate.js';
+import { parseShaderPackArchive } from './shader-pack-loader.js';
 import {
   SETPIECE_VENDOR_FILES,
   setpieceVendorUrl,
@@ -218,6 +219,12 @@ import {
   volumeSize,
 } from '../engine/src/voxel.js';
 import { addVoxelPaletteColor, recordVoxelEditInfo, voxelVolumeDigest } from '../engine/src/voxel-edit.js';
+import {
+  createVoxelLightField,
+  voxelBlockLightInfo,
+  voxelLightFieldKey,
+  VOXEL_LIGHT_COLORS,
+} from '../engine/src/voxel-light.js';
 import {
   applyVoxelMinecraftRules,
   defaultVoxelMinecraftRules,
@@ -420,6 +427,14 @@ const worldEmitterStrength = document.getElementById('world-emitter-strength');
 const worldLightsEl = document.getElementById('world-lights');
 const worldLightKind = document.getElementById('world-light-kind');
 const worldLightAdd = document.getElementById('world-light-add');
+const worldShaderPackFile = document.getElementById('world-shader-pack-file');
+const worldShaderPackClear = document.getElementById('world-shader-pack-clear');
+const worldShaderPackMeta = document.getElementById('world-shader-pack-meta');
+const worldShaderPackEnabled = document.getElementById('world-shader-pack-enabled');
+const worldRaytracingEnabled = document.getElementById('world-raytracing-enabled');
+const worldRaytracingFields = document.getElementById('world-raytracing-fields');
+const worldRaytracingReflections = document.getElementById('world-raytracing-reflections');
+const worldRaytracingShadows = document.getElementById('world-raytracing-shadows');
 const addCameraButton = document.getElementById('add-camera');
 const cameraAnimationControls = document.getElementById('camera-animation-controls');
 const cameraClipSelect = document.getElementById('camera-clip-select');
@@ -678,8 +693,16 @@ state.world = state.world || {
     enabled: false, exposure: 1, ambientColor: '#ffffff', ambientIntensity: 0.15,
     environmentIntensity: 1, emitterStrength: 4, lights: [],
   },
+  shaderPack: { enabled: false, asset: null, name: null, dimension: 'overworld' },
+  raytracing: { enabled: false, reflections: true, shadows: true },
 };
 state.worldHdriAssets = state.worldHdriAssets || new Map();
+state.worldShaderPacks = state.worldShaderPacks || new Map();
+state.worldShaderPackAsset = null;
+state.worldShaderPackParsed = null;
+state.worldShaderPackTextures = null;
+state.worldShaderPackInfo = null;
+state.worldRaytracingInfo = null;
 
 function cloneWorldSettings(world = state.world) {
   return JSON.parse(JSON.stringify(world || {}));
@@ -1420,6 +1443,86 @@ function voxelBlockTableForObject(object) {
   return table;
 }
 
+// Voxel light fields are derived data: valid until the immutable volume or the
+// block table (palette/model/emission values) changes. A WeakMap keyed by the
+// volume lets history snapshots release their fields with the volume.
+const voxelLightFieldCache = new WeakMap();
+
+function voxelLightFieldForObject(object, blockTable, tableKey, sky = false) {
+  const volume = object?.voxel;
+  if (!volume || !Array.isArray(blockTable)) return null;
+  const key = `${tableKey}|${sky ? 's' : 'b'}`;
+  const cached = voxelLightFieldCache.get(volume);
+  if (cached && cached.key === key) return cached.field;
+  const field = createVoxelLightField(volume, blockTable, { sky });
+  voxelLightFieldCache.set(volume, { key, field });
+  return field;
+}
+
+function voxelLightFieldsActive() {
+  return Boolean(
+    (state.world?.lighting?.enabled && state.renderMode === 'rendered')
+    || state.world?.raytracing?.enabled
+    || state.world?.shaderPack?.enabled,
+  );
+}
+
+function voxelSkyLightActive() {
+  return Boolean(state.world?.raytracing?.enabled || state.world?.shaderPack?.enabled);
+}
+
+function collectVoxelEmitters(excludeObjectId = null) {
+  if (!state.world?.lighting?.enabled) return [];
+  const emitters = [];
+  const eye = state.lastCamera?.eye || null;
+  for (const object of state.objects) {
+    if (excludeObjectId && object.id === excludeObjectId) continue;
+    if (!objectVisible(object)) continue;
+    if (object.kind !== 'voxel' || !object.voxel?.cells?.length) continue;
+    const table = voxelBlockTableForObject(object);
+    const volume = object.voxel;
+    const dims = volume.dimensions || [0, 0, 0];
+    const cellSize = Math.max(1e-6, Number(volume.cellSize) || 1);
+    const offsets = [dims[0] / 2, dims[1] / 2, dims[2] / 2];
+    let matrix;
+    try {
+      matrix = objectDisplayMatrix(object);
+    } catch {
+      matrix = object.matrix || M4.identity();
+    }
+    const scaleX = Math.hypot(matrix[0], matrix[1], matrix[2]) || 1;
+    const scaleY = Math.hypot(matrix[4], matrix[5], matrix[6]) || 1;
+    const scaleZ = Math.hypot(matrix[8], matrix[9], matrix[10]) || 1;
+    const cellScale = Math.max(scaleX, scaleY, scaleZ) * cellSize;
+    for (const cell of volume.cells) {
+      const entry = table[cell.c];
+      if (!entry) continue;
+      const info = voxelBlockLightInfo(entry);
+      if (!(info.emission > 0)) continue;
+      const world = M4.transformPoint(
+        matrix,
+        (cell.x + 0.5 - offsets[0]) * cellSize,
+        (cell.y + 0.5 - offsets[1]) * cellSize,
+        (cell.z + 0.5 - offsets[2]) * cellSize,
+      );
+      const base = VOXEL_LIGHT_COLORS[info.colorIndex] || VOXEL_LIGHT_COLORS[0];
+      const dist = eye ? Math.hypot(world[0] - eye[0], world[1] - eye[1], world[2] - eye[2]) : 0;
+      emitters.push({
+        position: world,
+        color: base.slice(),
+        // emitterStrength (default 4) multiplies this in prepareLighting, so
+        // 0.22 yields a ~0.88 linear peak at level 15.
+        intensity: 0.22 * (info.emission / 15),
+        range: Math.max(cellScale, info.emission * cellScale * 1.2),
+        source: 'voxel',
+        sortKey: dist - info.emission * 0.5,
+      });
+    }
+  }
+  emitters.sort((a, b) => a.sortKey - b.sortKey);
+  return emitters.slice(0, 48).map(({ sortKey, ...emitter }) => emitter);
+}
+
 function simulateVoxelObjectRules(object) {
   if (!object || object.kind !== 'voxel' || !object.voxel) return false;
   const rules = normalizeVoxelMinecraftRules(object.minecraftRules);
@@ -1612,6 +1715,151 @@ function clearWorldHdri() {
   requestRender(1);
 }
 
+// --- world: OptiFine/Iris shader pack and ray tracing ----------------------
+
+function shaderPackAssetMap() {
+  if (!state.worldShaderPacks) state.worldShaderPacks = new Map();
+  return state.worldShaderPacks;
+}
+
+function resolveSelectedShaderPack() {
+  const id = state.world?.shaderPack?.asset;
+  const record = id ? shaderPackAssetMap().get(id) : null;
+  state.worldShaderPackAsset = record?.asset || null;
+  state.worldShaderPackParsed = record?.pack || null;
+  state.worldShaderPackTextures = record?.textures || null;
+  state.worldShaderPackInfo = record?.info || null;
+  return record;
+}
+
+function registerShaderPackAsset(asset, parsed) {
+  const info = {
+    name: parsed.name || asset.name || 'Shader pack',
+    programs: parsed.programs || 0,
+    customTextures: parsed.customTextures || [],
+    worldDirs: parsed.worldDirs || [],
+  };
+  shaderPackAssetMap().set(asset.id, {
+    asset,
+    pack: parsed.pack,
+    textures: parsed.textures,
+    info,
+  });
+  state.world = state.world || {};
+  state.world.shaderPack = state.world.shaderPack || { enabled: false, asset: null, name: null, dimension: 'overworld' };
+  state.world.shaderPack.asset = asset.id;
+  state.world.shaderPack.name = info.name;
+  resolveSelectedShaderPack();
+  invalidateWorldCaches();
+  return info;
+}
+
+async function loadShaderPackBytes(bytes, name = 'shaderpack.zip', { history = true } = {}) {
+  const parsed = await parseShaderPackArchive(bytes, { name });
+  const before = history ? captureHistorySnapshot() : null;
+  const asset = {
+    id: `asset${++state.assetSeq}`,
+    name: name || `${parsed.name || 'shaderpack'}.zip`,
+    mime: 'application/zip',
+    bytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes),
+    text: null,
+    blob: null,
+    src: null,
+    persisted: false,
+  };
+  const info = registerShaderPackAsset(asset, parsed);
+  syncWorldUI();
+  if (history) pushHistory(before);
+  markProjectDirty();
+  requestRender(1);
+  return { asset: asset.id, info: { ...info } };
+}
+
+async function loadShaderPackFile(file) {
+  if (!file) return null;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  return loadShaderPackBytes(bytes, file.name || 'shaderpack.zip');
+}
+
+function clearWorldShaderPack() {
+  if (!state.world?.shaderPack?.asset && !state.world?.shaderPack?.enabled) return;
+  const before = captureHistorySnapshot();
+  state.world.shaderPack.asset = null;
+  state.world.shaderPack.name = null;
+  state.world.shaderPack.enabled = false;
+  resolveSelectedShaderPack();
+  invalidateWorldCaches();
+  syncWorldUI();
+  pushHistory(before);
+  markProjectDirty();
+  requestRender(1);
+}
+
+function updateShaderPackSettings(patch = {}) {
+  mutateWorldSettings((world) => {
+    world.shaderPack = world.shaderPack || { enabled: false, asset: null, name: null, dimension: 'overworld' };
+    if (patch.enabled !== undefined) world.shaderPack.enabled = Boolean(patch.enabled);
+    if (patch.dimension !== undefined) world.shaderPack.dimension = patch.dimension;
+  });
+  return cloneWorldSettings(state.world.shaderPack);
+}
+
+function updateRaytracingSettings(patch = {}) {
+  mutateWorldSettings((world) => {
+    world.raytracing = world.raytracing || { enabled: false, reflections: true, shadows: true };
+    if (patch.enabled !== undefined) world.raytracing.enabled = Boolean(patch.enabled);
+    if (patch.reflections !== undefined) world.raytracing.reflections = Boolean(patch.reflections);
+    if (patch.shadows !== undefined) world.raytracing.shadows = Boolean(patch.shadows);
+  });
+  return cloneWorldSettings(state.world.raytracing);
+}
+
+function shaderPackRequest() {
+  if (state.renderMode !== 'rendered') return null;
+  if (!state.world?.shaderPack?.enabled) return null;
+  if (!state.worldShaderPackParsed) return null;
+  const sceneRadius = Math.max(1, Number(state.sceneRadius) || 100);
+  // Packs reason in Minecraft blocks (fog, shadow distance, falloff). Scale a
+  // huge SVG page down so roughly a 12-block-radius scene reaches the pack;
+  // voxel scenes already use block-sized cells and stay at scale 1.
+  const worldScale = Math.max(0.02, Math.min(1, 12 / sceneRadius));
+  return {
+    pack: state.worldShaderPackParsed,
+    textures: state.worldShaderPackTextures,
+    worldScale,
+  };
+}
+
+function worldShaderPackActive() {
+  return Boolean(shaderPackRequest());
+}
+
+function worldRaytracingActive() {
+  return state.renderMode === 'rendered' && Boolean(state.world?.raytracing?.enabled);
+}
+
+function worldRaytracingRequest() {
+  if (!worldRaytracingActive()) return null;
+  const raytracing = state.world?.raytracing || {};
+  const lights = Array.isArray(state.world?.lighting?.lights) ? state.world.lighting.lights : [];
+  let direction = [0.45, 0.82, 0.36];
+  for (const light of lights) {
+    if (light?.enabled === false) continue;
+    if (light?.kind && light.kind !== 'directional') continue;
+    if (Array.isArray(light?.direction)) {
+      direction = light.direction.map((value) => Number(value) || 0);
+      break;
+    }
+  }
+  const length = Math.hypot(direction[0], direction[1], direction[2]) || 1;
+  return {
+    enabled: true,
+    shadows: raytracing.shadows !== false,
+    reflections: raytracing.reflections !== false,
+    lightDir: direction.map((value) => value / length),
+  };
+}
+
 function ensureWorldCaches() {
   const world = state.world || {};
   const hdri = world.hdri || {};
@@ -1698,7 +1946,10 @@ function currentLightingFrame({ rendered = state.renderMode === 'rendered', excl
   const caches = ensureWorldCaches();
   const prepared = prepareLighting(state.world, state.worldEnvironment, {
     envSH: caches.envSH,
-    emitters: collectMaterialEmitters(excludeObjectId),
+    emitters: [
+      ...collectMaterialEmitters(excludeObjectId),
+      ...collectVoxelEmitters(excludeObjectId),
+    ],
   });
   if (!rendered || !state.world?.lighting?.enabled) {
     return { ...prepared, enabled: false };
@@ -2105,6 +2356,32 @@ function syncWorldUI() {
   if (worldHdriLighting) worldHdriLighting.checked = hdri.lighting !== false;
   if (worldLightingEnabled) worldLightingEnabled.checked = Boolean(lighting.enabled);
   if (worldLightingFields) worldLightingFields.classList.toggle('world-disabled', !lighting.enabled);
+  const shaderPack = world.shaderPack || {};
+  const raytracing = world.raytracing || {};
+  const packRecord = resolveSelectedShaderPack();
+  if (worldShaderPackMeta) {
+    if (packRecord) {
+      const info = packRecord.info || {};
+      const failure = state.lastShaderPackError ? ` · renderer: ${state.lastShaderPackError}` : '';
+      const rendered = state.lastShaderPackInfo?.passes?.length
+        ? ` · ${state.lastShaderPackInfo.passes.length} passes`
+        : '';
+      worldShaderPackMeta.textContent = `${info.name || packRecord.asset?.name || 'Shader pack'} · ${info.programs || 0} programs${rendered}${failure}`;
+    } else if (state.shaderPackLoadError) {
+      worldShaderPackMeta.textContent = `Shader pack error: ${state.shaderPackLoadError}`;
+    } else {
+      worldShaderPackMeta.textContent = 'No shader pack loaded';
+    }
+  }
+  if (worldShaderPackClear) worldShaderPackClear.disabled = !shaderPack.asset;
+  if (worldShaderPackEnabled) {
+    worldShaderPackEnabled.checked = Boolean(shaderPack.enabled && shaderPack.asset);
+    worldShaderPackEnabled.disabled = !shaderPack.asset;
+  }
+  if (worldRaytracingEnabled) worldRaytracingEnabled.checked = Boolean(raytracing.enabled);
+  if (worldRaytracingFields) worldRaytracingFields.classList.toggle('world-disabled', !raytracing.enabled);
+  if (worldRaytracingReflections) worldRaytracingReflections.checked = raytracing.reflections !== false;
+  if (worldRaytracingShadows) worldRaytracingShadows.checked = raytracing.shadows !== false;
   if (worldExposure) worldExposure.value = String(lighting.exposure ?? 1);
   if (worldAmbientColor) worldAmbientColor.value = lighting.ambientColor || '#ffffff';
   if (worldAmbientIntensity) worldAmbientIntensity.value = String(lighting.ambientIntensity ?? 0.15);
@@ -4732,7 +5009,7 @@ function voxelMeshForObject(object, entry = null) {
   const blockTable = entry?.voxelBlockTable || voxelBlockTableForObject(object);
   const textureVersion = Number(entry?.voxelTextureVersion ?? state.voxelTextureSet?.version) || 0;
   const renderKey = entry?.voxelRenderKey || voxelBlockTableSignature(blockTable, textureVersion);
-  return voxelMesh(object.voxel, { blockTable, renderKey, textureVersion });
+  return voxelMesh(object.voxel, { blockTable, renderKey, textureVersion, lightField: entry?.voxelLightField || null });
 }
 
 function voxelRenderMeshForObject(object, entry = null) {
@@ -4740,15 +5017,16 @@ function voxelRenderMeshForObject(object, entry = null) {
   const blockTable = entry?.voxelBlockTable || voxelBlockTableForObject(object);
   const textureVersion = Number(entry?.voxelTextureVersion ?? state.voxelTextureSet?.version) || 0;
   const renderKey = entry?.voxelRenderKey || voxelBlockTableSignature(blockTable, textureVersion);
+  const lightField = entry?.voxelLightField || null;
   if (voxelRequiresGroups(object.voxel, blockTable)) {
-    const meshed = voxelMeshGroups(object.voxel, { blockTable });
+    const meshed = voxelMeshGroups(object.voxel, { blockTable, lightField });
     return {
       grouped: true,
       renderKey,
       groups: meshed.groups.map((group) => ({ ...group, renderType: group.renderType || 'opaque' })),
     };
   }
-  const mesh = voxelMesh(object.voxel, { blockTable, renderKey, textureVersion });
+  const mesh = voxelMesh(object.voxel, { blockTable, renderKey, textureVersion, lightField });
   return {
     grouped: false,
     renderKey,
@@ -15223,7 +15501,11 @@ function sceneEntriesForCamera(camera, { outlines = true } = {}) {
         const viewZ = viewZOf(camera, center);
         const voxelBlockTable = voxelBlockTableForObject(object);
         const voxelTextureVersion = state.voxelTextureSet?.version || 0;
-        const voxelRenderKey = voxelBlockTableSignature(voxelBlockTable, voxelTextureVersion);
+        const voxelTableKey = voxelBlockTableSignature(voxelBlockTable, voxelTextureVersion);
+        const voxelLightField = voxelLightFieldsActive()
+          ? voxelLightFieldForObject(object, voxelBlockTable, voxelTableKey, voxelSkyLightActive())
+          : null;
+        const voxelRenderKey = `${voxelTableKey}|L:${voxelLightFieldKey(voxelLightField)}`;
         return [{
           object,
           side: null,
@@ -15237,6 +15519,7 @@ function sceneEntriesForCamera(camera, { outlines = true } = {}) {
           voxelOutline: outlines ? voxelOutlineModeForObject(object) : null,
           voxelBlockTable,
           voxelRenderKey,
+          voxelLightField,
           voxelTextureVersion,
           voxelTextured: Boolean(voxelBlockTable?.some?.((entry) => entry?.textured)),
         }];
@@ -16227,6 +16510,14 @@ function renderLegacy(quality) {
 
 function renderWebGPU(quality) {
   if (!state.sceneGPU) return false;
+  if (worldShaderPackActive()) {
+    state.gpuReason = 'shader-pack';
+    return false;
+  }
+  if (worldRaytracingActive()) {
+    state.gpuReason = 'raytracing';
+    return false;
+  }
   if (worldLightingActive()) {
     // The WebGPU quad shader is unlit; lighting uses the lit WebGL2 programs.
     state.gpuReason = 'lighting';
@@ -16421,6 +16712,8 @@ function renderWebGL2Retained(quality) {
     lights: lighting?.lights?.length || 0,
     key: lightingCacheKey(lighting),
   };
+  const shaderPack = shaderPackRequest();
+  const raytracing = worldRaytracingRequest();
   const result = state.sceneGL2.render({
     entries: renderEntries,
     camera,
@@ -16430,7 +16723,22 @@ function renderWebGL2Retained(quality) {
     style: state.renderMode,
     lighting,
     voxelTextures: state.voxelTextureSet,
+    shaderPack,
+    raytracing,
   });
+  state.lastShaderPackInfo = result.shaderPack || null;
+  state.lastShaderPackError = result.shaderPackError || null;
+  state.lastRaytracingInfo = result.raytracing || (raytracing
+    ? {
+      enabled: true,
+      mode: shaderPack ? 'shader-pack' : 'none',
+      shadows: raytracing.shadows,
+      reflections: raytracing.reflections,
+      volumes: 0,
+      draws: 0,
+    }
+    : null);
+  if (shaderPack) state.lastShaderPackAttempt = { name: shaderPack.pack?.name || '', error: state.lastShaderPackError };
   if (!result.ok) {
     state.glReason = result.reason || 'unsupported';
     if (result.reason === 'pending') scheduleGL2Prepare();
@@ -16540,8 +16848,9 @@ function render(quality) {
   syncGraphPreviewContext();
   if (adaptWebGPUScene()) return;
   if (state.rendererEffective === 'webgpu') {
-    if (!worldLightingActive() && renderWebGPU(quality)) return;
-    if (worldLightingActive() && hasWebGL2()) {
+    const needsLitWebGL2 = worldLightingActive() || worldShaderPackActive() || worldRaytracingActive();
+    if (!needsLitWebGL2 && renderWebGPU(quality)) return;
+    if (needsLitWebGL2 && hasWebGL2()) {
       if (!state.sceneGL2) ensureSceneGL2();
       if (state.sceneGL2) {
         const previousEffective = state.rendererEffective;
@@ -16557,7 +16866,7 @@ function render(quality) {
           state.cpuRenderer = previousCpu;
         }
         if (rendered) {
-          state.glReason = state.glReason ? `${state.glReason} (lit WebGL2)` : null;
+          state.glReason = state.glReason ? `${state.glReason} (WebGL2)` : null;
           return;
         }
       }
@@ -22388,7 +22697,11 @@ function workspaceAssetReferences(path) {
     workspacePathMatches(state.worldHdriAsset.src, path)
     || workspacePathMatches(state.worldHdriAsset.path, path)
   ) ? state.worldHdriAsset : null;
-  return { objects, hdri };
+  const shaderPack = state.worldShaderPackAsset && (
+    workspacePathMatches(state.worldShaderPackAsset.src, path)
+    || workspacePathMatches(state.worldShaderPackAsset.path, path)
+  ) ? state.worldShaderPackAsset : null;
+  return { objects, hdri, shaderPack };
 }
 
 async function duplicateWorkspaceFile(path) {
@@ -22507,6 +22820,10 @@ async function renameWorkspaceFile(path, nextPath) {
     if (workspacePathMatches(state.worldHdriAsset.src, source)) state.worldHdriAsset.src = target;
     if (workspacePathMatches(state.worldHdriAsset.path, source)) state.worldHdriAsset.path = target;
   }
+  if (state.worldShaderPackAsset) {
+    if (workspacePathMatches(state.worldShaderPackAsset.src, source)) state.worldShaderPackAsset.src = target;
+    if (workspacePathMatches(state.worldShaderPackAsset.path, source)) state.worldShaderPackAsset.path = target;
+  }
   markProjectDirty();
   updateObjectList();
   updateInspector();
@@ -22527,8 +22844,8 @@ async function deleteWorkspaceFile(path) {
     return { path: source, kind: 'script', removedObjects: 0 };
   }
   const refs = workspaceAssetReferences(source);
-  if (refs.objects.length || refs.hdri) {
-    const count = refs.objects.length + (refs.hdri ? 1 : 0);
+  if (refs.objects.length || refs.hdri || refs.shaderPack) {
+    const count = refs.objects.length + (refs.hdri ? 1 : 0) + (refs.shaderPack ? 1 : 0);
     throw new Error(`file is still used by ${count} scene item${count === 1 ? '' : 's'}; remove them first`);
   }
   if (state.project) await state.project.remove(source);
@@ -22578,6 +22895,7 @@ async function listWorkspaceFilePaths() {
       if (object.asset) assets.push(object.asset);
     }
     if (state.worldHdriAsset) assets.push(state.worldHdriAsset);
+    if (state.worldShaderPackAsset) assets.push(state.worldShaderPackAsset);
     for (const asset of assets) {
       for (const key of [asset?.src, asset?.path]) {
         if (typeof key !== 'string' || !key) continue;
@@ -22621,6 +22939,7 @@ async function readWorkspaceFileBytes(path) {
     if (object.asset) assets.push({ asset: object.asset, objectPath: object.path });
   }
   if (state.worldHdriAsset) assets.push({ asset: state.worldHdriAsset, objectPath: null });
+  if (state.worldShaderPackAsset) assets.push({ asset: state.worldShaderPackAsset, objectPath: null });
   for (const { asset, objectPath } of assets) {
     const keys = [asset?.src, asset?.path, asset?.name, objectPath].filter(Boolean);
     const matches = keys.some((key) => {
@@ -22669,6 +22988,7 @@ async function collectSceneAssets({ all = false } = {}) {
     if (object.asset) assetsToCollect.push(object.asset);
   }
   if (state.worldHdriAsset) assetsToCollect.push(state.worldHdriAsset);
+  if (state.worldShaderPackAsset) assetsToCollect.push(state.worldShaderPackAsset);
   for (const asset of assetsToCollect) {
     if (!asset) continue;
     if (!asset.src) {
@@ -23117,6 +23437,45 @@ async function applySceneDocument(input, sources = {}) {
     };
   }
 
+  let loadedShaderPack = null;
+  if (sections.world.shaderPack?.asset) {
+    const packId = sections.world.shaderPack.asset;
+    const packMeta = manifest[packId];
+    if (!packMeta?.src) {
+      throw new Error(`missing manifest entry for ${packId}`);
+    }
+    let cached = assetCache.get(packId);
+    if (!cached) {
+      cached = {
+        meta: packMeta,
+        bytes: await readAssetBytes(packMeta, sources, normalizeProjectPath),
+      };
+      assetCache.set(packId, cached);
+    }
+    const name = cached.meta.name || assetBaseName(cached.meta.src);
+    const parsed = await parseShaderPackArchive(cached.bytes, { name });
+    loadedShaderPack = {
+      asset: {
+        id: packId,
+        name,
+        mime: cached.meta.type || 'application/zip',
+        bytes: cached.bytes,
+        text: null,
+        blob: null,
+        src: cached.meta.src,
+        persisted: true,
+      },
+      pack: parsed.pack,
+      textures: parsed.textures,
+      info: {
+        name: parsed.name || name,
+        programs: parsed.programs || 0,
+        customTextures: parsed.customTextures || [],
+        worldDirs: parsed.worldDirs || [],
+      },
+    };
+  }
+
   if (state.graphEditor) {
     state.graphTargetId = null;
     await state.graphEditor.load({ touched: false, nodes: [], connections: [] });
@@ -23199,6 +23558,12 @@ async function applySceneDocument(input, sources = {}) {
   state.worldHdriAssets = new Map();
   if (loadedHdri) state.worldHdriAssets.set(loadedHdri.asset.id, loadedHdri);
   resolveSelectedHdri();
+  state.worldShaderPacks = new Map();
+  if (loadedShaderPack) state.worldShaderPacks.set(loadedShaderPack.asset.id, loadedShaderPack);
+  state.shaderPackLoadError = null;
+  state.lastShaderPackInfo = null;
+  state.lastShaderPackError = null;
+  resolveSelectedShaderPack();
   invalidateWorldCaches();
   state.objectSeq = 0;
   state.groupSeq = 0;
@@ -23210,6 +23575,9 @@ async function applySceneDocument(input, sources = {}) {
   }
   if (state.worldHdriAsset) {
     state.assetSeq = Math.max(state.assetSeq, sequenceFromId(state.worldHdriAsset.id));
+  }
+  if (state.worldShaderPackAsset) {
+    state.assetSeq = Math.max(state.assetSeq, sequenceFromId(state.worldShaderPackAsset.id));
   }
   for (const group of state.groups) {
     state.groupSeq = Math.max(state.groupSeq, sequenceFromId(group.id));
@@ -23730,6 +24098,15 @@ function newProject() {
   state.worldHdriAssets = new Map();
   state.worldHdriAsset = null;
   state.worldEnvironment = null;
+  state.worldShaderPacks = new Map();
+  state.worldShaderPackAsset = null;
+  state.worldShaderPackParsed = null;
+  state.worldShaderPackTextures = null;
+  state.worldShaderPackInfo = null;
+  state.shaderPackLoadError = null;
+  state.lastShaderPackInfo = null;
+  state.lastShaderPackError = null;
+  resolveSelectedShaderPack();
   invalidateWorldCaches();
   syncWorldUI();
   syncInputUI();
@@ -24732,6 +25109,20 @@ window.__scene3d = {
       lightingActive: worldLightingActive(),
       emitters: collectMaterialEmitters().length,
       envSH: caches.envSH ? caches.envSH.map((entry) => entry.slice()) : null,
+      shaderPack: {
+        loaded: Boolean(state.worldShaderPackParsed),
+        enabled: Boolean(state.world?.shaderPack?.enabled),
+        name: state.worldShaderPackInfo?.name || state.world?.shaderPack?.name || null,
+        asset: state.world?.shaderPack?.asset || null,
+        programs: state.worldShaderPackInfo?.programs || 0,
+        textures: state.worldShaderPackTextures?.size || 0,
+        info: state.lastShaderPackInfo ? JSON.parse(JSON.stringify(state.lastShaderPackInfo)) : null,
+        error: state.lastShaderPackError || state.shaderPackLoadError || null,
+      },
+      raytracing: {
+        ...cloneWorldSettings(state.world?.raytracing || { enabled: false, reflections: true, shadows: true }),
+        info: state.lastRaytracingInfo ? JSON.parse(JSON.stringify(state.lastRaytracingInfo)) : null,
+      },
     };
   },
   async loadWorldHdriFromUrl(url, name = null) {
@@ -24753,6 +25144,29 @@ window.__scene3d = {
     markProjectDirty();
     requestRender(1);
     return { asset: asset.id, meta: { ...decoded.meta } };
+  },
+  async loadWorldShaderPackFromUrl(url, name = null) {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`shader pack ${url}: ${response.status}`);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const fileName = name || assetBaseName(url);
+    state.shaderPackLoadError = null;
+    const loaded = await loadShaderPackBytes(bytes, fileName);
+    state.world.shaderPack.enabled = true;
+    state.world.shaderPack.dimension = 'overworld';
+    syncWorldUI();
+    requestRender(1);
+    return loaded;
+  },
+  setWorldShaderPackEnabled(enabled) {
+    return updateShaderPackSettings({ enabled: Boolean(enabled) });
+  },
+  clearWorldShaderPack() {
+    clearWorldShaderPack();
+    return cloneWorldSettings(state.world.shaderPack);
+  },
+  setRaytracing(patch = {}) {
+    return updateRaytracingSettings(patch);
   },
   setWorldLighting(enabled) {
     mutateWorldSettings((world) => {
@@ -26173,6 +26587,20 @@ window.__scene3d = {
         lightingActive: worldLightingActive(),
         emitters: collectMaterialEmitters().length,
         lightingKey: lightingCacheKey(currentLightingFrame()),
+        shaderPack: {
+          loaded: Boolean(state.worldShaderPackParsed),
+          enabled: Boolean(state.world?.shaderPack?.enabled),
+          name: state.worldShaderPackInfo?.name || state.world?.shaderPack?.name || null,
+          asset: state.world?.shaderPack?.asset || null,
+          programs: state.worldShaderPackInfo?.programs || 0,
+          textures: state.worldShaderPackTextures?.size || 0,
+          info: state.lastShaderPackInfo ? JSON.parse(JSON.stringify(state.lastShaderPackInfo)) : null,
+          error: state.lastShaderPackError || state.shaderPackLoadError || null,
+        },
+        raytracing: {
+          ...cloneWorldSettings(state.world?.raytracing || { enabled: false, reflections: true, shadows: true }),
+          info: state.lastRaytracingInfo ? JSON.parse(JSON.stringify(state.lastRaytracingInfo)) : null,
+        },
       },
       objects: state.objects.map((object) => ({
         id: object.id,
@@ -26672,6 +27100,49 @@ worldHdriFile?.addEventListener('change', async () => {
   }
 });
 worldHdriClear?.addEventListener('click', () => clearWorldHdri());
+worldShaderPackFile?.addEventListener('change', async () => {
+  const file = worldShaderPackFile.files?.[0];
+  worldShaderPackFile.value = '';
+  if (!file) return;
+  try {
+    state.shaderPackLoadError = null;
+    badgeEl.textContent = `loading shader pack ${file.name}`;
+    const loaded = await loadShaderPackFile(file);
+    state.world.shaderPack.enabled = true;
+    state.shaderPackLoadError = null;
+    syncWorldUI();
+    requestRender(1);
+    badgeEl.textContent = `loaded shader pack ${loaded?.info?.name || file.name}`;
+  } catch (error) {
+    console.error('shader pack load failed', error);
+    state.shaderPackLoadError = String(error?.message || error);
+    syncWorldUI();
+    badgeEl.textContent = `shader pack failed: ${error.message}`;
+  }
+});
+worldShaderPackClear?.addEventListener('click', () => clearWorldShaderPack());
+worldShaderPackEnabled?.addEventListener('change', () => {
+  updateShaderPackSettings({ enabled: worldShaderPackEnabled.checked });
+});
+worldRaytracingEnabled?.addEventListener('change', () => {
+  updateRaytracingSettings({ enabled: worldRaytracingEnabled.checked });
+});
+worldRaytracingReflections?.addEventListener('change', () => {
+  updateRaytracingSettings({ reflections: worldRaytracingReflections.checked });
+});
+worldRaytracingShadows?.addEventListener('change', () => {
+  updateRaytracingSettings({ shadows: worldRaytracingShadows.checked });
+});
+// Keep the pack status line in sync when a render attempt fails or finishes
+// compiling a new pass chain; the render loop itself does not touch the DOM.
+setInterval(() => {
+  if (!worldPopover || worldPopover.hidden) return;
+  if (!state.world?.shaderPack?.enabled) return;
+  const attempt = state.lastShaderPackAttempt;
+  if (!attempt || attempt.synced === `${state.lastShaderPackInfo?.passes?.length || 0}|${state.lastShaderPackError || ''}`) return;
+  attempt.synced = `${state.lastShaderPackInfo?.passes?.length || 0}|${state.lastShaderPackError || ''}`;
+  syncWorldUI();
+}, 500);
 worldHdriLightingIntensity?.addEventListener('change', () => {
   mutateWorldSettings((world) => {
     const value = Number(worldHdriLightingIntensity.value);

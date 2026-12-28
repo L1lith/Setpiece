@@ -1,0 +1,401 @@
+#!/usr/bin/env node
+// Shader pack upload / conditional pass / persistence and ray-tracing check.
+//
+// Uses a checked-in synthetic minimal OptiFine-style archive generated here
+// (no third-party shader pack is stored in the repository), drives the real
+// file input in the scene editor, verifies the renderer pass chain, saves and
+// reloads the project through scene JSON + assets, then exercises the voxel
+// probe with lighting and the toggleable WebGL2 ray-tracing pass.
+
+import assert from 'node:assert/strict';
+import puppeteer from 'puppeteer';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { strToU8, zipSync } from '../app/vendor/fflate.js';
+import { decodePNG } from '../engine/src/png-decode.js';
+import { startWorkspaceServer } from './gpu-harness.mjs';
+import { invert, lookAt } from '../engine/src/mat4.js';
+import { defaultWorldSection, normalizeOptionalSections } from '../engine/src/scene-schema.js';
+
+const OUT = 'out/shader-pack';
+mkdirSync(OUT, { recursive: true });
+const failures = [];
+let assertions = 0;
+const check = (condition, message) => {
+  assertions += 1;
+  if (condition) console.log(`  ok  ${message}`);
+  else {
+    failures.push(message);
+    console.error(` FAIL ${message}`);
+  }
+};
+
+// 1. Synthetic minimal OptiFine/Iris-style pack: conditional program toggle,
+// terrain sampler, deferred tint, final blit.
+const minimalFiles = {
+  'shaders/lang/en_US.lang': 'Minimal Pack\n',
+  'shaders/lib/common.glsl': '#define MINIMAL_EFFECT 1\n',
+  'shaders/shaders.properties': [
+    '#ifdef MINIMAL_EFFECT',
+    'program.deferred.enabled=false',
+    'program.deferred1.enabled=true',
+    '#else',
+    'program.deferred1.enabled=false',
+    '#endif',
+    '',
+  ].join('\n'),
+  'shaders/program/gbuffers_terrain.glsl': `#ifdef VSH
+varying vec2 texcoord;
+varying vec4 vcolor;
+void main() {
+  gl_Position = ftransform();
+  texcoord = (gl_TextureMatrix[0] * gl_MultiTexCoord0).xy;
+  vcolor = gl_Color;
+}
+#endif
+#ifdef FSH
+uniform sampler2D texture;
+varying vec2 texcoord;
+varying vec4 vcolor;
+/* DRAWBUFFERS:0 */
+void main() {
+  vec4 c = texture2D(texture, texcoord) * vcolor;
+  gl_FragData[0] = vec4(c.rgb, 1.0);
+}
+#endif
+`,
+  'shaders/program/deferred1.glsl': `#ifdef VSH
+varying vec2 texcoord;
+void main() {
+  texcoord = (gl_TextureMatrix[0] * gl_MultiTexCoord0).xy;
+  gl_Position = ftransform();
+}
+#endif
+#ifdef FSH
+varying vec2 texcoord;
+uniform sampler2D colortex0;
+/* DRAWBUFFERS:0 */
+void main() {
+  vec4 c = texture2D(colortex0, texcoord);
+  gl_FragData[0] = vec4(c.rgb * vec3(1.06, 1.0, 0.9) + vec3(0.015, 0.01, 0.0), c.a);
+}
+#endif
+`,
+  'shaders/program/final.glsl': `#ifdef VSH
+varying vec2 texcoord;
+void main() {
+  texcoord = (gl_TextureMatrix[0] * gl_MultiTexCoord0).xy;
+  gl_Position = ftransform();
+}
+#endif
+#ifdef FSH
+uniform sampler2D colortex0;
+varying vec2 texcoord;
+void main() {
+  gl_FragColor = vec4(texture2D(colortex0, texcoord).rgb, 1.0);
+}
+#endif
+`,
+};
+for (const stage of [
+  ['world0', 'gbuffers_terrain', 'gbuffers_terrain.glsl'],
+  ['world0', 'deferred1', 'deferred1.glsl'],
+  ['world0', 'final', 'final.glsl'],
+]) {
+  const [world, name, program] = stage;
+  minimalFiles[`shaders/${world}/${name}.vsh`] = `#version 120
+#define OVERWORLD
+#define VSH
+#include "/lib/common.glsl"
+#include "/program/${program}"
+`;
+  minimalFiles[`shaders/${world}/${name}.fsh`] = `#version 120
+#define OVERWORLD
+#define FSH
+#include "/lib/common.glsl"
+#include "/program/${program}"
+`;
+}
+const zipBytes = zipSync(Object.fromEntries(
+  Object.entries(minimalFiles).map(([path, text]) => [path, strToU8(text)]),
+));
+const zipPath = join(process.cwd(), OUT, 'minimal.zip');
+writeFileSync(zipPath, zipBytes);
+
+// 2. Voxel lighting/raytracing probe scene generated from deterministic cells.
+const palette = ['minecraft:stone', 'minecraft:glowstone', 'minecraft:lava', 'minecraft:oak_planks'];
+const cells = [];
+const addCell = (x, y, z, c) => cells.push({ x, y, z, c });
+const dims = [9, 6, 9];
+for (let x = 0; x < 9; x++) for (let z = 0; z < 9; z++) addCell(x, 0, z, 0);
+for (let y = 1; y < 5; y++) {
+  addCell(1, y, 1, 0); addCell(7, y, 1, 0);
+  addCell(1, y, 7, 3); addCell(7, y, 7, 0);
+}
+for (let x = 2; x < 7; x++) addCell(x, 1, 1, 0);
+addCell(4, 1, 4, 1); addCell(3, 1, 4, 2); addCell(5, 2, 4, 1); addCell(4, 2, 4, 0);
+addCell(2, 2, 6, 2); addCell(6, 2, 2, 1);
+const cameraMatrix = invert(lookAt([11, 8.5, 13], [0, -0.6, 0], [0, 1, 0]));
+const voxelDoc = {
+  format: 'setpiece.scene', version: 2, name: 'Voxel Raytrace Probe', assets: {}, groups: [],
+  editor: { renderMode: 'rendered' },
+  camera: {
+    matrix: cameraMatrix, lens: 'perspective', fov: 48, warp: 0,
+    resolution: [1280, 720], orthoHeight: 360, cropAspect: true, aimFit: false,
+  },
+  world: {
+    hdri: { background: false, lighting: false },
+    lighting: {
+      enabled: true, exposure: 1, ambientColor: '#9fb6d4', ambientIntensity: 0.22,
+      environmentIntensity: 1, emitterStrength: 4,
+      lights: [{
+        id: 'sun', name: 'Sun', kind: 'directional', enabled: true,
+        color: '#fff1cc', intensity: 1.35, direction: [0.45, 0.82, 0.36],
+      }],
+    },
+    shaderPack: { enabled: false, asset: null, name: null, dimension: 'overworld' },
+    raytracing: { enabled: false, reflections: true, shadows: true },
+  },
+  objects: [{
+    id: 'voxel1', name: 'Voxel Probe', kind: 'voxel', matrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+    opacity: 1, renderPriority: 0, faceCamera: { x: false, y: false, z: false, mode: 'active' },
+    visible: true, group: null, order: 0,
+    voxel: { dimensions: dims, palette, cells, cellSize: 1 },
+  }],
+};
+const voxelDir = join(OUT, 'voxel');
+mkdirSync(voxelDir, { recursive: true });
+writeFileSync(join(voxelDir, 'scene.json'), JSON.stringify(voxelDoc, null, 2));
+
+// Node preflight: defaults are off and schema round-trips both settings.
+const defaults = defaultWorldSection();
+check(defaults.raytracing.enabled === false, 'raytracing defaults off');
+check(defaults.shaderPack.enabled === false, 'shader pack defaults off');
+const normalized = normalizeOptionalSections({
+  world: {
+    shaderPack: { enabled: true, asset: 'asset9', name: 'pack.zip', dimension: 'nether' },
+    raytracing: { enabled: true, reflections: false, shadows: true },
+  },
+}).world;
+check(normalized.shaderPack.enabled === true && normalized.shaderPack.dimension === 'nether',
+  'world shaderPack settings survive schema normalization');
+check(normalized.raytracing.enabled === true && normalized.raytracing.reflections === false
+  && normalized.raytracing.shadows === true, 'world raytracing settings survive schema normalization');
+
+const server = await startWorkspaceServer();
+const browser = await puppeteer.launch({
+  headless: true,
+  args: [
+    '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu-sandbox',
+    '--enable-unsafe-swiftshader', '--no-proxy-server', '--force-color-profile=srgb',
+    '--disable-blink-features=AutomationControlled',
+  ],
+});
+const page = await browser.newPage();
+await page.setViewport({ width: 1100, height: 760 });
+const errors = [];
+page.on('pageerror', (error) => errors.push(String(error?.stack || error)));
+page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
+await page.evaluateOnNewDocument(() => Object.defineProperty(navigator, 'webdriver', { get: () => false }));
+
+async function waitFor(predicate, timeout = 20_000) {
+  const started = Date.now();
+  while (Date.now() - started < timeout) {
+    if (await page.evaluate(predicate)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return false;
+}
+async function shot(name) {
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  const path = join(OUT, `${name}.png`);
+  await page.screenshot({ path, timeout: 30_000 });
+  return decodePNG(readFileSync(path));
+}
+function diffImages(a, b) {
+  let sum = 0;
+  let changed = 0;
+  const pixels = Math.floor(a.data.length / 4);
+  for (let i = 0; i < a.data.length; i += 4) {
+    const delta = Math.abs(a.data[i] - b.data[i])
+      + Math.abs(a.data[i + 1] - b.data[i + 1])
+      + Math.abs(a.data[i + 2] - b.data[i + 2]);
+    sum += delta;
+    if (delta > 18) changed += 1;
+  }
+  return { mae: sum / Math.max(1, pixels) / 3, changedPct: changed / Math.max(1, pixels) };
+}
+
+try {
+  await page.goto(`${server.url}/app/scene.html`, { waitUntil: 'load', timeout: 30_000 });
+  await page.waitForFunction('window.__sceneReady === true || window.__sceneError', { timeout: 30_000 });
+  const bootError = await page.evaluate(() => window.__sceneError || null);
+  assert.equal(bootError, null, 'scene editor boot');
+  await page.select('#renderer-mode', 'webgl2');
+  await page.select('#render-style-mode', 'rendered');
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  const baseline = await shot('logo-baseline');
+
+  // Real file input upload.
+  const worldButton = await page.$('#world-button');
+  if (worldButton) await worldButton.click();
+  const fileInput = await page.$('#world-shader-pack-file');
+  check(Boolean(fileInput), 'world shader pack upload input exists');
+  await fileInput.uploadFile(zipPath);
+  const uploaded = await waitFor(() => {
+    const pack = window.__scene3d.worldState()?.shaderPack;
+    return pack?.loaded === true || Boolean(pack?.error);
+  }, 30_000);
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  const state = await page.evaluate(() => window.__scene3d.worldState());
+  check(uploaded && state.shaderPack.loaded === true && !state.shaderPack.error,
+    'real file input loads the uploaded pack');
+  check(state.shaderPack.enabled === true && state.settings.shaderPack.enabled === true,
+    'upload enables the shader pack');
+  check(state.shaderPack.name === 'minimal.zip', 'pack asset keeps the uploaded file name');
+  const info = state.shaderPack.info || {};
+  check(Array.isArray(info.passes) && info.passes.includes('deferred1'),
+    'conditional shaders.properties #ifdef enables deferred1');
+  check(!info.passes.includes('deferred'),
+    'conditional shaders.properties disabled deferred');
+  check(info.passes.includes('final'), 'final program runs');
+  check(info.drawCalls >= 3 && info.shadowDraws >= 1, 'pack geometry, shadow and fullscreen passes draw');
+  const packedShot = await shot('logo-pack');
+  const logoDiff = diffImages(baseline, packedShot);
+  check(logoDiff.changedPct > 0.001, `custom pack visibly changes the canvas (${logoDiff.changedPct.toFixed(4)})`);
+
+  // Save/serialize the project with the pack asset, write files to disk, reload.
+  const serialized = await page.evaluate(async () => {
+    const { doc, files } = await window.__scene3d.serializeScene({ allAssets: true });
+    const encode = (bytes) => {
+      let out = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) out += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      return btoa(out);
+    };
+    return {
+      doc,
+      files: files.map((file) => ({ src: file.src, size: file.bytes.length, base64: encode(file.bytes) })),
+    };
+  });
+  check(serialized.doc.world.shaderPack.enabled === true && Boolean(serialized.doc.world.shaderPack.asset),
+    'scene.json records the shader pack asset and enabled state');
+  check(serialized.doc.world.raytracing.enabled === false, 'scene.json keeps ray tracing off by default');
+  const savedAsset = serialized.doc.assets?.[serialized.doc.world.shaderPack.asset];
+  check(Boolean(savedAsset?.src), 'shader pack asset has a manifest entry');
+  const projectDir = join(OUT, 'project');
+  mkdirSync(projectDir, { recursive: true });
+  writeFileSync(join(projectDir, 'scene.json'), JSON.stringify(serialized.doc, null, 2));
+  for (const file of serialized.files) {
+    const target = join(projectDir, file.src);
+    mkdirSync(join(target, '..'), { recursive: true });
+    writeFileSync(target, Buffer.from(file.base64, 'base64'));
+  }
+  const savedZip = serialized.files.find((file) => file.src === savedAsset.src);
+  check(savedZip?.size === zipBytes.length, 'pack archive bytes are included in project files');
+  await page.evaluate(async (url) => {
+    await window.__scene3d.loadSceneFromUrl(url);
+  }, `${server.url}/${OUT}/project/scene.json`);
+  const reloaded = await waitFor(() => window.__scene3d.worldState()?.shaderPack?.loaded === true, 30_000);
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  const reloadedState = await page.evaluate(() => window.__scene3d.worldState());
+  check(reloaded && reloadedState.shaderPack.enabled === true && reloadedState.shaderPack.name === 'minimal.zip',
+    'project reload restores the uploaded pack and enabled state');
+  check(!reloadedState.shaderPack.error && reloadedState.shaderPack.info?.passes?.includes('deferred1'),
+    'restored pack renders its conditional pass chain');
+
+  // Voxel lighting + ray tracing.
+  await page.evaluate(async (url) => {
+    await window.__scene3d.loadSceneFromUrl(url);
+  }, `${server.url}/${OUT}/voxel/scene.json`);
+  await page.select('#renderer-mode', 'webgl2');
+  await page.select('#render-style-mode', 'rendered');
+  await new Promise((resolve) => setTimeout(resolve, 1600));
+  const voxelDefault = await page.evaluate(() => window.__scene3d.worldState());
+  check(voxelDefault.settings.raytracing.enabled === false, 'voxel probe starts with ray tracing off');
+  check(voxelDefault.settings.lighting.enabled === true, 'voxel probe starts with lighting enabled');
+  const offShot = await shot('voxel-rt-off');
+
+  await page.evaluate(() => window.__scene3d.setRaytracing({ enabled: true, reflections: true, shadows: true }));
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  const onState = await page.evaluate(() => window.__scene3d.worldState());
+  const rendererDbg = await page.evaluate(() => { const m=window.__scene3d.measure(); return { render: m.render, renderer: { mode:m.renderer?.mode, effective:m.renderer?.effective, reason:m.renderer?.reason, gl2:m.renderer?.gl2, glReason:m.glReason }, objects: m.objects?.map(o=>({id:o.id,kind:o.kind,voxel:o.voxel})) }; });
+  check(onState.raytracing.enabled === true, 'ray tracing state toggles on');
+  check(onState.raytracing.info?.enabled === true && onState.raytracing.info?.mode === 'webgl2',
+    'WebGL2 ray-tracing pass reports active');
+  check(onState.raytracing.info?.volumes >= 1 && onState.raytracing.info?.voxels >= 100,
+    'ray tracing uploads the voxel volume');
+  check(onState.raytracing.info?.draws >= 1, 'ray tracing runs on voxel draws');
+  const onShot = await shot('voxel-rt-on');
+  const onDiff = diffImages(offShot, onShot);
+  check(onDiff.mae > 0.08, `ray tracing visibly changes the voxel frame (MAE ${onDiff.mae.toFixed(3)})`);
+
+  await page.evaluate(() => window.__scene3d.setRaytracing({ enabled: true, reflections: false, shadows: true }));
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  const shadowShot = await shot('voxel-rt-shadows');
+  const shadowDiff = diffImages(offShot, shadowShot);
+  check(shadowDiff.mae > 0.04, `traced shadows change the frame (MAE ${shadowDiff.mae.toFixed(3)})`);
+
+  await page.evaluate(() => window.__scene3d.setRaytracing({ enabled: true, reflections: true, shadows: false }));
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  const reflectShot = await shot('voxel-rt-reflections');
+  const reflectDiff = diffImages(offShot, reflectShot);
+  check(reflectDiff.mae > 0.06, `traced reflections change the frame (MAE ${reflectDiff.mae.toFixed(3)})`);
+  const modeDiff = diffImages(shadowShot, reflectShot);
+  check(modeDiff.mae > 0.04, 'shadow-only and reflection-only modes differ');
+
+  // Lighting toggle: off restores an unlit frame, on returns to the lit one.
+  await page.evaluate(() => {
+    window.__scene3d.setRaytracing({ enabled: false });
+    window.__scene3d.setWorldLighting(false);
+  });
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  const lightingState = await page.evaluate(() => window.__scene3d.worldState());
+  check(lightingState.settings.lighting.enabled === false, 'world lighting toggles off');
+  check(lightingState.raytracing.info === null, 'ray tracing info clears when disabled');
+  const unlitShot = await shot('voxel-unlit');
+  const unlitDiff = diffImages(offShot, unlitShot);
+  check(unlitDiff.mae > 0.05, `disabling lighting changes the voxel frame (MAE ${unlitDiff.mae.toFixed(3)})`);
+  await page.evaluate(() => window.__scene3d.setWorldLighting(true));
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  const relitShot = await shot('voxel-relit');
+  const relitDiff = diffImages(offShot, relitShot);
+  check(relitDiff.mae < 0.08, `re-enabling lighting restores the frame (MAE ${relitDiff.mae.toFixed(3)})`);
+
+  // Pack + ray tracing on the voxel scene: both settings coexist without
+  // breaking the pack renderer, and the report says the pack owns the frame.
+  await page.evaluate(() => window.__scene3d.setRaytracing({ enabled: true, reflections: true, shadows: true }));
+  const uploadAgain = await page.evaluate(async () => {
+    const response = await fetch('/out/shader-pack/minimal.zip');
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const file = new File([bytes], 'minimal.zip', { type: 'application/zip' });
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    const input = document.getElementById('world-shader-pack-file');
+    input.files = transfer.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    return bytes.length;
+  });
+  check(uploadAgain === zipBytes.length, 'upload fixture bytes fetched');
+  const packLoadedOnVoxel = await waitFor(() => window.__scene3d.worldState()?.shaderPack?.loaded === true, 30_000);
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  const bothState = await page.evaluate(() => window.__scene3d.worldState());
+  check(packLoadedOnVoxel && bothState.shaderPack.enabled && !bothState.shaderPack.error,
+    'shader pack loads again on the voxel scene');
+  check(bothState.raytracing.info?.mode === 'shader-pack',
+    'ray tracing + shader pack reports pack ownership instead of failing');
+  const bothShot = await shot('voxel-pack-both');
+  const bothPixels = Array.from({ length: Math.floor(bothShot.data.length / 4) }, (_, i) => bothShot.data[i * 4] + bothShot.data[i * 4 + 1] + bothShot.data[i * 4 + 2]);
+  check(bothPixels.some((value) => value > 60), 'pack + ray tracing frame is not black');
+  check(errors.length === 0, `no page errors (${errors.length})`);
+} finally {
+  await browser.close();
+  await server.close();
+}
+
+const report = { assertions, failures };
+writeFileSync(join(OUT, 'report.json'), JSON.stringify(report, null, 2));
+console.log(`${assertions} shader-pack/raytracing assertions attempted, ${failures.length} failed`);
+if (failures.length) {
+  for (const failure of failures) console.error(` - ${failure}`);
+  process.exitCode = 1;
+}
