@@ -1751,6 +1751,7 @@ function registerShaderPackAsset(asset, parsed) {
   state.world.shaderPack.name = info.name;
   resolveSelectedShaderPack();
   invalidateWorldCaches();
+  resetPremiumRenderQuality(true);
   return info;
 }
 
@@ -1796,21 +1797,33 @@ function clearWorldShaderPack() {
 }
 
 function updateShaderPackSettings(patch = {}) {
+  const previous = Boolean(state.world?.shaderPack?.enabled);
   mutateWorldSettings((world) => {
     world.shaderPack = world.shaderPack || { enabled: false, asset: null, name: null, dimension: 'overworld' };
     if (patch.enabled !== undefined) world.shaderPack.enabled = Boolean(patch.enabled);
     if (patch.dimension !== undefined) world.shaderPack.dimension = patch.dimension;
   });
+  if (Boolean(state.world.shaderPack.enabled) !== previous) resetPremiumRenderQuality(true);
   return cloneWorldSettings(state.world.shaderPack);
 }
 
 function updateRaytracingSettings(patch = {}) {
+  const previous = Boolean(state.world?.raytracing?.enabled);
   mutateWorldSettings((world) => {
     world.raytracing = world.raytracing || { enabled: false, reflections: true, shadows: true };
     if (patch.enabled !== undefined) world.raytracing.enabled = Boolean(patch.enabled);
     if (patch.reflections !== undefined) world.raytracing.reflections = Boolean(patch.reflections);
     if (patch.shadows !== undefined) world.raytracing.shadows = Boolean(patch.shadows);
   });
+  if (Boolean(state.world.raytracing.enabled) !== previous) {
+    if (state.world.raytracing.enabled) {
+      const packOwnsFrame = Boolean(state.world?.shaderPack?.enabled && state.worldShaderPackParsed);
+      resetPremiumRenderQuality(!packOwnsFrame);
+    } else {
+      state.premiumFastStreak = 0;
+      state.premiumSlowStreak = 0;
+    }
+  }
   return cloneWorldSettings(state.world.raytracing);
 }
 
@@ -1836,6 +1849,80 @@ function worldShaderPackActive() {
 
 function worldRaytracingActive() {
   return state.renderMode === 'rendered' && Boolean(state.world?.raytracing?.enabled);
+}
+
+const PREMIUM_QUALITY_BUCKETS = [1, 0.75, 0.5, 0.35, 0.25, 0.2];
+
+function previewScaleBucket(quality) {
+  const value = Math.max(0.2, Math.min(1, Number(quality) || 1));
+  // Quantized buckets avoid reallocating every pack colortex/FBO when the
+  // adaptive drag loop nudges quality by a few percent each frame.
+  for (const bucket of PREMIUM_QUALITY_BUCKETS) {
+    if (value >= bucket - 1e-3) return bucket;
+  }
+  return 0.2;
+}
+
+function resetPremiumRenderQuality(resetQuality = true) {
+  if (resetQuality) state.premiumQuality = 1;
+  state.premiumFastStreak = 0;
+  state.premiumSlowStreak = 0;
+  state.premiumSamplePending = false;
+  state.premiumGraceUntil = performance.now() + 2500;
+}
+
+function restorePremiumRenderQuality() {
+  state.premiumQuality = 1;
+  state.premiumFastStreak = 0;
+  state.premiumSlowStreak = 0;
+  state.premiumSamplePending = false;
+}
+
+// Shader packs (9+ fullscreen passes) and ray tracing are per-pixel expensive.
+// The drag loop's CPU timers only see command submission on WebGL; sample the
+// frame-to-frame interval after paint so GPU-bound software rasterisation also
+// lowers the preview resolution, then climbs back when frames are fast.
+function schedulePremiumQualitySample(startedAt, usedScale) {
+  if (state.premiumSamplePending) return;
+  if (performance.now() < state.premiumGraceUntil) return;
+  state.premiumSamplePending = true;
+  requestAnimationFrame(() => {
+    state.premiumSamplePending = false;
+    if (!worldRaytracingActive() && !shaderPackRequest()) return;
+    const elapsed = performance.now() - startedAt;
+    if (!(elapsed > 1)) return;
+    if (elapsed > 4000) {
+      state.premiumGraceUntil = performance.now() + 1500;
+      return;
+    }
+    if (elapsed > 34 && state.premiumQuality > 0.2) {
+      state.premiumSlowStreak += 1;
+      state.premiumFastStreak = 0;
+      // One slow frame can be a compile/resize hitch; only reshape an ongoing
+      // animation/drag sequence. A stationary scene still renders at full res.
+      if (state.premiumSlowStreak >= 2) {
+        const target = usedScale * Math.sqrt(26 / elapsed);
+        const bucket = PREMIUM_QUALITY_BUCKETS.find((value) => value <= target + 1e-6) ?? 0.2;
+        if (bucket < state.premiumQuality - 1e-6) {
+          state.premiumQuality = bucket;
+          state.premiumSlowStreak = 0;
+          requestRender(1);
+        }
+      }
+    } else if (elapsed < 13 && state.premiumQuality < 1) {
+      state.premiumSlowStreak = 0;
+      state.premiumFastStreak += 1;
+      if (state.premiumFastStreak >= 6) {
+        const index = PREMIUM_QUALITY_BUCKETS.indexOf(state.premiumQuality);
+        state.premiumQuality = index > 0 ? PREMIUM_QUALITY_BUCKETS[index - 1] : 1;
+        state.premiumFastStreak = 0;
+        requestRender(1);
+      }
+    } else {
+      state.premiumFastStreak = 0;
+      state.premiumSlowStreak = 0;
+    }
+  });
 }
 
 function worldRaytracingRequest() {
@@ -16714,6 +16801,15 @@ function renderWebGL2Retained(quality) {
   };
   const shaderPack = shaderPackRequest();
   const raytracing = worldRaytracingRequest();
+  // Retained vector frames are a handful of textured quads and stay at full
+  // resolution while dragging. Shader packs (9+ fullscreen passes) and the
+  // voxel ray tracer are per-pixel expensive, so honor the adaptive drag
+  // preview scale for them; release always renders at scale 1.
+  const renderStartedAt = performance.now();
+  const premiumPreview = Boolean(shaderPack || raytracing);
+  const renderScale = premiumPreview
+    ? Math.min(previewScaleBucket(quality), previewScaleBucket(state.premiumQuality))
+    : 1;
   const result = state.sceneGL2.render({
     entries: renderEntries,
     camera,
@@ -16725,6 +16821,7 @@ function renderWebGL2Retained(quality) {
     voxelTextures: state.voxelTextureSet,
     shaderPack,
     raytracing,
+    renderScale,
   });
   state.lastShaderPackInfo = result.shaderPack || null;
   state.lastShaderPackError = result.shaderPackError || null;
@@ -16792,7 +16889,8 @@ function renderWebGL2Retained(quality) {
   state.rasterMs = 0;
   state.draws = result.drawCalls;
   state.renderMs = result.frameMs;
-  state.lastRenderQuality = 1;
+  state.lastRenderQuality = renderScale;
+  if (premiumPreview) schedulePremiumQualitySample(renderStartedAt, renderScale);
   if (glCanvas) glCanvas.hidden = false;
   if (gpuCanvas) gpuCanvas.hidden = true;
   const paintStarted = performance.now();
@@ -18376,6 +18474,7 @@ function cancelViewSnap() {
 function requestFullRender() {
   // A low-quality animation frame may already be queued; upgrade that queue
   // instead of letting the minimum-quality rule leave the final snap soft.
+  if (shaderPackRequest() || worldRaytracingActive()) restorePremiumRenderQuality();
   scheduleMaterialResolutionSync();
   fullRenderRequest(state, render);
 }
@@ -23563,6 +23662,11 @@ async function applySceneDocument(input, sources = {}) {
   state.shaderPackLoadError = null;
   state.lastShaderPackInfo = null;
   state.lastShaderPackError = null;
+state.premiumQuality = 1;
+state.premiumFastStreak = 0;
+state.premiumSlowStreak = 0;
+state.premiumSamplePending = false;
+state.premiumGraceUntil = 0;
   resolveSelectedShaderPack();
   invalidateWorldCaches();
   state.objectSeq = 0;
@@ -26759,6 +26863,7 @@ window.__scene3d = {
           retained: Boolean(state.last.retained),
           draws: state.draws || 0,
           quality: state.lastRenderQuality || 1,
+          premiumQuality: state.premiumQuality || 1,
           waterActive: Boolean(state.waterRenderActive),
           fastComposite: Boolean(state.compositeFast),
           gpu: Boolean(state.last.gpu),

@@ -167,6 +167,44 @@ const voxelDir = join(OUT, 'voxel');
 mkdirSync(voxelDir, { recursive: true });
 writeFileSync(join(voxelDir, 'scene.json'), JSON.stringify(voxelDoc, null, 2));
 
+// Scaled flat-colour scene: exercises worldScale < 1 and pack/engine
+// projection alignment without lighting changing colour masks.
+const scaledDoc = JSON.parse(JSON.stringify(voxelDoc));
+scaledDoc.name = 'Scaled Alignment Probe';
+scaledDoc.objects[0].matrix = [4, 0, 0, 0, 0, 4, 0, 0, 0, 0, 4, 0, 0, 0, 0, 1];
+scaledDoc.objects[0].voxel.palette = ['#ff00ff', '#00ff00', '#0000ff', '#ffff00'];
+scaledDoc.camera.matrix = invert(lookAt([44, 34, 52], [0, -2.4, 0], [0, 1, 0]));
+scaledDoc.editor = { renderMode: 'rendered' };
+scaledDoc.world.lighting.enabled = false;
+scaledDoc.world.hdri.background = false;
+mkdirSync(join(OUT, 'scaled'), { recursive: true });
+writeFileSync(join(OUT, 'scaled', 'scene.json'), JSON.stringify(scaledDoc, null, 2));
+
+// One glowstone block for the voxel-atlas texture regression.
+const glowDoc = {
+  format: 'setpiece.scene', version: 2, name: 'Glowstone Probe', assets: {}, groups: [],
+  editor: { renderMode: 'rendered' },
+  camera: {
+    matrix: invert(lookAt([3, 2.4, 3.4], [0, 0, 0], [0, 1, 0])),
+    lens: 'perspective', fov: 40, warp: 0, resolution: [1280, 720], orthoHeight: 360,
+    cropAspect: true, aimFit: false,
+  },
+  world: {
+    hdri: { background: false, lighting: false },
+    lighting: { enabled: false },
+    shaderPack: { enabled: false, asset: null, name: null, dimension: 'overworld' },
+    raytracing: { enabled: false, reflections: true, shadows: true },
+  },
+  objects: [{
+    id: 'glow1', name: 'Glowstone', kind: 'voxel', matrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+    opacity: 1, renderPriority: 0, faceCamera: { x: false, y: false, z: false, mode: 'active' },
+    visible: true, group: null, order: 0,
+    voxel: { dimensions: [1, 1, 1], palette: ['minecraft:glowstone'], cells: [{ x: 0, y: 0, z: 0, c: 0 }], cellSize: 1 },
+  }],
+};
+mkdirSync(join(OUT, 'glowstone'), { recursive: true });
+writeFileSync(join(OUT, 'glowstone', 'scene.json'), JSON.stringify(glowDoc, null, 2));
+
 // Node preflight: defaults are off and schema round-trips both settings.
 const defaults = defaultWorldSection();
 check(defaults.raytracing.enabled === false, 'raytracing defaults off');
@@ -181,6 +219,14 @@ check(normalized.shaderPack.enabled === true && normalized.shaderPack.dimension 
   'world shaderPack settings survive schema normalization');
 check(normalized.raytracing.enabled === true && normalized.raytracing.reflections === false
   && normalized.raytracing.shadows === true, 'world raytracing settings survive schema normalization');
+
+// Block light flags vary per vertex; the texture tile/tint attribute must use
+// flat interpolation or the light bits flip the tint per fragment and stripe
+// every textured voxel face.
+const backendSource = readFileSync('runtime/backend-webgl2.js', 'utf8');
+check((backendSource.match(/flat out vec2 v_voxel;/g) || []).length === 2
+  && (backendSource.match(/flat in vec2 v_voxel;/g) || []).length === 2,
+'voxel texture/tint varyings are flat in both lit and unlit mesh shaders');
 
 const server = await startWorkspaceServer();
 const browser = await puppeteer.launch({
@@ -318,7 +364,6 @@ try {
   await page.evaluate(() => window.__scene3d.setRaytracing({ enabled: true, reflections: true, shadows: true }));
   await new Promise((resolve) => setTimeout(resolve, 900));
   const onState = await page.evaluate(() => window.__scene3d.worldState());
-  const rendererDbg = await page.evaluate(() => { const m=window.__scene3d.measure(); return { render: m.render, renderer: { mode:m.renderer?.mode, effective:m.renderer?.effective, reason:m.renderer?.reason, gl2:m.renderer?.gl2, glReason:m.glReason }, objects: m.objects?.map(o=>({id:o.id,kind:o.kind,voxel:o.voxel})) }; });
   check(onState.raytracing.enabled === true, 'ray tracing state toggles on');
   check(onState.raytracing.info?.enabled === true && onState.raytracing.info?.mode === 'webgl2',
     'WebGL2 ray-tracing pass reports active');
@@ -386,6 +431,141 @@ try {
   const bothShot = await shot('voxel-pack-both');
   const bothPixels = Array.from({ length: Math.floor(bothShot.data.length / 4) }, (_, i) => bothShot.data[i * 4] + bothShot.data[i * 4 + 1] + bothShot.data[i * 4 + 2]);
   check(bothPixels.some((value) => value > 60), 'pack + ray tracing frame is not black');
+
+  // --- Projection alignment: pack output must match the engine camera exactly
+  // (worldScale < 1). A vertical-FOV projection here rendered packs at
+  // 1/aspect scale, so clicks in Voxel Studio hit a different block.
+  await page.evaluate(async (url) => {
+    await window.__scene3d.loadSceneFromUrl(url);
+  }, `${server.url}/${OUT}/scaled/scene.json`);
+  await page.select('#renderer-mode', 'webgl2');
+  await page.select('#render-style-mode', 'rendered');
+  await new Promise((resolve) => setTimeout(resolve, 1400));
+  const alignNormal = await shot('align-normal');
+  await page.evaluate(async () => {
+    await window.__scene3d.loadWorldShaderPackFromUrl('/out/shader-pack/minimal.zip', 'minimal.zip');
+  });
+  await new Promise((resolve) => setTimeout(resolve, 1800));
+  const alignInfo = await page.evaluate(() => window.__scene3d.worldState().shaderPack.info);
+  const alignPack = await shot('align-pack');
+  const greenBounds = (image) => {
+    let minX = Infinity; let minY = Infinity; let maxX = -1; let maxY = -1;
+    let count = 0; let sx = 0; let sy = 0;
+    for (let y = 60; y < 760; y++) {
+      for (let x = 310; x < 1020; x++) {
+        const i = (y * image.width + x) * 4;
+        const r = image.data[i]; const g = image.data[i + 1]; const b = image.data[i + 2];
+        if (g > 140 && g > r * 1.5 && g > b * 1.5) {
+          minX = Math.min(minX, x); minY = Math.min(minY, y);
+          maxX = Math.max(maxX, x); maxY = Math.max(maxY, y);
+          count += 1; sx += x; sy += y;
+        }
+      }
+    }
+    return { minX, minY, maxX, maxY, count, cx: sx / Math.max(1, count), cy: sy / Math.max(1, count) };
+  };
+  const normalMask = greenBounds(alignNormal);
+  const packMask = greenBounds(alignPack);
+  check(alignInfo?.worldScale < 0.9, `scaled scene exercises pack worldScale (${alignInfo?.worldScale})`);
+  check(normalMask.count > 500 && packMask.count > 500
+    && Math.abs(normalMask.cx - packMask.cx) < 1
+    && Math.abs(normalMask.cy - packMask.cy) < 1
+    && Math.abs(normalMask.minX - packMask.minX) <= 1
+    && Math.abs(normalMask.maxY - packMask.maxY) <= 1
+    && Math.abs(normalMask.count - packMask.count) / Math.max(1, normalMask.count) < 0.01,
+  `pack projection matches engine camera at worldScale < 1 (${JSON.stringify({ normal: normalMask, pack: packMask })})`);
+  await page.evaluate(() => window.__scene3d.setWorldShaderPackEnabled(false));
+
+  // --- Pack voxel atlas: a textured glowstone cube must show its bright veins
+  // and dark texture pixels through the translated pack, not a flat fill.
+  await page.evaluate(async (url) => {
+    await window.__scene3d.loadSceneFromUrl(url);
+  }, `${server.url}/${OUT}/glowstone/scene.json`);
+  await page.select('#renderer-mode', 'webgl2');
+  await page.select('#render-style-mode', 'rendered');
+  await waitFor(() => (window.__scene3d.voxelTextureState?.()?.layers || 0) > 0, 15_000);
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  await page.evaluate(async () => {
+    await window.__scene3d.loadWorldShaderPackFromUrl('/out/shader-pack/minimal.zip', 'minimal.zip');
+  });
+  await new Promise((resolve) => setTimeout(resolve, 1600));
+  const glowShot = await shot('glowstone-pack');
+  let yellowPixels = 0; let darkVeinPixels = 0;
+  for (let y = 80; y < 720; y++) {
+    for (let x = 320; x < 1000; x++) {
+      const i = (y * glowShot.width + x) * 4;
+      const r = glowShot.data[i]; const g = glowShot.data[i + 1]; const b = glowShot.data[i + 2];
+      if (r > 185 && g > 160 && b < 205 && r > b + 30) yellowPixels += 1;
+      if (r < 110 && g < 80 && b < 65 && r > g) darkVeinPixels += 1;
+    }
+  }
+  check(yellowPixels > 150 && darkVeinPixels > 50,
+    `translated pack samples the voxel texture atlas (${JSON.stringify({ yellowPixels, darkVeinPixels })})`);
+  await page.evaluate(() => window.__scene3d.setWorldShaderPackEnabled(false));
+
+  // --- Voxel Studio placement under pack + ray tracing must target the same
+  // cell as the unassisted editor at the same click pixel.
+  const cellsOf = async () => page.evaluate(async () => {
+    const snap = await window.__scene3d.sceneSnapshot();
+    const doc = snap.doc || snap;
+    return doc.objects.find((object) => object.id === 'voxel1').voxel.cells.map((c) => `${c.x},${c.y},${c.z},${c.c}`);
+  });
+  const disableRules = () => page.evaluate(() => {
+    const rules = { flowingWater: false, flowingLava: false, grassToDirt: false, infiniteWater: false, blockConnections: false, animations: false };
+    if (window.__scene3d.voxelStudioState().active) window.__scene3d.setVoxelRules(rules);
+  });
+  const placeOnce = async (withPack) => {
+    await page.evaluate(() => {
+      if (window.__scene3d.voxelStudioState().active) window.__scene3d.exitVoxelStudio();
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await page.evaluate(async (url) => { await window.__scene3d.loadSceneFromUrl(url); }, `${server.url}/${OUT}/voxel/scene.json`);
+    await page.select('#renderer-mode', 'webgl2');
+    await page.select('#render-style-mode', 'editor');
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    await page.evaluate(() => {
+      window.__scene3d.setVoxelRules({ flowingWater: false, flowingLava: false, grassToDirt: false, infiniteWater: false, blockConnections: false, animations: false }, 'voxel1');
+      window.__scene3d.enterVoxelStudio('voxel1');
+    });
+    await new Promise((resolve) => setTimeout(resolve, 1700));
+    await waitFor(() => (window.__scene3d.voxelTextureState?.()?.layers || 0) > 0, 15_000).catch(() => {});
+    if (withPack) {
+      await page.evaluate(async () => {
+        await window.__scene3d.loadWorldShaderPackFromUrl('/out/shader-pack/minimal.zip', 'minimal.zip');
+        window.__scene3d.setRaytracing({ enabled: true, reflections: true, shadows: true });
+        window.__scene3d.setRenderMode('rendered');
+      });
+      await new Promise((resolve) => setTimeout(resolve, 1600));
+    } else {
+      await page.evaluate(() => window.__scene3d.setRenderMode('editor'));
+    }
+    await disableRules();
+    await page.evaluate(() => {
+      const ed = window.__scene3d;
+      ed.voxelStudioSetTool('brush');
+      ed.voxelStudioSetShape('cube');
+      ed.voxelStudioSetBlock('minecraft:stone');
+      ed.voxelStudioSetOptions({
+        brushMode: 'place', brushShape: 'cube', brushRadius: 0,
+        brushPlacement: 'single', brushSpeed: 5, mirror: { x: false, y: false, z: false },
+      });
+    });
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const before = await cellsOf();
+    await page.mouse.move(700, 430);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    await page.mouse.down();
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    await page.mouse.up();
+    await new Promise((resolve) => setTimeout(resolve, 550));
+    const after = await cellsOf();
+    return after.filter((cell) => !before.includes(cell));
+  };
+  const editorPlaced = await placeOnce(false);
+  const packedPlaced = await placeOnce(true);
+  check(editorPlaced.length === 1 && packedPlaced.length === 1
+    && editorPlaced[0] === packedPlaced[0],
+  `pack + ray tracing places the same block cell as the editor (${JSON.stringify({ editorPlaced, packedPlaced })})`);
   check(errors.length === 0, `no page errors (${errors.length})`);
 } finally {
   await browser.close();

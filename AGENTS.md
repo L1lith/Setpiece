@@ -3805,7 +3805,7 @@ Each of these was a real bug. Do not reintroduce them.
      (54 programs across the BSL/Solas smoke test; 11 draw calls each in the
      scene editor), and both produce visible lit logo and voxel frames; those
      archives stay under ignored `out/shader-packs/` and are never committed.
-     `tools/shader-pack-check.mjs` (38 assertions) generates a synthetic
+     `tools/shader-pack-check.mjs` (43 assertions) generates a synthetic
      OptiFine-style pack, uploads it through the real `#world-shader-pack-file`
      input, verifies the conditional pass chain, saves the `application/zip`
      asset into `scene.json` + `assets/` and reloads it, and confirms the
@@ -3830,9 +3830,69 @@ Each of these was a real bug. Do not reintroduce them.
      unbound sampler3D. `tools/raytrace-check.mjs` pins the packed layout, DDA
      hit/miss/occlusion/diagonal ray/local mapping and determinism (9 checks);
      `tools/shader-pack-check.mjs` verifies toggling ray tracing changes the
-     voxel frame (MAE 1.072), shadow-only (0.539), reflection-only (0.857), the
+     voxel frame (MAE ~1.0), shadow-only (~0.65), reflection-only (~0.69), the
      two modes differ, disabling clears info, and lighting off/on changes and
      restores the frame.
+
+232. **Pack projection must use this engine's horizontal FOV, not textbook
+     vertical FOV.** `engine/src/camera.js` defines `fov` horizontally
+     (`focal = width / 2 / tan(fov/2)`), so NDC is
+     `x/(tan*z), aspect*y/(tan*z)`. The pack renderer used `sx=1/(tan*aspect)`,
+     `sy=1/tan`, which shrunk every pack frame by `1/aspect` about the centre;
+     at 1280x800 the BSL/Solas image was 81 % of the CPU-picked artwork size,
+     so clicks in Voxel Studio landed on a different face than the block under
+     the pointer. `projectionFor` now uses `sx=1/tan, sy=aspect/tan`. The
+     scaled flat-colour probe (`worldScale=0.426`) measures a pixel-identical
+     green mask between the normal renderer and the minimal pack: both
+     `minX=687, minY=371, maxX=823, maxY=446, count=4640, centroid=(760.24,407.27)`.
+     `shader-pack-check` also places one block at the same click pixel in
+     Editor and in Rendered + pack + ray tracing and requires the same cell.
+
+233. **Voxel textures in shader packs need per-fragment atlas wrapping and a
+     flat layer index.** Voxel meshes store greedy-merged cell-coordinate UVs
+     plus the texture-array layer in `a_voxel.x`; a pack samples a single
+     `sampler2D` (`st_texture` or `gtexture`). Computing
+     `fract(st_attr_uv)` in the vertex prelude collapsed every integer cell
+     corner (0 and 1 both wrap to 0) and sampled one atlas texel, making every
+     block flat-coloured — glowstone lost its yellow/dark veins and looked
+     like a blank block. The translator now forwards raw UVs from the vertex
+     shader, carries `flat out/in float st_packTile`, and rewrites
+     `texture(st_texture|gtexture, uv)` in voxel fragment programs to a helper
+     at the top of the shader that wraps `fract(uv)` per fragment and selects
+     the atlas cell. The helper is emitted above any pack helper functions
+     (Solas samples the atlas in a function before `main`). The minimal pack
+     on a single glowstone cube now measures 38,273 bright yellow texture
+     pixels and 43,666 dark vein pixels, and the pack + engine masks stay
+     pixel-identical at `worldScale<1`.
+     Separately, block-light bits live in the per-vertex flag word; the
+     fragment `v_voxel` varying must be `flat in/out` in both lit and unlit
+     mesh shaders. With smooth interpolation the low tint bit flipped across
+     faces as the interpolated light values crossed integer boundaries, painting
+     high-contrast stripe bands over every textured voxel surface in Rendered
+     mode. The flag-driven tile/tint lookup now reads the provoking vertex.
+
+234. **Premium rendering adapts preview resolution, and reports real timings.**
+     `runtime/shader-pack-gl.js` runs 9+ fullscreen pack passes and the voxel
+     raytracer runs per-fragment DDA, so interactive rendering scales their
+     internal targets in quantized buckets (1, 0.75, 0.5, 0.35, 0.25, 0.2) and
+     upscales in the final pass (pack) or through an offscreen RGBA8 FBO plus
+     fullscreen blit (raytracing). `scene3d` adapts `premiumQuality` from the
+     frame-to-frame rAF interval after paint (after a 2.5 s compile grace and
+     only after two consecutive slow frames, so a stationary scene keeps full
+     resolution); drag/raytrace previews honour both the drag quality and the
+     adaptive bucket. A release/full render request resets premium quality to
+     1, restoring the full-resolution frame. The pack renderer's `frameMs` was
+     previously `timeSeconds * 1000` (seconds since renderer creation) and
+     reported ~11.6 s for a 6 ms frame; it now measures the actual frame,
+     reports `renderWidth/renderHeight/renderScale`, and deletes cached
+     ping-pong FBOs once per frame instead of after every pass. The raytrace
+     shader caps DDA at 24 steps during preview (96 at rest) and scales its
+     viewport. The voxel probe's animated glowstone/lava ticks at 80 ms, so
+     idle animation caps on-demand frames at ~12 FPS on software GL; adaptive
+     preview scaling plus the 0.2 bucket lifted a BSL drag preview from 0.4
+     FPS to ~4 FPS on this SwiftShader host, while hardware renders stay at
+     full resolution because the first fast frames never enter adaptation.
+     `--` pack archive and scratch files remain under ignored `out/`.
 
 ## Retained textured-plane runtime
 

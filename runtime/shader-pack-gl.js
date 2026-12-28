@@ -146,8 +146,13 @@ function projectionFor(camera, width, height) {
   const fov = Math.max(1, Math.min(179, Number(camera?.fov) || 60));
   const tan = Math.tan((fov * Math.PI) / 360);
   const aspect = w / h;
-  const sx = 1 / (tan * aspect);
-  const sy = 1 / tan;
+  // This engine's camera fov is horizontal (engine/src/camera.js):
+  //   focal = (width / 2) / tan(fov / 2)
+  // so NDC x = view.x / (tan * z), NDC y = aspect * view.y / (tan * z).
+  // Using the textbook vertical-FOV factors here rendered packs at 1/aspect
+  // scale about the screen centre, so a clicked block landed somewhere else.
+  const sx = 1 / tan;
+  const sy = aspect / tan;
   const sz = -(far + near) / (far - near);
   const tz = (-2 * far * near) / (far - near);
   return [
@@ -1178,10 +1183,14 @@ export function createShaderPackRenderer(gl) {
     }
     currentPack = packRequest.pack;
     const texturesMap = packRequest.textures || null;
+    const frameStarted = performance.now();
     frame += 1;
     if (!startTime) startTime = performance.now();
-    const widthValue = Math.max(1, Math.round(params.width || 1));
-    const heightValue = Math.max(1, Math.round(params.height || 1));
+    const outputWidth = Math.max(1, Math.round(params.width || 1));
+    const outputHeight = Math.max(1, Math.round(params.height || 1));
+    const renderScale = Math.max(0.2, Math.min(1, Number(params.renderScale) || 1));
+    const widthValue = Math.max(1, Math.round(outputWidth * renderScale));
+    const heightValue = Math.max(1, Math.round(outputHeight * renderScale));
     ensureTargetsSize(widthValue, heightValue, texturesMap);
     if (!noiseTexture) noiseTexture = createProceduralNoise();
     const view = params.view || IDENTITY;
@@ -1197,8 +1206,11 @@ export function createShaderPackRenderer(gl) {
       drawCalls: 0,
       shadowDraws: 0,
       shadowSize: SHADOW_SIZE,
-      width: widthValue,
-      height: heightValue,
+      width: outputWidth,
+      height: outputHeight,
+      renderWidth: widthValue,
+      renderHeight: heightValue,
+      renderScale,
       worldScale: ctx.worldScale,
       atlas: { cols: ctx.atlas.cols, rows: ctx.atlas.rows },
     };
@@ -1333,25 +1345,26 @@ export function createShaderPackRenderer(gl) {
         entry.front = entry.back;
         entry.back = temp;
       }
-      // Any geometry FBO or pass FBO cached against the old texture needs to
-      // be rebuilt next frame; rebuild lazily by deleting them here.
-      for (const [k, value] of geometryFbos) {
-        gl.deleteFramebuffer(value);
-        geometryFbos.delete(k);
-      }
-      for (const [k, value] of passFbos) {
-        gl.deleteFramebuffer(value);
-        passFbos.delete(k);
-      }
       lastInfo.passes.push(passName);
       lastInfo.programs.push(passName);
+    }
+    // FBOs cache texture attachments; ping-pong swaps invalidate them, so
+    // rebuild them once per frame rather than deleting/recreating after every
+    // pass.
+    for (const [k, value] of geometryFbos) {
+      gl.deleteFramebuffer(value);
+      geometryFbos.delete(k);
+    }
+    for (const [k, value] of passFbos) {
+      gl.deleteFramebuffer(value);
+      passFbos.delete(k);
     }
     gl.bindVertexArray(null);
     gl.disable(gl.DEPTH_TEST);
     gl.depthMask(false);
     gl.useProgram(null);
 
-    lastInfo.frameMs = ctx.timeSeconds * 1000;
+    lastInfo.frameMs = performance.now() - frameStarted;
     return { ok: true, drawCalls: lastInfo.drawCalls, frameMs: lastInfo.frameMs, info: lastInfo };
   }
 

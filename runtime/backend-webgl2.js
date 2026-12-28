@@ -142,6 +142,20 @@ const FRAGMENT_LIT_SOURCE = `#version 300 es
 // camera and rebuilding the mesh per camera frame would defeat the retained
 // path. The projection math is identical to the textured-quad program,
 // including keeping the perspective divide in w.
+const BLIT_VERTEX_SOURCE = `#version 300 es
+  layout(location = 0) in vec2 a_position;
+  out vec2 v_uv;
+  void main() {
+    v_uv = a_position;
+    gl_Position = vec4(a_position * 2.0 - 1.0, 0.0, 1.0);
+  }`;
+const BLIT_FRAGMENT_SOURCE = `#version 300 es
+  precision highp float;
+  uniform sampler2D u_texture;
+  in vec2 v_uv;
+  out vec4 outColor;
+  void main() { outColor = texture(u_texture, v_uv); }`;
+
 const MESH_VERTEX_SOURCE = `#version 300 es
   layout(location = 0) in vec3 a_position;
   layout(location = 1) in vec3 a_normal;
@@ -166,7 +180,7 @@ const MESH_VERTEX_SOURCE = `#version 300 es
   out vec2 v_matuv;
   out vec4 v_color;
   out vec2 v_bary;
-  out vec2 v_voxel;
+  flat out vec2 v_voxel;
   out vec3 v_local;
   out vec3 v_local_normal;
 
@@ -241,7 +255,7 @@ const MESH_LIT_VERTEX_SOURCE = `#version 300 es
   out vec2 v_matuv;
   out vec4 v_color;
   out vec2 v_bary;
-  out vec2 v_voxel;
+  flat out vec2 v_voxel;
   out vec3 v_local;
   out vec3 v_local_normal;
   out vec3 v_light;
@@ -335,12 +349,13 @@ function meshFragmentSource(mode, lit = false) {
   uniform int u_rt_enabled;
   uniform int u_rt_shadows;
   uniform int u_rt_reflections;
+  uniform int u_rt_preview;
   uniform sampler3D u_rt_volume;
   uniform vec3 u_rt_dims;
   uniform vec3 u_rt_light_dir;
   uniform mat4 u_rt_inv_model;
   in vec2 v_bary;
-  in vec2 v_voxel;
+  flat in vec2 v_voxel;
   in vec3 v_local;
   in vec3 v_local_normal;
   in vec3 v_world;
@@ -380,7 +395,9 @@ function meshFragmentSource(mode, lit = false) {
       absD.x < 1e-5 ? 1e9 : (nextBoundary.x - pos.x) / d.x,
       absD.y < 1e-5 ? 1e9 : (nextBoundary.y - pos.y) / d.y,
       absD.z < 1e-5 ? 1e9 : (nextBoundary.z - pos.z) / d.z);
+    int maxSteps = u_rt_preview == 1 ? 24 : 96;
     for (int i = 0; i < 96; i++) {
+      if (i >= maxSteps) break;
       bool inside = cell.x >= 0 && cell.y >= 0 && cell.z >= 0
         && cell.x < dims.x && cell.y < dims.y && cell.z < dims.z;
       if (!inside) {
@@ -453,7 +470,7 @@ function meshFragmentSource(mode, lit = false) {
   uniform float u_voxel_alpha_mode;
   uniform sampler2DArray u_voxel_textures;
   in vec2 v_bary;
-  in vec2 v_voxel;
+  flat in vec2 v_voxel;
   in vec3 v_local;
   in vec3 v_local_normal;
   in vec3 v_world;
@@ -676,6 +693,7 @@ export function createWebGL2Backend(canvas, options = {}) {
       rayEnabled: gl.getUniformLocation(program, 'u_rt_enabled'),
       rayShadows: gl.getUniformLocation(program, 'u_rt_shadows'),
       rayReflections: gl.getUniformLocation(program, 'u_rt_reflections'),
+      rayPreview: gl.getUniformLocation(program, 'u_rt_preview'),
       rayVolume: gl.getUniformLocation(program, 'u_rt_volume'),
       rayDims: gl.getUniformLocation(program, 'u_rt_dims'),
       rayLightDir: gl.getUniformLocation(program, 'u_rt_light_dir'),
@@ -741,6 +759,8 @@ export function createWebGL2Backend(canvas, options = {}) {
   gl.clearColor(clear[0], clear[1], clear[2], clear[3]);
 
   const state = { drawCalls: 0, frameMs: 0, bakeMs: 0, raytracing: null };
+  let previewTarget = null;
+  let blitProgramEntry = null;
 
   // One VAO + VBO per extrusion band. The buffer is reused across depth-drag
   // rebuilds (bufferData replaces the contents) because a drag rebuilds the
@@ -941,6 +961,41 @@ export function createWebGL2Backend(canvas, options = {}) {
     return record;
   }
 
+  function ensurePreviewTarget(width, height) {
+    if (previewTarget && previewTarget.width === width && previewTarget.height === height) return previewTarget;
+    if (previewTarget) {
+      gl.deleteFramebuffer(previewTarget.fbo);
+      gl.deleteRenderbuffer(previewTarget.depth);
+      gl.deleteTexture(previewTarget.texture);
+      previewTarget = null;
+    }
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const depth = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, width, height);
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+    previewTarget = { fbo, texture, depth, width, height };
+    return previewTarget;
+  }
+
+  function ensureBlitProgram() {
+    if (blitProgramEntry) return blitProgramEntry;
+    const program = linkProgram(BLIT_VERTEX_SOURCE, BLIT_FRAGMENT_SOURCE);
+    blitProgramEntry = { program, texture: gl.getUniformLocation(program, 'u_texture') };
+    return blitProgramEntry;
+  }
+
   function deleteMesh(resource) {
     if (!resource) return;
     gl.deleteBuffer(resource.buffer);
@@ -1056,14 +1111,14 @@ export function createWebGL2Backend(canvas, options = {}) {
     return null;
   }
 
-  function render({ objects, view, camera, width, height, viewport = null, flipY = false, clearColor = null, lighting = null, cameraPos = null, depthTest = false, shaderPack = null, voxelTextures = null, raytracing = null }) {
+  function render({ objects, view, camera, width, height, viewport = null, flipY = false, clearColor = null, lighting = null, cameraPos = null, depthTest = false, shaderPack = null, voxelTextures = null, raytracing = null, renderScale = 1 }) {
     const started = performance.now();
     if (shaderPack?.pack) {
       if (!shaderPackRenderer) shaderPackRenderer = createShaderPackRenderer(gl);
       try {
         const packed = shaderPackRenderer.render({
           objects, view, camera, width, height, viewport, flipY, clearColor,
-          lighting, cameraPos, voxelTextures, shaderPack,
+          lighting, cameraPos, voxelTextures, shaderPack, renderScale,
         });
         if (packed?.ok) {
           packState.info = packed.info || null;
@@ -1091,10 +1146,21 @@ export function createWebGL2Backend(canvas, options = {}) {
     if (Array.isArray(clearColor) && clearColor.length >= 4) {
       gl.clearColor(Number(clearColor[0]) || 0, Number(clearColor[1]) || 0, Number(clearColor[2]) || 0, Number(clearColor[3]) || 0);
     }
-    if (viewport) {
-      gl.viewport(viewport.x ?? 0, viewport.y ?? 0, viewport.width ?? viewport.w, viewport.height ?? viewport.h);
+    const requestedScale = Math.max(0.2, Math.min(1, Number(renderScale) || 1));
+    const usingRayPreview = Boolean(raytracing?.enabled) && requestedScale < 0.999;
+    const renderWidth = usingRayPreview ? Math.max(1, Math.round(width * requestedScale)) : width;
+    const renderHeight = usingRayPreview ? Math.max(1, Math.round(height * requestedScale)) : height;
+    if (usingRayPreview) {
+      const target = ensurePreviewTarget(renderWidth, renderHeight);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
+      gl.viewport(0, 0, renderWidth, renderHeight);
     } else {
-      gl.viewport(0, 0, width, height);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      if (viewport) {
+        gl.viewport(viewport.x ?? 0, viewport.y ?? 0, viewport.width ?? viewport.w, viewport.height ?? viewport.h);
+      } else {
+        gl.viewport(0, 0, width, height);
+      }
     }
     // The band mesh uses the depth test, so the depth buffer must be reset with
     // the colour buffer each frame. gl.clear honours depthMask: leaving it
@@ -1104,8 +1170,8 @@ export function createWebGL2Backend(canvas, options = {}) {
     gl.colorMask(true, true, true, true);
     gl.disable(gl.CULL_FACE);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    const focal = width / (2 * Math.tan((camera.fov * Math.PI) / 360));
-    const orthoScale = height / Math.max(camera.orthoHeight, 1e-6);
+    const focal = renderWidth / (2 * Math.tan((camera.fov * Math.PI) / 360));
+    const orthoScale = renderHeight / Math.max(camera.orthoHeight, 1e-6);
     const preparedLighting = lightingUniforms(lighting);
     const raytraceRequested = Boolean(raytracing?.enabled);
     const rtShadows = raytraceRequested && raytracing.shadows !== false;
@@ -1137,7 +1203,7 @@ export function createWebGL2Backend(canvas, options = {}) {
       const targetUniforms = isMesh ? meshEntry.uniforms : (useLit ? litUniforms : uniforms);
       gl.useProgram(target);
       gl.uniformMatrix4fv(targetUniforms.view, false, new Float32Array(view));
-      gl.uniform2f(targetUniforms.viewport, width, height);
+      gl.uniform2f(targetUniforms.viewport, renderWidth, renderHeight);
       gl.uniform1f(targetUniforms.focal, focal);
       gl.uniform1f(targetUniforms.orthoScale, orthoScale);
       gl.uniform1i(targetUniforms.ortho, camera.lens === 'orthographic' ? 1 : 0);
@@ -1273,6 +1339,7 @@ export function createWebGL2Backend(canvas, options = {}) {
           if (meshUniforms.rayEnabled != null) gl.uniform1i(meshUniforms.rayEnabled, rayTexture ? 1 : 0);
           if (meshUniforms.rayShadows != null) gl.uniform1i(meshUniforms.rayShadows, rayTexture && rtShadows ? 1 : 0);
           if (meshUniforms.rayReflections != null) gl.uniform1i(meshUniforms.rayReflections, rayTexture && rtReflections ? 1 : 0);
+          if (meshUniforms.rayPreview != null) gl.uniform1i(meshUniforms.rayPreview, Number(renderScale) < 0.999 ? 1 : 0);
           if (meshUniforms.rayDims != null) gl.uniform3fv(meshUniforms.rayDims, rayTexture ? [rayTexture.width, rayTexture.height, rayTexture.depth] : [0, 0, 0]);
           if (meshUniforms.rayLightDir != null) gl.uniform3fv(meshUniforms.rayLightDir, rayLightDir);
           if (meshUniforms.rayInvModel != null) {
@@ -1332,6 +1399,25 @@ export function createWebGL2Backend(canvas, options = {}) {
       state.drawCalls += 1;
     }
     gl.bindVertexArray(null);
+    if (usingRayPreview && previewTarget) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      const vp = viewport || { x: 0, y: 0, width, height };
+      gl.viewport(vp.x ?? 0, vp.y ?? 0, vp.width ?? vp.w ?? width, vp.height ?? vp.h ?? height);
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.BLEND);
+      gl.disable(gl.CULL_FACE);
+      gl.depthMask(false);
+      gl.colorMask(true, true, true, true);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      const blit = ensureBlitProgram();
+      gl.useProgram(blit.program);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, previewTarget.texture);
+      gl.uniform1i(blit.texture, 0);
+      gl.bindVertexArray(vao);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      gl.bindVertexArray(null);
+    }
     gl.disable(gl.DEPTH_TEST);
     gl.depthMask(false);
     gl.useProgram(program);
@@ -1379,6 +1465,16 @@ export function createWebGL2Backend(canvas, options = {}) {
       rayVolumes.clear();
       if (dummyRayVolume) gl.deleteTexture(dummyRayVolume);
       dummyRayVolume = null;
+      if (previewTarget) {
+        gl.deleteFramebuffer(previewTarget.fbo);
+        gl.deleteRenderbuffer(previewTarget.depth);
+        gl.deleteTexture(previewTarget.texture);
+        previewTarget = null;
+      }
+      if (blitProgramEntry) {
+        gl.deleteProgram(blitProgramEntry.program);
+        blitProgramEntry = null;
+      }
       if (shaderPackRenderer) {
         shaderPackRenderer.dispose();
         shaderPackRenderer = null;

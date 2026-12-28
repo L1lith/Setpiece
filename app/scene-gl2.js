@@ -1366,7 +1366,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     return { ok: true, objects };
   }
 
-  function render({ entries, camera, width, height, viewport = null, style = 'editor', clearColor = null, lighting = null, voxelTextures = null, shaderPack = null, raytracing = null }) {
+  function render({ entries, camera, width, height, viewport = null, style = 'editor', clearColor = null, lighting = null, voxelTextures = null, shaderPack = null, raytracing = null, renderScale = 1 }) {
     if (camera.type === 'fisheye' || camera.nearClip === false) {
       return { ok: false, reason: 'fisheye' };
     }
@@ -1406,6 +1406,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       shaderPack,
       voxelTextures,
       raytracing,
+      renderScale,
     });
     lastRaytracing = result.raytracing || null;
     lastBackendMs = Number(result.frameMs) || 0;

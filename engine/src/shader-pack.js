@@ -127,17 +127,16 @@ uniform vec2 u_pack_atlas_grid;
   float packEmission = mod(floor(packFlags / 128.0), 16.0);
   float packSkyLevel = mod(floor(packFlags / 524288.0), 16.0);
   float packMaterialCode = mod(floor(packFlags / 32768.0), 16.0);
-  vec2 packGrid = max(u_pack_atlas_grid, vec2(1.0));
-  float packCol = mod(packTile, packGrid.x);
-  float packRow = floor(packTile / packGrid.x);
-  vec2 packFrac = clamp(fract(st_attr_uv), 0.0015, 0.9985);
-  vec2 packAtlasUv = (vec2(packCol, packRow) + packFrac) / packGrid;
+  // Keep the raw (possibly greedy-merged, >1) voxel UV here. The fragment
+  // shader's atlas helper wraps it per cell and selects the atlas layer; doing
+  // fract() in the vertex shader collapses every integer cell corner to 0 and
+  // made the whole block sample one texel of the atlas.
+  st_packTile = packTile;
   vec3 packColor = packTile < -0.5 ? st_attr_color.rgb : (packTint > 0.5 ? st_attr_color.rgb : vec3(1.0));
-  vec2 packUv0 = packTile >= -0.5 ? packAtlasUv : vec2(0.5, 0.5);
   a_pack_vertex = vec4(st_attr_pos, 1.0);
   a_pack_normal = st_attr_normal;
   a_pack_color = vec4(packColor, 1.0);
-  a_pack_uv0 = vec4(packUv0, 0.0, 0.0);
+  a_pack_uv0 = vec4(st_attr_uv, 0.0, 0.0);
   a_pack_uv1 = vec4(((max(packBlockLevel, packEmission) * 16.0 + 8.0) / 256.0), ((packSkyLevel * 16.0 + 8.0) / 256.0), 0.0, 0.0);
   float packEntity = 0.0;
   if (packMaterialCode == 4.0) packEntity = 15300.0;
@@ -1720,6 +1719,67 @@ function insertBeforeMainEnd(code, snippet) {
   return code;
 }
 
+function replacePackSamplerCalls(code, sampler, helper) {
+  const re = new RegExp(`\\btexture\\s*\\(\\s*${sampler}\\s*,`, 'g');
+  let out = '';
+  let last = 0;
+  let match;
+  while ((match = re.exec(code))) {
+    const start = match.index;
+    const open = code.indexOf('(', start);
+    if (open < 0) break;
+    let depth = 1;
+    let i = open + 1;
+    while (i < code.length && depth > 0) {
+      const ch = code[i];
+      if (ch === '(') depth += 1;
+      else if (ch === ')') depth -= 1;
+      i += 1;
+    }
+    if (depth !== 0) break;
+    const comma = code.indexOf(',', open + 1);
+    if (comma < 0 || comma >= i) break;
+    const args = code.slice(comma + 1, i - 1).trim();
+    out += code.slice(last, start) + `${helper}(${sampler}, ${args})`;
+    last = i;
+    re.lastIndex = i;
+  }
+  return out + code.slice(last);
+}
+
+// Voxel faces in this engine carry raw tile-local/greedy-merged UVs and the
+// texture-array layer index separately. Packs expect a single sampler2D
+// (gtexture / texture), so we sample the pack's atlas in the fragment stage:
+// wrapping fract(uv) per fragment repeats the tile correctly across a merged
+// greedy quad, while the flat layer index picks the atlas cell. Doing fract()
+// per vertex collapsed integer cell corners (0 and 1 both -> 0). The helper is
+// placed at the very top of the fragment source because some packs (Solas)
+// sample the atlas in helper functions defined before main().
+function injectVoxelAtlasSampling(code) {
+  const declarationsOnly = code
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/\/\/[^\n]*/g, ' ');
+  const samplers = ['st_texture', 'gtexture'].filter((name) => (
+    new RegExp(`\\buniform\\s+sampler2D\\s+[^;]*\\b${name}\\b`).test(declarationsOnly)
+  ));
+  if (!samplers.length) return code;
+  let result = code;
+  for (const sampler of samplers) {
+    result = replacePackSamplerCalls(result, sampler, 'st_packSampleAtlas');
+  }
+  const helper = `flat in float st_packTile;
+uniform vec2 u_pack_atlas_grid;
+vec4 st_packSampleAtlas(sampler2D atlas, vec2 uv) {
+  if (st_packTile < -0.5) return vec4(1.0);
+  vec2 stGrid = max(u_pack_atlas_grid, vec2(1.0));
+  vec2 stCell = vec2(mod(st_packTile, stGrid.x), floor(st_packTile / stGrid.x));
+  vec2 stFrac = clamp(fract(uv), 0.0015, 0.9985);
+  return texture(atlas, (stCell + stFrac) / stGrid);
+}
+`;
+  return `${helper}${result}`;
+}
+
 export function translateShaderPackSource(source, {
   stage = 'fragment',
   pack = null,
@@ -1748,6 +1808,9 @@ export function translateShaderPackSource(source, {
     .replace(/\bworldTime\s*\*/g, 'float(worldTime) *');
   replaced.code = hoistGlobalInitializers(replaced.code);
   replaced.code = coerceLegacyNumbers(replaced.code);
+  if (stage === 'fragment' && inputMode === 'voxel') {
+    replaced.code = injectVoxelAtlasSampling(replaced.code);
+  }
   if (stage === 'fragment' && alphaTest) {
     // Minecraft applies an alpha cutout test outside the pack shader; without
     // it an SVG quad's transparent pixels write opaque sky/black. Do it after
@@ -1771,6 +1834,7 @@ export function translateShaderPackSource(source, {
       'precision highp sampler2DShadow;',
       'precision highp sampler3D;',
       mode.attrs,
+      inputMode === 'voxel' ? 'flat out float st_packTile;' : '',
       LEGACY_UNIFORMS,
       mode.uniforms,
       'vec4 st_ftransform() {',
@@ -1841,7 +1905,7 @@ export function translateShaderPackProgram(pack, name, {
   try {
     vertex = translateShaderPackSource(pack.readText(vertexPath), { stage: 'vertex', pack, entryPath: vertexPath, defines, inputMode });
     fragment = translateShaderPackSource(pack.readText(fragmentPath), {
-      stage: 'fragment', pack, entryPath: fragmentPath, defines,
+      stage: 'fragment', pack, entryPath: fragmentPath, defines, inputMode,
       alphaTest: inputMode !== 'fullscreen',
     });
   } catch (error) {
