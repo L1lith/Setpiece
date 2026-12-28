@@ -198,6 +198,15 @@ export function defaultWorldSection() {
       reflections: true,
       shadows: true,
     },
+    dayNight: {
+      // Minecraft tick convention: 0 = 06:00 sunrise, 6000 = noon,
+      // 12000 = 18:00 sunset, 18000 = midnight. Cycle length is real seconds
+      // per full 24000-tick day when automatic cycling is on.
+      time: 6000,
+      autoCycle: false,
+      frozen: false,
+      cycleSeconds: 120,
+    },
   };
 }
 
@@ -208,6 +217,7 @@ function normalizeWorldSection(world = {}) {
   const lights = Array.isArray(lighting.lights) ? lighting.lights : [];
   const shaderPack = world && typeof world.shaderPack === 'object' ? world.shaderPack : {};
   const raytracing = world && typeof world.raytracing === 'object' ? world.raytracing : {};
+  const dayNight = world && typeof world.dayNight === 'object' ? world.dayNight : {};
   const legacyIntensity = Math.max(0, finiteNumber(hdri.intensity, base.hdri.intensity));
   const lightingIntensity = hdri.lightingIntensity == null
     ? legacyIntensity
@@ -259,6 +269,12 @@ function normalizeWorldSection(world = {}) {
       enabled: Boolean(raytracing.enabled),
       reflections: raytracing.reflections !== false,
       shadows: raytracing.shadows !== false,
+    },
+    dayNight: {
+      time: ((finiteNumber(dayNight.time, base.dayNight.time) % 24000) + 24000) % 24000,
+      autoCycle: Boolean(dayNight.autoCycle),
+      frozen: Boolean(dayNight.frozen),
+      cycleSeconds: Math.max(1, Math.min(86400, finiteNumber(dayNight.cycleSeconds, base.dayNight.cycleSeconds))),
     },
   };
 }

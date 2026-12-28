@@ -14,6 +14,8 @@ import {
   sampleVoxelCellLight,
   sampleVoxelFaceVertexLight,
   voxelBlockLightRgb,
+  VOXEL_MATERIAL_GENERAL,
+  VOXEL_MATERIAL_FOLIAGE,
   VOXEL_MATERIAL_LAVA,
   VOXEL_MATERIAL_EMISSIVE,
   VOXEL_MATERIAL_CANDLE,
@@ -90,7 +92,12 @@ check('material codes cover lava, emissive and candle families', () => {
   assert.equal(voxelBlockMaterialCode({ value: 'minecraft:lava' }), VOXEL_MATERIAL_LAVA);
   assert.equal(voxelBlockMaterialCode({ value: 'minecraft:glowstone' }), VOXEL_MATERIAL_EMISSIVE);
   assert.equal(voxelBlockMaterialCode({ value: 'minecraft:campfire' }), VOXEL_MATERIAL_CANDLE);
-  assert.equal(voxelBlockMaterialCode({ value: 'minecraft:stone' }), 0);
+  assert.equal(voxelBlockMaterialCode({ value: 'minecraft:stone' }), VOXEL_MATERIAL_GENERAL);
+  // BSL's foliage material boosts diffuse 1.8x and forces plant normals. A
+  // grass block uses general shading; only actual plants/flowers are foliage.
+  assert.equal(voxelBlockMaterialCode({ value: 'minecraft:grass_block' }), VOXEL_MATERIAL_GENERAL);
+  assert.equal(voxelBlockMaterialCode({ value: 'minecraft:short_grass' }), VOXEL_MATERIAL_FOLIAGE);
+  assert.equal(voxelBlockMaterialCode({ value: 'minecraft:poppy' }), VOXEL_MATERIAL_FOLIAGE);
 });
 
 // A 9x3x9 room: stone floor, air above, one torch on the floor centre.
@@ -234,6 +241,36 @@ check('no light field leaves flags light-free and cheap', () => {
       assert.equal(decoded.skyLevel, 0);
     }
   }
+});
+
+check('grouped model meshes keep packed sky/material bits and sample outside air', () => {
+  assert.equal(sampleVoxelCellLight(createVoxelLightField({ dimensions: [2, 2, 2], cellSize: 1, palette: ['minecraft:stone'], cells: [{ x: 0, y: 0, z: 0, c: 0 }] }, [tableEntry('minecraft:stone')], { sky: true }), -1, 1, 0).sky, 15);
+  assert.equal(sampleVoxelCellLight(createVoxelLightField({ dimensions: [2, 2, 2], cellSize: 1, palette: ['minecraft:stone'], cells: [{ x: 0, y: 0, z: 0, c: 0 }] }, [tableEntry('minecraft:stone')], { sky: true }), 0, -1, 0).sky, 0);
+  const modelEntry = {
+    ...tableEntry('minecraft:grass_block', { fullCube: false }),
+    fullCube: false,
+    renderType: 'opaque',
+    materialCode: VOXEL_MATERIAL_EMISSIVE,
+    model: { stateProperties: {}, fullCube: false },
+    quads: [
+      { normal: [0, 1, 0], positions: [[0, 1, 0], [1, 1, 0], [0, 1, 1], [1, 1, 1]], uvs: [[0, 0], [1, 0], [0, 1], [1, 1]], tile: 0, tint: null, face: 'top' },
+      { normal: [-1, 0, 0], positions: [[0, 1, 0], [0, 1, 1], [0, 0, 0], [0, 0, 1]], uvs: [[0, 0], [1, 0], [0, 1], [1, 1]], tile: 1, tint: null, face: 'left' },
+    ],
+  };
+  const volume = { dimensions: [2, 2, 2], cellSize: 1, palette: ['minecraft:grass_block'], cells: [{ x: 1, y: 0, z: 1, c: 0 }, { x: 0, y: 0, z: 1, c: 0 }] };
+  const field = createVoxelLightField(volume, [modelEntry], { sky: true });
+  const meshed = voxelMeshGroups(volume, { blockTable: [modelEntry], lightField: field });
+  const group = meshed.groups[0];
+  assert.ok(group.flags instanceof Uint32Array, 'grouped flags must be Uint32Array, not truncated Uint8Array');
+  let topSky = 0;
+  let material = 0;
+  for (let i = 0; i < group.vertexCount; i++) {
+    const decoded = decodeVoxelFlags(group.flags[i]);
+    material = Math.max(material, decoded.materialCode);
+    if (group.normals[i * 3 + 1] > 0.5) topSky = Math.max(topSky, decoded.skyLevel);
+  }
+  assert.equal(topSky, 15, 'model top faces sample sky air in front of the face');
+  assert.equal(material, VOXEL_MATERIAL_EMISSIVE, 'material bits above bit 7 survive grouping');
 });
 
 check('deterministic across runs', () => {

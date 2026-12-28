@@ -3767,7 +3767,7 @@ Each of these was a real bug. Do not reintroduce them.
      those flags in the lit vertex shader and adds block light + emission;
      non-voxel objects receive voxel emitters through the ordinary lighting
      emitter list, capped by `baseLightCount` so voxel meshes do not double-count
-     their own field. `tools/voxel-light-check.mjs` (12 assertions) pins the
+     their own field. `tools/voxel-light-check.mjs` (13 assertions) pins the
      emission table, stateful blocks, colours/materials, BFS falloff and
      occlusion, sky fill, packed flags, mesher sampling and deterministic output;
      `tools/shader-pack-check.mjs` verifies the live voxel frame changes when
@@ -3805,11 +3805,13 @@ Each of these was a real bug. Do not reintroduce them.
      (54 programs across the BSL/Solas smoke test; 11 draw calls each in the
      scene editor), and both produce visible lit logo and voxel frames; those
      archives stay under ignored `out/shader-packs/` and are never committed.
-     `tools/shader-pack-check.mjs` (43 assertions) generates a synthetic
+     `tools/shader-pack-check.mjs` (61 assertions) generates a synthetic
      OptiFine-style pack, uploads it through the real `#world-shader-pack-file`
      input, verifies the conditional pass chain, saves the `application/zip`
      asset into `scene.json` + `assets/` and reloads it, and confirms the
-     uploaded pack survives project round-trip.
+     uploaded pack survives project round-trip. It also covers the
+     custom-uniform evaluator, day/night scrubber/cycle/freeze controls, pack
+     time uniforms and sky change, and day/night persistence.
 
 231. **Ray tracing is opt-in deterministic voxel DDA in WebGL2, off by default.**
      `world.raytracing` defaults `{ enabled:false, reflections:true, shadows:true }`
@@ -3893,6 +3895,60 @@ Each of these was a real bug. Do not reintroduce them.
      FPS to ~4 FPS on this SwiftShader host, while hardware renders stay at
      full resolution because the first fast frames never enter adaptation.
      `--` pack archive and scratch files remain under ignored `out/`.
+
+235. **Grouped voxel flags are 32-bit, and model faces sample the air in
+     front.** `voxelMeshGroups` writes packed vertex flags through
+     `finishGroup`, which used `new Uint8Array(group.flags)`. That truncated
+     block-light, emission, material and sky bits above bit 7, so every
+     grouped voxel mesh (grass/snow full-cube models with overlays, cutout and
+     translucent groups) sent sky 0 to a shader pack and rendered black under
+     BSL/Solas even while a plain stone cube on the fast path was lit. Groups
+     now store a Uint32Array, and `packVoxelGroupAttributes` keeps the full
+     value. Model-path faces also sampled the opaque cell itself via
+     `lightCellVertex`; faces lying on the cell boundary now sample the four
+     air cells in front with `sampleVoxelFaceVertexLight`, partial model quads
+     keep cell light. Sampling a field coordinate outside the sparse volume is
+     treated as open sky air when above the field floor (sky 15) and dark
+     below it, because side faces on the volume edge otherwise averaged
+     out-of-range cells as sky 0 and stayed black even after the flag fix.
+     `grass_block` is also general material 0, not BSL foliage: mat 1 boosts
+     diffuse 1.8x and forces plant normals, which made sunlit grass neon mint.
+     `short_grass`, flowers and saplings keep material 1. `voxel-light-check`
+     (13 assertions) pins a Uint32 grouped mesh with sky 15 on model top faces,
+     material bits surviving grouping, and the open-air out-of-bounds sample.
+
+236. **Day/night is a persisted world setting evaluated by pack properties.**
+     `world.dayNight` holds `{ time, autoCycle, frozen, cycleSeconds }` with
+     `time` in Minecraft ticks (0 = 06:00 sunrise, 6000 = noon, 12000 = 18:00
+     sunset, 18000 = midnight), default noon, cycle off, 120 s per day. The
+     World popover's Day / Night section has a time scrubber with an HH:MM
+     clock, cycle length, Automatic time cycle and Freeze time. Scrubbing
+     keeps undoing stable (no history entry per input tick), toggles record one
+     entry, `frozen` pauses an enabled cycle without clearing `autoCycle`, and
+     the rAF cycle loop advances time only in Rendered mode. Time is saved in
+     scene.json and restored by project/bundle load and undo.
+     Shader packs receive `worldTime` and `sunAngle = time / 24000`; the new
+     `evaluatePackCustomUniforms` evaluates `variable.*` / `uniform.*`
+     expressions from shaders.properties in order (`frac`, `if`, `clamp`,
+     `max`, `sin`, ...) so BSL and Solas derive their own `timeAngle`,
+     `timeBrightness` and `shadowFade` instead of a hardcoded noon. The BSL
+     formula gives timeAngle 0.25/brightness 1 at noon, 0.53185/0 at sunset,
+     0.75/0 at midnight and 0.96815/0 at sunrise. The shadow map uses the same
+     smoothed `timeAngle`, `sunPathRotation = -40` (both packs' overworld
+     default) and flips to the moon at night so the sun direction moves with
+     the clock; the fallback sky shader renders a daylight/night gradient,
+     twilight horizon, sun disc during day and moon disc at night. The
+     backend must forward `shaderPack.time` to `shaderPackRenderer.render`
+     (the first wiring passed the request object without the top-level time
+     and every frame stayed at noon). Time state is reported in
+     `worldState().dayNight` / `measure().world` and via
+     `setDayNight()/dayNightState()`. Scrub to 18:00 on a grass platform to see
+     warm twilight, to 00:00 for a dark moonlit scene, and to 09:00/15:00 for
+     direct sunlight on side faces; a sunlit top at noon is daylight, not
+     emission. `tools/shader-pack-check.mjs` (61 assertions) covers the
+     evaluator's four key times, scrubber labels, pack uniform/sky change,
+     automatic advancement, Freeze stopping it, and project round-trip;
+     `tools/voxel-light-check.mjs` pins the grouped-flag regression.
 
 ## Retained textured-plane runtime
 

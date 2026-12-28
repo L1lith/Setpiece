@@ -1118,7 +1118,7 @@ export function createWebGL2Backend(canvas, options = {}) {
       try {
         const packed = shaderPackRenderer.render({
           objects, view, camera, width, height, viewport, flipY, clearColor,
-          lighting, cameraPos, voxelTextures, shaderPack, renderScale,
+          lighting, cameraPos, voxelTextures, shaderPack, renderScale, time: shaderPack.time,
         });
         if (packed?.ok) {
           packState.info = packed.info || null;

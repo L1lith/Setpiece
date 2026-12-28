@@ -24,6 +24,7 @@ import {
   VOXEL_MATERIAL_SHIFT,
   packVoxelVertexLight,
   sampleVoxelCellLight,
+  sampleVoxelFaceVertexLight,
   sampleVoxelFaceIndexVertexLight,
   sampleVoxelGridVertexLight,
   voxelBlockLightInfo,
@@ -1721,7 +1722,11 @@ function finishGroup(group) {
     uvs: new Float32Array(group.uvs),
     barys: new Float32Array(group.barys),
     tileIndices: new Float32Array(group.tileIndices),
-    flags: new Uint8Array(group.flags),
+    // Packed flags carry block light, emission, colour, material and sky in
+    // bits 3..22. Uint8Array truncated them at bit 7, which made every grouped
+    // mesh (grass/snow full-cube models, cutout/translucent blocks) black under
+    // BSL/Solas: the pack lightmap read sky=0 for every vertex.
+    flags: new Uint32Array(group.flags),
     edgeMasks: new Uint32Array(group.masks),
     vertexCount,
     faces: group.faces,
@@ -2218,7 +2223,25 @@ export function voxelMeshGroups(volume, options = {}) {
         }
         const color = quad.tint || entry.color || [1, 1, 1];
         const baseFlags = (quad.tile >= 0 ? 1 : 0) | (quad.tint ? 4 : 0) | staticLightBitsForRender(entry);
-        const flags = lightCellVertex(baseFlags, lightField, cell);
+        // A full-cube model face lies on the cell boundary: sample the air cell
+        // in front of it like a fast cube face. Sampling the opaque cell itself
+        // returned sky/block light 0, making model-textured cubes (grass, snow,
+        // anything with an overlay) render black under BSL/Solas while plain
+        // stone on the fast path stayed lit. Partial model quads keep cell light.
+        const boundaryFace = Math.abs(normal[axis]) > 0.5
+          && quad.positions.every((p) => Math.abs(p[axis] - edge) < 1e-4);
+        const hasLight = Boolean(lightField && (lightField.levels || lightField.skyLevels));
+        const vertexFlags = quad.positions.map((p) => {
+          if (!hasLight) return baseFlags;
+          const light = boundaryFace
+            ? sampleVoxelFaceVertexLight(lightField, cell.x, cell.y, cell.z, normal, p)
+            : sampleVoxelCellLight(lightField, cell.x, cell.y, cell.z);
+          return packVoxelVertexLight(baseFlags, {
+            blockLevel: light.level,
+            colorIndex: light.color,
+            skyLevel: light.sky,
+          });
+        });
         const points = quad.positions.map((p) => [
           base[0] + p[0] * cellSize,
           base[1] + p[1] * cellSize,
@@ -2230,7 +2253,7 @@ export function voxelMeshGroups(volume, options = {}) {
         for (let k = 0; k < 6; k++) {
           const corner = order[k];
           const mask = k < 3 ? masks[0] : masks[1];
-          pushVertex(group, points[corner], normal, uvs[corner], bary[k], color, mask, quad.tile, flags);
+          pushVertex(group, points[corner], normal, uvs[corner], bary[k], color, mask, quad.tile, vertexFlags[corner]);
         }
         group.faces += 1;
         totalFaces += 1;

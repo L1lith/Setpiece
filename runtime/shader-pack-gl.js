@@ -16,6 +16,7 @@ import {
   translateShaderPackProgram,
   shaderPackProgramPath,
   listShaderPackPrograms,
+  evaluatePackCustomUniforms,
 } from '../engine/src/shader-pack.js';
 
 const IDENTITY = M4.identity();
@@ -36,6 +37,7 @@ in vec2 v_ndc;
 uniform mat4 u_inv_view_rot;
 uniform mat4 u_inv_projection;
 uniform vec3 u_sun_dir;
+uniform float u_time_brightness;
 out vec4 outColor;
 void main() {
   vec4 clip = vec4(v_ndc, 1.0, 1.0);
@@ -43,17 +45,83 @@ void main() {
   view.xyz /= max(abs(view.w), 1e-6);
   vec3 dir = normalize((u_inv_view_rot * vec4(normalize(view.xyz), 0.0)).xyz);
   float h = clamp(dir.y, -1.0, 1.0);
-  vec3 zenith = vec3(0.10, 0.24, 0.58);
-  vec3 horizon = vec3(0.58, 0.71, 0.90);
-  vec3 ground = vec3(0.06, 0.075, 0.085);
+  float day = clamp(u_time_brightness, 0.0, 1.0);
+  vec3 sunDir = normalize(u_sun_dir);
+  vec3 zenith = mix(vec3(0.012, 0.02, 0.055), vec3(0.10, 0.24, 0.58), sqrt(day));
+  vec3 horizon = mix(vec3(0.035, 0.05, 0.09), vec3(0.58, 0.71, 0.90), sqrt(day));
+  float twilight = clamp(1.0 - abs(sunDir.y) * 3.0, 0.0, 1.0) * smoothstep(-0.25, 0.15, sunDir.y);
+  horizon = mix(horizon, vec3(0.92, 0.48, 0.24), twilight * 0.65);
+  vec3 ground = mix(vec3(0.008, 0.011, 0.018), vec3(0.06, 0.075, 0.085), sqrt(day));
   vec3 sky = h >= 0.0
     ? mix(horizon, zenith, pow(clamp(h, 0.0, 1.0), 0.55))
     : mix(horizon * 0.55, ground, clamp(-h * 4.0, 0.0, 1.0));
-  float sunDot = max(dot(dir, normalize(u_sun_dir)), 0.0);
-  sky += vec3(1.0, 0.78, 0.46) * pow(sunDot, 900.0) * 18.0;
-  sky += vec3(1.0, 0.72, 0.42) * pow(sunDot, 18.0) * 0.28;
+  float sunDot = max(dot(dir, sunDir), 0.0);
+  float sunVis = smoothstep(-0.08, 0.08, sunDir.y);
+  sky += vec3(1.0, 0.78, 0.46) * pow(sunDot, 900.0) * 18.0 * sunVis * (0.25 + day * 0.75);
+  sky += vec3(1.0, 0.72, 0.42) * pow(sunDot, 18.0) * 0.28 * sunVis;
+  vec3 moonDir = -sunDir;
+  float moonDot = max(dot(dir, moonDir), 0.0);
+  sky += vec3(0.55, 0.68, 0.95) * pow(moonDot, 1400.0) * 4.5 * (1.0 - day);
+  sky += vec3(0.20, 0.30, 0.55) * pow(moonDot, 18.0) * 0.12 * (1.0 - day);
   outColor = vec4(sky, 1.0);
 }`;
+
+const SUN_PATH_ROTATION = -40;
+
+function clamp01(value) {
+  return Math.max(0, Math.min(1, Number(value) || 0));
+}
+
+// Iris exposes sunAngle as the day fraction and packs derive timeAngle,
+// timeBrightness and shadowFade in shaders.properties. BSL and Solas both
+// smooth the sun path this way and assume their own sunPathRotation option
+// (-40 degrees default); the shadow map must use the same world-space light
+// direction or shadows point elsewhere as the scrubber moves through the day.
+function packTimeState(pack, timeTicks, { timeSeconds = 0, frame = 0 } = {}) {
+  const ticks = ((Number(timeTicks) || 0) % 24000 + 24000) % 24000;
+  const sunAngle = ticks / 24000;
+  const evaluated = evaluatePackCustomUniforms(pack?.customUniforms || {}, {
+    sunAngle,
+    worldTime: Math.floor(ticks),
+    worldDay: 3,
+    moonPhase: 0,
+    frameTimeCounter: timeSeconds,
+    frameCounter: frame,
+    timeSeconds,
+    blindness: 0,
+    blindFactor: 0,
+    rainStrength: 0,
+    wetness: 0,
+  });
+  const custom = evaluated.uniforms || {};
+  const timeAngle = Number.isFinite(custom.timeAngle) ? custom.timeAngle : sunAngle;
+  const timeBrightness = clamp01(Number.isFinite(custom.timeBrightness)
+    ? custom.timeBrightness
+    : Math.max(0, Math.sin(sunAngle * Math.PI * 2)));
+  const shadowFade = clamp01(Number.isFinite(custom.shadowFade) ? custom.shadowFade : 1);
+  let ang = timeAngle - 0.25;
+  ang -= Math.floor(ang);
+  ang = (ang + (Math.cos(ang * Math.PI) * -0.5 + 0.5 - ang) / 3) * Math.PI * 2;
+  const path = (SUN_PATH_ROTATION * Math.PI) / 180;
+  const rawSun = [-Math.sin(ang), Math.cos(ang) * Math.cos(path), Math.cos(ang) * -Math.sin(path)];
+  const sunLength = Math.hypot(rawSun[0], rawSun[1], rawSun[2]) || 1;
+  const sunDir = rawSun.map((value) => value / sunLength);
+  const sunUp = timeAngle < 0.5325 || timeAngle > 0.9675;
+  const lightDir = sunUp ? sunDir : sunDir.map((value) => -value);
+  return {
+    ticks,
+    worldTime: Math.floor(ticks),
+    worldDay: 3,
+    moonPhase: 0,
+    sunAngle,
+    timeAngle,
+    timeBrightness,
+    shadowFade,
+    sunDir,
+    lightDir,
+    uniforms: custom,
+  };
+}
 
 const SHADOW_VERTEX = `#version 300 es
 precision highp float;
@@ -767,6 +835,7 @@ export function createShaderPackRenderer(gl) {
         invViewRot: gl.getUniformLocation(linked.program, 'u_inv_view_rot'),
         invProjection: gl.getUniformLocation(linked.program, 'u_inv_projection'),
         sunDir: gl.getUniformLocation(linked.program, 'u_sun_dir'),
+        timeBrightness: gl.getUniformLocation(linked.program, 'u_time_brightness'),
       };
     }
     return skyProgram;
@@ -820,6 +889,7 @@ export function createShaderPackRenderer(gl) {
       shadowModelViewInverse, shadowProjection, shadowProjectionInverse, sunDir, width: w, height: h } = ctx;
     const frameInt = frame;
     const timeSeconds = ctx.timeSeconds;
+    const timeState = ctx.timeState || {};
     const uniforms = {
       gbufferModelView: rotView,
       gbufferModelViewInverse: rotViewInverse,
@@ -841,13 +911,13 @@ export function createShaderPackRenderer(gl) {
       frameTime: timeSeconds,
       framemod2: frameInt % 2,
       framemod8: frameInt % 8,
-      worldTime: 6000,
-      worldDay: 3,
-      moonPhase: 0,
-      timeAngle: 0.25,
-      timeBrightness: 1,
-      sunAngle: 0.5,
-      shadowFade: 1,
+      worldTime: timeState.worldTime ?? 6000,
+      worldDay: timeState.worldDay ?? 3,
+      moonPhase: timeState.moonPhase ?? 0,
+      timeAngle: timeState.timeAngle ?? 0.25,
+      timeBrightness: timeState.timeBrightness ?? 1,
+      sunAngle: timeState.sunAngle ?? 0.25,
+      shadowFade: timeState.shadowFade ?? 1,
       shadowDistance,
       rainStrength: 0,
       wetness: 0,
@@ -891,6 +961,11 @@ export function createShaderPackRenderer(gl) {
       st_TextureMatrix: IDENTITY,
     };
     if (ctx.atlasGrid) uniforms.u_pack_atlas_grid = ctx.atlasGrid;
+    // Pack-shader timeBrightness/timeAngle/shadowFade and other properties
+    // expressions override the defaults above.
+    for (const [key, value] of Object.entries(timeState.uniforms || {})) {
+      if (Number.isFinite(value)) uniforms[key] = value;
+    }
     for (const [key, value] of Object.entries(uniforms)) {
       if (!prog.uniforms.has(key)) continue;
       setUniformValue(prog, key, value);
@@ -1012,7 +1087,7 @@ export function createShaderPackRenderer(gl) {
     return names;
   }
 
-  function buildMatrices(camera, view, widthValue, heightValue, worldScale = 1) {
+  function buildMatrices(camera, view, widthValue, heightValue, worldScale = 1, lightDir = null) {
     const scale = Math.max(1e-4, Number(worldScale) || 1);
     const projection = projectionFor(camera, widthValue, heightValue);
     const invProjection = M4.invert(projection) || IDENTITY;
@@ -1028,12 +1103,13 @@ export function createShaderPackRenderer(gl) {
     const worldView = M4.translate(-eye[0], -eye[1], -eye[2]);
     const scaledView = M4.multiply(rotView, worldView);
     const angle = 0;
-    const sunRot = (-40 * Math.PI) / 180;
-    const sunDir = [
+    const sunRot = (SUN_PATH_ROTATION * Math.PI) / 180;
+    const fallbackSunDir = [
       -Math.sin(angle),
       Math.cos(angle) * Math.cos(sunRot),
       Math.cos(angle) * -Math.sin(sunRot),
     ];
+    const sunDir = lightDir || fallbackSunDir;
     const lightView = M4.lookAt(
       [sunDir[0] * 200, sunDir[1] * 200, sunDir[2] * 200],
       [0, 0, 0],
@@ -1111,6 +1187,7 @@ export function createShaderPackRenderer(gl) {
     gl.uniformMatrix4fv(prog.invViewRot, false, new Float32Array(ctx.rotViewInverse));
     gl.uniformMatrix4fv(prog.invProjection, false, new Float32Array(ctx.invProjection));
     gl.uniform3fv(prog.sunDir, ctx.sunDir);
+    gl.uniform1f(prog.timeBrightness, ctx.timeState?.timeBrightness ?? 1);
     gl.bindVertexArray(res.skyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
     gl.bindVertexArray(null);
@@ -1195,9 +1272,15 @@ export function createShaderPackRenderer(gl) {
     if (!noiseTexture) noiseTexture = createProceduralNoise();
     const view = params.view || IDENTITY;
     const camera = params.camera || { lens: 'perspective', fov: 60 };
-    const ctx = buildMatrices(camera, view, widthValue, heightValue, packRequest.worldScale || 1);
+    const timeSeconds = Math.max(0, (performance.now() - startTime) / 1000);
+    const timeState = packTimeState(currentPack, params.time ?? params.shaderPack?.time ?? 6000, { timeSeconds, frame });
+    const ctx = buildMatrices(camera, view, widthValue, heightValue, packRequest.worldScale || 1, timeState.lightDir);
     ctx.texturesMap = texturesMap;
-    ctx.timeSeconds = Math.max(0, (performance.now() - startTime) / 1000);
+    ctx.timeSeconds = timeSeconds;
+    ctx.timeState = timeState;
+    ctx.packUniforms = timeState.uniforms;
+    ctx.sunDir = timeState.sunDir;
+    ctx.lightDir = timeState.lightDir;
     ctx.atlas = buildVoxelAtlas(params.voxelTextures || null);
     lastInfo = {
       pack: currentPack.name,
@@ -1213,6 +1296,13 @@ export function createShaderPackRenderer(gl) {
       renderScale,
       worldScale: ctx.worldScale,
       atlas: { cols: ctx.atlas.cols, rows: ctx.atlas.rows },
+      timeTicks: timeState.ticks,
+      sunAngle: timeState.sunAngle,
+      timeAngle: timeState.timeAngle,
+      timeBrightness: timeState.timeBrightness,
+      shadowFade: timeState.shadowFade,
+      sunDir: timeState.sunDir.slice(),
+      lightDir: timeState.lightDir.slice(),
     };
 
     // Separate the incoming display objects into renderer-friendly records.

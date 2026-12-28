@@ -16,6 +16,7 @@ import { decodePNG } from '../engine/src/png-decode.js';
 import { startWorkspaceServer } from './gpu-harness.mjs';
 import { invert, lookAt } from '../engine/src/mat4.js';
 import { defaultWorldSection, normalizeOptionalSections } from '../engine/src/scene-schema.js';
+import { evaluatePackCustomUniforms } from '../engine/src/shader-pack.js';
 
 const OUT = 'out/shader-pack';
 mkdirSync(OUT, { recursive: true });
@@ -42,6 +43,10 @@ const minimalFiles = {
     '#else',
     'program.deferred1.enabled=false',
     '#endif',
+    '',
+    'uniform.float.timeAngle=sunAngle',
+    'uniform.float.timeBrightness=max(sin(timeAngle * 6.28318530718), 0.0)',
+    'uniform.float.shadowFade=clamp(1.0 - (abs(abs(sunAngle - 0.5) - 0.25) - 0.23) * 100.0, 0.0, 1.0)',
     '',
   ].join('\n'),
   'shaders/program/gbuffers_terrain.glsl': `#ifdef VSH
@@ -219,6 +224,44 @@ check(normalized.shaderPack.enabled === true && normalized.shaderPack.dimension 
   'world shaderPack settings survive schema normalization');
 check(normalized.raytracing.enabled === true && normalized.raytracing.reflections === false
   && normalized.raytracing.shadows === true, 'world raytracing settings survive schema normalization');
+check(defaults.dayNight?.time === 6000 && defaults.dayNight?.autoCycle === false
+  && defaults.dayNight?.frozen === false && defaults.dayNight?.cycleSeconds === 120,
+'day/night defaults to noon, manual scrub, cycle off, 120 s cycle');
+const normalizedNight = normalizeOptionalSections({
+  world: { dayNight: { time: 25000, autoCycle: true, frozen: true, cycleSeconds: 300 } },
+}).world.dayNight;
+check(normalizedNight.time === 1000 && normalizedNight.autoCycle === true
+  && normalizedNight.frozen === true && normalizedNight.cycleSeconds === 300,
+'day/night time wraps to 0..24000 and survives schema normalization');
+
+// BSL/Solas derive day/night uniforms in shaders.properties. Evaluate the
+// actual BSL formulas without bundling the pack and require the expected noon,
+// sunset, midnight and sunrise values. This also exercises if(), frac(),
+// clamp(), abs(), max() and variable declarations in the tiny evaluator.
+const bslTimeProperties = {
+  'variable.float.tAmin': 'frac(sunAngle - 0.033333333)',
+  'variable.float.tAlin': 'if(tAmin < 0.433333333, tAmin * 1.15384615385, tAmin * 0.882352941176 + 0.117647058824)',
+  'variable.float.hA': 'if(tAlin > 0.5, 1.0, 0.0)',
+  'variable.float.tAfrc': 'frac(tAlin * 2.0)',
+  'variable.float.tAfrs': 'tAfrc * tAfrc * (3.0 - 2.0 * tAfrc)',
+  'variable.float.tAmix': 'if(hA < 0.5, 0.3, -0.1)',
+  'uniform.float.timeAngle': '(tAfrc * (1.0 - tAmix) + tAfrs * tAmix + hA) * 0.5',
+  'uniform.float.shadowFade': 'clamp(1.0 - (abs(abs(sunAngle - 0.5) - 0.25) - 0.23) * 100.0, 0.0, 1.0)',
+  'uniform.float.timeBrightness': 'max(sin(timeAngle * 6.28318530718), 0.0)',
+};
+const timeEval = (ticks) => evaluatePackCustomUniforms(bslTimeProperties, { sunAngle: ticks / 24000 }).uniforms;
+const evalNoon = timeEval(6000);
+const evalSunset = timeEval(12000);
+const evalNight = timeEval(18000);
+const evalSunrise = timeEval(0);
+check(Math.abs(evalNoon.timeAngle - 0.25) < 1e-3 && Math.abs(evalNoon.timeBrightness - 1) < 1e-3
+  && evalNoon.shadowFade === 1, 'pack expression evaluator: noon timeAngle 0.25, brightness 1, shadowFade 1');
+check(Math.abs(evalSunset.timeAngle - 0.53185) < 1e-3 && evalSunset.timeBrightness < 1e-3
+  && evalSunset.shadowFade < 1e-3, 'pack expression evaluator: sunset timeAngle 0.532, brightness 0, shadowFade 0');
+check(Math.abs(evalNight.timeAngle - 0.75) < 1e-3 && evalNight.timeBrightness < 1e-3
+  && evalNight.shadowFade === 1, 'pack expression evaluator: midnight timeAngle 0.75, brightness 0, shadowFade 1');
+check(Math.abs(evalSunrise.timeAngle - 0.96815) < 1e-3 && evalSunrise.timeBrightness < 1e-3,
+  'pack expression evaluator: sunrise timeAngle 0.968, brightness 0');
 
 // Block light flags vary per vertex; the texture tile/tint attribute must use
 // flat interpolation or the light bits flip the tint per fragment and stripe
@@ -309,6 +352,79 @@ try {
   const packedShot = await shot('logo-pack');
   const logoDiff = diffImages(baseline, packedShot);
   check(logoDiff.changedPct > 0.001, `custom pack visibly changes the canvas (${logoDiff.changedPct.toFixed(4)})`);
+  check(Math.abs((info.timeAngle ?? -1) - 0.25) < 1e-4 && Math.abs((info.timeBrightness ?? -1) - 1) < 1e-4
+    && info.timeTicks === 6000 && info.shadowFade === 1,
+  'pack receives noon time uniforms from custom shaders.properties expressions');
+  const dayNightControls = await page.evaluate(() => ({
+    time: Boolean(document.getElementById('world-day-time')),
+    cycle: Boolean(document.getElementById('world-day-auto-cycle')),
+    freeze: Boolean(document.getElementById('world-day-freeze')),
+    seconds: Boolean(document.getElementById('world-day-cycle-seconds')),
+    label: document.getElementById('world-day-time-label')?.textContent,
+    value: document.getElementById('world-day-time')?.value,
+  }));
+  check(dayNightControls.time && dayNightControls.cycle && dayNightControls.freeze && dayNightControls.seconds
+    && dayNightControls.label === '12:00' && dayNightControls.value === '6000',
+  'day/night scrubber, cycle and freeze controls exist with noon defaults');
+  await page.evaluate(() => {
+    const input = document.getElementById('world-day-time');
+    input.value = '18000';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const nightShot = await shot('logo-night');
+  const nightState = await page.evaluate(() => ({
+    day: window.__scene3d.dayNightState(),
+    info: window.__scene3d.worldState().shaderPack.info || {},
+    label: document.getElementById('world-day-time-label')?.textContent,
+    slider: document.getElementById('world-day-time')?.value,
+  }));
+  const dayNightDiff = diffImages(packedShot, nightShot);
+  check(nightState.day.time === 18000 && nightState.day.label === '00:00' && nightState.label === '00:00'
+    && nightState.slider === '18000', 'scrubbing time updates state and the visible clock label');
+  check(nightState.info.timeTicks === 18000 && Math.abs(nightState.info.timeAngle - 0.75) < 1e-4
+    && nightState.info.timeBrightness < 1e-4 && nightState.info.shadowFade === 1,
+  'scrubbing to midnight updates pack time uniforms and shadowFade');
+  check(dayNightDiff.changedPct > 0.01, `night sky visibly changes the rendered frame (${dayNightDiff.changedPct.toFixed(4)})`);
+  await page.evaluate(() => {
+    const input = document.getElementById('world-day-time');
+    input.value = '12000';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const sunsetInfo = await page.evaluate(() => ({
+    day: window.__scene3d.dayNightState(),
+    info: window.__scene3d.worldState().shaderPack.info || {},
+  }));
+  check(sunsetInfo.day.time === 12000 && sunsetInfo.day.label === '18:00'
+    && Math.abs(sunsetInfo.info.timeAngle - 0.5) < 1e-4
+    && sunsetInfo.info.timeBrightness < 1e-3 && sunsetInfo.info.shadowFade < 1e-3,
+  'sunset produces pack timeAngle 0.5, darkness 0 and shadowFade 0');
+  // Automatic cycle advances time; Freeze time stops it without disabling the
+  // cycle setting. Use the real checkbox events and a 1 s day so the assertion
+  // completes quickly.
+  await page.evaluate(() => window.__scene3d.setDayNight({ time: 0, autoCycle: false, frozen: false, cycleSeconds: 1 }));
+  await page.evaluate(() => document.getElementById('world-day-auto-cycle').click());
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const cycling = await page.evaluate(() => ({
+    day: window.__scene3d.dayNightState(),
+    checked: document.getElementById('world-day-auto-cycle').checked,
+    slider: document.getElementById('world-day-time').value,
+    label: document.getElementById('world-day-time-label').textContent,
+  }));
+  check(cycling.checked === true && cycling.day.autoCycle === true && cycling.day.running === true
+    && cycling.day.time > 100, 'automatic time cycle advances the clock');
+  check(Math.abs(Number(cycling.slider) - cycling.day.time) <= 10
+    && cycling.label === cycling.day.label, 'automatic cycle keeps the scrubber and clock label in sync');
+  await page.evaluate(() => document.getElementById('world-day-freeze').click());
+  const frozenA = await page.evaluate(() => window.__scene3d.dayNightState());
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  const frozenB = await page.evaluate(() => window.__scene3d.dayNightState());
+  check(frozenA.frozen === true && frozenA.running === false && frozenB.frozen === true
+    && frozenB.time === frozenA.time, 'Freeze time pauses the automatic cycle');
+  await page.evaluate(() => window.__scene3d.setDayNight({ time: 9000, autoCycle: false, frozen: true, cycleSeconds: 300 }));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const dayNightSaved = await page.evaluate(() => window.__scene3d.dayNightState());
+  check(dayNightSaved.time === 9000 && dayNightSaved.label === '15:00', 'manual save test time set to 15:00');
 
   // Save/serialize the project with the pack asset, write files to disk, reload.
   const serialized = await page.evaluate(async () => {
@@ -326,6 +442,11 @@ try {
   check(serialized.doc.world.shaderPack.enabled === true && Boolean(serialized.doc.world.shaderPack.asset),
     'scene.json records the shader pack asset and enabled state');
   check(serialized.doc.world.raytracing.enabled === false, 'scene.json keeps ray tracing off by default');
+  check(serialized.doc.world.dayNight?.time === 9000
+    && serialized.doc.world.dayNight?.autoCycle === false
+    && serialized.doc.world.dayNight?.frozen === true
+    && serialized.doc.world.dayNight?.cycleSeconds === 300,
+  'scene.json records day/night time, cycle, freeze and length');
   const savedAsset = serialized.doc.assets?.[serialized.doc.world.shaderPack.asset];
   check(Boolean(savedAsset?.src), 'shader pack asset has a manifest entry');
   const projectDir = join(OUT, 'project');
@@ -348,6 +469,10 @@ try {
     'project reload restores the uploaded pack and enabled state');
   check(!reloadedState.shaderPack.error && reloadedState.shaderPack.info?.passes?.includes('deferred1'),
     'restored pack renders its conditional pass chain');
+  check(reloadedState.dayNight?.time === 9000 && reloadedState.dayNight?.frozen === true
+    && reloadedState.dayNight?.cycleSeconds === 300 && reloadedState.dayNight?.label === '15:00',
+  'project reload restores day/night state and clock label');
+  await page.evaluate(() => window.__scene3d.setDayNight({ time: 6000, autoCycle: false, frozen: false, cycleSeconds: 120 }));
 
   // Voxel lighting + ray tracing.
   await page.evaluate(async (url) => {

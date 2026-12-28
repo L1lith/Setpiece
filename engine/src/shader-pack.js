@@ -1974,4 +1974,216 @@ export function shaderPackTexturePath(pack, name) {
   return null;
 }
 
+// shaders.properties custom uniforms (`uniform.float.timeAngle=...`,
+// `variable.float.tAmin=...`) are small numeric expressions evaluated in
+// declaration order. BSL and Solas both derive their day/night `timeAngle`,
+// `timeBrightness` and `shadowFade` this way from Iris' `sunAngle`, so a fixed
+// noon value cannot drive a real day/night cycle. This is a deliberately tiny
+// arithmetic evaluator (no eval), supporting the functions those properties use.
+function tokenizePackExpression(source) {
+  const tokens = [];
+  const text = String(source || '');
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (/\s/.test(ch)) { i += 1; continue; }
+    const number = /^(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?/.exec(text.slice(i));
+    if (number) {
+      tokens.push({ type: 'number', value: Number(number[0]) });
+      i += number[0].length;
+      continue;
+    }
+    const identifier = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*/.exec(text.slice(i));
+    if (identifier) {
+      tokens.push({ type: 'id', value: identifier[0] });
+      i += identifier[0].length;
+      continue;
+    }
+    const two = text.slice(i, i + 2);
+    if (['<=', '>=', '==', '!=', '&&', '||'].includes(two)) {
+      tokens.push({ type: 'op', value: two });
+      i += 2;
+      continue;
+    }
+    if ('+-*/%()?:,<>!'.includes(ch)) {
+      tokens.push({ type: 'op', value: ch });
+      i += 1;
+      continue;
+    }
+    throw new Error(`unsupported token ${ch}`);
+  }
+  return tokens;
+}
+
+function callPackFunction(rawName, args) {
+  const name = String(rawName || '').toLowerCase();
+  const a = Number(args[0]) || 0;
+  const b = Number(args[1]) || 0;
+  const c = Number(args[2]) || 0;
+  switch (name) {
+    case 'if': return a !== 0 ? b : c;
+    case 'frac': return a - Math.floor(a);
+    case 'clamp': return Math.min(Math.max(a, b), c);
+    case 'max': return Math.max(a, b);
+    case 'min': return Math.min(a, b);
+    case 'sin': return Math.sin(a);
+    case 'cos': return Math.cos(a);
+    case 'tan': return Math.tan(a);
+    case 'abs': return Math.abs(a);
+    case 'floor': return Math.floor(a);
+    case 'ceil': return Math.ceil(a);
+    case 'round': return Math.round(a);
+    case 'sqrt': return Math.sqrt(a);
+    case 'sign': return Math.sign(a);
+    case 'pow': return Math.pow(a, b);
+    case 'mod': return a - b * Math.floor(a / b);
+    case 'step': return a >= b ? 1 : 0;
+    case 'smoothstep': {
+      const t = Math.min(1, Math.max(0, (c - a) / (b - a || 1)));
+      return t * t * (3 - 2 * t);
+    }
+    case 'mix': return a + (b - a) * c;
+    case 'exp': return Math.exp(a);
+    case 'log': return Math.log(a);
+    case 'atan': return Math.atan2(a, b || 1);
+    case 'asin': return Math.asin(a);
+    case 'acos': return Math.acos(a);
+    default: return 0;
+  }
+}
+
+export function evaluatePackExpression(source, scope = {}) {
+  let tokens;
+  try { tokens = tokenizePackExpression(source); } catch { return null; }
+  let pos = 0;
+  const peek = () => tokens[pos];
+  const take = () => tokens[pos++];
+  const peekOp = (value) => peek()?.type === 'op' && peek().value === value;
+  const read = (name) => (Object.prototype.hasOwnProperty.call(scope, name) ? Number(scope[name]) || 0 : 0);
+  const parseExpression = () => parseTernary();
+  const parseTernary = () => {
+    const condition = parseOr();
+    if (peekOp('?')) {
+      take();
+      const whenTrue = parseExpression();
+      if (!peekOp(':')) throw new Error('expected :');
+      take();
+      const whenFalse = parseExpression();
+      return condition !== 0 ? whenTrue : whenFalse;
+    }
+    return condition;
+  };
+  const parseOr = () => {
+    let value = parseAnd();
+    while (peekOp('||')) { take(); const right = parseAnd(); value = value !== 0 || right !== 0 ? 1 : 0; }
+    return value;
+  };
+  const parseAnd = () => {
+    let value = parseEquality();
+    while (peekOp('&&')) { take(); const right = parseEquality(); value = value !== 0 && right !== 0 ? 1 : 0; }
+    return value;
+  };
+  const parseEquality = () => {
+    let value = parseRelational();
+    while (peekOp('==') || peekOp('!=')) {
+      const op = take().value;
+      const right = parseRelational();
+      value = (op === '==' ? value === right : value !== right) ? 1 : 0;
+    }
+    return value;
+  };
+  const parseRelational = () => {
+    let value = parseAdditive();
+    while (peekOp('<') || peekOp('<=') || peekOp('>') || peekOp('>=')) {
+      const op = take().value;
+      const right = parseAdditive();
+      value = (op === '<' ? value < right : op === '<=' ? value <= right : op === '>' ? value > right : value >= right) ? 1 : 0;
+    }
+    return value;
+  };
+  const parseAdditive = () => {
+    let value = parseMultiplicative();
+    while (peekOp('+') || peekOp('-')) {
+      const op = take().value;
+      const right = parseMultiplicative();
+      value = op === '+' ? value + right : value - right;
+    }
+    return value;
+  };
+  const parseMultiplicative = () => {
+    let value = parseUnary();
+    while (peekOp('*') || peekOp('/') || peekOp('%')) {
+      const op = take().value;
+      const right = parseUnary();
+      value = op === '*' ? value * right : op === '/' ? value / right : value - right * Math.floor(value / right);
+    }
+    return value;
+  };
+  const parseUnary = () => {
+    if (peekOp('+')) { take(); return parseUnary(); }
+    if (peekOp('-')) { take(); return -parseUnary(); }
+    if (peekOp('!')) { take(); return parseUnary() !== 0 ? 0 : 1; }
+    return parsePrimary();
+  };
+  const parsePrimary = () => {
+    const token = take();
+    if (!token) throw new Error('unexpected end');
+    if (token.type === 'number') return token.value;
+    if (token.type === 'id') {
+      if (peekOp('(')) {
+        take();
+        const args = [];
+        if (!peekOp(')')) {
+          args.push(parseExpression());
+          while (peekOp(',')) { take(); args.push(parseExpression()); }
+        }
+        if (!peekOp(')')) throw new Error('expected )');
+        take();
+        return callPackFunction(token.value, args);
+      }
+      return read(token.value);
+    }
+    if (token.value === '(') {
+      const value = parseExpression();
+      if (!peekOp(')')) throw new Error('expected )');
+      take();
+      return value;
+    }
+    throw new Error(`unexpected token ${token.value}`);
+  };
+  try {
+    const value = parseExpression();
+    if (pos !== tokens.length) return null;
+    return Number.isFinite(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export function evaluatePackCustomUniforms(customUniforms, baseScope = {}) {
+  const scope = {};
+  for (const [key, raw] of Object.entries(baseScope || {})) {
+    if (raw && typeof raw === 'object') {
+      for (const [innerKey, innerValue] of Object.entries(raw)) {
+        if (Number.isFinite(Number(innerValue))) scope[`${key}.${innerKey}`] = Number(innerValue);
+      }
+    } else if (Number.isFinite(Number(raw))) {
+      scope[key] = Number(raw);
+    }
+  }
+  const uniforms = {};
+  const variables = {};
+  for (const [key, expression] of Object.entries(customUniforms || {})) {
+    const match = /^(uniform|variable)\.(float|int|bool)\.(.+)$/.exec(key);
+    if (!match || typeof expression !== 'string') continue;
+    const value = evaluatePackExpression(expression, scope);
+    if (value == null) continue;
+    const numeric = match[2] === 'bool' ? (value !== 0 ? 1 : 0) : (match[2] === 'int' ? Math.trunc(value) : value);
+    scope[match[3]] = numeric;
+    if (match[1] === 'uniform') uniforms[match[3]] = numeric;
+    else variables[match[3]] = numeric;
+  }
+  return { uniforms, variables, scope };
+}
+
 export { BASE_DEFINES };

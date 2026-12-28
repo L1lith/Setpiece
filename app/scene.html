@@ -1237,6 +1237,10 @@
   .world-popover .world-percent { display: flex; align-items: center; gap: 4px; }
   .world-popover .world-percent input { text-align: right; }
   .world-popover .world-percent b { color: var(--faint); font-size: 10px; font-weight: 500; }
+  .world-popover label.world-row.world-time-row { grid-template-columns: 1fr 176px; }
+  .world-popover .world-time-control { display: grid; grid-template-columns: 1fr 36px; align-items: center; gap: 6px; }
+  .world-popover input[type="range"] { width: 100%; min-width: 0; height: 18px; accent-color: var(--accent); }
+  .world-popover .world-time-control b { color: var(--muted); font-size: 10.5px; font-weight: 500; text-align: right; font-variant-numeric: tabular-nums; }
   .world-popover label.world-row {
     display: grid;
     grid-template-columns: 1fr 98px;
@@ -2654,6 +2658,12 @@
         <label class="world-check" title="The HDRI sky is only drawn in Rendered mode; Editor keeps the source view."><input id="world-hdri-background" type="checkbox" checked> Show HDRI background in Rendered</label>
         <label class="world-check" title="Automatic image-based diffuse lighting from the HDRI when Lighting is on."><input id="world-hdri-lighting" type="checkbox" checked> HDRI lights the scene automatically</label>
       </div>
+      <div class="world-sep"></div>
+      <div class="world-section-title">Day / Night</div>
+      <label class="world-row world-time-row"><span>Time</span><span class="world-time-control"><input id="world-day-time" type="range" min="0" max="24000" step="10" value="6000"><b id="world-day-time-label">12:00</b></span></label>
+      <label class="world-row"><span>Cycle length</span><span class="world-percent"><input id="world-day-cycle-seconds" type="number" min="1" step="10" value="120"><b>s</b></span></label>
+      <label class="world-check"><input id="world-day-auto-cycle" type="checkbox"> Automatic time cycle</label>
+      <label class="world-check"><input id="world-day-freeze" type="checkbox"> Freeze time</label>
       <div class="world-sep"></div>
       <label class="world-check" title="Lighting is off by default so Rendered mode matches the source vectors."><input id="world-lighting-enabled" type="checkbox"> Enable lighting</label>
       <div id="world-lighting-fields">

@@ -435,6 +435,11 @@ const worldRaytracingEnabled = document.getElementById('world-raytracing-enabled
 const worldRaytracingFields = document.getElementById('world-raytracing-fields');
 const worldRaytracingReflections = document.getElementById('world-raytracing-reflections');
 const worldRaytracingShadows = document.getElementById('world-raytracing-shadows');
+const worldDayTime = document.getElementById('world-day-time');
+const worldDayTimeLabel = document.getElementById('world-day-time-label');
+const worldDayCycleSeconds = document.getElementById('world-day-cycle-seconds');
+const worldDayAutoCycle = document.getElementById('world-day-auto-cycle');
+const worldDayFreeze = document.getElementById('world-day-freeze');
 const addCameraButton = document.getElementById('add-camera');
 const cameraAnimationControls = document.getElementById('camera-animation-controls');
 const cameraClipSelect = document.getElementById('camera-clip-select');
@@ -695,6 +700,7 @@ state.world = state.world || {
   },
   shaderPack: { enabled: false, asset: null, name: null, dimension: 'overworld' },
   raytracing: { enabled: false, reflections: true, shadows: true },
+  dayNight: { time: 6000, autoCycle: false, frozen: false, cycleSeconds: 120 },
 };
 state.worldHdriAssets = state.worldHdriAssets || new Map();
 state.worldShaderPacks = state.worldShaderPacks || new Map();
@@ -1840,6 +1846,7 @@ function shaderPackRequest() {
     pack: state.worldShaderPackParsed,
     textures: state.worldShaderPackTextures,
     worldScale,
+    time: ensureDayNightSettings().time,
   };
 }
 
@@ -2418,6 +2425,88 @@ function syncWorldLightRows(card, light) {
   show('range', kind !== 'directional');
 }
 
+function normalizeDayNightSettings(raw = {}) {
+  const time = Number(raw?.time);
+  const cycleSeconds = Number(raw?.cycleSeconds);
+  return {
+    time: Number.isFinite(time) ? ((time % 24000) + 24000) % 24000 : 6000,
+    autoCycle: Boolean(raw?.autoCycle),
+    frozen: Boolean(raw?.frozen),
+    cycleSeconds: Number.isFinite(cycleSeconds) ? Math.max(1, Math.min(86400, cycleSeconds)) : 120,
+  };
+}
+
+function ensureDayNightSettings() {
+  if (!state.world || typeof state.world !== 'object') state.world = {};
+  state.world.dayNight = normalizeDayNightSettings(state.world.dayNight);
+  return state.world.dayNight;
+}
+
+function formatDayTime(ticks) {
+  const time = ((Number(ticks) || 0) % 24000 + 24000) % 24000;
+  const totalMinutes = (Math.floor((time / 24000) * 24 * 60 + 6 * 60) % (24 * 60) + 24 * 60) % (24 * 60);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
+}
+
+function dayNightRuntimeActive() {
+  const dayNight = state.world?.dayNight;
+  return Boolean(dayNight?.autoCycle && !dayNight?.frozen);
+}
+
+function syncDayNightUI() {
+  const dayNight = ensureDayNightSettings();
+  if (worldDayTime) {
+    const rounded = Math.round(dayNight.time / 10) * 10;
+    if (Number(worldDayTime.value) !== rounded) worldDayTime.value = String(rounded);
+  }
+  if (worldDayTimeLabel) worldDayTimeLabel.textContent = formatDayTime(dayNight.time);
+  if (worldDayCycleSeconds && document.activeElement !== worldDayCycleSeconds) {
+    worldDayCycleSeconds.value = String(dayNight.cycleSeconds);
+  }
+  if (worldDayAutoCycle) worldDayAutoCycle.checked = dayNight.autoCycle;
+  if (worldDayFreeze) worldDayFreeze.checked = dayNight.frozen;
+}
+
+function stopDayNightLoop() {
+  if (state.dayNightRaf) cancelAnimationFrame(state.dayNightRaf);
+  state.dayNightRaf = 0;
+  state.dayNightLast = 0;
+}
+
+function syncDayNightLoop() {
+  if (!dayNightRuntimeActive()) {
+    stopDayNightLoop();
+    return;
+  }
+  if (state.dayNightRaf) return;
+  state.dayNightLast = performance.now();
+  const step = (now) => {
+    state.dayNightRaf = 0;
+    if (!dayNightRuntimeActive()) return;
+    const elapsed = Math.min(0.25, Math.max(0, (now - (state.dayNightLast || now)) / 1000));
+    state.dayNightLast = now;
+    const dayNight = ensureDayNightSettings();
+    dayNight.time = (dayNight.time + elapsed * (24000 / Math.max(1, dayNight.cycleSeconds))) % 24000;
+    syncDayNightUI();
+    if (state.renderMode === 'rendered') requestRender(1);
+    state.dayNightRaf = requestAnimationFrame(step);
+  };
+  state.dayNightRaf = requestAnimationFrame(step);
+}
+
+function updateDayNightSettings(patch = {}, { history = false } = {}) {
+  const before = history ? captureHistorySnapshot() : null;
+  const current = ensureDayNightSettings();
+  state.world.dayNight = normalizeDayNightSettings({ ...current, ...patch });
+  if (before) pushHistory(before);
+  syncDayNightUI();
+  syncDayNightLoop();
+  if (state.renderMode === 'rendered') requestRender(1);
+  return cloneWorldSettings(state.world.dayNight);
+}
+
 function syncWorldUI() {
   if (!worldPopover) return;
   const world = state.world || {};
@@ -2486,6 +2575,8 @@ function syncWorldUI() {
       worldLightsEl.appendChild(empty);
     }
   }
+  syncDayNightUI();
+  syncDayNightLoop();
 }
 
 function mutateWorldSettings(mutator, { history = true, caches = true } = {}) {
@@ -23667,6 +23758,8 @@ state.premiumFastStreak = 0;
 state.premiumSlowStreak = 0;
 state.premiumSamplePending = false;
 state.premiumGraceUntil = 0;
+state.dayNightRaf = 0;
+state.dayNightLast = 0;
   resolveSelectedShaderPack();
   invalidateWorldCaches();
   state.objectSeq = 0;
@@ -24199,6 +24292,7 @@ function newProject() {
   state.view = defaultViewState();
   state.sceneRadius = 120;
   state.world = defaultWorldSection();
+  stopDayNightLoop();
   state.worldHdriAssets = new Map();
   state.worldHdriAsset = null;
   state.worldEnvironment = null;
@@ -25203,6 +25297,13 @@ window.__scene3d = {
   newProject() {
     newProject();
   },
+  setDayNight(patch = {}) {
+    return updateDayNightSettings(patch, { history: true });
+  },
+  dayNightState() {
+    const dayNight = ensureDayNightSettings();
+    return { ...cloneWorldSettings(dayNight), label: formatDayTime(dayNight.time), running: dayNightRuntimeActive() };
+  },
   worldState() {
     const caches = ensureWorldCaches();
     return {
@@ -25226,6 +25327,11 @@ window.__scene3d = {
       raytracing: {
         ...cloneWorldSettings(state.world?.raytracing || { enabled: false, reflections: true, shadows: true }),
         info: state.lastRaytracingInfo ? JSON.parse(JSON.stringify(state.lastRaytracingInfo)) : null,
+      },
+      dayNight: {
+        ...cloneWorldSettings(ensureDayNightSettings()),
+        label: formatDayTime(state.world?.dayNight?.time),
+        running: dayNightRuntimeActive(),
       },
     };
   },
@@ -27237,6 +27343,18 @@ worldRaytracingReflections?.addEventListener('change', () => {
 });
 worldRaytracingShadows?.addEventListener('change', () => {
   updateRaytracingSettings({ shadows: worldRaytracingShadows.checked });
+});
+worldDayTime?.addEventListener('input', () => {
+  updateDayNightSettings({ time: Number(worldDayTime.value) || 0 }, { history: false });
+});
+worldDayCycleSeconds?.addEventListener('change', () => {
+  updateDayNightSettings({ cycleSeconds: Number(worldDayCycleSeconds.value) || 120 }, { history: true });
+});
+worldDayAutoCycle?.addEventListener('change', () => {
+  updateDayNightSettings({ autoCycle: worldDayAutoCycle.checked }, { history: true });
+});
+worldDayFreeze?.addEventListener('change', () => {
+  updateDayNightSettings({ frozen: worldDayFreeze.checked }, { history: true });
 });
 // Keep the pack status line in sync when a render attempt fails or finishes
 // compiling a new pass chain; the render loop itself does not touch the DOM.

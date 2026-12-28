@@ -176,7 +176,10 @@ export function voxelBlockMaterialCode(entry) {
   const bare = bareVoxelBlockId(entry?.value ?? entry);
   if (/^(lava|flowing_lava)$/.test(bare)) return VOXEL_MATERIAL_LAVA;
   if (/^(candle|.*_candle|candle_cake|.*_candle_cake|campfire|soul_campfire)$/.test(bare)) return VOXEL_MATERIAL_CANDLE;
-  if (/^(grass_block|grass|short_grass|tall_grass|fern|large_fern|.*_tulip|dandelion|poppy|.*_flower|.*_sapling|dead_bush|flowering_azalea)$/.test(bare)) return VOXEL_MATERIAL_FOLIAGE;
+  // Grass blocks use general shading: BSL's foliage material boosts diffuse
+  // 1.8x and forces plant normals, which turned a sunlit grass platform neon
+  // mint. Real foliage blocks (short grass, flowers, saplings) keep mat 1.
+  if (/^(short_grass|tall_grass|fern|large_fern|.*_tulip|dandelion|poppy|.*_flower|.*_sapling|dead_bush|flowering_azalea)$/.test(bare)) return VOXEL_MATERIAL_FOLIAGE;
   if (/leaves$/.test(bare)) return VOXEL_MATERIAL_LEAVES;
   if (/_(coal|iron|copper|gold|redstone|lapis|diamond|emerald|quartz)_ore$/.test(bare)) return VOXEL_MATERIAL_ORE;
   const info = voxelBlockLightInfo(entry);
@@ -469,7 +472,14 @@ function sampleCell(field, x, y, z) {
   const lx = x - ox;
   const ly = y - oy;
   const lz = z - oz;
-  if (lx < 0 || lx >= fx || ly < 0 || ly >= fy || lz < 0 || lz >= fz) return { level: 0, color: 0, sky: 0 };
+  if (lx < 0 || lx >= fx || ly < 0 || ly >= fy || lz < 0 || lz >= fz) {
+    // The stored field stops at the sparse volume bounds, but the world
+    // outside it is open air. Faces on the volume edge sampled out-of-range
+    // cells as sky 0, so a grass platform's dirt sides turned black under a
+    // shader pack. Treat air above/beside the field as sunlit (sky 15) and
+    // air below it as unlit.
+    return { level: 0, color: 0, sky: y >= oy ? 15 : 0 };
+  }
   const index = (ly * fz + lz) * fx + lx;
   return {
     level: field.levels[index] || 0,
