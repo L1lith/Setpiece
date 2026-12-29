@@ -28,6 +28,10 @@ const LIT_VERTEX_SOURCE = `#version 300 es
   uniform int u_ortho;
   uniform float u_near;
   uniform float u_far;
+  uniform int u_fisheye;
+  uniform float u_fisheye_warp;
+  uniform float u_fisheye_half_fov;
+  uniform float u_fisheye_far;
   uniform int u_flip_y;
   uniform vec3 u_camera_pos;
   uniform float u_roughness;
@@ -43,7 +47,40 @@ const LIT_VERTEX_SOURCE = `#version 300 es
     // triangles crossing the near plane. Discarding any vertex behind the
     // camera erased large geometry (the floor cube) as soon as the camera stood
     // inside its footprint, as a third-person camera does.
-    if (u_ortho == 1) {
+    if (u_fisheye == 1) {
+      vec3 fv = view.xyz;
+      float fr = length(fv);
+      float theta = acos(clamp(fv.z / max(fr, 1e-6), -1.0, 1.0));
+      float phi = atan(fv.y, fv.x);
+      float A = clamp(u_fisheye_half_fov, 1e-4, 1.5707);
+      float mapR = 0.0;
+      if (u_fisheye_warp < 1e-6) {
+        if (fv.z <= u_near) {
+          gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+          mapR = -1.0;
+        } else {
+          mapR = tan(min(theta, 1.5707)) / tan(A);
+        }
+      } else if (u_fisheye_warp > 0.999999) {
+        mapR = theta / 3.14159265358979;
+      } else {
+        float rim = A + u_fisheye_warp * (3.14159265358979 - A);
+        float k = 1.0 / (1.0 - u_fisheye_warp);
+        float sc = tan(rim / k);
+        float pole = k * 3.14159265358979 * 0.5;
+        mapR = tan(min(theta, pole - 1e-5) / k) / sc;
+      }
+      if (mapR >= 0.0) {
+        float radius = min(u_viewport.x, u_viewport.y) * 0.5;
+        float rad = mapR * radius;
+        float cx = max(u_viewport.x * 0.5, 1e-6);
+        float cy = max(u_viewport.y * 0.5, 1e-6);
+        float fsNear = 0.05;
+        float fsFar = max(u_fisheye_far, fsNear + 1.0);
+        float clipZ = clamp((fr - fsNear) / (fsFar - fsNear), 0.0, 1.0) * 2.0 - 1.0;
+        gl_Position = vec4(rad * cos(phi) / cx, rad * sin(phi) / cy, clipZ, 1.0);
+      }
+    } else if (u_ortho == 1) {
       float clipZ = (view.z - u_near) / max(u_far - u_near, 1e-6) * 2.0 - 1.0;
       gl_Position = vec4(
         view.x * 2.0 * u_ortho_scale / u_viewport.x,
@@ -75,6 +112,10 @@ const VERTEX_SOURCE = `#version 300 es
   uniform int u_ortho;
   uniform float u_near;
   uniform float u_far;
+  uniform int u_fisheye;
+  uniform float u_fisheye_warp;
+  uniform float u_fisheye_half_fov;
+  uniform float u_fisheye_far;
   uniform int u_flip_y;
   out vec2 v_uv;
 
@@ -84,7 +125,40 @@ const VERTEX_SOURCE = `#version 300 es
     // triangles crossing the near plane. Discarding any vertex behind the
     // camera erased large geometry (the floor cube) as soon as the camera stood
     // inside its footprint, as a third-person camera does.
-    if (u_ortho == 1) {
+    if (u_fisheye == 1) {
+      vec3 fv = view.xyz;
+      float fr = length(fv);
+      float theta = acos(clamp(fv.z / max(fr, 1e-6), -1.0, 1.0));
+      float phi = atan(fv.y, fv.x);
+      float A = clamp(u_fisheye_half_fov, 1e-4, 1.5707);
+      float mapR = 0.0;
+      if (u_fisheye_warp < 1e-6) {
+        if (fv.z <= u_near) {
+          gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+          mapR = -1.0;
+        } else {
+          mapR = tan(min(theta, 1.5707)) / tan(A);
+        }
+      } else if (u_fisheye_warp > 0.999999) {
+        mapR = theta / 3.14159265358979;
+      } else {
+        float rim = A + u_fisheye_warp * (3.14159265358979 - A);
+        float k = 1.0 / (1.0 - u_fisheye_warp);
+        float sc = tan(rim / k);
+        float pole = k * 3.14159265358979 * 0.5;
+        mapR = tan(min(theta, pole - 1e-5) / k) / sc;
+      }
+      if (mapR >= 0.0) {
+        float radius = min(u_viewport.x, u_viewport.y) * 0.5;
+        float rad = mapR * radius;
+        float cx = max(u_viewport.x * 0.5, 1e-6);
+        float cy = max(u_viewport.y * 0.5, 1e-6);
+        float fsNear = 0.05;
+        float fsFar = max(u_fisheye_far, fsNear + 1.0);
+        float clipZ = clamp((fr - fsNear) / (fsFar - fsNear), 0.0, 1.0) * 2.0 - 1.0;
+        gl_Position = vec4(rad * cos(phi) / cx, rad * sin(phi) / cy, clipZ, 1.0);
+      }
+    } else if (u_ortho == 1) {
       float clipZ = (view.z - u_near) / max(u_far - u_near, 1e-6) * 2.0 - 1.0;
       gl_Position = vec4(
         view.x * 2.0 * u_ortho_scale / u_viewport.x,
@@ -171,6 +245,10 @@ const MESH_VERTEX_SOURCE = `#version 300 es
   uniform int u_ortho;
   uniform float u_near;
   uniform float u_far;
+  uniform int u_fisheye;
+  uniform float u_fisheye_warp;
+  uniform float u_fisheye_half_fov;
+  uniform float u_fisheye_far;
   uniform float u_tile_size;
   uniform float u_rot_cos;
   uniform float u_rot_sin;
@@ -191,7 +269,40 @@ const MESH_VERTEX_SOURCE = `#version 300 es
     // triangles crossing the near plane. Discarding any vertex behind the
     // camera erased large geometry (the floor cube) as soon as the camera stood
     // inside its footprint, as a third-person camera does.
-    if (u_ortho == 1) {
+    if (u_fisheye == 1) {
+      vec3 fv = view.xyz;
+      float fr = length(fv);
+      float theta = acos(clamp(fv.z / max(fr, 1e-6), -1.0, 1.0));
+      float phi = atan(fv.y, fv.x);
+      float A = clamp(u_fisheye_half_fov, 1e-4, 1.5707);
+      float mapR = 0.0;
+      if (u_fisheye_warp < 1e-6) {
+        if (fv.z <= u_near) {
+          gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+          mapR = -1.0;
+        } else {
+          mapR = tan(min(theta, 1.5707)) / tan(A);
+        }
+      } else if (u_fisheye_warp > 0.999999) {
+        mapR = theta / 3.14159265358979;
+      } else {
+        float rim = A + u_fisheye_warp * (3.14159265358979 - A);
+        float k = 1.0 / (1.0 - u_fisheye_warp);
+        float sc = tan(rim / k);
+        float pole = k * 3.14159265358979 * 0.5;
+        mapR = tan(min(theta, pole - 1e-5) / k) / sc;
+      }
+      if (mapR >= 0.0) {
+        float radius = min(u_viewport.x, u_viewport.y) * 0.5;
+        float rad = mapR * radius;
+        float cx = max(u_viewport.x * 0.5, 1e-6);
+        float cy = max(u_viewport.y * 0.5, 1e-6);
+        float fsNear = 0.05;
+        float fsFar = max(u_fisheye_far, fsNear + 1.0);
+        float clipZ = clamp((fr - fsNear) / (fsFar - fsNear), 0.0, 1.0) * 2.0 - 1.0;
+        gl_Position = vec4(rad * cos(phi) / cx, rad * sin(phi) / cy, clipZ, 1.0);
+      }
+    } else if (u_ortho == 1) {
       float clipZ = (view.z - u_near) / max(u_far - u_near, 1e-6) * 2.0 - 1.0;
       gl_Position = vec4(
         view.x * 2.0 * u_ortho_scale / u_viewport.x,
@@ -243,6 +354,10 @@ const MESH_LIT_VERTEX_SOURCE = `#version 300 es
   uniform int u_ortho;
   uniform float u_near;
   uniform float u_far;
+  uniform int u_fisheye;
+  uniform float u_fisheye_warp;
+  uniform float u_fisheye_half_fov;
+  uniform float u_fisheye_far;
   uniform float u_tile_size;
   uniform float u_rot_cos;
   uniform float u_rot_sin;
@@ -272,7 +387,40 @@ const MESH_LIT_VERTEX_SOURCE = `#version 300 es
     // triangles crossing the near plane. Discarding any vertex behind the
     // camera erased large geometry (the floor cube) as soon as the camera stood
     // inside its footprint, as a third-person camera does.
-    if (u_ortho == 1) {
+    if (u_fisheye == 1) {
+      vec3 fv = view.xyz;
+      float fr = length(fv);
+      float theta = acos(clamp(fv.z / max(fr, 1e-6), -1.0, 1.0));
+      float phi = atan(fv.y, fv.x);
+      float A = clamp(u_fisheye_half_fov, 1e-4, 1.5707);
+      float mapR = 0.0;
+      if (u_fisheye_warp < 1e-6) {
+        if (fv.z <= u_near) {
+          gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+          mapR = -1.0;
+        } else {
+          mapR = tan(min(theta, 1.5707)) / tan(A);
+        }
+      } else if (u_fisheye_warp > 0.999999) {
+        mapR = theta / 3.14159265358979;
+      } else {
+        float rim = A + u_fisheye_warp * (3.14159265358979 - A);
+        float k = 1.0 / (1.0 - u_fisheye_warp);
+        float sc = tan(rim / k);
+        float pole = k * 3.14159265358979 * 0.5;
+        mapR = tan(min(theta, pole - 1e-5) / k) / sc;
+      }
+      if (mapR >= 0.0) {
+        float radius = min(u_viewport.x, u_viewport.y) * 0.5;
+        float rad = mapR * radius;
+        float cx = max(u_viewport.x * 0.5, 1e-6);
+        float cy = max(u_viewport.y * 0.5, 1e-6);
+        float fsNear = 0.05;
+        float fsFar = max(u_fisheye_far, fsNear + 1.0);
+        float clipZ = clamp((fr - fsNear) / (fsFar - fsNear), 0.0, 1.0) * 2.0 - 1.0;
+        gl_Position = vec4(rad * cos(phi) / cx, rad * sin(phi) / cy, clipZ, 1.0);
+      }
+    } else if (u_ortho == 1) {
       float clipZ = (view.z - u_near) / max(u_far - u_near, 1e-6) * 2.0 - 1.0;
       gl_Position = vec4(
         view.x * 2.0 * u_ortho_scale / u_viewport.x,
@@ -653,6 +801,10 @@ export function createWebGL2Backend(canvas, options = {}) {
       focal: gl.getUniformLocation(program, 'u_focal'),
       orthoScale: gl.getUniformLocation(program, 'u_ortho_scale'),
       ortho: gl.getUniformLocation(program, 'u_ortho'),
+      fisheye: gl.getUniformLocation(program, 'u_fisheye'),
+      fisheyeWarp: gl.getUniformLocation(program, 'u_fisheye_warp'),
+      fisheyeHalfFov: gl.getUniformLocation(program, 'u_fisheye_half_fov'),
+      fisheyeFar: gl.getUniformLocation(program, 'u_fisheye_far'),
       near: gl.getUniformLocation(program, 'u_near'),
       far: gl.getUniformLocation(program, 'u_far'),
       flipY: gl.getUniformLocation(program, 'u_flip_y'),
@@ -1207,6 +1359,12 @@ export function createWebGL2Backend(canvas, options = {}) {
       gl.uniform1f(targetUniforms.focal, focal);
       gl.uniform1f(targetUniforms.orthoScale, orthoScale);
       gl.uniform1i(targetUniforms.ortho, camera.lens === 'orthographic' ? 1 : 0);
+      if (targetUniforms.fisheye != null) gl.uniform1i(targetUniforms.fisheye, camera.lens === 'fisheye' ? 1 : 0);
+      if (targetUniforms.fisheyeWarp != null) gl.uniform1f(targetUniforms.fisheyeWarp, Math.max(0, Math.min(1, Number(camera.warp) || 0)));
+      if (targetUniforms.fisheyeHalfFov != null) {
+        gl.uniform1f(targetUniforms.fisheyeHalfFov, Math.max(1e-4, Math.min(Math.PI / 2 - 1e-4, (Number(camera.fov) || 60) * Math.PI / 360)));
+      }
+      if (targetUniforms.fisheyeFar != null) gl.uniform1f(targetUniforms.fisheyeFar, Math.max(2, Number(camera.fisheyeFar) || 512));
       gl.uniform1f(targetUniforms.near, 0.05);
       gl.uniform1f(targetUniforms.far, 100000);
       if (!isMesh) gl.uniform1i(targetUniforms.flipY, flipY ? 1 : 0);
@@ -1280,7 +1438,7 @@ export function createWebGL2Backend(canvas, options = {}) {
         // faster). Semi-transparent meshes keep blending, and translucent voxel
         // groups blend against the opaque depth buffer without writing depth.
         const wantsBlend = object.blend === true || (Number(object.opacity ?? 1)) < 0.999;
-        if (object.cull === true) {
+        if (object.cull === true && camera.lens !== 'fisheye') {
           gl.enable(gl.CULL_FACE);
           gl.cullFace(gl.BACK);
           // Voxel face corners are authored outward in a y-down user-space
@@ -1339,7 +1497,7 @@ export function createWebGL2Backend(canvas, options = {}) {
           if (meshUniforms.rayEnabled != null) gl.uniform1i(meshUniforms.rayEnabled, rayTexture ? 1 : 0);
           if (meshUniforms.rayShadows != null) gl.uniform1i(meshUniforms.rayShadows, rayTexture && rtShadows ? 1 : 0);
           if (meshUniforms.rayReflections != null) gl.uniform1i(meshUniforms.rayReflections, rayTexture && rtReflections ? 1 : 0);
-          if (meshUniforms.rayPreview != null) gl.uniform1i(meshUniforms.rayPreview, Number(renderScale) < 0.999 ? 1 : 0);
+          if (meshUniforms.rayPreview != null) gl.uniform1i(meshUniforms.rayPreview, (Number(renderScale) < 0.999 || raytracing?.preview === true) ? 1 : 0);
           if (meshUniforms.rayDims != null) gl.uniform3fv(meshUniforms.rayDims, rayTexture ? [rayTexture.width, rayTexture.height, rayTexture.depth] : [0, 0, 0]);
           if (meshUniforms.rayLightDir != null) gl.uniform3fv(meshUniforms.rayLightDir, rayLightDir);
           if (meshUniforms.rayInvModel != null) {

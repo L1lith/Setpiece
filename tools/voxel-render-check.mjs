@@ -1,0 +1,547 @@
+#!/usr/bin/env node
+// Voxel rendering and camera checks for the scene editor:
+//  - pane connection models, cauldron closed-model culling and quad winding
+//  - pack material ids and face winding normalization
+//  - narrow/ortho/fisheye voxel cameras and sharp camera drags
+//  - translucent depth sampling under a synthetic shader pack
+//  - Voxel Studio Orbit/Flight controls, keyboard flight and gamepad input
+
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { invert, lookAt } from '../engine/src/mat4.js';
+import { strToU8, zipSync } from '../app/vendor/fflate.js';
+import { decodePNG } from '../engine/src/png-decode.js';
+import { compileBlockModel, connectionKindFor } from '../engine/src/voxel-models.js';
+import { voxelMeshGroups } from '../engine/src/voxel.js';
+import {
+  voxelBlockMaterialCode,
+  VOXEL_MATERIAL_WATER,
+  VOXEL_MATERIAL_ICE,
+  VOXEL_MATERIAL_GLASS,
+  VOXEL_MATERIAL_PORTAL,
+} from '../engine/src/voxel-light.js';
+import { defaultWorldSection, migrateSceneDocument } from '../engine/src/scene-schema.js';
+import { startWorkspaceServer, launchWebGLBrowser } from './gpu-harness.mjs';
+
+const OUT = 'out/voxel-render-check';
+mkdirSync(OUT, { recursive: true });
+const failures = [];
+const errors = [];
+const metrics = {};
+let checks = 0;
+const check = (condition, message) => {
+  checks += 1;
+  if (condition) console.log(`  ok  ${message}`);
+  else {
+    failures.push(message);
+    console.error(` FAIL ${message}`);
+  }
+};
+const near = (a, b, eps = 1e-4) => Math.abs(Number(a) - Number(b)) <= eps;
+
+// --- Pure model / culling / winding / material checks -----------------------
+
+const baseData = JSON.parse(readFileSync('app/voxel-blocks/base/vanilla.json', 'utf8'));
+const invData = JSON.parse(readFileSync('app/voxel-blocks/invictus/data.json', 'utf8'));
+const baseTex = Object.fromEntries(Object.entries(baseData.textures || {}).map(([key, rel]) => [key, `builtin:base/${rel}`]));
+const invTex = Object.fromEntries(Object.entries(invData.textures || {}).map(([key, rel]) => [key, `builtin:invictus/${rel}`]));
+const layers = [
+  { id: 'base', states: baseData.states, models: baseData.models, textures: baseTex },
+  { id: 'invictus', states: invData.states, models: invData.models, textures: invTex },
+];
+
+check(connectionKindFor('minecraft:glass_pane', invData.states['minecraft:glass_pane']) === 'pane',
+  'glass panes resolve neighbour connections from their blockstate variants');
+const cauldron = compileBlockModel(layers, 'minecraft:cauldron');
+const stairs = compileBlockModel(layers, 'minecraft:oak_stairs');
+const pane = compileBlockModel(layers, 'minecraft:glass_pane');
+const leaves = compileBlockModel(layers, 'minecraft:oak_leaves');
+const grass = compileBlockModel(layers, 'minecraft:short_grass');
+check(cauldron?.cullBackfaces === true && cauldron.quads.length > 100,
+  `closed cauldron model enables backface culling after coplanar expansion (${cauldron?.quads?.length} quads)`);
+check(stairs?.cullBackfaces === true, 'multi-element stairs model enables backface culling');
+check(pane?.cullBackfaces === false && pane.quads.length === 6,
+  'isolated pane post keeps its double-sided cutout model');
+check(leaves?.cullBackfaces === false && grass?.cullBackfaces === false,
+  'leaves and plants keep double-sided cutout geometry');
+
+// Emit the real cauldron through voxelMeshGroups and assert every triangle's
+// geometric winding agrees with its outward normal (mixed source winding was
+// the cause of faces vanishing at some viewing angles once culling was on).
+const cauldronEntry = {
+  value: 'minecraft:cauldron',
+  color: [0.6, 0.6, 0.6],
+  colorHex: '#999999',
+  tiles: {},
+  tints: {},
+  tinted: false,
+  textured: false,
+  model: cauldron,
+  fullCube: false,
+  renderType: 'cutout',
+  quads: cauldron.quads,
+};
+const cauldronVolume = {
+  dimensions: [1, 1, 1],
+  palette: ['minecraft:cauldron'],
+  cells: [{ x: 0, y: 0, z: 0, c: 0 }],
+  cellSize: 1,
+};
+const cauldronMesh = voxelMeshGroups(cauldronVolume, { blockTable: [cauldronEntry] });
+const cauldronGroup = cauldronMesh.groups[0];
+let wrongWinding = 0;
+for (let i = 0; i < (cauldronGroup?.vertexCount || 0); i += 3) {
+  const p = (offset) => [
+    cauldronGroup.positions[(i + offset) * 3],
+    cauldronGroup.positions[(i + offset) * 3 + 1],
+    cauldronGroup.positions[(i + offset) * 3 + 2],
+  ];
+  const a = p(0);
+  const b = p(1);
+  const c = p(2);
+  const e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+  const e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+  const cross = [
+    e1[1] * e2[2] - e1[2] * e2[1],
+    e1[2] * e2[0] - e1[0] * e2[2],
+    e1[0] * e2[1] - e1[1] * e2[0],
+  ];
+  const normal = [
+    cauldronGroup.normals[i * 3],
+    cauldronGroup.normals[i * 3 + 1],
+    cauldronGroup.normals[i * 3 + 2],
+  ];
+  if (cross[0] * normal[0] + cross[1] * normal[1] + cross[2] * normal[2] < 0) wrongWinding += 1;
+}
+check(cauldronGroup?.cullBackfaces === true && cauldronGroup.vertexCount === cauldron.quads.length * 6
+  && wrongWinding === 0,
+`every cauldron triangle is emitted with front-face winding (${cauldronGroup?.triangles} tris, ${wrongWinding} reversed)`);
+
+const material = (id) => voxelBlockMaterialCode({ value: id });
+check(material('minecraft:water') === VOXEL_MATERIAL_WATER
+  && material('minecraft:ice') === VOXEL_MATERIAL_ICE
+  && material('minecraft:glass') === VOXEL_MATERIAL_GLASS
+  && material('minecraft:nether_portal') === VOXEL_MATERIAL_PORTAL,
+'transparent blocks carry pack material ids (water/ice/glass/portal)');
+
+// --- Synthetic translucent pack + voxel scene -------------------------------
+
+const packFiles = {
+  'shaders/shaders.properties': 'program.gbuffers_terrain.enabled=true\nprogram.gbuffers_water.enabled=true\nprogram.final.enabled=true\n',
+  'shaders/program/gbuffers_terrain.glsl': `#ifdef VSH
+varying vec2 texcoord;
+varying vec4 vcolor;
+void main() {
+  gl_Position = ftransform();
+  texcoord = (gl_TextureMatrix[0] * gl_MultiTexCoord0).xy;
+  vcolor = gl_Color;
+}
+#endif
+#ifdef FSH
+uniform sampler2D texture;
+varying vec2 texcoord;
+varying vec4 vcolor;
+/* DRAWBUFFERS:0 */
+void main() {
+  vec4 c = texture2D(texture, texcoord) * vcolor;
+  gl_FragData[0] = vec4(c.rgb, 1.0);
+}
+#endif
+`,
+  'shaders/program/gbuffers_water.glsl': `#ifdef VSH
+varying vec2 texcoord;
+varying vec4 vcolor;
+void main() {
+  gl_Position = ftransform();
+  texcoord = (gl_TextureMatrix[0] * gl_MultiTexCoord0).xy;
+  vcolor = gl_Color;
+}
+#endif
+#ifdef FSH
+uniform sampler2D texture;
+uniform sampler2D depthtex1;
+varying vec2 texcoord;
+varying vec4 vcolor;
+/* DRAWBUFFERS:0 */
+void main() {
+  vec4 c = texture2D(texture, texcoord) * vcolor;
+  float depth = texture2D(depthtex1, texcoord).r;
+  gl_FragData[0] = vec4(c.rgb * 0.2 + vec3(0.85, 0.0, 0.85) * (0.5 + 0.5 * depth), 1.0);
+}
+#endif
+`,
+  'shaders/program/final.glsl': `#ifdef VSH
+varying vec2 texcoord;
+void main() {
+  texcoord = (gl_TextureMatrix[0] * gl_MultiTexCoord0).xy;
+  gl_Position = ftransform();
+}
+#endif
+#ifdef FSH
+uniform sampler2D colortex0;
+varying vec2 texcoord;
+void main() {
+  gl_FragColor = vec4(texture2D(colortex0, texcoord).rgb, 1.0);
+}
+#endif
+`,
+};
+for (const [name, program] of [
+  ['gbuffers_terrain', 'gbuffers_terrain.glsl'],
+  ['gbuffers_water', 'gbuffers_water.glsl'],
+  ['final', 'final.glsl'],
+]) {
+  packFiles[`shaders/world0/${name}.vsh`] = `#version 120\n#define OVERWORLD\n#define VSH\n#include "/program/${program}"\n`;
+  packFiles[`shaders/world0/${name}.fsh`] = `#version 120\n#define OVERWORLD\n#define FSH\n#include "/program/${program}"\n`;
+}
+const packPath = join(process.cwd(), OUT, 'translucent-pack.zip');
+writeFileSync(packPath, zipSync(Object.fromEntries(
+  Object.entries(packFiles).map(([path, text]) => [path, strToU8(text)]),
+)));
+
+const palette = [
+  'minecraft:stone',
+  'minecraft:glass',
+  'minecraft:ice',
+  'minecraft:cauldron',
+  'minecraft:glass_pane',
+  'minecraft:short_grass',
+];
+const cells = [];
+const dims = [10, 6, 10];
+const addCell = (x, y, z, c) => cells.push({ x, y, z, c });
+for (let x = 0; x < dims[0]; x += 1) for (let z = 0; z < dims[2]; z += 1) addCell(x, 0, z, 0);
+// Hollow glass box (glass is cutout; rim frames show while the interior is clear).
+for (let y = 1; y <= 3; y += 1) {
+  for (let x = 2; x <= 4; x += 1) { addCell(x, y, 2, 1); addCell(x, y, 4, 1); }
+  for (let z = 3; z <= 3; z += 1) { addCell(2, y, z, 1); addCell(4, y, z, 1); }
+  addCell(3, y, 2, 1); addCell(3, y, 4, 1);
+}
+// Ice cube (translucent).
+for (let y = 1; y <= 2; y += 1) for (let x = 6; x <= 7; x += 1) for (let z = 3; z <= 4; z += 1) addCell(x, y, z, 2);
+addCell(1, 1, 7, 3);
+addCell(1, 2, 7, 3);
+// Three adjacent glass panes must connect into one wall, not three posts.
+for (let x = 6; x <= 8; x += 1) addCell(x, 1, 7, 4);
+addCell(3, 1, 6, 5);
+
+const cameraMatrix = invert(lookAt([11, 8.5, 13], [0, 0, 0], [0, 1, 0]));
+const rawDoc = {
+  format: 'setpiece.scene',
+  version: 2,
+  name: 'Voxel Render Probe',
+  assets: {},
+  groups: [],
+  camera: {
+    matrix: cameraMatrix,
+    lens: 'perspective',
+    fov: 48,
+    warp: 0,
+    resolution: [1280, 720],
+    orthoHeight: 360,
+    cropAspect: true,
+    aimFit: false,
+  },
+  world: {
+    ...defaultWorldSection(),
+    lighting: { ...defaultWorldSection().lighting, enabled: false },
+  },
+  objects: [{
+    id: 'voxel1',
+    name: 'Voxel Probe',
+    kind: 'voxel',
+    matrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+    visible: true,
+    group: null,
+    order: 0,
+    voxel: { dimensions: dims, palette, cells, cellSize: 1 },
+  }],
+};
+const probeDir = join(process.cwd(), OUT, 'scene');
+mkdirSync(probeDir, { recursive: true });
+const probeScenePath = join(probeDir, 'scene.json');
+writeFileSync(probeScenePath, JSON.stringify(migrateSceneDocument(rawDoc), null, 2));
+
+// --- Browser checks ---------------------------------------------------------
+
+function analyzePng(buffer, predicate) {
+  const image = decodePNG(new Uint8Array(buffer));
+  let count = 0;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -1;
+  let maxY = -1;
+  // Canvas region excluding sidebar, top toolbar and bottom overlays/gizmo.
+  for (let y = 70; y < 650; y += 1) {
+    for (let x = 320; x < 1160; x += 1) {
+      const i = (y * image.width + x) * 4;
+      const r = image.data[i];
+      const g = image.data[i + 1];
+      const b = image.data[i + 2];
+      if (!predicate(r, g, b)) continue;
+      count += 1;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+  }
+  return { count, minX, minY, maxX, maxY, width: maxX >= minX ? maxX - minX + 1 : 0, height: maxY >= minY ? maxY - minY + 1 : 0 };
+}
+
+const server = await startWorkspaceServer();
+const browser = await launchWebGLBrowser();
+try {
+  const page = await browser.newPage();
+  await page.setViewport({ width: 1280, height: 800 });
+  page.on('pageerror', (error) => errors.push(String(error?.stack || error)));
+  page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
+  await page.evaluateOnNewDocument(() => {
+    Object.defineProperty(navigator, 'webdriver', { get: () => false });
+    window.__SETPIECE_HEADLESS__ = true;
+  });
+  await page.goto(`${server.url}/app/scene.html`, { waitUntil: 'load', timeout: 30_000 });
+  await page.waitForFunction('window.__scene3d', { timeout: 30_000 });
+  await page.evaluate(async (url) => { await window.__scene3d.loadSceneFromUrl(url); }, `${server.url}/${OUT}/scene/scene.json`);
+  await page.select('#renderer-mode', 'webgl2');
+  await page.select('#render-style-mode', 'rendered');
+  await page.waitForFunction(() => {
+    const r = window.__scene3d.measure().render;
+    return r?.retained === true;
+  }, { timeout: 25_000 });
+  await page.evaluate(() => {
+    window.__scene3d.setVoxelAnimationPaused(true);
+    window.__scene3d.setWorldLighting(false);
+    window.__scene3d.setRaytracing(false);
+    window.__scene3d.setView(-28, 22, 1);
+  });
+  await new Promise((resolve) => setTimeout(resolve, 900));
+
+  const baseRender = await page.evaluate(() => window.__scene3d.measure().render);
+  metrics.base = { retained: baseRender.retained, draws: baseRender.draws, width: baseRender.width, height: baseRender.height };
+  check(baseRender.retained === true && baseRender.draws >= 5,
+    `voxel scene renders retained with separate opaque/cutout/translucent groups (${baseRender.draws} draws)`);
+
+  // Transparent blocks under a synthetic pack: gbuffers_water samples depthtex1.
+  // Before the depth-copy sampler, WebGL rejected that draw as framebuffer
+  // feedback and ice/glass disappeared under BSL/Solas.
+  await page.evaluate(async (url) => {
+    await window.__scene3d.loadWorldShaderPackFromUrl(url, 'translucent-pack.zip');
+  }, `${server.url}/${OUT}/translucent-pack.zip`);
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  const packState = await page.evaluate(() => {
+    const state = window.__scene3d.worldState();
+    return {
+      enabled: state.shaderPack.enabled,
+      programs: state.shaderPack.info?.programs || [],
+      error: state.shaderPack.error || null,
+      drawCalls: state.shaderPack.info?.drawCalls || 0,
+    };
+  });
+  metrics.pack = packState;
+  check(packState.enabled && packState.programs.includes('gbuffers_water') && !packState.error,
+    `synthetic translucent pack builds its water pass (${JSON.stringify(packState.programs)})`);
+  const packBuffer = await page.screenshot({ timeout: 30_000 });
+  writeFileSync(join(OUT, 'translucent-pack.png'), packBuffer);
+  const purple = analyzePng(packBuffer, (r, g, b) => r > 90 && b > 90 && g < Math.min(r, b) * 0.72);
+  metrics.purple = purple;
+  check(purple.count > 150,
+    `gbuffers_water samples depthtex1 without feedback and paints translucent ice (${purple.count} magenta pixels)`);
+
+  // Return to native rendering for camera checks.
+  await page.evaluate(() => window.__scene3d.setWorldShaderPackEnabled?.(false));
+  await page.evaluate(() => {
+    const select = document.querySelector('#world-shader-pack');
+    if (select) { select.value = ''; select.dispatchEvent(new Event('change', { bubbles: true })); }
+  });
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const nativeState = await page.evaluate(() => window.__scene3d.worldState());
+  if (nativeState?.shaderPack?.enabled) {
+    await page.evaluate(() => window.__scene3d.clearWorldShaderPack?.());
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  }
+  await page.evaluate(() => window.__scene3d.setView(-28, 22, 1));
+  await new Promise((resolve) => setTimeout(resolve, 500));
+
+  // Sharp camera drag: a voxel scene must never scale its preview below 1.
+  const sizesBefore = await page.evaluate(() => {
+    const r = window.__scene3d.measure().render;
+    return { width: r.width, height: r.height, scale: r.renderScale, canvasW: document.querySelector('#view').width };
+  });
+  await page.mouse.move(980, 360);
+  await page.mouse.down();
+  await page.mouse.move(1050, 400, { steps: 4 });
+  await new Promise((resolve) => setTimeout(resolve, 140));
+  const dragging = await page.evaluate(() => window.__scene3d.measure().render);
+  await page.mouse.move(1010, 380, { steps: 2 });
+  await new Promise((resolve) => setTimeout(resolve, 140));
+  const draggingStill = await page.evaluate(() => window.__scene3d.measure().render);
+  await page.mouse.up();
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const released = await page.evaluate(() => window.__scene3d.measure().render);
+  metrics.drag = {
+    dragging: { retained: dragging.retained, scale: dragging.renderScale, quality: dragging.quality, premium: dragging.premiumQuality, width: dragging.width, height: dragging.height },
+    still: { retained: draggingStill.retained, scale: draggingStill.renderScale, quality: draggingStill.quality, width: draggingStill.width, height: draggingStill.height },
+    released: { retained: released.retained, scale: released.renderScale, quality: released.quality, width: released.width, height: released.height },
+  };
+  check(dragging.retained === true && dragging.renderScale === 1 && dragging.width === sizesBefore.width && dragging.height === sizesBefore.height,
+    `voxel camera drag keeps a full-resolution retained frame (${JSON.stringify(metrics.drag.dragging)})`);
+  check(draggingStill.retained === true && draggingStill.renderScale === 1 && draggingStill.width === sizesBefore.width,
+    `held voxel drag keeps sharp previewing while the pointer is still (${JSON.stringify(metrics.drag.still)})`);
+  check(released.retained === true && released.renderScale === 1 && released.width === sizesBefore.width,
+    `voxel release frame is retained at full resolution (${JSON.stringify(metrics.drag.released)})`);
+
+  // Orthographic lens preserves apparent framing and renders the voxel mesh.
+  await page.evaluate(() => { window.__scene3d.setView(-28, 22, 1); window.__scene3d.setLens('perspective'); });
+  await new Promise((resolve) => setTimeout(resolve, 450));
+  const perspectiveBuffer = await page.screenshot({ timeout: 30_000 });
+  writeFileSync(join(OUT, 'perspective.png'), perspectiveBuffer);
+  const perspectiveBounds = analyzePng(perspectiveBuffer, (r, g, b) => r + g + b > 190);
+  await page.evaluate(() => window.__scene3d.setLens('orthographic'));
+  await new Promise((resolve) => setTimeout(resolve, 550));
+  const orthoRender = await page.evaluate(() => window.__scene3d.measure().render);
+  const orthoBuffer = await page.screenshot({ timeout: 30_000 });
+  writeFileSync(join(OUT, 'orthographic.png'), orthoBuffer);
+  const orthoBounds = analyzePng(orthoBuffer, (r, g, b) => r + g + b > 190);
+  metrics.ortho = {
+    perspective: perspectiveBounds,
+    ortho: orthoBounds,
+    render: { retained: orthoRender.retained, draws: orthoRender.draws, fallback: orthoRender.fallback },
+  };
+  check(orthoRender.retained === true && !orthoRender.fallback && orthoRender.draws >= 5,
+    `orthographic voxel scene stays on the retained mesh path (${JSON.stringify(metrics.ortho.render)})`);
+  check(orthoBounds.width > perspectiveBounds.width * 0.55 && orthoBounds.width < perspectiveBounds.width * 1.7
+    && orthoBounds.height > 80,
+    `orthographic switch preserves voxel framing (perspective ${perspectiveBounds.width}x${perspectiveBounds.height}, ortho ${orthoBounds.width}x${orthoBounds.height})`);
+
+  // Fisheye lens uses the retained mesh projection and Home fits its distance.
+  await page.evaluate(() => { window.__scene3d.setLens('fisheye'); window.__scene3d.setWarp(0.5); });
+  await new Promise((resolve) => setTimeout(resolve, 450));
+  await page.click('#home');
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  const fishState = await page.evaluate(() => ({
+    view: window.__scene3d.measure().view,
+    render: window.__scene3d.measure().render,
+  }));
+  const fishBuffer = await page.screenshot({ timeout: 30_000 });
+  writeFileSync(join(OUT, 'fisheye.png'), fishBuffer);
+  const fishBounds = analyzePng(fishBuffer, (r, g, b) => r + g + b > 190);
+  metrics.fisheye = {
+    view: { lens: fishState.view.lens, warp: fishState.view.warp, distance: fishState.view.distance },
+    render: { retained: fishState.render.retained, draws: fishState.render.draws, fallback: fishState.render.fallback },
+    bounds: fishBounds,
+  };
+  check(fishState.render.retained === true && !fishState.render.fallback && fishState.render.draws >= 5,
+    `fisheye voxel scene renders on retained mesh path (${JSON.stringify(metrics.fisheye.render)})`);
+  check(fishState.view.lens === 'fisheye' && fishBounds.count > 1200 && fishBounds.width > 120 && fishBounds.height > 70,
+    `fisheye Home fits the voxel scene into the viewport (${fishBounds.width}x${fishBounds.height}, ${fishBounds.count} px)`);
+
+  // Camera view with orthographic scene camera also renders retained.
+  await page.evaluate(() => {
+    window.__scene3d.setLens('perspective');
+    window.__scene3d.select('camera');
+  });
+  await page.evaluate(() => window.__scene3d.setViewMode('camera'));
+  await page.evaluate(() => window.__scene3d.setLens('orthographic'));
+  await new Promise((resolve) => setTimeout(resolve, 650));
+  const cameraViewOrtho = await page.evaluate(() => ({
+    lens: window.__scene3d.measure().camera.lens,
+    render: window.__scene3d.measure().render,
+  }));
+  metrics.cameraViewOrtho = {
+    lens: cameraViewOrtho.lens,
+    retained: cameraViewOrtho.render.retained,
+    draws: cameraViewOrtho.render.draws,
+    fallback: cameraViewOrtho.render.fallback,
+  };
+  check(cameraViewOrtho.lens === 'orthographic' && cameraViewOrtho.render.retained === true && !cameraViewOrtho.render.fallback,
+    `camera-view orthographic switch keeps the voxel camera rendering (${JSON.stringify(metrics.cameraViewOrtho)})`);
+  await page.evaluate(() => { window.__scene3d.setViewMode('orbit'); });
+
+  // Voxel Studio Orbit/Flight control modes, keyboard and gamepad input.
+  await page.evaluate(() => window.__scene3d.enterVoxelStudio('voxel1'));
+  await new Promise((resolve) => setTimeout(resolve, 1400));
+  const studioInitial = await page.evaluate(() => ({
+    mode: window.__scene3d.voxelCameraMode(),
+    stateMode: window.__scene3d.voxelStudioState().cameraMode,
+    buttons: [...document.querySelectorAll('[data-voxel-camera]')].map((button) => ({
+      id: button.id, pressed: button.getAttribute('aria-pressed'),
+    })),
+    hud: document.getElementById('voxel-hud')?.textContent || '',
+  }));
+  check(studioInitial.mode === 'orbit' && studioInitial.buttons.length === 2
+    && studioInitial.buttons.find((button) => button.id === 'voxel-camera-orbit')?.pressed === 'true'
+    && studioInitial.buttons.find((button) => button.id === 'voxel-camera-flight')?.pressed === 'false'
+    && /RMB orbit/.test(studioInitial.hud),
+  `Voxel Studio defaults to Orbit camera with the toggle visible (${JSON.stringify(studioInitial.buttons)})`);
+  await page.click('#voxel-camera-flight');
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const flightUi = await page.evaluate(() => ({
+    mode: window.__scene3d.voxelCameraMode(),
+    stored: localStorage.getItem('setpiece.voxelCameraMode'),
+    pressed: [...document.querySelectorAll('[data-voxel-camera]')].map((button) => [button.dataset.voxelCamera, button.getAttribute('aria-pressed')]),
+    hud: document.getElementById('voxel-hud')?.textContent || '',
+  }));
+  check(flightUi.mode === 'flight' && flightUi.stored === 'flight'
+    && flightUi.pressed.every(([mode, pressed]) => pressed === String(mode === 'flight'))
+    && /RMB look/.test(flightUi.hud) && /WASD move/.test(flightUi.hud),
+  `Flight toggle updates state, aria-pressed and the HUD hint (${flightUi.hud.slice(0, 72)})`);
+
+  const viewState = () => page.evaluate(() => window.__scene3d.measure().view);
+  const eyeOf = (view) => {
+    const distance = view.distance / Math.max(1e-6, view.zoom);
+    const yaw = view.yaw * Math.PI / 180;
+    const pitch = view.pitch * Math.PI / 180;
+    return [
+      view.target[0] + distance * Math.sin(yaw) * Math.cos(pitch),
+      view.target[1] + distance * Math.sin(pitch),
+      view.target[2] - distance * Math.cos(yaw) * Math.cos(pitch),
+    ];
+  };
+  const moved = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+  const flightBefore = await viewState();
+  const flightEyeBefore = eyeOf(flightBefore);
+  const gamepadForward = await page.evaluate(() => window.__scene3d.applyVoxelGamepadInput({ lx: 0, ly: -1, rx: 0, ry: 0 }, 0.12));
+  const flightAfterMove = await viewState();
+  check(gamepadForward === true && moved(flightBefore.target, flightAfterMove.target) > 0.2
+    && near(flightBefore.yaw, flightAfterMove.yaw) && near(flightBefore.pitch, flightAfterMove.pitch),
+  `controller stick moves the flight camera along its view direction (${moved(flightBefore.target, flightAfterMove.target).toFixed(2)} units)`);
+  const beforeLook = await viewState();
+  const beforeLookEye = eyeOf(beforeLook);
+  await page.evaluate(() => window.__scene3d.applyVoxelGamepadInput({ rx: 1, ry: 0 }, 0.12));
+  const afterLook = await viewState();
+  const afterLookEye = eyeOf(afterLook);
+  check(Math.abs(afterLook.yaw - beforeLook.yaw) > 5 && moved(beforeLookEye, afterLookEye) < 0.01,
+    `right stick turns the flight camera in place (yaw ${beforeLook.yaw.toFixed(1)} -> ${afterLook.yaw.toFixed(1)}, eye drift ${moved(beforeLookEye, afterLookEye).toFixed(4)})`);
+  const beforeKeyboard = await viewState();
+  await page.keyboard.down('w');
+  await new Promise((resolve) => setTimeout(resolve, 320));
+  await page.keyboard.up('w');
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  const afterKeyboard = await viewState();
+  check(moved(beforeKeyboard.target, afterKeyboard.target) > 0.25,
+    `WASD keyboard flight advances the camera (${moved(beforeKeyboard.target, afterKeyboard.target).toFixed(2)} units)`);
+
+  // Controller orbit mode: right stick orbits, left stick pans, trigger zooms.
+  await page.click('#voxel-camera-orbit');
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  const orbitBefore = await viewState();
+  await page.evaluate(() => window.__scene3d.applyVoxelGamepadInput({ lx: 0.8, ly: 0, rx: 0.8, ry: 0, rt: 0.7 }, 0.15));
+  const orbitAfter = await viewState();
+  check(Math.abs(orbitAfter.yaw - orbitBefore.yaw) > 5
+    && moved(orbitBefore.target, orbitAfter.target) > 0.2
+    && orbitAfter.zoom > orbitBefore.zoom + 0.02,
+  `controller orbits, pans and zooms the default camera mode (yaw ${orbitBefore.yaw.toFixed(1)} -> ${orbitAfter.yaw.toFixed(1)}, zoom ${orbitBefore.zoom.toFixed(2)} -> ${orbitAfter.zoom.toFixed(2)})`);
+  await page.evaluate(() => window.__scene3d.setVoxelCameraMode('flight'));
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  await page.screenshot({ path: join(OUT, 'studio-flight.png'), timeout: 30_000 });
+  await page.evaluate(() => window.__scene3d.exitVoxelStudio());
+} catch (error) {
+  errors.push(String(error?.stack || error));
+} finally {
+  await browser.close();
+  await server.close();
+}
+
+console.log(JSON.stringify({ checks, failures, errors, metrics }, null, 2));
+if (failures.length || errors.length) process.exit(1);

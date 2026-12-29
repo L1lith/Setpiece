@@ -1378,6 +1378,27 @@ function splitCoplanarModelQuads(quads) {
 // adjacent grass/glazed cube into a rectangle grid. Store which edges are
 // coplanar element seams (suppressed) and which lie on a cell boundary (so
 // the mesher can test whether the neighbouring block continues the plane).
+function blockModelNeedsDoubleSiding(blockId) {
+  const bare = String(blockId || '').replace(/^[^:]+:/, '').toLowerCase();
+  return /^(short_grass|tall_grass|fern|large_fern|dead_bush|.*_tulip|dandelion|poppy|.*_flower|.*_sapling|.*_leaves|vine|glow_lichen|hanging_roots|.*_coral|.*_coral_fan|.*_amethyst_cluster|.*_bud|small_dripleaf|big_dripleaf|.*_rail|torch|wall_torch|soul_torch|soul_wall_torch|redstone_torch|redstone_wall_torch|ladder|glass_pane|.*_stained_glass_pane|iron_bars|.*_sign|.*_hanging_sign|.*_banner|.*_door|.*_trapdoor|.*_button|lever|tripwire|.*_pressure_plate|.*_carpet|lily_pad|.*_candle|campfire|soul_campfire)$/.test(bare);
+}
+
+function modelHasOpposingCoplanarQuads(quads) {
+  const byCorners = new Map();
+  for (const quad of quads) {
+    if (!quad?.positions || quad.positions.length !== 4) continue;
+    const key = quad.positions.map(modelPointKey).sort().join('|');
+    const normal = quad.normal || [0, 0, 0];
+    let list = byCorners.get(key);
+    if (!list) { list = []; byCorners.set(key, list); }
+    for (const other of list) {
+      if (normal[0] * other[0] + normal[1] * other[1] + normal[2] * other[2] < -0.9) return true;
+    }
+    list.push(normal);
+  }
+  return false;
+}
+
 function decorateModelQuads(quads) {
   if (!Array.isArray(quads) || !quads.length) return quads;
   const split = splitCoplanarModelQuads(quads);
@@ -1656,6 +1677,7 @@ function compileDoorModel(layers, blockId) {
       renderType: null,
       renderTypeHint: lowerChain.render_type || upperChain.render_type || null,
       fallbackCube: false,
+      cullBackfaces: !blockModelNeedsDoubleSiding(blockId) && modelHasOpposingCoplanarQuads(quads),
       stateProperties: { facing: 'north', half: 'lower+upper', hinge: 'left', open: 'false' },
     };
   }
@@ -1671,6 +1693,11 @@ export function connectionKindFor(blockId = '', state = null) {
     const hasProp = (prop) => keys.some((key) => key === prop || key.includes(`${prop}=`));
     if (hasProp('in_wall') && hasProp('facing') && hasProp('open')) return 'fence_gate';
     if (bare.endsWith('_fence_gate')) return 'fence_gate';
+    // Glass panes and iron bars are variant-keyed by their four side
+    // connections. Without a resolver they compile to the isolated post model
+    // (a thin 2x16x2 column), so a wall of adjacent panes disappeared edge-on.
+    if (['north', 'east', 'south', 'west'].every(hasProp)
+      && (/_pane$/.test(bare) || /(^|_)iron_bars$/.test(bare))) return 'pane';
   }
   if (Array.isArray(state.multipart)) {
     const properties = new Map();
@@ -1693,7 +1720,10 @@ export function connectionKindFor(blockId = '', state = null) {
     }
     if (sides.length >= 4) {
       const sideValues = [...properties.get('north') || []];
-      if (sideValues.includes('true') || sideValues.includes('false')) return 'fence';
+      if (sideValues.includes('true') || sideValues.includes('false')) {
+        if (/_pane$/.test(bare) || /(^|_)iron_bars$/.test(bare)) return 'pane';
+        return 'fence';
+      }
     }
   }
   if (/_fence$/.test(bare)) return 'fence';
@@ -1762,6 +1792,13 @@ export function compileBlockModel(layers, blockId, { tint = null, properties = n
   if (!fullCube && !quads.length) return null;
   if (!fullCube) decorateModelQuads(quads);
   const fullCubeGeometry = !fullCube && modelHasFullCubeGeometry(quads);
+  // Closed multi-element models (the cauldron is 13 touching boxes joined by
+  // overlapping element faces) contain coplanar opposing quads after the
+  // coplanar split. Rendering them double-sided z-fights along every internal
+  // seam; normalising winding and backface-culling the mesh removes the
+  // duplicates without affecting single-plane cutout models (plants, rails).
+  const cullBackfaces = !fullCube && !blockModelNeedsDoubleSiding(id)
+    && modelHasOpposingCoplanarQuads(quads);
   const bounds = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
   for (const quad of quads) {
     for (const p of quad.positions) {
@@ -1782,6 +1819,7 @@ export function compileBlockModel(layers, blockId, { tint = null, properties = n
     fallbackCube,
     stateProperties: selection.properties || {},
     connectionKind: connectionKindFor(id, state),
+    cullBackfaces,
     fluidFlowTextureRef: fluidFlowTextureRef(layers, id),
   };
 }

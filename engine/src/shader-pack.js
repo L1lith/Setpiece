@@ -145,6 +145,7 @@ uniform vec2 u_pack_atlas_grid;
   else if (packMaterialCode == 2.0) packEntity = 10500.0;
   else if (packMaterialCode == 3.0) packEntity = 15000.0;
   else if (packMaterialCode == 6.0) packEntity = 15900.0;
+  else if (packMaterialCode == 7.0) packEntity = 20000.0;
   a_pack_entity = vec4(packEntity, 0.0, 0.0, 0.0);
   a_pack_miduv = a_pack_uv0;
   a_pack_tangent = vec4(1.0, 0.0, 0.0, 1.0);

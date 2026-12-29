@@ -2129,9 +2129,9 @@
   .voxel-tabs { flex: 0 0 auto; }
   .voxel-tabs button { border-color: transparent; background: transparent; padding: 4px 8px; }
   .voxel-tabs button[aria-pressed="true"] { background: #2b3a57; border-color: #4d6fa9; }
-  .voxel-render-switch { flex: 0 0 auto; display: flex; gap: 2px; padding: 2px; background: #14161a; border: 1px solid var(--line); border-radius: 7px; }
-  .voxel-render-switch button { border-color: transparent !important; background: transparent !important; padding: 4px 8px !important; }
-  .voxel-render-switch button[aria-pressed="true"] { background: #2b3a57 !important; border-color: #4d6fa9 !important; color: #fff; }
+  .voxel-render-switch, .voxel-camera-switch { flex: 0 0 auto; display: flex; gap: 2px; padding: 2px; background: #14161a; border: 1px solid var(--line); border-radius: 7px; }
+  .voxel-render-switch button, .voxel-camera-switch button { border-color: transparent !important; background: transparent !important; padding: 4px 8px !important; }
+  .voxel-render-switch button[aria-pressed="true"], .voxel-camera-switch button[aria-pressed="true"] { background: #2b3a57 !important; border-color: #4d6fa9 !important; color: #fff; }
   .voxel-anim-controls { flex: 0 0 auto; display: flex; align-items: center; gap: 3px; }
   .voxel-anim-controls button { padding: 4px 6px !important; display: inline-flex; align-items: center; justify-content: center; }
   .voxel-anim-controls svg { width: 12px; height: 12px; display: block; }
@@ -3164,6 +3164,10 @@
       <div class="voxel-render-switch" role="group" aria-label="Render mode">
         <button type="button" id="voxel-render-editor" data-voxel-render="editor" aria-pressed="true" title="Editor render mode">Editor</button>
         <button type="button" id="voxel-render-rendered" data-voxel-render="rendered" aria-pressed="false" title="Rendered render mode">Rendered</button>
+      </div>
+      <div class="voxel-camera-switch" role="group" aria-label="Camera controls">
+        <button type="button" id="voxel-camera-orbit" data-voxel-camera="orbit" aria-pressed="true" title="Orbit camera controls">Orbit</button>
+        <button type="button" id="voxel-camera-flight" data-voxel-camera="flight" aria-pressed="false" title="Minecraft-style flight controls">Flight</button>
       </div>
       <button type="button" id="voxel-rules-settings" aria-expanded="false" aria-controls="voxel-rules-popover" title="Minecraft-style voxel rules">Rules…</button>
       <div class="voxel-mirror" role="group" aria-label="Mirror axes">

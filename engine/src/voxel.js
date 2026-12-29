@@ -1671,6 +1671,7 @@ function newVoxelGroup(key, renderType, entry) {
     key,
     renderType: renderType || 'opaque',
     blockValue: entry?.value || null,
+    cullBackfaces: entry?.model?.cullBackfaces === true || entry?.cullBackfaces === true,
     positions: [],
     normals: [],
     colors: [],
@@ -1716,6 +1717,7 @@ function finishGroup(group) {
     key: group.key,
     renderType: group.renderType,
     blockValue: group.blockValue,
+    cullBackfaces: group.cullBackfaces === true,
     positions: new Float32Array(group.positions),
     normals: new Float32Array(group.normals),
     colors: new Float32Array(group.colors),
@@ -1987,7 +1989,7 @@ export function voxelMeshGroups(volume, options = {}) {
     const east = neighbourEntryAt(cell, 1, 0, 0);
     const west = neighbourEntryAt(cell, -1, 0, 0);
     const kind = entry.connectionKind;
-    if (kind === 'fence') {
+    if (kind === 'fence' || kind === 'pane') {
       return {
         north: isConnectionNeighbour(north) ? 'true' : 'false',
         south: isConnectionNeighbour(south) ? 'true' : 'false',
@@ -2032,7 +2034,8 @@ export function voxelMeshGroups(volume, options = {}) {
     if (!resolved) {
       const model = entry.connectionResolver(entry.value, props);
       resolved = model && model.quads?.length
-        ? { ...entry, model, quads: model.quads, stateProperties: model.stateProperties || props }
+        ? { ...entry, model, quads: model.quads, stateProperties: model.stateProperties || props,
+            cullBackfaces: model.cullBackfaces === true }
         : entry;
       connectionCache.set(cacheKey, resolved);
     }
@@ -2250,10 +2253,29 @@ export function voxelMeshGroups(volume, options = {}) {
         const uvs = quad.uvs;
         const order = [0, 2, 1, 2, 3, 1];
         const bary = [[1, 0], [0, 1], [0, 0], [1, 0], [0, 1], [0, 0]];
+        // Compiled block-model faces can arrive with either winding (UV
+        // rotation and face-name remapping flip some elements; stairs had
+        // reversed top/back quads). Match the voxel cube convention so opaque
+        // model groups (slabs/stairs) never lose faces under backface culling.
+        let windingFlip = false;
+        if (points.length === 4 && normal) {
+          const ex = points[2][0] - points[0][0];
+          const ey = points[2][1] - points[0][1];
+          const ez = points[2][2] - points[0][2];
+          const fx = points[1][0] - points[0][0];
+          const fy = points[1][1] - points[0][1];
+          const fz = points[1][2] - points[0][2];
+          const cx = ey * fz - ez * fy;
+          const cy = ez * fx - ex * fz;
+          const cz = ex * fy - ey * fx;
+          windingFlip = cx * normal[0] + cy * normal[1] + cz * normal[2] < -1e-9;
+        }
         for (let k = 0; k < 6; k++) {
-          const corner = order[k];
+          const slot = k % 3;
+          const source = windingFlip ? k - slot + (2 - slot) : k;
+          const corner = order[source];
           const mask = k < 3 ? masks[0] : masks[1];
-          pushVertex(group, points[corner], normal, uvs[corner], bary[k], color, mask, quad.tile, vertexFlags[corner]);
+          pushVertex(group, points[corner], normal, uvs[corner], bary[source], color, mask, quad.tile, vertexFlags[corner]);
         }
         group.faces += 1;
         totalFaces += 1;
@@ -2391,6 +2413,7 @@ export function packVoxelGroupAttributes(group) {
     key: group.key,
     renderType: group.renderType,
     blockValue: group.blockValue,
+    cullBackfaces: group.cullBackfaces === true,
     vertexCount: count,
     faces: group.faces,
     triangles: group.triangles,

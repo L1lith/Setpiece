@@ -171,6 +171,10 @@ export const VOXEL_MATERIAL_EMISSIVE = 3;
 export const VOXEL_MATERIAL_LAVA = 4;
 export const VOXEL_MATERIAL_CANDLE = 5;
 export const VOXEL_MATERIAL_ORE = 6;
+export const VOXEL_MATERIAL_WATER = 7;
+export const VOXEL_MATERIAL_ICE = 8;
+export const VOXEL_MATERIAL_GLASS = 9;
+export const VOXEL_MATERIAL_PORTAL = 10;
 
 export function voxelBlockMaterialCode(entry) {
   const bare = bareVoxelBlockId(entry?.value ?? entry);
@@ -182,6 +186,14 @@ export function voxelBlockMaterialCode(entry) {
   if (/^(short_grass|tall_grass|fern|large_fern|.*_tulip|dandelion|poppy|.*_flower|.*_sapling|dead_bush|flowering_azalea)$/.test(bare)) return VOXEL_MATERIAL_FOLIAGE;
   if (/leaves$/.test(bare)) return VOXEL_MATERIAL_LEAVES;
   if (/_(coal|iron|copper|gold|redstone|lapis|diamond|emerald|quartz)_ore$/.test(bare)) return VOXEL_MATERIAL_ORE;
+  // Pack water shaders key glass/ice/water/portal by block ID (BSL 200..205).
+  // Marking them here lets the pack prelude pass the right mc_Entity id; the
+  // translucent depth pass then renders ice/water instead of treating them as
+  // an unknown mat 0 surface.
+  if (/^(water|water_still|water_flow|bubble_column)$/.test(bare)) return VOXEL_MATERIAL_WATER;
+  if (/^(ice|packed_ice|blue_ice|frosted_ice)$/.test(bare)) return VOXEL_MATERIAL_ICE;
+  if (/^(glass|glass_pane|.*_stained_glass|.*_stained_glass_pane)$/.test(bare)) return VOXEL_MATERIAL_GLASS;
+  if (/^(nether_portal|end_portal)$/.test(bare)) return VOXEL_MATERIAL_PORTAL;
   const info = voxelBlockLightInfo(entry);
   if (info.emission > 0) return VOXEL_MATERIAL_EMISSIVE;
   return VOXEL_MATERIAL_GENERAL;

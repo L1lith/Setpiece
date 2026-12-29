@@ -179,6 +179,7 @@ export function createVoxelStudio(host) {
       animations: byId('voxel-rule-animations'),
     },
     renderButtons: [...document.querySelectorAll('[data-voxel-render]')],
+    cameraButtons: [...document.querySelectorAll('[data-voxel-camera]')],
     animPlay: byId('voxel-anim-play'),
     animPause: byId('voxel-anim-pause'),
     animStop: byId('voxel-anim-stop'),
@@ -263,6 +264,7 @@ export function createVoxelStudio(host) {
   const state = {
     active: false,
     objectId: null,
+    cameraMode: 'orbit',
     tool: 'brush',
     blockKind: 'cube',
     slopeHeight: 2,
@@ -781,7 +783,7 @@ export function createVoxelStudio(host) {
     dom.selectionInfo.textContent = `Selection ${bounds.min.join(',')} → ${bounds.max.join(',')} · ${count} cells${regions > 1 ? ` · ${regions} regions` : ''}`;
   }
 
-  function hintFor() {
+  function toolHintFor() {
     if (state.pastePending) return 'Click a surface to place the clipboard · Esc cancels';
     if (state.tool === 'brush') {
       const speed = `${Math.round(state.brushSpeed * 10) / 10}%`;
@@ -824,6 +826,13 @@ export function createVoxelStudio(host) {
     return 'RMB orbit · Middle-drag pan · Wheel zoom';
   }
 
+  function hintFor() {
+    const hint = toolHintFor().replace(/RMB orbit/g, 'RMB look · WASD move · Space up · Shift down · C fast');
+    const mode = host.getVoxelCameraMode?.() || state.cameraMode;
+    if (mode === 'flight') return hint;
+    return toolHintFor();
+  }
+
   function updateHud() {
     if (!dom.hud) return;
     const hit = state.hover;
@@ -852,6 +861,11 @@ export function createVoxelStudio(host) {
     if (state.rulesOpen) syncRulesPopover();
     syncRenderModeControls();
     syncAnimationControls();
+    const cameraMode = host.getVoxelCameraMode?.() || state.cameraMode;
+    state.cameraMode = cameraMode === 'flight' ? 'flight' : 'orbit';
+    for (const button of dom.cameraButtons || []) {
+      button.setAttribute('aria-pressed', String(button.dataset.voxelCamera === state.cameraMode));
+    }
     if (dom.blockKind) dom.blockKind.value = state.blockKind;
     if (dom.slopeHeight) dom.slopeHeight.value = String(state.slopeHeight);
     if (dom.slopeDir) dom.slopeDir.value = state.slopeDir;
@@ -2438,6 +2452,16 @@ export function createVoxelStudio(host) {
     if (bound) return;
     bound = true;
     dom.done?.addEventListener('click', () => exit());
+    for (const button of dom.cameraButtons || []) {
+      button.addEventListener('click', () => {
+        const mode = button.dataset.voxelCamera === 'flight' ? 'flight' : 'orbit';
+        host.setVoxelCameraMode?.(mode);
+        state.cameraMode = mode;
+        syncControls();
+        updateHud();
+        host.requestRender(1);
+      });
+    }
     for (const button of dom.toolButtons) {
       button.addEventListener('click', () => setTool(button.dataset.voxelTool));
     }
@@ -2816,6 +2840,7 @@ export function createVoxelStudio(host) {
     state.libraryQuery = '';
     state.libraryPack = 'all';
     if (dom.blockSearch) dom.blockSearch.value = '';
+    state.cameraMode = host.getVoxelCameraMode?.() === 'flight' ? 'flight' : 'orbit';
     host.onEnter?.(objectId);
     if (dom.root) dom.root.hidden = false;
     state.paletteSignature = (obj.voxel.palette || []).join('|');
@@ -3331,6 +3356,11 @@ export function createVoxelStudio(host) {
     refreshFromHistory,
     refresh: refreshFromHistory,
     refreshRules,
+    refreshCameraMode() {
+      state.cameraMode = host.getVoxelCameraMode?.() === 'flight' ? 'flight' : 'orbit';
+      syncControls();
+      updateHud();
+    },
     refreshAnimationControls: syncAnimationControls,
     refreshRenderModeControls: syncRenderModeControls,
     api() {
@@ -3342,6 +3372,7 @@ export function createVoxelStudio(host) {
         outlineMode: host.getVoxelOutlineMode?.() || 'edges',
         outlinesInRendered: false,
         renderMode: host.getRenderMode?.() === 'rendered' ? 'rendered' : 'editor',
+        cameraMode: host.getVoxelCameraMode?.() || state.cameraMode,
         rules: currentVoxelRules(),
         rulesOpen: state.rulesOpen === true,
         animation: host.getVoxelAnimationState?.() || null,

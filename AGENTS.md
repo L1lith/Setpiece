@@ -199,6 +199,7 @@ node tools/lilis-check.mjs                     # Lili plugin stack + exported pr
 node tools/video-check.mjs                     # deterministic PNG-ZIP, Play parity, WebM/MP4
 node tools/world-check.mjs                     # HDRI, world lights, emitters, graph composites
 node tools/voxel-light-check.mjs               # block emission table, BFS light, mesher flags
+node tools/voxel-render-check.mjs              # voxel lenses, transparent packs, cauldron/pane models, flight controls
 node tools/raytrace-check.mjs                  # packed raytrace volume + DDA reference
 node tools/shader-pack-check.mjs               # upload/persist addon pack, voxel lighting/raytracing
 node tools/voxel-check.mjs                     # voxel import, mesh, pick, collision, parity
@@ -3949,6 +3950,84 @@ Each of these was a real bug. Do not reintroduce them.
      evaluator's four key times, scrubber labels, pack uniform/sky change,
      automatic advancement, Freeze stopping it, and project round-trip;
      `tools/voxel-light-check.mjs` pins the grouped-flag regression.
+
+237. **Retained voxel previews never drop resolution.** The premium preview
+     scale (`premiumQuality`, passed as `renderScale` to the retained backend)
+     exists for fullscreen shader-pack/raytracing passes, not for geometry; a
+     voxel scene with shader packs enabled was being rendered at `renderScale`
+     0.2 during a camera drag, so the whole scene went blurry even though a
+     retained frame is a handful of draws. `renderWebGL2Retained` now detects
+     a visible voxel object and keeps `renderScale = 1` for the entire drag and
+     release, while raytracing lowers its DDA step counts through
+     `raytracing.preview` instead. `measure().render.renderScale` reports the
+     scale (`tools/voxel-render-check.mjs` asserts drag, held-drag and release
+     frames all stay retained at 988x800 and scale 1).
+
+238. **Transparent voxel blocks need a depth sampler copy under shader packs.**
+     `gbuffers_water` in BSL/Solas samples `depthtex1` while the same geometry
+     pass is attached to the real depth texture. WebGL2 rejects sampling a
+     texture bound to the active framebuffer, silently dropping the entire
+     translucent draw, which made glass/ice/water invisible in Rendered mode
+     under both packs. The pack renderer now owns a sample-only
+     `depthCopyTexture` (blitted from the real depth attachment before opaque
+     and again before translucent passes) and binds `depthtex0/1` to it.
+     Transparent blocks also carry pack material ids (water 7 -> 20000,
+     ice 8, glass 9, portal 10 -> 20300); ice/glass intentionally stay on the
+     general material path because BSL's 201/202 reflection path produced
+     whiteout halos without reflection aux buffers, while `gbuffers_water`
+     still draws them as translucent. The synthetic `gbuffers_water` probe in
+     `voxel-render-check` samples `depthtex1` and finds 8893 magenta pixels;
+     the real BSL and Solas packs were checked live with ice/glass visible in
+     both.
+
+239. **Model quads are emitted front-face-wound, and only closed models are
+     back-face culled.** Compiled block models arrive with mixed winding
+     (cauldron: 95 positive / 75 negative; stairs: 11 / 4), and the grouped
+     mesher used a fixed triangle order that could emit back-facing triangles
+     for either winding, making faces vanish at some viewing angles. Each
+     model quad now measures its cross product against the declared normal and
+     reverses its emitted triangle order when needed (cauldron: all 340
+     triangles front-facing). Closed multi-element models also expand into
+     coplanar opposing quads (cauldron: 170 quads from 78 source faces), which
+     z-fight when drawn double-sided; `compileBlockModel` detects coplanar
+     opposing pairs and marks `cullBackfaces`, except for intentionally
+     double-sided foliage/plants/leaves/rails/panes. Pane/bars variants now
+     resolve as `pane` connections so adjacent panes form a wall instead of
+     isolated posts. `tools/voxel-render-check.mjs` (24 assertions) pins the
+     pane resolver, cull flags, cauldron winding, lens framing and controls.
+
+240. **Orthographic and fisheye lenses preserve framing for voxel scenes.**
+     Switching Perspective -> Orthographic used to leave `orthoHeight = 360`,
+     turning a fitted 12-block voxel build into a speck; `setLens` now matches
+     the previous lens's apparent height (2*tan(fov/2)*distance/aspect) for
+     both the orbit camera and scene camera, and converts back on Ortho ->
+     Perspective. Fisheye meshes render on the retained WebGL2 path through a
+     radial vertex projection matching `engine/src/camera.js` exactly: half
+     FOV baseline, `A_s = A + w*(PI-A)`, `k = 1/(1-w)`,
+     `r = tan(min(theta, pole)/k)/tan(A_s/k)` (w=1 is theta/PI), radial depth
+     from near 0.05 to `fisheyeFar`, and no backface culling under fisheye.
+     Textured quad SVGs still fall back to the CPU fisheye compositor; packs
+     are bypassed under fisheye because the pack projection is rectilinear.
+     Orbit Home/Fit for fisheye solves distance from the actual projected AABB
+     corners and keeps the eye outside the bounding sphere to avoid rim branch
+     cuts. `voxel-render-check` asserts ortho perspective framing ratio,
+     retained fisheye draws, Home fit bounds and camera-view orthographic.
+
+241. **Voxel Studio has two controller-friendly camera control schemes.**
+     The studio topbar's Orbit/Flight switch (`#voxel-camera-orbit` /
+     `#voxel-camera-flight`, `aria-pressed`, persisted in localStorage) swaps
+     the default orbit/pan/zoom controls for Minecraft-creative-style flight.
+     Flight uses WASD movement, Space/E up, Shift/Q down, C boost and right-drag
+     look; looking rotates the eye in place (target is recomputed from the
+     fixed eye) instead of pivoting around the target. Both modes read a
+     standard gamepad every frame (`startVoxelGamepadLoop`): orbit mode uses
+     right stick orbit, left stick pan and LT/RT zoom; flight mode uses left
+     stick movement, right stick look, A/RT up, B/LT down and bumpers boost.
+     The same mapping is exposed as `applyVoxelGamepadInput(input, dt)` and
+     `setVoxelCameraMode`/`voxelCameraMode`, with HUD hints swapping
+     `RMB orbit` for `RMB look · WASD move · Space up · Shift down · C fast`.
+     `tools/voxel-render-check.mjs` verifies the toggle, aria state, HUD,
+     controller move/look/pan/zoom and keyboard flight.
 
 ## Retained textured-plane runtime
 

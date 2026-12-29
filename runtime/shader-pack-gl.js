@@ -439,6 +439,8 @@ export function createShaderPackRenderer(gl) {
   let height = 1;
   let colortex = new Map(); // index -> { front, back }
   let depthTexture = null;
+  let depthCopyTexture = null;
+  let depthCopyFbo = null;
   let shadow = null;
   let whiteTexture = null;
   let blackTexture = null;
@@ -514,6 +516,10 @@ export function createShaderPackRenderer(gl) {
     colortex = new Map();
     if (depthTexture) gl.deleteTexture(depthTexture);
     depthTexture = null;
+    if (depthCopyTexture) gl.deleteTexture(depthCopyTexture);
+    depthCopyTexture = null;
+    if (depthCopyFbo) gl.deleteFramebuffer(depthCopyFbo);
+    depthCopyFbo = null;
     textures = new Map();
     if (shadow) {
       gl.deleteTexture(shadow.depth);
@@ -678,6 +684,8 @@ export function createShaderPackRenderer(gl) {
     for (const fbo of passFbos.values()) gl.deleteFramebuffer(fbo);
     passFbos = new Map();
     if (depthTexture) gl.deleteTexture(depthTexture);
+    if (depthCopyTexture) gl.deleteTexture(depthCopyTexture);
+    if (depthCopyFbo) gl.deleteFramebuffer(depthCopyFbo);
     depthTexture = gl.createTexture();
     scratchActive();
     gl.bindTexture(gl.TEXTURE_2D, depthTexture);
@@ -687,6 +695,26 @@ export function createShaderPackRenderer(gl) {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.NONE);
+    // Samplers such as depthtex1 are read by gbuffers_water while the same
+    // geometry pass tests against depthTexture. WebGL forbids sampling a
+    // texture attached to the active framebuffer (feedback: the draw is
+    // silently dropped, making every translucent block invisible). Keep a
+    // sample-only copy of opaque depth and point depthtex0/1 at it.
+    depthCopyTexture = gl.createTexture();
+    scratchActive();
+    gl.bindTexture(gl.TEXTURE_2D, depthCopyTexture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, w, h, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.NONE);
+    depthCopyFbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, depthCopyFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, depthCopyTexture, 0);
+    gl.drawBuffers([gl.NONE]);
+    gl.readBuffer(gl.NONE);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     if (!shadow) {
       const depth = gl.createTexture();
       scratchActive();
@@ -995,7 +1023,7 @@ export function createShaderPackRenderer(gl) {
         const override = passName ? customSamplerOverride(passName, sampler, ctx.texturesMap) : null;
         texture = override || ensureColortex(index).front;
       } else if (/^depthtex\d+$/.test(sampler)) {
-        texture = depthTexture;
+        texture = ctx.depthSampler || depthTexture;
       } else if (sampler === 'shadowtex0' || sampler === 'shadowtex1') {
         texture = shadow?.depth || whiteTexture;
         const info = prog.uniforms.get(sampler);
@@ -1250,6 +1278,16 @@ export function createShaderPackRenderer(gl) {
     return { targets, screen: false };
   }
 
+  function copyDepthForSampling(sourceFbo) {
+    if (!depthCopyFbo || !sourceFbo) return;
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, sourceFbo);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, depthCopyFbo);
+    gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.DEPTH_BUFFER_BIT, gl.NEAREST);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
   function render(params) {
     if (disposed) return { ok: false, error: 'disposed' };
     const packRequest = params.shaderPack;
@@ -1371,17 +1409,20 @@ export function createShaderPackRenderer(gl) {
     // Clear depth once through the first geometry framebuffer; all geometry
     // FBOs share the same depth texture.
     const firstFbo = ensureGeometryFbo([0]);
+    ctx.depthSampler = depthCopyTexture;
     gl.bindFramebuffer(gl.FRAMEBUFFER, firstFbo);
     gl.viewport(0, 0, widthValue, heightValue);
     gl.depthMask(true);
     gl.clearDepth(1);
     gl.clear(gl.DEPTH_BUFFER_BIT);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    copyDepthForSampling(firstFbo);
 
     geometryBatch((object) => (
       object.kind === 'voxel' ? terrain
         : (object.kind === 'quad' ? terrainQuad : terrainMesh)
     ), opaque, false);
+    copyDepthForSampling(firstFbo);
     geometryBatch(() => (water || terrain), translucent, true);
 
     // Fullscreen post chain.
@@ -1469,6 +1510,8 @@ export function createShaderPackRenderer(gl) {
       if (blackTexture) gl.deleteTexture(blackTexture);
       if (noiseTexture) gl.deleteTexture(noiseTexture);
       if (depthTexture) gl.deleteTexture(depthTexture);
+      if (depthCopyTexture) gl.deleteTexture(depthCopyTexture);
+      if (depthCopyFbo) gl.deleteFramebuffer(depthCopyFbo);
       if (shadow) { gl.deleteTexture(shadow.depth); gl.deleteFramebuffer(shadow.fbo); }
       for (const entry of colortex.values()) {
         gl.deleteTexture(entry.front);

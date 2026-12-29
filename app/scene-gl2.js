@@ -397,9 +397,14 @@ export function createSceneGL2Renderer(canvas, options = {}) {
   }
 
   function makeGpuCamera(camera, height) {
+    const lens = camera.type === 'orthographic'
+      ? 'orthographic'
+      : (camera.type === 'fisheye' ? 'fisheye' : 'perspective');
     return {
-      lens: camera.type === 'orthographic' ? 'orthographic' : 'perspective',
+      lens,
       fov: camera.fov,
+      warp: camera.warp == null ? 0.5 : camera.warp,
+      fisheyeFar: camera.fisheyeFar || 512,
       orthoHeight: height / Math.max(camera.scale, 1e-9),
     };
   }
@@ -597,6 +602,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
           key: group.key,
           renderType: group.renderType,
           blockValue: group.blockValue,
+          cullBackfaces: group.cullBackfaces === true,
           resource,
           data: packed.data,
           vertexCount: packed.vertexCount,
@@ -1264,7 +1270,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
               voxelAlphaMode: renderType === 'translucent' ? 2 : (renderType === 'cutout' ? 1 : 0),
               depthWrite: renderType !== 'translucent',
               blend: renderType === 'translucent' || Number(entry.displayOpacity ?? entry.object.opacity ?? 1) < 0.999,
-              cull: renderType === 'opaque',
+              cull: renderType === 'opaque' || group.cullBackfaces === true,
             });
           }
           continue;
@@ -1367,7 +1373,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
   }
 
   function render({ entries, camera, width, height, viewport = null, style = 'editor', clearColor = null, lighting = null, voxelTextures = null, shaderPack = null, raytracing = null, renderScale = 1 }) {
-    if (camera.type === 'fisheye' || camera.nearClip === false) {
+    if (camera.nearClip === false && camera.type !== 'fisheye') {
       return { ok: false, reason: 'fisheye' };
     }
     // Drop bands whose object left the scene: the mesh cache is keyed by id and
@@ -1387,6 +1393,11 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     const built = buildObjects(entries || [], style, { camera, width, height, raytracing: Boolean(raytracing?.enabled) });
     lastBuildMs = performance.now() - renderStarted;
     if (!built.ok) return built;
+    if (camera.type === 'fisheye' && built.objects.some((object) => !object.mesh)) {
+      // Fisheye voxel/mesh rendering uses the GPU's radial vertex projection;
+      // textured quad SVGs still go through the CPU fisheye compositor.
+      return { ok: false, reason: 'fisheye' };
+    }
     const inverseView = M4.invert(camera.view);
     const cameraPos = inverseView
       ? [inverseView[12], inverseView[13], inverseView[14]]

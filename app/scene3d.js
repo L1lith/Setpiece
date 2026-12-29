@@ -680,6 +680,16 @@ state.voxelAnimationPaused = false;
 state.voxelAnimationTimeMs = 0;
 state.voxelAnimationAnchor = 0;
 state.voxelAnimationTimer = null;
+state.voxelCameraMode = 'orbit';
+try {
+  if (localStorage.getItem('setpiece.voxelCameraMode') === 'flight') state.voxelCameraMode = 'flight';
+} catch { /* storage may be unavailable */ }
+state.flightKeys = new Set();
+state.flightLoop = 0;
+state.flightLastAt = 0;
+state.flightSpeed = 12;
+state.voxelGamepadLoop = 0;
+state.voxelGamepadLastAt = 0;
 state.voxelPackSeq = 0;
 state.builtinVoxelPacks = new Map();
 state.builtinVoxelLayers = [];
@@ -5580,6 +5590,7 @@ function frameVoxelStudioObject(object) {
   state.view.zoom = 1;
   state.view.distance = Math.max(fitDistance * 1.24, 12);
   state.view.orthoHeight = radius * 2.4;
+  state.flightSpeed = Math.max(8, Math.min(160, Math.max(d[0], d[1], d[2]) * cell * 0.9));
 }
 
 function reframeActiveVoxelStudio() {
@@ -5723,6 +5734,12 @@ function initVoxelStudio() {
     },
     setVoxelRules(objectId, patch) {
       return setVoxelRulesForObject(objectId, patch);
+    },
+    getVoxelCameraMode() {
+      return getVoxelCameraMode();
+    },
+    setVoxelCameraMode(mode) {
+      return setVoxelCameraMode(mode);
     },
     getRenderMode() {
       return state.renderMode;
@@ -5877,11 +5894,19 @@ function initVoxelStudio() {
       clearSelectedParts();
       document.body.classList.add('voxel-studio-active');
       frameVoxelStudioObject(object);
+      state.flightKeys.clear();
+      stopVoxelFlightLoop();
+      startVoxelGamepadLoop();
+      voxelStudio?.refreshCameraMode?.();
       resizeBacking();
       updateObjectList();
       requestRender(1);
     },
     onExit() {
+      stopVoxelGamepadLoop();
+      stopVoxelFlightLoop();
+      state.flightKeys.clear();
+      state.flightLook = false;
       state.voxelStudioObjectId = null;
       document.body.classList.remove('voxel-studio-active');
       const restore = voxelStudioReturnState;
@@ -11876,10 +11901,64 @@ function fitScene() {
   const fov = type === 'orthographic' ? 45 : state.view.fov;
   if (type === 'orthographic') {
     state.view.orthoHeight = radius * 2.4;
+  } else if (type === 'fisheye' && state.objects.length) {
+    // Fisheye strength is a field control, not a FOV: solve distance against
+    // the actual radial projection so Home/Fit fills the viewport instead of
+    // leaving the voxel scene as a dot in the middle of the disc.
+    const warp = Number.isFinite(Number(state.view.warp)) ? Number(state.view.warp) : 0.5;
+    const lensFov = Number(state.view.fov) || 60;
+    const yaw = rad(Number(state.view.yaw) || 0);
+    const pitch = rad(Number(state.view.pitch) || 0);
+    const dir = [Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), -Math.cos(yaw) * Math.cos(pitch)];
+    const up = Math.abs(Math.sin(pitch)) > 0.999
+      ? (Math.sin(pitch) < 0 ? [0, 0, -1] : [0, 0, 1])
+      : [0, 1, 0];
+    const resW = canvas.width;
+    const resH = canvas.height;
+    const padX = resW * 0.06;
+    const padY = resH * 0.06;
+    const sets = state.objects.filter(objectVisible).map((object) => boundsCorners(objectWorldBounds(object)));
+    const fitsAt = (distance) => {
+      const eye = [
+        center[0] + dir[0] * distance,
+        center[1] + dir[1] * distance,
+        center[2] + dir[2] * distance,
+      ];
+      const view = M4.lookAt(eye, center, up);
+      const cam = createCamera({
+        type: 'fisheye', view, width: resW, height: resH, fov: lensFov, warp,
+      });
+      for (const points of sets) {
+        for (const point of points) {
+          const v = M4.transform(view, point[0], point[1], point[2]);
+          const projected = cam.projectView(v[0], v[1], v[2]);
+          if (!Number.isFinite(projected[0]) || !Number.isFinite(projected[1])
+            || projected[0] < padX || projected[0] > resW - padX
+            || projected[1] < padY || projected[1] > resH - padY) return false;
+        }
+      }
+      return true;
+    };
+    // Keep the camera outside the bounding sphere: fitting a wide fisheye from
+    // inside the scene lets vertices cross the rim branch cut and turns unit
+    // floor quads into huge stretched wedge fragments.
+    let lo = Math.max(radius * 1.05, 0.01);
+    let hi = Math.max(radius * 24, 20);
+    if (fitsAt(lo)) {
+      state.view.distance = lo;
+    } else if (fitsAt(hi)) {
+      for (let i = 0; i < 36; i += 1) {
+        const mid = (lo + hi) / 2;
+        if (fitsAt(mid)) hi = mid;
+        else lo = mid;
+      }
+      state.view.distance = Math.max(0.01, hi * 1.02);
+    } else {
+      state.view.distance = hi;
+    }
   } else {
     const half = rad(fov) / 2;
-    const usable = type === 'fisheye' ? half * 0.82 : half;
-    state.view.distance = (radius / Math.tan(usable)) * 1.55;
+    state.view.distance = (radius / Math.tan(half)) * 1.55;
   }
   requestRender(1);
 }
@@ -12057,6 +12136,7 @@ function buildOrbitCamera(width, height) {
   });
   camera.distance = distance;
   camera.eye = eye;
+  camera.fisheyeFar = Math.max(512, (Number(state.sceneRadius) || 100) * 4);
   camera.worldPerPixel = type === 'orthographic'
     ? 1 / Math.max((canvas.height / Math.max(state.view.orthoHeight, 1e-6)) * zoom, 1e-9)
     : (2 * Math.tan(rad(fov) / 2) * distance) / canvas.width;
@@ -12099,6 +12179,7 @@ function buildCameraObjectCamera(width, height, specOverride = null) {
   });
   const position = positionOf(spec.matrix);
   built.eye = position;
+  built.fisheyeFar = Math.max(512, (Number(state.sceneRadius) || 100) * 4);
   built.worldPerPixel = spec.lens === 'orthographic'
     ? 1 / Math.max((canvas.height / Math.max(spec.orthoHeight, 1e-6)), 1e-9)
     : (2 * Math.tan(rad(spec.fov) / 2) * Math.max(1, viewZOf(built, position))) / canvas.width;
@@ -16890,15 +16971,27 @@ function renderWebGL2Retained(quality) {
     lights: lighting?.lights?.length || 0,
     key: lightingCacheKey(lighting),
   };
-  const shaderPack = shaderPackRequest();
+  // Pack renderer projection is only perspective/orthographic; a fisheye lens
+  // uses the retained mesh fisheye path instead of drawing a rectilinear pack
+  // frame. Switching back to Perspective/Ortho restores the pack.
+  const shaderPack = camera.type === 'fisheye' ? null : shaderPackRequest();
   const raytracing = worldRaytracingRequest();
+  if (raytracing) {
+    // Keep the voxel scene sharp; reduce DDA step counts during interaction
+    // instead of dropping the whole frame's resolution.
+    raytracing.preview = Boolean(state.dragging || Number(quality) < 0.999);
+  }
   // Retained vector frames are a handful of textured quads and stay at full
   // resolution while dragging. Shader packs (9+ fullscreen passes) and the
-  // voxel ray tracer are per-pixel expensive, so honor the adaptive drag
-  // preview scale for them; release always renders at scale 1.
+  // voxel ray tracer are per-pixel expensive; for non-voxel frames the preview
+  // may lower resolution, but a voxel scene is all geometry and textures, so
+  // scaling it to 0.2 made the entire artwork blurry while the camera moved.
+  // Voxel frames always render at full resolution and only shorten ray steps.
   const renderStartedAt = performance.now();
   const premiumPreview = Boolean(shaderPack || raytracing);
-  const renderScale = premiumPreview
+  const voxelScene = state.objects.some((object) => object.kind === 'voxel' && objectVisible(object));
+  const premiumScaleAllowed = premiumPreview && !voxelScene;
+  const renderScale = premiumScaleAllowed
     ? Math.min(previewScaleBucket(quality), previewScaleBucket(state.premiumQuality))
     : 1;
   const result = state.sceneGL2.render({
@@ -16981,7 +17074,8 @@ function renderWebGL2Retained(quality) {
   state.draws = result.drawCalls;
   state.renderMs = result.frameMs;
   state.lastRenderQuality = renderScale;
-  if (premiumPreview) schedulePremiumQualitySample(renderStartedAt, renderScale);
+  state.lastRenderScale = renderScale;
+  if (premiumScaleAllowed) schedulePremiumQualitySample(renderStartedAt, renderScale);
   if (glCanvas) glCanvas.hidden = false;
   if (gpuCanvas) gpuCanvas.hidden = true;
   const paintStarted = performance.now();
@@ -24586,6 +24680,245 @@ function panSceneCamera(dx, dy) {
   refreshCameraAfterDrag();
 }
 
+function normalizeVoxelCameraMode(mode) {
+  return mode === 'flight' ? 'flight' : 'orbit';
+}
+
+function getVoxelCameraMode() {
+  return normalizeVoxelCameraMode(state.voxelCameraMode);
+}
+
+function setVoxelCameraMode(mode) {
+  const next = normalizeVoxelCameraMode(mode);
+  if (next === state.voxelCameraMode) return next;
+  state.voxelCameraMode = next;
+  try { localStorage.setItem('setpiece.voxelCameraMode', next); } catch { /* optional */ }
+  state.flightKeys.clear();
+  stopVoxelFlightLoop();
+  state.flightLook = false;
+  voxelStudio?.refreshCameraMode?.();
+  requestRender(1);
+  return next;
+}
+
+function voxelFlightBasis() {
+  const yaw = rad(Number(state.view.yaw) || 0);
+  const pitch = rad(Number(state.view.pitch) || 0);
+  const cy = Math.cos(yaw);
+  const sy = Math.sin(yaw);
+  const cp = Math.cos(pitch);
+  const sp = Math.sin(pitch);
+  const forward = [-sy * cp, -sp, cy * cp];
+  const right = [cy, 0, sy];
+  const up = [
+    forward[1] * right[2] - forward[2] * right[1],
+    forward[2] * right[0] - forward[0] * right[2],
+    forward[0] * right[1] - forward[1] * right[0],
+  ];
+  return { forward, right, up };
+}
+
+function voxelFlightEye() {
+  const distance = Math.max(1e-4, (Number(state.view.distance) || 100) / Math.max(1e-6, Number(state.view.zoom) || 1));
+  const yaw = rad(Number(state.view.yaw) || 0);
+  const pitch = rad(Number(state.view.pitch) || 0);
+  const target = state.view.target || [0, 0, 0];
+  return {
+    distance,
+    eye: [
+      target[0] + distance * Math.sin(yaw) * Math.cos(pitch),
+      target[1] + distance * Math.sin(pitch),
+      target[2] - distance * Math.cos(yaw) * Math.cos(pitch),
+    ],
+  };
+}
+
+// Rotate the flight camera in place: derive the current eye, change yaw/pitch,
+// and move the orbit target so the eye stays fixed. Orbit rotation pivots about
+// the target, which feels wrong when flying through a voxel build.
+function rotateVoxelFlightView(yawDelta, pitchDelta) {
+  const { distance, eye } = voxelFlightEye();
+  const yaw = (Number(state.view.yaw) || 0) + yawDelta;
+  const pitch = clamp((Number(state.view.pitch) || 0) + pitchDelta, -89, 89);
+  state.view.yaw = yaw;
+  state.view.pitch = pitch;
+  const yr = rad(yaw);
+  const pr = rad(pitch);
+  state.view.target = [
+    eye[0] - distance * Math.sin(yr) * Math.cos(pr),
+    eye[1] - distance * Math.sin(pr),
+    eye[2] + distance * Math.cos(yr) * Math.cos(pr),
+  ];
+}
+
+function moveVoxelFlight(forwardAxis, strafeAxis, verticalAxis, dt, boost = 1) {
+  const { forward, right, up } = voxelFlightBasis();
+  let dx = forward[0] * forwardAxis + right[0] * strafeAxis + up[0] * verticalAxis;
+  let dy = forward[1] * forwardAxis + right[1] * strafeAxis + up[1] * verticalAxis;
+  let dz = forward[2] * forwardAxis + right[2] * strafeAxis + up[2] * verticalAxis;
+  const length = Math.hypot(dx, dy, dz);
+  if (length < 1e-6) return false;
+  const scale = (length > 1 ? 1 / length : 1) * Math.max(1, Number(state.flightSpeed) || 12) * boost * Math.max(0, Math.min(0.1, dt));
+  const target = state.view.target || [0, 0, 0];
+  state.view.target = [target[0] + dx * scale, target[1] + dy * scale, target[2] + dz * scale];
+  return true;
+}
+
+const VOXEL_FLIGHT_KEYS = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space', 'ShiftLeft', 'ShiftRight', 'KeyQ', 'KeyE', 'KeyC']);
+
+function voxelFlightInputActive() {
+  return Boolean(voxelStudio?.active() && getVoxelCameraMode() === 'flight');
+}
+
+function stopVoxelFlightLoop() {
+  if (state.flightLoop) cancelAnimationFrame(state.flightLoop);
+  state.flightLoop = 0;
+  state.flightLastAt = 0;
+}
+
+function startVoxelFlightLoop() {
+  if (state.flightLoop || !voxelFlightInputActive()) return;
+  state.flightLastAt = performance.now();
+  const step = (now) => {
+    state.flightLoop = 0;
+    if (!voxelFlightInputActive()) return;
+    const keys = state.flightKeys;
+    if (!keys.size) return;
+    const dt = Math.min(0.05, Math.max(0, (now - (state.flightLastAt || now)) / 1000));
+    state.flightLastAt = now;
+    const forwardAxis = (keys.has('KeyW') ? 1 : 0) - (keys.has('KeyS') ? 1 : 0);
+    const strafeAxis = (keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0);
+    const verticalAxis = (keys.has('Space') || keys.has('KeyE') ? 1 : 0)
+      - (keys.has('ShiftLeft') || keys.has('ShiftRight') || keys.has('KeyQ') ? 1 : 0);
+    const boost = keys.has('KeyC') ? 2.2 : 1;
+    if ((forwardAxis || strafeAxis || verticalAxis)
+      && moveVoxelFlight(forwardAxis, strafeAxis, verticalAxis, dt, boost)) {
+      requestRender(1);
+    }
+    if (keys.size) state.flightLoop = requestAnimationFrame(step);
+  };
+  state.flightLoop = requestAnimationFrame(step);
+}
+
+function gamepadAxisValue(value) {
+  const axis = Number(value) || 0;
+  return Math.abs(axis) < 0.16 ? 0 : axis;
+}
+
+function applyVoxelGamepadInput(input = {}, dt = 1 / 60) {
+  if (!voxelStudio?.active()) return false;
+  const seconds = Math.max(0, Math.min(0.1, Number(dt) || 0));
+  if (!(seconds > 0)) return false;
+  const lx = gamepadAxisValue(input.lx);
+  const ly = gamepadAxisValue(input.ly);
+  const rx = gamepadAxisValue(input.rx);
+  const ry = gamepadAxisValue(input.ry);
+  const lt = clamp(Number(input.lt) || 0, 0, 1);
+  const rt = clamp(Number(input.rt) || 0, 0, 1);
+  let changed = false;
+  if (getVoxelCameraMode() === 'flight') {
+    if (rx || ry) {
+      rotateVoxelFlightView(-rx * 130 * seconds, ry * 90 * seconds);
+      changed = true;
+    }
+    const forwardAxis = -ly;
+    const strafeAxis = lx;
+    const verticalAxis = (Number(input.up) || 0) - (Number(input.down) || 0) + (rt - lt);
+    if (forwardAxis || strafeAxis || verticalAxis) {
+      if (moveVoxelFlight(forwardAxis, strafeAxis, verticalAxis, seconds, input.boost ? 1.9 : 1)) changed = true;
+    }
+  } else {
+    if (rx || ry) {
+      state.view.yaw = (Number(state.view.yaw) || 0) - rx * 130 * seconds;
+      state.view.pitch = clamp((Number(state.view.pitch) || 0) + ry * 90 * seconds, -89, 89);
+      changed = true;
+    }
+    if (lx || ly) {
+      const basis = voxelFlightBasis();
+      const distance = Math.max(1e-4, (Number(state.view.distance) || 100) / Math.max(1e-6, Number(state.view.zoom) || 1));
+      const pan = distance * 0.65 * seconds;
+      const target = state.view.target || [0, 0, 0];
+      state.view.target = [
+        target[0] + basis.right[0] * lx * pan + basis.up[0] * (-ly) * pan,
+        target[1] + basis.right[1] * lx * pan + basis.up[1] * (-ly) * pan,
+        target[2] + basis.right[2] * lx * pan + basis.up[2] * (-ly) * pan,
+      ];
+      changed = true;
+    }
+    if (lt || rt) {
+      const factor = Math.pow(1.9, (rt - lt) * seconds);
+      state.view.zoom = clamp((Number(state.view.zoom) || 1) * factor, 0.05, 50);
+      changed = true;
+    }
+  }
+  if (changed) requestRender(1);
+  return changed;
+}
+
+function stopVoxelGamepadLoop() {
+  if (state.voxelGamepadLoop) cancelAnimationFrame(state.voxelGamepadLoop);
+  state.voxelGamepadLoop = 0;
+  state.voxelGamepadLastAt = 0;
+}
+
+function startVoxelGamepadLoop() {
+  if (state.voxelGamepadLoop || !voxelStudio?.active()) return;
+  state.voxelGamepadLastAt = performance.now();
+  const step = (now) => {
+    state.voxelGamepadLoop = 0;
+    if (!voxelStudio?.active()) return;
+    const dt = Math.min(0.05, Math.max(0.001, (now - (state.voxelGamepadLastAt || now)) / 1000));
+    state.voxelGamepadLastAt = now;
+    let pad = null;
+    try {
+      const pads = navigator.getGamepads?.() || [];
+      for (let i = 0; i < pads.length; i += 1) {
+        if (pads[i]?.connected) { pad = pads[i]; break; }
+      }
+    } catch { /* gamepad API can be unavailable in insecure frames */ }
+    if (pad) {
+      const button = (index) => Boolean(pad.buttons?.[index]?.pressed || (Number(pad.buttons?.[index]?.value) || 0) > 0.5);
+      const trigger = (index) => Math.max(0, Math.min(1, Number(pad.buttons?.[index]?.value) || 0));
+      applyVoxelGamepadInput({
+        lx: pad.axes?.[0] || 0,
+        ly: pad.axes?.[1] || 0,
+        rx: pad.axes?.[2] || 0,
+        ry: pad.axes?.[3] || 0,
+        lt: trigger(6),
+        rt: trigger(7),
+        up: (button(0) || button(12)) ? 1 : 0,
+        down: (button(1) || button(13)) ? 1 : 0,
+        boost: button(4) || button(5),
+      }, dt);
+    }
+    if (voxelStudio?.active()) state.voxelGamepadLoop = requestAnimationFrame(step);
+  };
+  state.voxelGamepadLoop = requestAnimationFrame(step);
+}
+
+document.addEventListener('keydown', (event) => {
+  if (!voxelFlightInputActive()) return;
+  if (event.ctrlKey || event.metaKey || event.altKey) return;
+  const target = event.target;
+  if (target && (/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName || '') || target.isContentEditable)) return;
+  if (!VOXEL_FLIGHT_KEYS.has(event.code)) return;
+  event.preventDefault();
+  if (event.repeat) return;
+  state.flightKeys.add(event.code);
+  startVoxelFlightLoop();
+}, { passive: false });
+
+document.addEventListener('keyup', (event) => {
+  if (!VOXEL_FLIGHT_KEYS.has(event.code)) return;
+  state.flightKeys.delete(event.code);
+  if (!state.flightKeys.size) stopVoxelFlightLoop();
+});
+
+window.addEventListener('blur', () => {
+  state.flightKeys.clear();
+  stopVoxelFlightLoop();
+});
+
 function startCameraDragLoop() {
   if (state.dragLoop) return;
   state.dragQuality = 1;
@@ -24686,8 +25019,9 @@ canvas.addEventListener('pointerdown', (event) => {
     if (event.button === 2) {
       try { canvas.setPointerCapture(event.pointerId); } catch {}
       state.dragging = { x: event.clientX, y: event.clientY };
-      state.panning = event.shiftKey;
-      state.orbit = !state.panning;
+      state.flightLook = getVoxelCameraMode() === 'flight';
+      state.panning = !state.flightLook && event.shiftKey;
+      state.orbit = !state.flightLook && !state.panning;
       state.moved = 0;
       state.cameraDragHistory = null;
       canvas.classList.add('dragging');
@@ -24770,6 +25104,11 @@ canvas.addEventListener('pointermove', (event) => {
     state.dragDprCap = 1;
     resizeBacking();
   }
+  if (state.flightLook) {
+    rotateVoxelFlightView(-dx * 0.24, dy * 0.22);
+    requestRender(state.dragQuality);
+    return;
+  }
   if (state.view.mode === 'camera') {
     if (state.panning) panSceneCamera(dx, dy);
     else orbitSceneCamera(dx, dy);
@@ -24823,6 +25162,7 @@ function endDrag(event) {
   state.dragging = null;
   state.orbit = false;
   state.panning = false;
+  state.flightLook = false;
   setCameraInteracting(false);
   canvas.classList.remove('dragging');
   if (!wasClick && cameraDragHistory) pushHistory(cameraDragHistory);
@@ -25151,18 +25491,52 @@ document.getElementById('view-mode').addEventListener('click', (event) => {
   if (button) setViewMode(button.dataset.view);
 });
 
+function cameraObjectFocusDistance() {
+  const bounds = sceneBounds();
+  const center = bounds?.center || [0, 0, 0];
+  const view = M4.invert(state.camera.matrix);
+  if (!view) return Math.max(1, (bounds?.radius || 100) * 2);
+  const depth = M4.transform(view, center[0], center[1], center[2])[2];
+  if (Number.isFinite(depth) && depth > 1e-3) return depth;
+  return Math.max(1, (bounds?.radius || 100) * 2);
+}
+
 function setLens(type) {
   cancelViewSnap();
-  const fov = LENS_FOV[type] || 42;
+  let fov = LENS_FOV[type] || 42;
   const targetCamera = lensTargetIsCamera();
+  const viewAspect = canvas.width / Math.max(1, canvas.height);
   if (targetCamera) {
     clearCameraAnimationPreview();
+    const previousLens = state.camera.lens;
+    const resolution = Array.isArray(state.camera.resolution) ? state.camera.resolution : [1280, 720];
+    const aspect = Math.max(1e-6, (Number(resolution[0]) || 1280) / Math.max(1, Number(resolution[1]) || 720));
+    const distance = cameraObjectFocusDistance();
+    // Match the previous projection's apparent size when entering or leaving
+    // orthographic: a fixed 360-unit orthoHeight made a fitted 12-block voxel
+    // turn into a 30 px speck after switching from Perspective to Ortho.
+    if (type === 'orthographic' && previousLens !== 'orthographic') {
+      state.camera.orthoHeight = Math.max(0.01,
+        2 * Math.tan(rad(Number(state.camera.fov) || fov) / 2) * distance / aspect);
+    } else if (type === 'perspective' && previousLens === 'orthographic') {
+      const height = Math.max(0.01, Number(state.camera.orthoHeight) || 360);
+      fov = clamp((2 * Math.atan((height * aspect) / (2 * Math.max(1e-6, distance))) * 180) / Math.PI, 5, 170);
+    }
     state.camera.lens = type;
     state.camera.fov = fov;
     if (state.camera.warp == null) state.camera.warp = 0.5;
     refreshCameraTimelineInputs();
     markProjectDirty();
   } else {
+    const previousLens = state.view.lens;
+    const distance = Math.max(1e-4, (Number(state.view.distance) || 100) / Math.max(1e-6, Number(state.view.zoom) || 1));
+    if (type === 'orthographic' && previousLens !== 'orthographic') {
+      state.view.orthoHeight = Math.max(0.01,
+        2 * Math.tan(rad(Number(state.view.fov) || 42) / 2) * distance / Math.max(1e-6, viewAspect));
+    } else if (type === 'perspective' && previousLens === 'orthographic') {
+      const height = Math.max(0.01, Number(state.view.orthoHeight) || 360);
+      fov = clamp((2 * Math.atan((height * viewAspect) / (2 * Math.max(1e-6, distance))) * 180) / Math.PI, 5, 170);
+    }
     state.view.lens = type;
     state.view.fov = fov;
     if (state.view.warp == null) state.view.warp = 0.5;
@@ -25900,9 +26274,24 @@ window.__scene3d = {
     const object = state.voxelStudioObjectId
       ? state.objects.find((entry) => entry.id === state.voxelStudioObjectId)
       : null;
+    const extra = {
+      outlineMode: state.voxelOutlineMode,
+      renderMode: state.renderMode,
+      cameraMode: getVoxelCameraMode(),
+      flightSpeed: state.flightSpeed,
+    };
     return api
-      ? { ...api, outlineMode: state.voxelOutlineMode, renderMode: state.renderMode, rules: voxelRulesForObject(object) }
-      : { active: false, outlineMode: state.voxelOutlineMode, renderMode: state.renderMode };
+      ? { ...api, ...extra, rules: voxelRulesForObject(object) }
+      : { active: false, ...extra };
+  },
+  voxelCameraMode() {
+    return getVoxelCameraMode();
+  },
+  setVoxelCameraMode(mode) {
+    return setVoxelCameraMode(mode);
+  },
+  applyVoxelGamepadInput(input = {}, dt = 1 / 60) {
+    return applyVoxelGamepadInput(input, dt);
   },
   voxelRulesState(objectId = state.voxelStudioObjectId || state.selected?.id) {
     return { objectId: objectId || null, rules: voxelRulesForObject(objectId), animation: voxelAnimationState(), renderMode: state.renderMode };
@@ -26969,6 +27358,7 @@ window.__scene3d = {
           retained: Boolean(state.last.retained),
           draws: state.draws || 0,
           quality: state.lastRenderQuality || 1,
+          renderScale: state.lastRenderScale ?? 1,
           premiumQuality: state.premiumQuality || 1,
           waterActive: Boolean(state.waterRenderActive),
           fastComposite: Boolean(state.compositeFast),
