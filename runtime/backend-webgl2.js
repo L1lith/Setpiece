@@ -230,6 +230,83 @@ const BLIT_FRAGMENT_SOURCE = `#version 300 es
   out vec4 outColor;
   void main() { outColor = texture(u_texture, v_uv); }`;
 
+// Fisheye is rendered as six 90-degree cube faces and composited by this
+// fragment shader. Per-vertex radial projection on the mesh stretched large
+// near-camera floor/wall quads across the rim (the operator's "ghost blocks");
+// a cubemap is exact for arbitrary triangles, near-camera geometry and the
+// atan branch cut, while still using the normal perspective-correct rasterizer
+// for every retained mesh and textured quad.
+const FISHEYE_FRAGMENT_SOURCE = `#version 300 es
+  precision highp float;
+  uniform samplerCube u_cube;
+  uniform vec4 u_region;
+  uniform float u_half_fov;
+  uniform float u_warp;
+  out vec4 outColor;
+  const float PI = 3.141592653589793;
+  void main() {
+    vec2 p = gl_FragCoord.xy - vec2(u_region.x + u_region.z * 0.5, u_region.y + u_region.w * 0.5);
+    float radius = max(min(u_region.z, u_region.w) * 0.5, 1e-4);
+    float rho = length(p) / radius;
+    float A = clamp(u_half_fov, 1e-4, PI * 0.5 - 1e-4);
+    float theta;
+    if (u_warp < 1e-6) {
+      theta = atan(min(max(rho, 0.0), 1e4) * tan(A));
+    } else if (u_warp > 0.999999) {
+      theta = min(max(rho, 0.0) * PI, PI);
+    } else {
+      float k = 1.0 / (1.0 - u_warp);
+      float rim = A + u_warp * (PI - A);
+      float scale = tan(rim / k);
+      theta = min(k * atan(max(rho, 0.0) * scale), PI);
+    }
+    float phi = atan(p.y, p.x);
+    float st = sin(theta);
+    vec3 dir = vec3(st * cos(phi), st * sin(phi), cos(theta));
+    outColor = texture(u_cube, dir);
+  }`;
+
+// OpenGL cube-map face axes relative to the base camera view (sc, tc, ma).
+// Rendering each face with a 90-degree perspective view whose rows are these
+// axes makes the FBO face texture sample correctly through texture(samplerCube).
+const CUBE_FACE_BASIS = [
+  { sc: [0, 0, -1], tc: [0, -1, 0], ma: [1, 0, 0] },  // +X
+  { sc: [0, 0, 1], tc: [0, -1, 0], ma: [-1, 0, 0] },  // -X
+  { sc: [1, 0, 0], tc: [0, 0, 1], ma: [0, 1, 0] },    // +Y
+  { sc: [1, 0, 0], tc: [0, 0, -1], ma: [0, -1, 0] },  // -Y
+  { sc: [1, 0, 0], tc: [0, -1, 0], ma: [0, 0, 1] },   // +Z
+  { sc: [-1, 0, 0], tc: [0, -1, 0], ma: [0, 0, -1] }, // -Z
+];
+
+function cubeFaceView(baseView, faceIndex) {
+  const basis = CUBE_FACE_BASIS[faceIndex] || CUBE_FACE_BASIS[0];
+  const out = new Array(16);
+  for (let column = 0; column < 4; column += 1) {
+    const x = baseView[column * 4];
+    const y = baseView[column * 4 + 1];
+    const z = baseView[column * 4 + 2];
+    const w = baseView[column * 4 + 3];
+    out[column * 4] = basis.sc[0] * x + basis.sc[1] * y + basis.sc[2] * z;
+    out[column * 4 + 1] = basis.tc[0] * x + basis.tc[1] * y + basis.tc[2] * z;
+    out[column * 4 + 2] = basis.ma[0] * x + basis.ma[1] * y + basis.ma[2] * z;
+    out[column * 4 + 3] = w;
+  }
+  return out;
+}
+
+// True when the face basis is a reflection of the base view (the cube-map
+// table's sc/tc/ma axes are all left-handed relative to this engine's +Z-forward
+// view space). Reflections reverse screen-space triangle winding, so the
+// retained cull front-face rule must be inverted for cube face passes.
+function cubeFaceReflects(faceIndex) {
+  const basis = CUBE_FACE_BASIS[faceIndex] || CUBE_FACE_BASIS[0];
+  const { sc, tc, ma } = basis;
+  const cx = tc[1] * ma[2] - tc[2] * ma[1];
+  const cy = tc[2] * ma[0] - tc[0] * ma[2];
+  const cz = tc[0] * ma[1] - tc[1] * ma[0];
+  return sc[0] * cx + sc[1] * cy + sc[2] * cz < 0;
+}
+
 const MESH_VERTEX_SOURCE = `#version 300 es
   layout(location = 0) in vec3 a_position;
   layout(location = 1) in vec3 a_normal;
@@ -494,6 +571,8 @@ function meshFragmentSource(mode, lit = false) {
   uniform float u_voxel_alpha_mode;
   uniform sampler2DArray u_voxel_textures;
   uniform vec3 u_camera_pos;
+  uniform float u_roughness;
+  uniform float u_metallic;
   uniform int u_rt_enabled;
   uniform int u_rt_shadows;
   uniform int u_rt_reflections;
@@ -590,8 +669,28 @@ function meshFragmentSource(mode, lit = false) {
         if (rtTraceRay(gridStart, normalize(localR), hit)) {
           vec3 hitLinear = hit.rgb * hit.rgb;
           float hitEmission = clamp((hit.a * 255.0 - 16.0) / 239.0, 0.0, 1.0);
-          float fresnel = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 3.0);
-          tracedReflection = hitLinear * (0.45 + hitEmission * 3.2) * (0.35 + fresnel * 0.65);
+          float facing = clamp(dot(N, V), 0.0, 1.0);
+          float fresnel = pow(1.0 - facing, 3.0);
+          // The DDA volume stores one flat colour per voxel cell, including
+          // full-cell colours for non-cube models (torches, panes). A sharp,
+          // bright mirror term painted those cells as solid rectangular
+          // "ghost blocks" over dark grass, especially near a fisheye camera
+          // at grazing angles. Weight by surface gloss, keep dielectric
+          // materials (glass/ice/water/portal) reflective, and cap the
+          // reflected brightness against the local lit base so a reflection
+          // tints the surface instead of replacing it.
+          float roughness = clamp(u_roughness, 0.0, 1.0);
+          float gloss = 1.0 - roughness;
+          float material = u_voxel_mesh > 0.5 ? mod(floor(v_voxel.y / 32768.0), 16.0) : 0.0;
+          float dielectric = (material == 7.0 || material == 8.0 || material == 9.0 || material == 10.0) ? 1.0 : 0.0;
+          float surfaceGloss = mix(gloss * gloss, 0.9, dielectric);
+          float strength = surfaceGloss * (0.14 + fresnel * 0.55) * (0.55 + hitEmission * 0.9);
+          vec3 reflected = hitLinear * strength;
+          float baseLum = max(max(base.r, base.g), base.b);
+          float reflLum = max(max(reflected.r, reflected.g), reflected.b);
+          float cap = baseLum * mix(0.38 + fresnel * 0.36, 0.75 + fresnel * 0.55, dielectric) + 0.012;
+          if (reflLum > cap) reflected *= cap / max(reflLum, 1e-4);
+          tracedReflection = reflected;
         }
       }
     }
@@ -913,6 +1012,8 @@ export function createWebGL2Backend(canvas, options = {}) {
   const state = { drawCalls: 0, frameMs: 0, bakeMs: 0, raytracing: null };
   let previewTarget = null;
   let blitProgramEntry = null;
+  let fisheyeTarget = null;
+  let fisheyeProgramEntry = null;
 
   // One VAO + VBO per extrusion band. The buffer is reused across depth-drag
   // rebuilds (bufferData replaces the contents) because a drag rebuilds the
@@ -1148,6 +1249,54 @@ export function createWebGL2Backend(canvas, options = {}) {
     return blitProgramEntry;
   }
 
+  function ensureFisheyeProgram() {
+    if (fisheyeProgramEntry) return fisheyeProgramEntry;
+    const program = linkProgram(BLIT_VERTEX_SOURCE, FISHEYE_FRAGMENT_SOURCE);
+    fisheyeProgramEntry = {
+      program,
+      cube: gl.getUniformLocation(program, 'u_cube'),
+      region: gl.getUniformLocation(program, 'u_region'),
+      halfFov: gl.getUniformLocation(program, 'u_half_fov'),
+      warp: gl.getUniformLocation(program, 'u_warp'),
+    };
+    return fisheyeProgramEntry;
+  }
+
+  function ensureFisheyeTarget(size) {
+    if (fisheyeTarget && fisheyeTarget.size === size) return fisheyeTarget;
+    if (fisheyeTarget) {
+      gl.deleteFramebuffer(fisheyeTarget.fbo);
+      gl.deleteRenderbuffer(fisheyeTarget.depth);
+      gl.deleteTexture(fisheyeTarget.texture);
+      fisheyeTarget = null;
+    }
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_CUBE_MAP, texture);
+    for (let face = 0; face < 6; face += 1) {
+      gl.texImage2D(
+        gl.TEXTURE_CUBE_MAP_POSITIVE_X + face, 0, gl.RGBA8, size, size, 0,
+        gl.RGBA, gl.UNSIGNED_BYTE, null,
+      );
+    }
+    gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const depth = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, size, size);
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_CUBE_MAP_POSITIVE_X, texture, 0);
+    const complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+    if (!complete) throw new Error('fisheye cubemap framebuffer is incomplete');
+    fisheyeTarget = { size, texture, depth, fbo };
+    return fisheyeTarget;
+  }
+
   function deleteMesh(resource) {
     if (!resource) return;
     gl.deleteBuffer(resource.buffer);
@@ -1298,32 +1447,25 @@ export function createWebGL2Backend(canvas, options = {}) {
     if (Array.isArray(clearColor) && clearColor.length >= 4) {
       gl.clearColor(Number(clearColor[0]) || 0, Number(clearColor[1]) || 0, Number(clearColor[2]) || 0, Number(clearColor[3]) || 0);
     }
+    const fisheye = camera.lens === 'fisheye';
     const requestedScale = Math.max(0.2, Math.min(1, Number(renderScale) || 1));
-    const usingRayPreview = Boolean(raytracing?.enabled) && requestedScale < 0.999;
+    // The fisheye path renders six cube faces at full resolution and samples
+    // them per pixel; a scaled ray-preview target does not apply there.
+    const usingRayPreview = !fisheye && Boolean(raytracing?.enabled) && requestedScale < 0.999;
     const renderWidth = usingRayPreview ? Math.max(1, Math.round(width * requestedScale)) : width;
     const renderHeight = usingRayPreview ? Math.max(1, Math.round(height * requestedScale)) : height;
-    if (usingRayPreview) {
-      const target = ensurePreviewTarget(renderWidth, renderHeight);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
-      gl.viewport(0, 0, renderWidth, renderHeight);
-    } else {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      if (viewport) {
-        gl.viewport(viewport.x ?? 0, viewport.y ?? 0, viewport.width ?? viewport.w, viewport.height ?? viewport.h);
-      } else {
-        gl.viewport(0, 0, width, height);
-      }
-    }
-    // The band mesh uses the depth test, so the depth buffer must be reset with
-    // the colour buffer each frame. gl.clear honours depthMask: leaving it
-    // false from the previous frame's textured quads skipped the depth clear
-    // and let the old camera's depth reject the whole next frame.
-    gl.depthMask(true);
-    gl.colorMask(true, true, true, true);
-    gl.disable(gl.CULL_FACE);
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     const focal = renderWidth / (2 * Math.tan((camera.fov * Math.PI) / 360));
     const orthoScale = renderHeight / Math.max(camera.orthoHeight, 1e-6);
+    // Mutable per-pass values: the fisheye cubemap pass swaps in each face
+    // camera while reusing the same object list and programs.
+    let currentView = view;
+    let currentCamera = camera;
+    let currentRenderWidth = renderWidth;
+    let currentRenderHeight = renderHeight;
+    let currentFocal = focal;
+    let currentOrthoScale = orthoScale;
+    let currentFlipY = flipY;
+    let currentFrontFaceCW = true;
     const preparedLighting = lightingUniforms(lighting);
     const raytraceRequested = Boolean(raytracing?.enabled);
     const rtShadows = raytraceRequested && raytracing.shadows !== false;
@@ -1354,20 +1496,20 @@ export function createWebGL2Backend(canvas, options = {}) {
       const target = isMesh ? meshEntry.program : (useLit ? litProgram : program);
       const targetUniforms = isMesh ? meshEntry.uniforms : (useLit ? litUniforms : uniforms);
       gl.useProgram(target);
-      gl.uniformMatrix4fv(targetUniforms.view, false, new Float32Array(view));
-      gl.uniform2f(targetUniforms.viewport, renderWidth, renderHeight);
-      gl.uniform1f(targetUniforms.focal, focal);
-      gl.uniform1f(targetUniforms.orthoScale, orthoScale);
-      gl.uniform1i(targetUniforms.ortho, camera.lens === 'orthographic' ? 1 : 0);
-      if (targetUniforms.fisheye != null) gl.uniform1i(targetUniforms.fisheye, camera.lens === 'fisheye' ? 1 : 0);
-      if (targetUniforms.fisheyeWarp != null) gl.uniform1f(targetUniforms.fisheyeWarp, Math.max(0, Math.min(1, Number(camera.warp) || 0)));
+      gl.uniformMatrix4fv(targetUniforms.view, false, new Float32Array(currentView));
+      gl.uniform2f(targetUniforms.viewport, currentRenderWidth, currentRenderHeight);
+      gl.uniform1f(targetUniforms.focal, currentFocal);
+      gl.uniform1f(targetUniforms.orthoScale, currentOrthoScale);
+      gl.uniform1i(targetUniforms.ortho, currentCamera.lens === 'orthographic' ? 1 : 0);
+      if (targetUniforms.fisheye != null) gl.uniform1i(targetUniforms.fisheye, currentCamera.lens === 'fisheye' ? 1 : 0);
+      if (targetUniforms.fisheyeWarp != null) gl.uniform1f(targetUniforms.fisheyeWarp, Math.max(0, Math.min(1, Number(currentCamera.warp) || 0)));
       if (targetUniforms.fisheyeHalfFov != null) {
-        gl.uniform1f(targetUniforms.fisheyeHalfFov, Math.max(1e-4, Math.min(Math.PI / 2 - 1e-4, (Number(camera.fov) || 60) * Math.PI / 360)));
+        gl.uniform1f(targetUniforms.fisheyeHalfFov, Math.max(1e-4, Math.min(Math.PI / 2 - 1e-4, (Number(currentCamera.fov) || 60) * Math.PI / 360)));
       }
-      if (targetUniforms.fisheyeFar != null) gl.uniform1f(targetUniforms.fisheyeFar, Math.max(2, Number(camera.fisheyeFar) || 512));
+      if (targetUniforms.fisheyeFar != null) gl.uniform1f(targetUniforms.fisheyeFar, Math.max(2, Number(currentCamera.fisheyeFar) || 512));
       gl.uniform1f(targetUniforms.near, 0.05);
       gl.uniform1f(targetUniforms.far, 100000);
-      if (!isMesh) gl.uniform1i(targetUniforms.flipY, flipY ? 1 : 0);
+      if (!isMesh) gl.uniform1i(targetUniforms.flipY, currentFlipY ? 1 : 0);
       if (targetUniforms.lightingEnabled != null) {
         gl.uniform1i(targetUniforms.lightingEnabled, preparedLighting.enabled);
         gl.uniform1i(targetUniforms.envEnabled, preparedLighting.envEnabled);
@@ -1412,9 +1554,10 @@ export function createWebGL2Backend(canvas, options = {}) {
         gl.depthMask(false);
       }
     }
-    state.drawCalls = 0;
-    let lastPriority = null;
-    for (const object of objects) {
+    function drawObjectsPass() {
+      state.drawCalls = 0;
+      let lastPriority = null;
+      for (const object of objects) {
       if (depthTest) {
         const priority = Number(object.priority) || 0;
         if (lastPriority === null || priority !== lastPriority) {
@@ -1438,14 +1581,14 @@ export function createWebGL2Backend(canvas, options = {}) {
         // faster). Semi-transparent meshes keep blending, and translucent voxel
         // groups blend against the opaque depth buffer without writing depth.
         const wantsBlend = object.blend === true || (Number(object.opacity ?? 1)) < 0.999;
-        if (object.cull === true && camera.lens !== 'fisheye') {
+        if (object.cull === true && currentCamera.lens !== 'fisheye') {
           gl.enable(gl.CULL_FACE);
           gl.cullFace(gl.BACK);
           // Voxel face corners are authored outward in a y-down user-space
           // convention; the retained camera maps view +Y to window +Y, so the
           // front faces arrive clockwise and the default CCW front face was
           // culling the visible shell instead of the hidden back faces.
-          gl.frontFace(gl.CW);
+          gl.frontFace(currentFrontFaceCW ? gl.CW : gl.CCW);
         } else {
           gl.disable(gl.CULL_FACE);
         }
@@ -1554,8 +1697,119 @@ export function createWebGL2Backend(canvas, options = {}) {
         gl.bindTexture(gl.TEXTURE_2D, object.resource.texture);
         gl.drawArrays(gl.TRIANGLES, 0, 6);
       }
-      state.drawCalls += 1;
+        state.drawCalls += 1;
+      }
     }
+
+    function finalizeRender() {
+      gl.bindVertexArray(null);
+      gl.disable(gl.DEPTH_TEST);
+      gl.depthMask(false);
+      gl.useProgram(program);
+      state.raytracing = raytraceStats;
+      if (raytraceRequested) {
+        for (const [id, record] of rayVolumes) {
+          if (liveRayIds.has(id)) continue;
+          if (record.texture) gl.deleteTexture(record.texture);
+          rayVolumes.delete(id);
+        }
+      }
+      state.frameMs = performance.now() - started;
+      return { drawCalls: state.drawCalls, frameMs: state.frameMs, raytracing: state.raytracing };
+    }
+
+    if (fisheye) {
+      // Render the scene into six 90-degree cube faces, then reconstruct the
+      // fisheye ray for every output pixel with the same inverse radial
+      // formula as engine/src/camera.js. This avoids per-vertex radial
+      // distortion on unit voxel faces (a face directly under/behind the
+      // camera otherwise stretches across the rim as ghost blocks) and lets
+      // the perspective-correct rasterizer handle depth, textures and
+      // translation/rotation on each face.
+      const cubeSize = Math.max(256, Math.min(1024, Math.round(Math.min(width, height) * 0.75)));
+      const cube = ensureFisheyeTarget(cubeSize);
+      const clear = Array.isArray(clearColor) && clearColor.length >= 4
+        ? [Number(clearColor[0]) || 0, Number(clearColor[1]) || 0, Number(clearColor[2]) || 0, Number(clearColor[3]) || 0]
+        : [0, 0, 0, 0];
+      gl.clearColor(clear[0], clear[1], clear[2], clear[3]);
+      let faceDraws = 0;
+      for (let face = 0; face < 6; face += 1) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, cube.fbo);
+        gl.framebufferTexture2D(
+          gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0,
+          gl.TEXTURE_CUBE_MAP_POSITIVE_X + face, cube.texture, 0,
+        );
+        gl.viewport(0, 0, cube.size, cube.size);
+        gl.depthMask(true);
+        gl.colorMask(true, true, true, true);
+        gl.disable(gl.CULL_FACE);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        currentView = cubeFaceView(view, face);
+        currentCamera = { lens: 'perspective', fov: 90, orthoHeight: cube.size, near: 0.05, far: 100000 };
+        currentRenderWidth = cube.size;
+        currentRenderHeight = cube.size;
+        currentFocal = cube.size / 2;
+        currentOrthoScale = 1;
+        currentFlipY = flipY;
+        currentFrontFaceCW = !cubeFaceReflects(face);
+        activeKind = null;
+        drawObjectsPass();
+        faceDraws += state.drawCalls;
+      }
+      const vp = viewport || { x: 0, y: 0, width, height };
+      const vx = vp.x ?? 0;
+      const vy = vp.y ?? 0;
+      const vw = vp.width ?? vp.w ?? width;
+      const vh = vp.height ?? vp.h ?? height;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(vx, vy, vw, vh);
+      gl.depthMask(true);
+      gl.colorMask(true, true, true, true);
+      gl.disable(gl.CULL_FACE);
+      gl.clearColor(clear[0], clear[1], clear[2], clear[3]);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.BLEND);
+      gl.depthMask(false);
+      const fisheyeProgram = ensureFisheyeProgram();
+      gl.useProgram(fisheyeProgram.program);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_CUBE_MAP, cube.texture);
+      gl.uniform1i(fisheyeProgram.cube, 0);
+      gl.uniform4f(fisheyeProgram.region, vx, vy, vw, vh);
+      gl.uniform1f(
+        fisheyeProgram.halfFov,
+        Math.max(1e-4, Math.min(Math.PI / 2 - 1e-4, (Number(camera.fov) || 60) * Math.PI / 360)),
+      );
+      gl.uniform1f(fisheyeProgram.warp, Math.max(0, Math.min(1, Number(camera.warp) || 0)));
+      gl.bindVertexArray(vao);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      gl.bindVertexArray(null);
+      state.drawCalls = faceDraws + 1;
+      return finalizeRender();
+    }
+
+    if (usingRayPreview) {
+      const target = ensurePreviewTarget(renderWidth, renderHeight);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
+      gl.viewport(0, 0, renderWidth, renderHeight);
+    } else {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      if (viewport) {
+        gl.viewport(viewport.x ?? 0, viewport.y ?? 0, viewport.width ?? viewport.w, viewport.height ?? viewport.h);
+      } else {
+        gl.viewport(0, 0, width, height);
+      }
+    }
+    // The band mesh uses the depth test, so the depth buffer must be reset with
+    // the colour buffer each frame. gl.clear honours depthMask: leaving it
+    // false from the previous frame's textured quads skipped the depth clear
+    // and let the old camera's depth reject the whole next frame.
+    gl.depthMask(true);
+    gl.colorMask(true, true, true, true);
+    gl.disable(gl.CULL_FACE);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    drawObjectsPass();
     gl.bindVertexArray(null);
     if (usingRayPreview && previewTarget) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -1576,19 +1830,7 @@ export function createWebGL2Backend(canvas, options = {}) {
       gl.drawArrays(gl.TRIANGLES, 0, 6);
       gl.bindVertexArray(null);
     }
-    gl.disable(gl.DEPTH_TEST);
-    gl.depthMask(false);
-    gl.useProgram(program);
-    state.raytracing = raytraceStats;
-    if (raytraceRequested) {
-      for (const [id, record] of rayVolumes) {
-        if (liveRayIds.has(id)) continue;
-        if (record.texture) gl.deleteTexture(record.texture);
-        rayVolumes.delete(id);
-      }
-    }
-    state.frameMs = performance.now() - started;
-    return { drawCalls: state.drawCalls, frameMs: state.frameMs, raytracing: state.raytracing };
+    return finalizeRender();
   }
 
   function flush() {
@@ -1632,6 +1874,16 @@ export function createWebGL2Backend(canvas, options = {}) {
       if (blitProgramEntry) {
         gl.deleteProgram(blitProgramEntry.program);
         blitProgramEntry = null;
+      }
+      if (fisheyeTarget) {
+        gl.deleteFramebuffer(fisheyeTarget.fbo);
+        gl.deleteRenderbuffer(fisheyeTarget.depth);
+        gl.deleteTexture(fisheyeTarget.texture);
+        fisheyeTarget = null;
+      }
+      if (fisheyeProgramEntry) {
+        gl.deleteProgram(fisheyeProgramEntry.program);
+        fisheyeProgramEntry = null;
       }
       if (shaderPackRenderer) {
         shaderPackRenderer.dispose();

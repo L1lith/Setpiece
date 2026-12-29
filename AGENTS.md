@@ -3993,7 +3993,7 @@ Each of these was a real bug. Do not reintroduce them.
      opposing pairs and marks `cullBackfaces`, except for intentionally
      double-sided foliage/plants/leaves/rails/panes. Pane/bars variants now
      resolve as `pane` connections so adjacent panes form a wall instead of
-     isolated posts. `tools/voxel-render-check.mjs` (29 assertions) pins the
+     isolated posts. `tools/voxel-render-check.mjs` (33 assertions) pins the
      pane resolver, cull flags, cauldron winding, lens framing and controls.
 
 240. **Orthographic and fisheye lenses preserve framing for voxel scenes.**
@@ -4012,6 +4012,18 @@ Each of these was a real bug. Do not reintroduce them.
      corners and keeps the eye outside the bounding sphere to avoid rim branch
      cuts. `voxel-render-check` asserts ortho perspective framing ratio,
      retained fisheye draws, Home fit bounds and camera-view orthographic.
+     The retained fisheye draw itself is a six-face cube map, not per-vertex
+     radial projection: per-vertex distortion stretched near-camera voxel
+     faces and large greedy quads across the rim/branch cut, producing wedge
+     fragments and texture/depth interpolation errors. Each 90-degree face is
+     rendered with the normal perspective rasterizer and the composite
+     fragment shader reconstructs the direction with the exact
+     `engine/src/camera.js` inverse (`theta = k*atan(rho*scale)`, `dir` in view
+     space). Cube-map face axes are left-handed relative to this engine's
+     +Z-forward view space, so each face view is a reflection and the retained
+     front-face rule is inverted per face (`cubeFaceReflects`). A magenta
+     marker probe checks the rendered centroid against engine projection
+     (2.47 px error on the 1280x800 harness).
 
 241. **Voxel Studio has two controller-friendly camera control schemes.**
      The studio topbar's Orbit/Flight switch (`#voxel-camera-orbit` /
@@ -4033,10 +4045,31 @@ Each of these was a real bug. Do not reintroduce them.
      Once armed, deltas subtract the baseline and pass a 0.18 deadzone; orbit
      zoom uses a gentler 1.45^dt factor clamped 0.05..30. A disconnect prunes
      the calibration entry, and entering/exiting the studio resets it.
-     `tools/voxel-render-check.mjs` (29 assertions) verifies the toggle, aria
+     `tools/voxel-render-check.mjs` (33 assertions) verifies the toggle, aria
      state, HUD, controller move/look/pan/zoom, keyboard flight, a fake
      off-centre pad staying disarmed on entry, calibration arming after
      centring, and right-drag orbit stopping on release.
+
+242. **Raytraced voxel reflections are glossy, capped and cell-aware.** The
+     operator's "fisheye ghost blocks" in Rendered mode were raytraced
+     reflections, not a fisheye projection bug: the DDA volume stores one flat
+     colour per voxel cell (including full cells for torches and panes), and
+     the old shader added `hitLinear * (0.45 + emission*3.2) * (0.35 +
+     fresnel*0.65)` to every surface at full mirror sharpness. On a grazing
+     floor under a fisheye camera that painted bright full-cell rectangles
+     around the shelter; a wide perspective render at the same camera showed
+     the same boxes. The reflection term now scales by surface gloss
+     `(1 - roughness)^2` (dielectric water/ice/glass/portal materials use
+     0.9), uses a bounded `(0.14 + fresnel*0.55) * (0.55 + emission*0.9)`
+     weight, and clamps reflected luminance against the local lit base
+     (`0.38 + fresnel*0.36` for rough surfaces, `0.75 + fresnel*0.55` for
+     dielectrics). On the operator house scene the reflection-on vs
+     reflection-off canvas MAE dropped from 0.0107 to 0.0010 and max channel
+     delta from 218 to 86, removing the ghost rectangles while keeping
+     reflections visible; the shader-pack probe still measures reflection MAE
+     0.065. `voxel-render-check`'s low-camera raytrace house asserts
+     reflections change >500 pixels with MAE >0.0001, MAE <0.004 and max delta
+     <40.
 
 ## Retained textured-plane runtime
 

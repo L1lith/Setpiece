@@ -8,7 +8,8 @@
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { invert, lookAt } from '../engine/src/mat4.js';
+import { invert, lookAt, transform as transformPoint4 } from '../engine/src/mat4.js';
+import { createCamera } from '../engine/src/camera.js';
 import { strToU8, zipSync } from '../app/vendor/fflate.js';
 import { decodePNG } from '../engine/src/png-decode.js';
 import { compileBlockModel, connectionKindFor } from '../engine/src/voxel-models.js';
@@ -263,6 +264,115 @@ mkdirSync(probeDir, { recursive: true });
 const probeScenePath = join(probeDir, 'scene.json');
 writeFileSync(probeScenePath, JSON.stringify(migrateSceneDocument(rawDoc), null, 2));
 
+// A single magenta voxel block in front of an off-axis camera. The cube-map
+// fisheye composite must place its rendered centroid where engine/camera.js
+// projects it (direction, face orientation and translation all exercised).
+const markerEye = [12, 3, 16];
+const markerCameraMatrix = invert(lookAt(markerEye, [0, 3, 16], [0, 1, 0]));
+const markerCamera = {
+  matrix: markerCameraMatrix,
+  lens: 'fisheye',
+  fov: 60,
+  warp: 0.93,
+  resolution: [800, 600],
+  orthoHeight: 360,
+  cropAspect: false,
+  aimFit: false,
+};
+const markerCenter = [8, 3.4, 17];
+const markerDoc = migrateSceneDocument({
+  format: 'setpiece.scene',
+  version: 2,
+  name: 'Fisheye Marker Probe',
+  assets: {},
+  groups: [],
+  camera: markerCamera,
+  cameras: [{ id: 'camera', name: 'Camera', ...markerCamera }],
+  world: {
+    ...defaultWorldSection(),
+    lighting: { ...defaultWorldSection().lighting, enabled: false },
+    shaderPack: { ...defaultWorldSection().shaderPack, enabled: false },
+    raytracing: { enabled: false, reflections: false, shadows: false },
+  },
+  objects: [{
+    id: 'marker',
+    name: 'Marker',
+    kind: 'voxel',
+    matrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, markerCenter[0], markerCenter[1], markerCenter[2], 1],
+    visible: true,
+    group: null,
+    order: 0,
+    voxel: { dimensions: [1, 1, 1], palette: ['#ff00ff'], cells: [{ x: 0, y: 0, z: 0, c: 0 }], cellSize: 1 },
+  }],
+});
+const markerDir = join(process.cwd(), OUT, 'marker');
+mkdirSync(markerDir, { recursive: true });
+writeFileSync(join(markerDir, 'scene.json'), JSON.stringify(markerDoc, null, 2));
+
+// Low grazing-angle fisheye view of a grass platform with an acacia/glass
+// shelter and torch/glowstone cells. Raytraced reflections used to paint full
+// voxel-cell colours ("ghost blocks") over the floor near the camera.
+const housePalette = [
+  'minecraft:grass_block', 'minecraft:dirt', 'minecraft:acacia_log',
+  'minecraft:light_blue_stained_glass', 'minecraft:torch', 'minecraft:soul_torch',
+  'minecraft:glowstone',
+];
+const houseDims = [24, 7, 18];
+const houseCells = [];
+const houseAdd = (x, y, z, c) => houseCells.push({ x, y, z, c });
+for (let x = 0; x < houseDims[0]; x += 1) for (let z = 0; z < houseDims[2]; z += 1) {
+  houseAdd(x, 0, z, 1);
+  houseAdd(x, 1, z, 0);
+}
+for (let y = 2; y <= 4; y += 1) {
+  for (let x = 8; x <= 15; x += 1) { houseAdd(x, y, 6, 2); houseAdd(x, y, 11, 2); }
+  for (let z = 7; z <= 10; z += 1) { houseAdd(8, y, z, 2); houseAdd(15, y, z, 2); }
+}
+for (let x = 8; x <= 15; x += 1) for (let z = 6; z <= 11; z += 1) houseAdd(x, 5, z, 3);
+houseAdd(15, 2, 7, 4);
+houseAdd(15, 2, 9, 4);
+houseAdd(15, 2, 10, 4);
+houseAdd(15, 2, 8, 5);
+houseAdd(11, 2, 9, 6);
+const houseCamera = {
+  matrix: invert(lookAt([17, 2.75, 12], [6, 2.55, 9], [0, 1, 0])),
+  lens: 'fisheye',
+  fov: 60,
+  warp: 0.93,
+  resolution: [1000, 750],
+  orthoHeight: 360,
+  cropAspect: false,
+  aimFit: false,
+};
+const houseDoc = migrateSceneDocument({
+  format: 'setpiece.scene',
+  version: 2,
+  name: 'Raytrace Reflection Probe',
+  assets: {},
+  groups: [],
+  camera: houseCamera,
+  cameras: [{ id: 'camera', name: 'Camera', ...houseCamera }],
+  world: {
+    ...defaultWorldSection(),
+    lighting: { ...defaultWorldSection().lighting, enabled: false },
+    shaderPack: { ...defaultWorldSection().shaderPack, enabled: false },
+    raytracing: { enabled: false, reflections: false, shadows: false },
+  },
+  objects: [{
+    id: 'house',
+    name: 'House',
+    kind: 'voxel',
+    matrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 12, 3.5, 9, 1],
+    visible: true,
+    group: null,
+    order: 0,
+    voxel: { dimensions: houseDims, palette: housePalette, cells: houseCells, cellSize: 1 },
+  }],
+});
+const houseDir = join(process.cwd(), OUT, 'raytrace-house');
+mkdirSync(houseDir, { recursive: true });
+writeFileSync(join(houseDir, 'scene.json'), JSON.stringify(houseDoc, null, 2));
+
 // --- Browser checks ---------------------------------------------------------
 
 function analyzePng(buffer, predicate) {
@@ -288,6 +398,74 @@ function analyzePng(buffer, predicate) {
     }
   }
   return { count, minX, minY, maxX, maxY, width: maxX >= minX ? maxX - minX + 1 : 0, height: maxY >= minY ? maxY - minY + 1 : 0 };
+}
+
+function diffPngRegion(bufferA, bufferB, box) {
+  const a = decodePNG(new Uint8Array(bufferA));
+  const b = decodePNG(new Uint8Array(bufferB));
+  const x0 = Math.max(0, Math.floor(box.x));
+  const y0 = Math.max(0, Math.floor(box.y));
+  const x1 = Math.min(Math.min(a.width, b.width), Math.ceil(box.x + box.w));
+  const y1 = Math.min(Math.min(a.height, b.height), Math.ceil(box.y + box.h));
+  let sum = 0;
+  let pixels = 0;
+  let over48 = 0;
+  let changed = 0;
+  let maxDelta = 0;
+  for (let y = y0; y < y1; y += 1) {
+    for (let x = x0; x < x1; x += 1) {
+      const i = (y * a.width + x) * 4;
+      const dr = Math.abs(a.data[i] - b.data[i]);
+      const dg = Math.abs(a.data[i + 1] - b.data[i + 1]);
+      const db = Math.abs(a.data[i + 2] - b.data[i + 2]);
+      const delta = (dr + dg + db) / 3;
+      sum += delta;
+      pixels += 1;
+      if (delta > 48) over48 += 1;
+      if (delta > 3) changed += 1;
+      if (delta > maxDelta) maxDelta = delta;
+    }
+  }
+  return {
+    mae: sum / Math.max(1, pixels) / 255,
+    over48Pct: over48 / Math.max(1, pixels),
+    changedPixels: changed,
+    maxDelta,
+    pixels,
+  };
+}
+
+function colorCentroid(buffer, predicate, bounds) {
+  const image = decodePNG(new Uint8Array(buffer));
+  let count = 0;
+  let sumX = 0;
+  let sumY = 0;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -1;
+  let maxY = -1;
+  const x0 = Math.max(0, Math.floor(bounds.x));
+  const y0 = Math.max(0, Math.floor(bounds.y));
+  const x1 = Math.min(image.width, Math.ceil(bounds.x + bounds.w));
+  const y1 = Math.min(image.height, Math.ceil(bounds.y + bounds.h));
+  for (let y = y0; y < y1; y += 1) {
+    for (let x = x0; x < x1; x += 1) {
+      const i = (y * image.width + x) * 4;
+      if (!predicate(image.data[i], image.data[i + 1], image.data[i + 2])) continue;
+      count += 1;
+      sumX += x;
+      sumY += y;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+  }
+  return {
+    count,
+    center: count ? [sumX / count, sumY / count] : null,
+    box: count ? [minX, minY, maxX, maxY] : null,
+  };
 }
 
 const server = await startWorkspaceServer();
@@ -595,6 +773,108 @@ try {
   await new Promise((resolve) => setTimeout(resolve, 250));
   await page.screenshot({ path: join(OUT, 'studio-flight.png'), timeout: 30_000 });
   await page.evaluate(() => window.__scene3d.exitVoxelStudio());
+
+  const canvasGeometry = () => page.evaluate(() => {
+    const gl = document.querySelector('#gl-view');
+    const rect = gl.getBoundingClientRect();
+    const measured = window.__scene3d.measure();
+    return {
+      rect: { x: rect.x, y: rect.y, w: rect.width, h: rect.height },
+      backing: { w: gl.width, h: gl.height },
+      region: measured.region,
+      camera: measured.camera,
+      render: measured.render,
+    };
+  });
+
+  // Cube-map fisheye must agree with engine/src/camera.js projection for an
+  // off-axis, translated voxel block (catches face flips/rotations).
+  await page.evaluate(async (url) => { await window.__scene3d.loadSceneFromUrl(url); }, `${server.url}/${OUT}/marker/scene.json`);
+  await page.select('#renderer-mode', 'webgl2');
+  await page.select('#render-style-mode', 'editor');
+  await page.evaluate(() => window.__scene3d.setViewMode('camera'));
+  await new Promise((resolve) => setTimeout(resolve, 750));
+  const markerGeometry = await canvasGeometry();
+  const markerBuffer = await page.screenshot({ timeout: 30_000 });
+  writeFileSync(join(OUT, 'fisheye-marker.png'), markerBuffer);
+  const markerPixels = colorCentroid(
+    markerBuffer,
+    (r, g, b) => r > 170 && b > 170 && g < 90,
+    { x: markerGeometry.rect.x, y: markerGeometry.rect.y, w: markerGeometry.rect.w, h: markerGeometry.rect.h },
+  );
+  const markerRegionLeft = markerGeometry.rect.x + markerGeometry.region.x * (markerGeometry.rect.w / markerGeometry.backing.w);
+  const markerRegionTop = markerGeometry.rect.y
+    + (markerGeometry.backing.h - markerGeometry.region.y - markerGeometry.region.h) * (markerGeometry.rect.h / markerGeometry.backing.h);
+  const markerView = invert(markerGeometry.camera.matrix);
+  const markerViewPoint = transformPoint4(markerView, markerCenter[0], markerCenter[1], markerCenter[2]);
+  const markerCamera = createCamera({
+    type: 'fisheye',
+    view: markerView,
+    width: markerGeometry.region.w,
+    height: markerGeometry.region.h,
+    fov: markerGeometry.camera.fov,
+    warp: markerGeometry.camera.warp,
+  });
+  const markerProjected = markerCamera.projectView(markerViewPoint[0], markerViewPoint[1], markerViewPoint[2]);
+  const markerExpected = [markerRegionLeft + markerProjected[0], markerRegionTop + markerProjected[1]];
+  const markerError = markerPixels.center
+    ? Math.hypot(markerPixels.center[0] - markerExpected[0], markerPixels.center[1] - markerExpected[1])
+    : Infinity;
+  metrics.fisheyeMarker = {
+    count: markerPixels.count,
+    rendered: markerPixels.center,
+    expected: markerExpected,
+    error: markerError,
+    region: markerGeometry.region,
+  };
+  check(markerPixels.count > 30 && markerError < 10,
+    `cubemap fisheye places a translated marker block like engine projection (${markerPixels.count} px, error ${markerError.toFixed(2)} px)`);
+
+  // Raytraced reflections must stay visible but never paint full-cell coloured
+  // ghost blocks over the grazing-angle floor near a fisheye camera.
+  await page.evaluate(async (url) => { await window.__scene3d.loadSceneFromUrl(url); }, `${server.url}/${OUT}/raytrace-house/scene.json`);
+  await page.select('#renderer-mode', 'webgl2');
+  await page.select('#render-style-mode', 'rendered');
+  await page.evaluate(() => {
+    window.__scene3d.setViewMode('camera');
+    window.__scene3d.setWorldLighting(false);
+    window.__scene3d.setWorldShaderPackEnabled(false);
+    window.__scene3d.setRaytracing({ enabled: true, reflections: false, shadows: false });
+  });
+  for (let i = 0; i < 25; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const layers = await page.evaluate(() => window.__scene3d.voxelTextureState?.()?.layers || 0);
+    if (layers > 0) break;
+  }
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  const reflectionGeometry = await canvasGeometry();
+  const reflectionBox = {
+    x: reflectionGeometry.rect.x + reflectionGeometry.region.x * (reflectionGeometry.rect.w / reflectionGeometry.backing.w),
+    y: reflectionGeometry.rect.y
+      + (reflectionGeometry.backing.h - reflectionGeometry.region.y - reflectionGeometry.region.h) * (reflectionGeometry.rect.h / reflectionGeometry.backing.h),
+    w: reflectionGeometry.region.w * (reflectionGeometry.rect.w / reflectionGeometry.backing.w),
+    h: reflectionGeometry.region.h * (reflectionGeometry.rect.h / reflectionGeometry.backing.h),
+  };
+  const reflectionOff = await page.screenshot({ timeout: 30_000 });
+  writeFileSync(join(OUT, 'raytrace-reflections-off.png'), reflectionOff);
+  await page.evaluate(() => window.__scene3d.setRaytracing({ enabled: true, reflections: true, shadows: false }));
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  const reflectionState = await page.evaluate(() => window.__scene3d.worldState().raytracing);
+  const reflectionOn = await page.screenshot({ timeout: 30_000 });
+  writeFileSync(join(OUT, 'raytrace-reflections-on.png'), reflectionOn);
+  const reflectionDiff = diffPngRegion(reflectionOff, reflectionOn, reflectionBox);
+  metrics.reflections = {
+    info: reflectionState.info,
+    diff: reflectionDiff,
+    box: reflectionBox,
+  };
+  check(reflectionState.enabled === true && reflectionState.reflections === true
+    && reflectionState.info?.mode === 'webgl2' && reflectionState.info?.volumes >= 1,
+  `fisheye voxel raytracing runs through the WebGL2 DDA path (${JSON.stringify(reflectionState.info)})`);
+  check(reflectionDiff.changedPixels > 500 && reflectionDiff.mae > 0.0001,
+    `raytraced reflections remain visible (MAE ${reflectionDiff.mae.toFixed(4)}, ${reflectionDiff.changedPixels} changed pixels)`);
+  check(reflectionDiff.mae < 0.004 && reflectionDiff.over48Pct < 0.006 && reflectionDiff.maxDelta < 40,
+    `raytraced reflections stay subtle instead of painting ghost blocks (MAE ${reflectionDiff.mae.toFixed(4)}, max delta ${reflectionDiff.maxDelta.toFixed(1)}, over-48 ${(reflectionDiff.over48Pct * 100).toFixed(2)}%)`);
 } catch (error) {
   errors.push(String(error?.stack || error));
 } finally {
