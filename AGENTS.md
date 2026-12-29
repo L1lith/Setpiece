@@ -3993,7 +3993,7 @@ Each of these was a real bug. Do not reintroduce them.
      opposing pairs and marks `cullBackfaces`, except for intentionally
      double-sided foliage/plants/leaves/rails/panes. Pane/bars variants now
      resolve as `pane` connections so adjacent panes form a wall instead of
-     isolated posts. `tools/voxel-render-check.mjs` (24 assertions) pins the
+     isolated posts. `tools/voxel-render-check.mjs` (29 assertions) pins the
      pane resolver, cull flags, cauldron winding, lens framing and controls.
 
 240. **Orthographic and fisheye lenses preserve framing for voxel scenes.**
@@ -4026,8 +4026,17 @@ Each of these was a real bug. Do not reintroduce them.
      The same mapping is exposed as `applyVoxelGamepadInput(input, dt)` and
      `setVoxelCameraMode`/`voxelCameraMode`, with HUD hints swapping
      `RMB orbit` for `RMB look · WASD move · Space up · Shift down · C fast`.
-     `tools/voxel-render-check.mjs` verifies the toggle, aria state, HUD,
-     controller move/look/pan/zoom and keyboard flight.
+     Gamepad polling calibrates each pad's neutral axes/triggers and stays
+     disarmed until the sticks centre at least twice: a controller reporting
+     non-zero resting axes (drift, unmapped triggers, or a stick held while the
+     studio opens) must never make the default orbit camera fly away on entry.
+     Once armed, deltas subtract the baseline and pass a 0.18 deadzone; orbit
+     zoom uses a gentler 1.45^dt factor clamped 0.05..30. A disconnect prunes
+     the calibration entry, and entering/exiting the studio resets it.
+     `tools/voxel-render-check.mjs` (29 assertions) verifies the toggle, aria
+     state, HUD, controller move/look/pan/zoom, keyboard flight, a fake
+     off-centre pad staying disarmed on entry, calibration arming after
+     centring, and right-drag orbit stopping on release.
 
 ## Retained textured-plane runtime
 

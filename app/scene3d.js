@@ -690,6 +690,7 @@ state.flightLastAt = 0;
 state.flightSpeed = 12;
 state.voxelGamepadLoop = 0;
 state.voxelGamepadLastAt = 0;
+state.voxelGamepads = new Map();
 state.voxelPackSeq = 0;
 state.builtinVoxelPacks = new Map();
 state.builtinVoxelLayers = [];
@@ -5896,6 +5897,7 @@ function initVoxelStudio() {
       frameVoxelStudioObject(object);
       state.flightKeys.clear();
       stopVoxelFlightLoop();
+      state.voxelGamepads.clear();
       startVoxelGamepadLoop();
       voxelStudio?.refreshCameraMode?.();
       resizeBacking();
@@ -24836,7 +24838,7 @@ function applyVoxelGamepadInput(input = {}, dt = 1 / 60) {
     if (lx || ly) {
       const basis = voxelFlightBasis();
       const distance = Math.max(1e-4, (Number(state.view.distance) || 100) / Math.max(1e-6, Number(state.view.zoom) || 1));
-      const pan = distance * 0.65 * seconds;
+      const pan = distance * 0.45 * seconds;
       const target = state.view.target || [0, 0, 0];
       state.view.target = [
         target[0] + basis.right[0] * lx * pan + basis.up[0] * (-ly) * pan,
@@ -24846,8 +24848,8 @@ function applyVoxelGamepadInput(input = {}, dt = 1 / 60) {
       changed = true;
     }
     if (lt || rt) {
-      const factor = Math.pow(1.9, (rt - lt) * seconds);
-      state.view.zoom = clamp((Number(state.view.zoom) || 1) * factor, 0.05, 50);
+      const factor = Math.pow(1.45, (rt - lt) * seconds);
+      state.view.zoom = clamp((Number(state.view.zoom) || 1) * factor, 0.05, 30);
       changed = true;
     }
   }
@@ -24859,6 +24861,72 @@ function stopVoxelGamepadLoop() {
   if (state.voxelGamepadLoop) cancelAnimationFrame(state.voxelGamepadLoop);
   state.voxelGamepadLoop = 0;
   state.voxelGamepadLastAt = 0;
+  state.voxelGamepads?.clear();
+}
+
+function gamepadAxisClamped(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return 0;
+  return Math.max(-1, Math.min(1, number));
+}
+
+function gamepadTriggerRaw(button) {
+  const value = Number(button?.value);
+  return Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
+}
+
+// Gamepad sticks and triggers can report non-zero resting values (drift, an
+// unmapped controller, or a stick held while the studio opens). Calibrate a
+// neutral baseline and refuse input until the pad has centred once, so a
+// connected controller can never make the orbit camera drift away on its own.
+function readCalibratedVoxelGamepad(pad) {
+  const key = `${pad.index ?? 0}|${pad.id || 'gamepad'}`;
+  const axes = [0, 1, 2, 3].map((index) => gamepadAxisClamped(pad.axes?.[index]));
+  const triggers = [gamepadTriggerRaw(pad.buttons?.[6]), gamepadTriggerRaw(pad.buttons?.[7])];
+  const centered = axes.every((value) => Math.abs(value) < 0.32)
+    && triggers.every((value) => value < 0.22);
+  let calibration = state.voxelGamepads.get(key);
+  if (!calibration) {
+    calibration = {
+      axes: axes.slice(),
+      triggers: triggers.slice(),
+      armed: centered,
+      centeredFrames: centered ? 1 : 0,
+    };
+    state.voxelGamepads.set(key, calibration);
+  }
+  if (!calibration.armed) {
+    if (centered) {
+      calibration.centeredFrames += 1;
+      if (calibration.centeredFrames >= 2) {
+        calibration.armed = true;
+        calibration.axes = axes.slice();
+        calibration.triggers = triggers.slice();
+      }
+    } else {
+      calibration.centeredFrames = 0;
+      calibration.axes = axes.slice();
+      calibration.triggers = triggers.slice();
+    }
+    if (!calibration.armed) return null;
+  }
+  const dead = (value) => {
+    const amount = Math.abs(value);
+    if (amount < 0.18) return 0;
+    return Math.sign(value) * Math.min(1, (amount - 0.18) / 0.82);
+  };
+  const button = (index) => Boolean(pad.buttons?.[index]?.pressed || gamepadTriggerRaw(pad.buttons?.[index]) > 0.5);
+  return {
+    lx: dead(axes[0] - calibration.axes[0]),
+    ly: dead(axes[1] - calibration.axes[1]),
+    rx: dead(axes[2] - calibration.axes[2]),
+    ry: dead(axes[3] - calibration.axes[3]),
+    lt: Math.max(0, triggers[0] - calibration.triggers[0]),
+    rt: Math.max(0, triggers[1] - calibration.triggers[1]),
+    up: (button(0) || button(12)) ? 1 : 0,
+    down: (button(1) || button(13)) ? 1 : 0,
+    boost: button(4) || button(5),
+  };
 }
 
 function startVoxelGamepadLoop() {
@@ -24870,26 +24938,22 @@ function startVoxelGamepadLoop() {
     const dt = Math.min(0.05, Math.max(0.001, (now - (state.voxelGamepadLastAt || now)) / 1000));
     state.voxelGamepadLastAt = now;
     let pad = null;
+    const seen = new Set();
     try {
       const pads = navigator.getGamepads?.() || [];
       for (let i = 0; i < pads.length; i += 1) {
-        if (pads[i]?.connected) { pad = pads[i]; break; }
+        const candidate = pads[i];
+        if (!candidate?.connected) continue;
+        seen.add(`${candidate.index ?? i}|${candidate.id || 'gamepad'}`);
+        if (!pad) pad = candidate;
       }
     } catch { /* gamepad API can be unavailable in insecure frames */ }
+    for (const key of state.voxelGamepads.keys()) {
+      if (!seen.has(key)) state.voxelGamepads.delete(key);
+    }
     if (pad) {
-      const button = (index) => Boolean(pad.buttons?.[index]?.pressed || (Number(pad.buttons?.[index]?.value) || 0) > 0.5);
-      const trigger = (index) => Math.max(0, Math.min(1, Number(pad.buttons?.[index]?.value) || 0));
-      applyVoxelGamepadInput({
-        lx: pad.axes?.[0] || 0,
-        ly: pad.axes?.[1] || 0,
-        rx: pad.axes?.[2] || 0,
-        ry: pad.axes?.[3] || 0,
-        lt: trigger(6),
-        rt: trigger(7),
-        up: (button(0) || button(12)) ? 1 : 0,
-        down: (button(1) || button(13)) ? 1 : 0,
-        boost: button(4) || button(5),
-      }, dt);
+      const input = readCalibratedVoxelGamepad(pad);
+      if (input) applyVoxelGamepadInput(input, dt);
     }
     if (voxelStudio?.active()) state.voxelGamepadLoop = requestAnimationFrame(step);
   };
@@ -26279,6 +26343,10 @@ window.__scene3d = {
       renderMode: state.renderMode,
       cameraMode: getVoxelCameraMode(),
       flightSpeed: state.flightSpeed,
+      gamepadPolling: Boolean(state.voxelGamepadLoop),
+      gamepadPads: [...state.voxelGamepads.entries()].map(([key, entry]) => ({
+        key, armed: entry.armed === true,
+      })),
     };
     return api
       ? { ...api, ...extra, rules: voxelRulesForObject(object) }

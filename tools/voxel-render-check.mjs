@@ -38,6 +38,7 @@ const check = (condition, message) => {
   }
 };
 const near = (a, b, eps = 1e-4) => Math.abs(Number(a) - Number(b)) <= eps;
+const moved = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 
 // --- Pure model / culling / winding / material checks -----------------------
 
@@ -459,8 +460,67 @@ try {
   await page.evaluate(() => { window.__scene3d.setViewMode('orbit'); });
 
   // Voxel Studio Orbit/Flight control modes, keyboard and gamepad input.
+  // Inject a fake controller whose sticks start deflected: the loop must
+  // calibrate and stay disarmed until the pad centres, so a connected/stuck
+  // gamepad cannot make the default orbit camera fly away on entry.
+  await page.evaluate(() => {
+    window.__fakeGamepad = {
+      connected: true,
+      index: 0,
+      id: 'Fake Standard Pad',
+      mapping: 'standard',
+      axes: [1, -1, 0.8, -0.6],
+      buttons: Array.from({ length: 16 }, () => ({ pressed: false, touched: false, value: 0 })),
+    };
+    Object.defineProperty(navigator, 'getGamepads', {
+      configurable: true,
+      value: () => [window.__fakeGamepad],
+    });
+  });
   await page.evaluate(() => window.__scene3d.enterVoxelStudio('voxel1'));
-  await new Promise((resolve) => setTimeout(resolve, 1400));
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  const studioEntryView = await page.evaluate(() => window.__scene3d.measure().view);
+  await new Promise((resolve) => setTimeout(resolve, 550));
+  const studioIdleView = await page.evaluate(() => window.__scene3d.measure().view);
+  const studioPadState = await page.evaluate(() => window.__scene3d.voxelStudioState());
+  check(studioPadState.gamepadPolling === true && studioPadState.gamepadPads?.[0]?.armed === false,
+    `gamepad polling starts disarmed while sticks are off-centre (${JSON.stringify(studioPadState.gamepadPads)})`);
+  check(Math.abs(studioEntryView.yaw - studioIdleView.yaw) < 1e-6
+    && Math.abs(studioEntryView.pitch - studioIdleView.pitch) < 1e-6
+    && Math.abs(studioEntryView.zoom - studioIdleView.zoom) < 1e-6
+    && moved(studioEntryView.target, studioIdleView.target) < 1e-6,
+  'a deflected gamepad at studio entry cannot drift the orbit camera');
+  await page.evaluate(() => { window.__fakeGamepad.axes = [0, 0, 0, 0]; });
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  const armedState = await page.evaluate(() => window.__scene3d.voxelStudioState());
+  check(armedState.gamepadPads?.[0]?.armed === true,
+    'gamepad arms after both sticks centre');
+  const padOrbitBefore = await page.evaluate(() => window.__scene3d.measure().view);
+  await page.evaluate(() => { window.__fakeGamepad.axes = [1, 0, 0, 0]; });
+  await new Promise((resolve) => setTimeout(resolve, 260));
+  await page.evaluate(() => { window.__fakeGamepad.axes = [0, 0, 0, 0]; });
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  const padOrbitAfter = await page.evaluate(() => window.__scene3d.measure().view);
+  await new Promise((resolve) => setTimeout(resolve, 320));
+  const padOrbitSettled = await page.evaluate(() => window.__scene3d.measure().view);
+  check(moved(padOrbitBefore.target, padOrbitAfter.target) > 0.15
+    && moved(padOrbitAfter.target, padOrbitSettled.target) < 1e-5,
+  `centred gamepad pans orbit and stops when the stick returns (${moved(padOrbitBefore.target, padOrbitAfter.target).toFixed(2)} units, settle ${moved(padOrbitAfter.target, padOrbitSettled.target).toFixed(5)})`);
+  // Right-drag orbit still works and cannot keep coasting after release.
+  const dragBefore = await page.evaluate(() => window.__scene3d.measure().view);
+  await page.mouse.move(820, 260);
+  await page.mouse.down({ button: 'right' });
+  await page.mouse.move(870, 290, { steps: 4 });
+  await page.mouse.up({ button: 'right' });
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  const dragAfter = await page.evaluate(() => window.__scene3d.measure().view);
+  await new Promise((resolve) => setTimeout(resolve, 320));
+  const dragSettled = await page.evaluate(() => window.__scene3d.measure().view);
+  check(Math.abs(dragAfter.yaw - dragBefore.yaw) > 4
+    && Math.abs(dragAfter.pitch - dragBefore.pitch) > 2
+    && Math.abs(dragAfter.yaw - dragSettled.yaw) < 1e-6
+    && Math.abs(dragAfter.pitch - dragSettled.pitch) < 1e-6,
+  `Voxel Studio right-drag orbits and stops on release (yaw ${dragBefore.yaw.toFixed(1)} -> ${dragAfter.yaw.toFixed(1)}, settled ${dragSettled.yaw.toFixed(1)})`);
   const studioInitial = await page.evaluate(() => ({
     mode: window.__scene3d.voxelCameraMode(),
     stateMode: window.__scene3d.voxelStudioState().cameraMode,
@@ -498,7 +558,6 @@ try {
       view.target[2] - distance * Math.cos(yaw) * Math.cos(pitch),
     ];
   };
-  const moved = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
   const flightBefore = await viewState();
   const flightEyeBefore = eyeOf(flightBefore);
   const gamepadForward = await page.evaluate(() => window.__scene3d.applyVoxelGamepadInput({ lx: 0, ly: -1, rx: 0, ry: 0 }, 0.12));
