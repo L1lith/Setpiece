@@ -1024,7 +1024,17 @@ export function createShaderPackRenderer(gl) {
         texture = ensurePackTexture('noisetex', ctx.texturesMap) || noiseTexture || (noiseTexture = createProceduralNoise());
       } else if (sampler === 'milkyWayTex') {
         texture = ensurePackTexture('milkyWayTex', ctx.texturesMap) || blackTexture;
-      } else if (sampler === 'gaux1' || sampler === 'gaux2') {
+      } else if (sampler === 'gaux2') {
+        // Iris/OptiFine gaux2 aliases colortex5: the previous frame's deferred1
+        // reflection image that gbuffers_water samples for SSR water
+        // reflections. Binding whiteTexture turned every reflection hit pure
+        // white, so water glare was huge and ignored the day/night exposure.
+        const override = passName
+          ? (customSamplerOverride(passName, sampler, ctx.texturesMap)
+            || customSamplerOverride(passName, 'colortex5', ctx.texturesMap))
+          : null;
+        texture = override || ensureColortex(5).front;
+      } else if (/^gaux([134])$/.test(sampler)) {
         texture = whiteTexture;
       } else {
         texture = ensurePackTexture(sampler, ctx.texturesMap) || whiteTexture;

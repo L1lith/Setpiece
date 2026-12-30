@@ -19017,7 +19017,14 @@ async function exportScene(options) {
   try {
     gpuSession = await createGpuExportSession({ style, width: w, height: h, camera });
     if (gpuSession) {
-      const frame = gpuSession.renderFrame(camera, background, { dayNightTime, timeSeconds: 0 });
+      const frameOptions = { dayNightTime, timeSeconds: 0 };
+      // Packs like BSL read previous-frame buffers (gaux2/colortex5 water SSR,
+      // temporal data) from a fresh renderer; one discarded frame populates
+      // them so a still export matches the live viewport.
+      if (style === 'rendered' && state.world?.shaderPack?.enabled && !format.animated) {
+        gpuSession.renderFrame(camera, background, frameOptions);
+      }
+      const frame = gpuSession.renderFrame(camera, background, frameOptions);
       if (frame.ok) {
         rendered = {
           canvas: frame.canvas,

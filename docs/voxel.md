@@ -38,7 +38,10 @@ and packed/traced/fisheye voxel frames join the adaptive preview sampler with a
 shader pack with the scene's day/night time (auto-cycle animated exports advance
 it deterministically), and mesh-only voxel fisheye scenes export through the
 retained cube-map GPU path; export results report `shaderPack`,
-`shaderPackError` and `dayNightTime` (invariant 251).
+`shaderPackError` and `dayNightTime` (invariant 251). Pack aux samplers alias
+colortex targets (`gaux2` -> `colortex5`), so BSL water SSR reflects the
+previous frame's lit scene image and follows day/night instead of returning
+pure white (invariant 252).
 
 ## Voxel Studio
 

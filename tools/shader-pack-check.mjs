@@ -127,6 +127,81 @@ const zipBytes = zipSync(Object.fromEntries(
 const zipPath = join(process.cwd(), OUT, 'minimal.zip');
 writeFileSync(zipPath, zipBytes);
 
+// 1b. Aux-buffer probe pack: deferred1 writes a known marker into colortex5
+// via DRAWBUFFERS:05, composite samples gaux2 and final blits the result.
+// Iris/OptiFine alias gaux2 to colortex5; binding whiteTexture instead made
+// every water SSR reflection hit pure white regardless of day/night.
+const gauxVertex = `#ifdef VSH
+varying vec2 texcoord;
+void main() {
+  texcoord = (gl_TextureMatrix[0] * gl_MultiTexCoord0).xy;
+  gl_Position = ftransform();
+}
+#endif
+`;
+const gauxFragment = {
+  'gbuffers_terrain.glsl': `${gauxVertex}#ifdef FSH
+uniform sampler2D texture;
+varying vec2 texcoord;
+/* DRAWBUFFERS:0 */
+void main() {
+  gl_FragData[0] = vec4(texture2D(texture, texcoord).rgb, 1.0);
+}
+#endif
+`,
+  'deferred1.glsl': `${gauxVertex}#ifdef FSH
+varying vec2 texcoord;
+/* DRAWBUFFERS:05 */
+void main() {
+  gl_FragData[0] = vec4(0.0, 0.0, 0.0, 1.0);
+  gl_FragData[1] = vec4(0.25, 0.5, 0.75, 1.0);
+}
+#endif
+`,
+  'composite.glsl': `${gauxVertex}#ifdef FSH
+uniform sampler2D gaux2;
+varying vec2 texcoord;
+/* DRAWBUFFERS:0 */
+void main() {
+  gl_FragData[0] = vec4(texture2D(gaux2, texcoord).rgb, 1.0);
+}
+#endif
+`,
+  'final.glsl': `${gauxVertex}#ifdef FSH
+uniform sampler2D colortex0;
+varying vec2 texcoord;
+void main() {
+  gl_FragColor = vec4(texture2D(colortex0, texcoord).rgb, 1.0);
+}
+#endif
+`,
+};
+const gauxFiles = {
+  'shaders/lang/en_US.lang': 'Gaux Probe\n',
+  'shaders/lib/common.glsl': '#define GAUX_PROBE 1\n',
+};
+for (const [file, fragment] of Object.entries(gauxFragment)) {
+  gauxFiles[`shaders/program/${file}`] = fragment;
+}
+for (const name of ['gbuffers_terrain', 'deferred1', 'composite', 'final']) {
+  gauxFiles[`shaders/world0/${name}.vsh`] = `#version 120
+#define OVERWORLD
+#define VSH
+#include "/lib/common.glsl"
+#include "/program/${name}.glsl"
+`;
+  gauxFiles[`shaders/world0/${name}.fsh`] = `#version 120
+#define OVERWORLD
+#define FSH
+#include "/lib/common.glsl"
+#include "/program/${name}.glsl"
+`;
+}
+const gauxZip = zipSync(Object.fromEntries(
+  Object.entries(gauxFiles).map(([path, text]) => [path, strToU8(text)]),
+));
+writeFileSync(join(process.cwd(), OUT, 'gaux-probe.zip'), gauxZip);
+
 // 2. Voxel lighting/raytracing probe scene generated from deterministic cells.
 const palette = ['minecraft:stone', 'minecraft:glowstone', 'minecraft:lava', 'minecraft:oak_planks'];
 const cells = [];
@@ -647,6 +722,43 @@ try {
     && animExport.timeTicks === 12000,
   `animated packed export advances the day/night cycle (start ${animExport.dayNight?.startTime?.toFixed(0)}, end ${animExport.dayNight?.endTime?.toFixed(0)}, pack ticks ${animExport.timeTicks})`);
   await page.evaluate(() => window.__scene3d.setDayNight({ time: 6000, autoCycle: false, frozen: false, cycleSeconds: 120 }));
+
+  // gaux2 aliases colortex5 (the Iris aux buffer deferred1 writes as the
+  // reflection image that gbuffers_water SSR samples). The probe pack writes a
+  // (0.25, 0.5, 0.75) marker into colortex5 and a composite pass blits gaux2;
+  // binding whiteTexture returned pure white instead of the marker.
+  await page.evaluate(async () => {
+    await window.__scene3d.loadWorldShaderPackFromUrl('/out/shader-pack/gaux-probe.zip', 'gaux-probe.zip');
+  });
+  await waitFor(() => {
+    const pack = window.__scene3d.worldState()?.shaderPack;
+    return pack?.loaded === true && pack?.name === 'gaux-probe.zip' && pack?.enabled === true;
+  }, 15_000);
+  const gauxProbe = await page.evaluate(async () => {
+    const r = await window.__scene3d.exportImage({
+      source: 'orbit', style: 'rendered', width: 64, height: 64,
+      format: 'png', background: 'transparent',
+    });
+    return {
+      dataUrl: r.dataUrl, acceleration: r.acceleration,
+      shaderPack: r.shaderPack, shaderPackError: r.shaderPackError,
+    };
+  });
+  const gauxImage = decodePNG(Buffer.from(gauxProbe.dataUrl.split(',')[1], 'base64'));
+  const gauxSum = [0, 0, 0];
+  let gauxCount = 0;
+  for (let i = 0; i < gauxImage.data.length; i += 4) {
+    gauxSum[0] += gauxImage.data[i];
+    gauxSum[1] += gauxImage.data[i + 1];
+    gauxSum[2] += gauxImage.data[i + 2];
+    gauxCount += 1;
+  }
+  const gauxMean = gauxSum.map((sum) => sum / Math.max(1, gauxCount));
+  check(gauxProbe.acceleration === 'webgl2' && gauxProbe.shaderPack?.pack === 'gaux-probe.zip'
+    && !gauxProbe.shaderPackError
+    && Math.abs(gauxMean[0] - 64) < 6 && Math.abs(gauxMean[1] - 128) < 6 && Math.abs(gauxMean[2] - 191) < 6,
+  `gaux2 samples the colortex5 aux buffer instead of whiteTexture (mean ${gauxMean.map((v) => v.toFixed(0)).join(',')})`);
+  await page.evaluate(() => window.__scene3d.setWorldShaderPackEnabled(false));
 
   // --- Projection alignment: pack output must match the engine camera exactly
   // (worldScale < 1). A vertical-FOV projection here rendered packs at

@@ -990,7 +990,7 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      (54 programs across the BSL/Solas smoke test; 11 draw calls each in the
      scene editor), and both produce visible lit logo and voxel frames; those
      archives stay under ignored `out/shader-packs/` and are never committed.
-     `tools/shader-pack-check.mjs` (65 assertions) generates a synthetic
+     `tools/shader-pack-check.mjs` (66 assertions) generates a synthetic
      OptiFine-style pack, uploads it through the real `#world-shader-pack-file`
      input, verifies the conditional pass chain, saves the `application/zip`
      asset into `scene.json` + `assets/` and reloads it, and confirms the
@@ -1108,7 +1108,7 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      `setDayNight()/dayNightState()`. Scrub to 18:00 on a grass platform to see
      warm twilight, to 00:00 for a dark moonlit scene, and to 09:00/15:00 for
      direct sunlight on side faces; a sunlit top at noon is daylight, not
-     emission. `tools/shader-pack-check.mjs` (65 assertions) covers the
+     emission. `tools/shader-pack-check.mjs` (66 assertions) covers the
      evaluator's four key times, scrubber labels, pack uniform/sky change,
      automatic advancement, Freeze stopping it, and project round-trip;
      `tools/voxel-light-check.mjs` pins the grouped-flag regression.
@@ -1395,7 +1395,7 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
        pack is enabled the standard lit path receives `extraLights` from
        `dayNightSunLightSpecs`: a sun (or moon) plus an opposite-horizontal sky
        fill so shadowed voxel risers stay readable instead of black. Day/night
-       scrubbing now changes fisheye brightness (`shader-pack-check`: 65
+       scrubbing now changes fisheye brightness (`shader-pack-check`: 66
        assertions; noon mean 40.3 vs midnight 36.4, MAE 3.89 on a voxel with no
        authored lights).
      - **Emitter collection scanned every cell every call.** `measure()` and
@@ -1451,6 +1451,30 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      scenes use the retained six-face cube map (textured-quad fisheye still
      returns `fisheye` and falls back to the CPU compositor). On the operator's
      706k-cell demo with BSL, orbit export renders all 9 pack passes at
-     `timeTicks` 8980 (day) and 18000 (night); `shader-pack-check` (65
+     `timeTicks` 8980 (day) and 18000 (night); `shader-pack-check` (66
      assertions) covers packed voxel export at noon/midnight and a 2-frame
-     PNG-sequence auto-cycle (6000 -> 12000, ticks 12000).
+     PNG-sequence auto-cycle (6000 -> 12000, ticks 12000). Still pack exports
+     render one discarded warm-up frame before capture so previous-frame
+     buffers (BSL's colortex5 water reflection image) are populated like the
+     live viewport.
+
+252. **Pack aux buffers alias colortex targets (gaux2 -> colortex5), so BSL
+     water SSR reflects the scene instead of white.** `bindSamplers` bound
+     `gaux1`/`gaux2` to `whiteTexture`, but Iris/OptiFine `gaux1..4` alias
+     `colortex4..7`. BSL's `gbuffers_water` samples `gaux2` (`SimpleReflection`
+     -> `texture2D(gaux2, pos.st)`) for SSR water reflection colour/mask; with
+     `gaux2` white, every reflection hit was pure white, so water glare patches
+     were huge (wherever SSR hit) and stayed bright at midnight because
+     `gaux2` ignored the deferred1 reflection image (which encodes the lit
+     frame as `pow(color, 1/8) * 0.5` in colortex5 and is decoded with
+     `pow(v * 2, 8)`). `gaux2` now binds the previous frame's colortex5 front
+     texture (with the usual `texture.<pass>.*` override fallback); `gaux1/3/4`
+     stay white because BSL's cloud/outline paths are not wired in the
+     retained pass order. On the operator's 706k-cell BSL demo at midnight
+     (18000), water reflections went from blown-out white fields to dark blue
+     night reflections matching the snow/terrain exposure; static pack exports
+     also render one discarded warm-up frame so the still matches the live
+     viewport. `shader-pack-check` (66 assertions) adds a synthetic aux-probe
+     pack where deferred1 writes `(0.25, 0.5, 0.75)` to colortex5 and a
+     composite pass blits `gaux2`; the exported frame measures `(64, 128, 191)`
+     where the old white binding returned `(255, 255, 255)`.
