@@ -25993,6 +25993,13 @@ canvas.addEventListener('wheel', (event) => {
       markProjectDirty();
     }
     updateInspector();
+  } else if (voxelStudio?.active() && getVoxelCameraMode() === 'flight') {
+    // Flight zoom is a lens change: hold the eye fixed. Dollying view.zoom
+    // moved the flight camera toward/away from its target, so wheel zooming
+    // drifted the position the operator was framing. Narrowing/widening FOV
+    // keeps eye, target, yaw and pitch untouched.
+    const factor = Math.exp(-event.deltaY * 0.0015);
+    state.view.fov = clamp((Number(state.view.fov) || 42) / factor, 10, 120);
   } else {
     const factor = Math.exp(-event.deltaY * 0.0015);
     state.view.zoom = clamp(state.view.zoom * factor, 0.01, 12);

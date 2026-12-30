@@ -759,6 +759,32 @@ try {
   check(moved(beforeKeyboard.target, afterKeyboard.target) > 0.25,
     `WASD keyboard flight advances the camera (${moved(beforeKeyboard.target, afterKeyboard.target).toFixed(2)} units)`);
 
+  // Flight wheel zoom must be a lens change: the old orbit dolly changed
+  // view.zoom, which moved the flight eye toward/away from its target.
+  const flightCanvas = await page.evaluate(() => {
+    const rect = document.querySelector('#gl-view').getBoundingClientRect();
+    return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+  });
+  await page.mouse.move(flightCanvas.x, flightCanvas.y);
+  const beforeWheel = await viewState();
+  const beforeWheelEye = eyeOf(beforeWheel);
+  await page.mouse.wheel({ deltaY: -240 });
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  const afterWheel = await viewState();
+  const afterWheelEye = eyeOf(afterWheel);
+  check(afterWheel.fov < beforeWheel.fov - 1
+    && near(afterWheel.zoom, beforeWheel.zoom)
+    && moved(beforeWheelEye, afterWheelEye) < 1e-4
+    && moved(beforeWheel.target, afterWheel.target) < 1e-4
+    && near(beforeWheel.yaw, afterWheel.yaw) && near(beforeWheel.pitch, afterWheel.pitch),
+  `Flight wheel zoom holds the camera still and narrows FOV (fov ${beforeWheel.fov.toFixed(1)} -> ${afterWheel.fov.toFixed(1)}, eye drift ${moved(beforeWheelEye, afterWheelEye).toFixed(5)})`);
+  await page.mouse.wheel({ deltaY: 240 });
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  const zoomedOut = await viewState();
+  check(zoomedOut.fov > afterWheel.fov + 1 && Math.abs(zoomedOut.fov - beforeWheel.fov) < 0.5
+    && moved(beforeWheelEye, eyeOf(zoomedOut)) < 1e-4,
+  `Flight wheel zoom out restores FOV without moving the eye (fov ${afterWheel.fov.toFixed(1)} -> ${zoomedOut.fov.toFixed(1)})`);
+
   // Controller orbit mode: right stick orbits, left stick pans, trigger zooms.
   await page.click('#voxel-camera-orbit');
   await new Promise((resolve) => setTimeout(resolve, 220));

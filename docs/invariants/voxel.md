@@ -1154,7 +1154,7 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      opposing pairs and marks `cullBackfaces`, except for intentionally
      double-sided foliage/plants/leaves/rails/panes. Pane/bars variants now
      resolve as `pane` connections so adjacent panes form a wall instead of
-     isolated posts. `tools/voxel-render-check.mjs` (33 assertions) pins the
+     isolated posts. `tools/voxel-render-check.mjs` (35 assertions) pins the
      pane resolver, cull flags, cauldron winding, lens framing and controls.
 
 240. **Orthographic and fisheye lenses preserve framing for voxel scenes.**
@@ -1206,10 +1206,11 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      Once armed, deltas subtract the baseline and pass a 0.18 deadzone; orbit
      zoom uses a gentler 1.45^dt factor clamped 0.05..30. A disconnect prunes
      the calibration entry, and entering/exiting the studio resets it.
-     `tools/voxel-render-check.mjs` (33 assertions) verifies the toggle, aria
-     state, HUD, controller move/look/pan/zoom, keyboard flight, a fake
-     off-centre pad staying disarmed on entry, calibration arming after
-     centring, and right-drag orbit stopping on release.
+     `tools/voxel-render-check.mjs` (35 assertions) verifies the toggle, aria
+     state, HUD, controller move/look/pan/zoom, keyboard flight, flight wheel
+     lens zoom holding the eye fixed, a fake off-centre pad staying disarmed
+     on entry, calibration arming after centring, and right-drag orbit
+     stopping on release.
 
 242. **Raytraced voxel reflections are glossy, capped and cell-aware.** The
      operator's "fisheye ghost blocks" in Rendered mode were raytraced
@@ -1416,3 +1417,14 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
        invariant 237's `renderScale = 1` rule only for over-budget frames;
        plain voxel frames still render at 1). `terrain-check` also asserts a
        264,033-cell volume measures in 0.1 ms (97 assertions total).
+
+250. **Voxel Flight wheel zoom changes the lens, never the eye.** In Orbit mode
+     wheel zoom scales `view.zoom`, which dollies the eye toward/away from the
+     orbit target; Flight mode reused that branch, so zooming moved the
+     camera position while framing a build. The Wheel handler's flight branch
+     now scales `state.view.fov` by `/ exp(-deltaY * 0.0015)` clamped 10..120
+     and leaves `view.zoom`, `target`, `yaw` and `pitch` untouched, so the
+     derived flight eye (`target + distance / zoom * dir`) stays fixed;
+     Orbit's dolly zoom still scales `view.zoom` 0.01..12. `voxel-render-check`
+     wheel-zooms in and out in Flight mode and asserts FOV changes 42 -> 29.3
+     -> 42 with eye drift 0.00000 (35 assertions).

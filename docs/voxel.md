@@ -58,7 +58,8 @@ While active, every other object, scene grid/axes, page/selection outlines,
 triggers, colliders and camera wireframes are hidden (only the edited volume
 and its studio overlays render), the normal sidebar/toolbar/mouse-mode strip
 and workbench are hidden, and the studio top bar + panel + palette replace
-them. Right-drag orbits, middle-drag/Shift-right-drag pans, wheel zooms and
+them. Right-drag orbits, middle-drag/Shift-right-drag pans, wheel zooms (in
+Flight mode the wheel is a lens zoom that holds the camera eye fixed) and
 `Esc`/Done exits, restoring
 the saved camera view, selection, selected parts and editor layout. Play must
 be stopped before entering.
