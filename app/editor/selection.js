@@ -2,7 +2,8 @@
 //
 // `selected` is the primary/last-selected item; `selectedIds` is the ordered
 // object selection; `cameraInSelection` is separate so a range can include the
-// camera while an object stays primary (AGENTS.md 51/63/88). Rendering and DOM
+// camera while an object stays primary (invariants 51/88 in
+// docs/invariants/scene-editor.md, 63 in camera-grid.md). Rendering and DOM
 // updates stay in scene3d; these functions own only the state transition so
 // pick, outliner and API paths cannot drift.
 

@@ -1,7 +1,8 @@
 // Matrix, modal-transform and grab math for the scene editor.
 //
 // Pure functions over matrices and camera data. The editor's modal action
-// builds from the stored start matrix on every pointer move (AGENTS.md 32), so
+// builds from the stored start matrix on every pointer move
+// (docs/invariants/scene-editor.md 32), so
 // the calculations live here and scene3d only owns the pointer/session state.
 import * as M4 from '../../engine/src/mat4.js';
 

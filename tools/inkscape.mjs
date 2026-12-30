@@ -1,7 +1,7 @@
 // Pick the Inkscape that parity is measured against.
 //
 // The reference must be the newest build we have, because the corpus records
-// what a *specific* Inkscape version does — several notes in AGENTS.md exist
+// what a *specific* Inkscape version does — several notes in docs/invariants/ exist
 // only because 1.2.2 and 1.4.2 disagree. `/usr/bin/inkscape` here is 1.2.2 and
 // used to win by default, which silently changed the probe suite from 0.9998 to
 // 0.9756 and would have been read as a regression in our renderer.

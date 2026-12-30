@@ -1,0 +1,405 @@
+# Renderer, backends, resolution and materials invariants
+
+Numbered invariants for projectors and lenses, 3D paint sampling, WebGPU/WebGL2 backends, resolution policy, world lighting/HDRI, materials, scene compositing and render priority.
+
+Original invariant numbers are preserved. Search by number, for example `rg "^103\\. " docs/invariants`.
+
+22. **A camera is a pair of functions, not a matrix.** `projectView` and
+    `rayFromScreen` per lens; a 4x4 can express perspective and orthographic and
+    nothing else, so fisheye (or any later lens) would otherwise become a
+    special case threaded through projection, paint and hit-testing. Everything
+    goes through the pair: 0.54 px of edge bow on the full 360 lens is a
+    measured consequence, not a guess.
+
+23. **Projected geometry needs chord subdivision, and paint needs unprojection.**
+    A straight edge is a curve on a fisheye screen, so chords are split until
+    the projected midpoint is within 0.05 px of the chord (`project.js`).
+    Fill, stroke, gradient, pattern and image sampling all map the pixel back
+    onto the part's plane first (`planeUnprojector`), which is what keeps a
+    gradient glued to a tilted plane: worst 1.5 levels of 255 across a 42 degree
+    tilt, and linear in object space.
+
+24. **A ray's point and direction transform differently.** Adding the inverse
+    translation to a direction put every sample at object (x + width,
+    y + height): the paint looked moved, on every part. `point()` and
+    `vector()` are separate helpers in `planeUnprojector` for this reason.
+
+26. **In 3D, image matrices are element-local, not chain-local.** The projector
+    walks the world matrix, which already carries the ancestors; using the
+    full-chain `map`/`rectMatrix` applied the chain twice and shifted the image
+    by the artwork's own offset (17 % of the logo's pixels). The tree stores
+    `mapLocal`/`rectLocal` for the 3D path and keeps the full ones for 2D.
+
+27. **Every scene node must store the true parent-to-node factor.** A part
+    transform is inserted between a node and its parent, so `local` has to be
+    exactly the factor that turns `parent.matrix` into `node.matrix`; anything
+    else makes animation drift or jump. Most builders get it right by
+    construction, but `<use>` expansions, nested-`<svg>` viewBox mapping and
+    text line layout fold offsets in that no element transform accounts for.
+    `fixLocals()` in `document.js` repairs those once at build time, and
+    `tools/parts.mjs --verify` asserts recomposition reproduces every matrix
+    bit-for-bit (0 inexact across all 40+ corpus documents; before the repair
+    `filters.svg` had 218).
+
+28. **Sort 3D draws by the node's plane distance, never by its centroid depth.**
+    A flat artwork at an angle puts every shape on the same plane at different
+    centroid depths, so mean depth paints a background plate over a badge near
+    its edge and the whole document reorders when the camera orbits.
+    `planeDepth` gives every coplanar node the same value, which keeps document
+    order for ties; only a placed part gets a different plane. The two-card
+    check in `tools/3d.mjs --self-test` covers both in-front and behind.
+
+35. **Do not silently drop a 2D construct when entering 3D.** 3D compilation
+    currently refuses clip, mask and filter layers; the scene editor therefore
+    bakes any object that uses them through the 2D pipeline first and projects
+    that texture. Skulltula rendered as concentric unclipped rings in the scene
+    until this fallback existed. The trade-off is fixed raster resolution —
+    1280 px on the long side — so keep the vector path for objects without
+    those effects.
+
+37. **Fisheye strength spans rectilinear to 360, not a fixed rim.** Driving FOV
+    from the strength slider zoomed the scene. Pinning the rim and changing
+    only the bend could never reach the 360 endpoint. The lens uses
+    `A_s = A + s(PI - A)`, `k_s = 1/(1-s)` and
+    `r_s(theta) = tan(theta/k_s) / tan(A_s/k_s)`: at s=0 it is exactly the
+    perspective `tan(theta)/tan(A)`, and the s=1 limit is `theta/PI`, the full
+    sphere. Any replacement must preserve those two endpoints and grow the rim
+    angle with strength.
+
+38. **A lens that can see behind the camera must not near-clip, discard, or
+    depth-sort as if front-only.** Fisheye cameras set `nearClip: false`.
+    `project.js` skips the near cut, and the scene compositor includes objects
+    with negative view-space z and sorts them by absolute plane distance.
+    Without this, a 360 lens rendered an empty frame because every behind
+    object was filtered out before compilation.
+
+39. **One field control per lens.** Fisheye already spans field of view through
+    its strength, so adding FOV made two sliders that both changed framing.
+    Fisheye hides the FOV control and uses a fixed 60 degree perspective
+    baseline; Perspective and Orthographic keep FOV. Frame a fisheye by moving
+    the camera, not by adding a second field slider.
+
+49. **Render priority is a whole-object compositor override.** Sort by priority
+    ascending, then depth descending. Higher priority paints later and wins
+    regardless of camera distance; equal priorities must keep the old
+    far-to-near order. It is not a z-buffer and must not bypass clipping.
+
+74. **Scene objects composite per pixel only where order can change.** Two
+    crossing planes have no single "on top" order: one is nearer on each side
+    of their intersection line. `compositeEntryCanvases` draws the normal
+    painter-order result directly, then finds the screen rectangles where
+    non-parallel object planes overlap and runs the ray/plane fragment sort only
+    inside those rectangles. Disjoint objects and parallel planes never pay the
+    full-canvas pixel cost. `compositeProblemRects` is the gate; `tools/clip-check.mjs`
+    still proves the crossing-plane flip.
+
+77. **Resolution is derived from target pixels, never a fixed constant.**
+    Fixed 256 px graph textures, 1280 px bakes, 4096 px source caps and 4x
+    viewer ceilings were all independently arbitrary. The shared policy in
+    `engine/src/resolution.js` derives view backing size, raster budgets,
+    material texture size and bake size from the actual output. Static views
+    settle at full DPR; only animated water may back off, and only from measured
+    frame cost. Export may spend more time but must not shrink a texture below
+    what the viewport already has. `tools/resolution-check.mjs` records the
+    endpoints.
+
+78. **A render cache key must include every lens parameter that changes the
+    projection.** The object raster cache was keyed by the view matrix, size and
+    object transforms. FOV, fisheye warp and orthographic scale do not appear in
+    the view matrix, so moving the FOV slider or pressing Fit updated the camera
+    and the selection overlay while the artwork stayed at the previous size.
+    This was the "FOV slider sometimes does nothing" bug. Key by lens type,
+    FOV, warp and ortho scale as well as the matrix.
+
+103. **A perspective vertex shader must keep the divide in `w`.** Dividing
+     `view.xy` by `view.z` and emitting `vec4(ndc, depth, 1.0)` makes varyings
+     affine per triangle, so straight texture lines kink at the quad diagonal
+     when the plane is tilted. Emit `vec4(view.x * scale, view.y * scale,
+     depth * view.z, view.z)` instead. Runtime-check's single-line probe
+     measures 29.18 px of deviation with the old form and under 2.5 px with the
+     perspective-correct form.
+
+104. **WebGPU needs a secure context, and headless SwiftShader needs the Vulkan
+     path for canvas presentation.** `navigator.gpu` is undefined on
+     `http://viewer.local`. Compute and texture readback work with only
+     `--enable-unsafe-webgpu`, but the first canvas present destroys the device
+     unless Chromium is also launched with `--enable-features=Vulkan
+     --use-vulkan=swiftshader --use-angle=vulkan`. That Vulkan path does not
+     expose WebGL2 in this build, so the parity harness runs each backend in its
+     own browser process.
+
+105. **A runtime-sized array cannot live in a uniform buffer.** `var<uniform>
+     pathUniforms: array<PathUniforms>` fails WGSL validation with "must have a
+     fixed footprint". Use a read-only storage buffer for a count-sized array,
+     matching ProGPU's `PathUniforms` storage buffer, or give the uniform array
+     a fixed length.
+
+106. **WGSL reserved words reject shader compilation, and the failure is not a
+     thrown JS exception.** `layout` and `target` are reserved; rename fields
+     (`geometry`, `destinationBuffer`). `createShaderModule` and pipeline
+     creation only surface the error through a validation error scope, so the
+     probe harness pushes and pops one and reports the message.
+
+107. **A reused coverage buffer needs every band to write its rows.** A fill's
+     control bounds can sit above the flattened curve's real apex (cubic control
+     points), and skipping empty bands leaves the previous fill's coverage in
+     the reused buffer. The composite pass reads the whole fill rectangle, so
+     the next fill paints that stale coverage as horizontal stripes. Keep empty
+     bands with zero segments and dispatch them, or clear the buffer per fill.
+
+108. **`renderFrame` returns `image.width`/`image.height`, not
+     `texWidth`/`texHeight`.** The WebGL2 upload read `raster.texWidth` and
+     passed `undefined` to `texImage2D`, producing a black texture while the
+     frame loop still reported three draws. Accept either shape
+     (`raster.texWidth ?? raster.width`) when handing a CPU bake to the
+     uploader.
+
+109. **The WebGPU vector path is a per-asset bake, not a per-frame path.** Solid
+     fills are flattened once with the same 0.12 tolerance as `cpu.js`, uploaded
+     as banded `PathRecord`/`Segment` storage buffers, and rasterized by a
+     compute pass. Anything else (gradients, patterns, images, blend/effect
+     layers, camera paints) falls back for the whole asset through the CPU
+     reference and is reported in `fallbackReasons`; do not drop a construct
+     silently. WebGL2 stays the default: on this SwiftShader host the 1024 px
+     flat scene bakes in ~757 ms against ~47 ms for the CPU path and runs at
+     ~33 FPS against ~58 FPS. The harness records those numbers; the default
+     changes only when a real GPU beats them.
+
+110. **Four X samples per segment are part of the coverage design.** ProGPU's
+     `WindingRow` vector lanes were 2-3x faster than four scalar sample loops on
+     the same probes. Keep the vec4 lane form, keep the per-band segment lists,
+     and keep band height 16 (flat-multi 640x480: 199 ms, circle 512: 292 ms).
+     `sampleGrid` is 4 by default; 8 is available for a quality pass.
+
+120. **SwiftShader is the deterministic CI fallback, not the product renderer.**
+     The app asks WebGL2 and WebGPU for `high-performance` adapters, and the
+     browser uses hardware when it exposes one. `launchGpuBrowser` pins the
+     SwiftShader Vulkan path because the GPU checks must be reproducible on
+     machines with no GPU; that path has no WebGL2, so it runs one browser per
+     backend. Do not treat those timings as hardware performance. Use
+     `node tools/gpu-parity.mjs --hardware` for a hardware-first local run;
+     `readGpuInfo`/`adapterInfo` report the actual adapter, and the settings
+     status appends `software WebGL` or `software GPU` when the browser fell
+     back. A real swap is a browser/driver setting (hardware acceleration on),
+     not an application constant.
+
+138. **Material evaluation is world-space and CPU is the oracle.** Checker,
+     grid and triplanar presets evaluate from world position/normal in surface
+     units, so scaling an object keeps tile size fixed (doubling a cube keeps
+     checker size fixed: parity across scale is intentionally ~0.58 SSIM,
+     MAE 44.9 because the pattern stays world-sized). Box/plane meshes are
+     triangle lists (a box is 36 triangles / 108 vertices); the retained
+     WebGL2 shader mirrors `evaluateMaterial` and matches the CPU rasterizer at
+     SSIM 0.9985/0.9965, MAE 0.010/0.012. Perspective mesh depth must stay
+     affine in `1/view.z`; linear view-z made a 20-unit floor's bottom face win
+     half the pixels and dropped Lili parity from 0.9867 to 0.687.
+
+146. **Sort solid mesh entries by their farthest AABB corner, in editor and
+     Lili renderer alike.** A 400 x 20 x 400 floor cube's centre can sit nearer
+     the camera than a 32 x 24 x 8 voxel railing standing on it, so sorting by
+     object-centre distance put the railing first and the floor mesh painted
+     over it in retained WebGL2 and the CPU compositor (the railing vanished
+     in orbit view while staying visible in Play's camera). Map cube and voxel
+     entries now use the maximum view-space z over their eight box corners;
+     the Lili renderer's mesh draw list uses the same eight-corner key so
+     editor Play and the exported game agree. Textured planes keep centre
+     depth. The demo's Play camera, floor, railing and teal door stay visible
+     from every orbit angle, and `lilis-check`/`voxel-check`/`video-check`
+     remain green.
+
+148. **CPU material shading and Play compositing must not allocate or reparse
+     per pixel.** The Play demo originally measured 0-3 FPS: profiling 3 s
+     showed 2.98 s of script time, dominated by `hexChannels` (7260 samples)
+     and `renderMaterialMesh` (1146) because `evaluateMaterial` re-parsed three
+     hex colours, allocated vectors and recomputed sin/cos for every covered
+     pixel, and the map cube was re-rasterised every frame. Fixes:
+     (a) `prepareMaterial` parses colours/trig/tile once and
+     `evaluatePreparedInto` writes into a reusable scratch array with scalar
+     math; the CPU rasterizer inlines barycentric/perspective interpolation and
+     handles material or vertex colours without per-pixel arrays;
+     (b) mapped-cube entries are cached like other static entries with the
+     material properties in the cache key, so a static floor rasterises once
+     per camera/material instead of every Play frame;
+     (c) cached entry canvases are blitted only inside their projected object
+     rectangle (4 px margin) rather than copying the full viewport four times;
+     (d) a `opacity=".85"` rect in the demo hero created a full-canvas layer
+     composite every frame, so the asset uses a solid tint instead.
+     Measured after: Play rAF interval 16.67 ms, FPS meter 59-60, render
+     frameMs ~6 ms, 178 fixed steps in 3 s; `material-check`, `lilis-check`,
+     `video-check`, `voxel-check`, `anim-check`, `pick-check`,
+     `renderer-check` and `extrude-check` stay green.
+
+180. **HDRI is a cached Rendered-mode sky, never an Editor backdrop, and its
+     environment light is spherical-harmonic.** `engine/src/hdr.js` parses
+     Radiance RGBE (flat and RLE scanlines), converts LDR equirectangular
+     images to linear float RGB, samples equirect directions, projects 9 real
+     SH coefficients (raw radiance and Lambert-convolved irradiance/π), and
+     rasterizes an ACES-tonemapped sRGB sky. The editor caches one 1024x512 sky
+     per asset/rotation/intensity/exposure and draws it with tiled `drawImage`
+     calls; camera orbit never samples the HDR per frame. Editor mode draws no
+     sky (0 px change before/after loading); Rendered mode draws it behind the
+     artwork; the workspace grid and outlines are hidden there (98.92 % of a
+     background patch changed, rotation 98.86 %).
+     `world.hdri.background` only affects Rendered; `world.hdri.lighting`
+     controls automatic image-based lighting, while material Environment nodes
+     still sample the environment when it is off. Continuous rendering measured
+     60 FPS editor, 60 FPS Rendered HDRI, 59 FPS lit. The HDRI is a normal
+     manifest asset (`assets/...hdr`) whose bytes round-trip through scene
+     snapshots and project bundles.
+
+181. **World lighting is opt-in, CPU/GPU-consistent, and vertex-lit on retained
+     WebGL2 to hold 60 FPS.** `engine/src/lighting.js` is the shared model:
+     ambient + HDRI SH irradiance + up to eight directional/point/spot lights
+     (direction, position/target, range, cone angle/penumbra) plus material
+     emitters. Directional/point/spot cards are authored in the World popover
+     and serialized under `scene.world.lighting.lights`; `enabled` defaults
+     false so Rendered mode's unlit artwork stays pixel-identical to Editor
+     (0 px on an opaque artwork interior patch; the full viewport differs by
+     18,860 px because Rendered removes editor overlays),
+     and disabling lighting restores unlit pixels exactly (0 px). Lighting
+     factors are not clamped before multiplying texture albedo; gamma-2
+     encode/decode is shared by CPU and GPU. Retained WebGL2 compiles separate
+     unlit and lit programs: unlit keeps the original fast shader; lit
+     evaluates `lightingFactor` per vertex and leaves only
+     `sqrt(texture² * v_light + emission²)` in the fragment shader (per-fragment
+     lighting dropped the 1280x800 logo to 26-29 FPS on SwiftShader; vertex
+     lighting restored 60 FPS lit). Lit programs compile lazily on the first
+     lighting-enabled frame, so unlit/editor pages pay no extra shader compile
+     or GPU-process memory. CPU legacy fallback shades per visible pixel
+     by ray/plane intersection and the material mesh CPU oracle shades in its
+     loop; CPU vs retained lit measured 2.23 % changed pixels, mean 7.76 levels.
+     WebGPU has no lit shader and falls back to lit WebGL2 when lighting is on.
+     `world-check` measured 157,415 px changed by lighting, 157,454 px by
+     direction, 157,465 px by automatic HDRI light, and 59 FPS lit.
+
+182. **Material output exposes generalized shape and surface channels; height is
+     legacy-only.** The output node has Surface, Alpha, Emission, Offset
+     (vec3), Normal, Roughness and Metallic. Offset is in normalized local
+     object extents (0 = unchanged, ±1 = one primitive extent), compiled to a
+     vec3 GLSL expression and consumed by the displaced-surface mesh; X/Y/Z
+     are independently evaluated and the vertex shader projects all three
+     axes through per-vertex Jacobians. Old documents with a `height` wire load
+     a hidden legacy socket mapped to Offset Z `(v-0.5)*2`, so they keep
+     rendering without the old primitive node becoming a menu item. The
+     Surface Wave composite's Offset drives the Wind Waker water cube.
+
+183. **Task-specific water nodes are editable composites over generalized
+     primitives.** `Surface Wave` and `Water Surface` are stored subgraphs
+     composed only of Math/Noise/Map range/Mix color/Combine/Split primitives
+     and explicit typed Input/Output port nodes; the only task-shaped code left
+     is the hidden legacy evaluator for old projects. Add → Composites lists
+     built-ins, document composites and New composite (empty). Group wraps
+     selected primitives into a stored definition, automatically exposing
+     typed boundary ports and reconnecting external wires (material output and
+     composite wrappers are excluded to avoid silent nesting); Edit composite
+     (button, node Edit badge, double-click) opens the subgraph with a
+     breadcrumb, Back, and port primitives in the Add menu. Editing a built-in
+     stores an override in `graph.composites`, serialized with the object graph
+     and restored by snapshots/projects. The Surface Wave expansion matches the
+     closed-form sine formula to 1e-5; the water graph survives snapshot load
+     with offset displacement intact.
+
+184. **HDRI can light automatically or be controlled by material nodes; emissive
+     materials become world lights.** `world.hdri.lighting` and
+     `lighting.environmentIntensity` drive the automatic SH environment
+     irradiance. The generalized Environment (HDRI) node exposes Radiance and
+     Irradiance outputs sampled from raw SH scaled by `hdri.intensity`,
+     independent of the automatic lighting flag and world lighting enabled
+     state, so graphs can turn HDRI into colour/emission. A connected Emission
+     output is shaded into the surface and also averaged into a point light for
+     the rest of the scene, scaled by `lighting.emitterStrength`; the graph
+     preview excludes its own emitter. `world-check` verified Environment-node
+     emission [1,1,1], `emitters >= 1`, and 37,982 px changed when moving an
+     emissive plane in front of the logo with emitter strength 4 vs 0 (with
+     ambient/HDRI auto off).
+
+186. **HDRI supports OpenEXR and separates lighting intensity from background
+     opacity.** The World HDRI section accepts scanline `.exr` (uncompressed,
+     RLE, ZIPS, ZIP via browser/Node `DecompressionStream`), Radiance `.hdr`
+     and equirectangular bitmaps; EXR decoding handles HALF/FLOAT/UINT RGB or Y
+     channels and downsamples to the 2048x1024 environment budget. Unsupported
+     tiled/deep/multipart/PIZ/PXR24/B44/DWA files throw a specific message
+     rather than decoding garbage. `world.hdri.lightingIntensity` and
+     `world.hdri.backgroundOpacity` are independent fractions (UI shows
+     percentages, both allow >100%); the legacy `world.hdri.intensity` aliases
+     lighting intensity and old documents migrate to it. Background opacity
+     0% hides the sky entirely (0 px difference from the normal viewport
+     gradient in Rendered), 50% blends over the gradient (mean delta 83.53,
+     exactly half of the full 166.99 sky delta), and 200% brightens the cached
+     sky (patch luma 170.54 -> 203.75). Lighting intensity 0% -> 100% changes
+     157,465 artwork pixels while changing 0 background pixels; hidden sky
+     still lights 157,465 artwork pixels with 0 background difference. EXR
+     uploaded through the real World file input decoded at 64x32 and changed
+     98.92 % of the Rendered background patch. Shared `decodeHdrEnvironment`
+     feeds editor, runtime and Lili; RLE/ZIPS/ZIP/NONE EXR fixtures round-trip
+     with max sample error < 3e-8. `world-check` now records 131 assertions.
+
+195. **Large meshes need real homogeneous near clipping, and face-camera
+     billboards must not gate the retained path.** Two bugs surfaced when the
+     demo camera moved inside the floor cube footprint. (a) The retained
+     WebGL2 vertex shaders rejected any vertex with `view.z < near` by emitting
+     a clip-space corner; when the camera stood inside the 400-unit floor cube,
+     floor vertices behind the camera made the top face vanish and exposed the
+     far side strip. All four programs now emit linear homogeneous clip depth
+     with `w = view.z` (orthographic keeps `w = 1`) and let the GPU clip
+     triangles crossing the near plane; the CPU material oracle clips an
+     epsilon in front of `camera.near` because `projectView` returns NaN for
+     `z <= near`, which had silently dropped every near-clipped triangle and
+     painted the wrong cube face through the missing floor top. (b)
+     `compositeProblemRects` treated a billboard-camera card crossing the floor
+     plane as an intersecting-plane pair, dumping the whole Play demo to the
+     CPU fallback (`glReason: "intersect"`). Face-camera cards are render-time
+     billboards, not world planes; they now skip that per-pixel gate and rely
+     on priority/depth painter order. `demo-check` stays on retained WebGL2 at
+     60 FPS with the attached camera, `gpu-raster`/`gpu-parity`/`runtime-check`
+     remain green, and `world-check`'s unlit artwork patch stays 0 px diff.
+
+200. **Render priority 0 lets geometry depth decide visibility; retained WebGL2
+     depth-tests across objects within a priority group.** The slice demo's
+     actor and door priorities (1 and 2) made the player always paint over the
+     railing/floor regardless of distance; every demo object now authors
+     `renderPriority: 0`. `runtime/backend-webgl2.js` accepts an opt-in
+     `depthTest` used by `app/scene-gl2.js`: objects are drawn in priority
+     groups (depth buffer cleared at each group boundary so higher priority
+     still overrides depth), solid meshes write depth, and textured quads
+     depth-test read-only (`gl.depthMask(false)`) so coplanar SVG part quads do
+     not z-fight and cut seams through the character. `gl.depthMask(true)` is
+     set before every depth clear: `gl.clear` honours the mask, and leaving it
+     false skipped the clear and let the previous frame's depth reject newly
+     exposed pixels when the camera followed a jump. The legacy CPU compositor
+     treats cube/voxel entries as ray/box intersections and includes
+     face-camera billboards in its per-pixel depth rects. `tools/depth-check.mjs`
+     measures actor leg pixels: in front 2219 (CPU) / 2386 (WebGL2); behind the
+     railing 60 / 631 (WebGL2 sees the legs through the railing's windows);
+     from below the floor 0 orange, 61 brown and 75 antialias-fringe blue on
+     both backends, with WebGL2 retained and no fallback. It also raises the
+     Jump head key to -40 user units (outside the 40x44 viewBox), plays the
+     clip and measures 1338 skin pixels in the retained WebGL2 frame, proving
+     the elevated part is whole rather than clipped at the old container.
+     Editor overlays have a persisted **Outlines through geometry** setting
+     (`setpiece-xray-outlines`); off it hides page/selection outlines, triggers
+     and camera wireframes whose screen-centre ray is occluded by a nearer or
+     higher-priority entry.
+
+234. **Premium rendering adapts preview resolution, and reports real timings.**
+     `runtime/shader-pack-gl.js` runs 9+ fullscreen pack passes and the voxel
+     raytracer runs per-fragment DDA, so interactive rendering scales their
+     internal targets in quantized buckets (1, 0.75, 0.5, 0.35, 0.25, 0.2) and
+     upscales in the final pass (pack) or through an offscreen RGBA8 FBO plus
+     fullscreen blit (raytracing). `scene3d` adapts `premiumQuality` from the
+     frame-to-frame rAF interval after paint (after a 2.5 s compile grace and
+     only after two consecutive slow frames, so a stationary scene keeps full
+     resolution); drag/raytrace previews honour both the drag quality and the
+     adaptive bucket. A release/full render request resets premium quality to
+     1, restoring the full-resolution frame. The pack renderer's `frameMs` was
+     previously `timeSeconds * 1000` (seconds since renderer creation) and
+     reported ~11.6 s for a 6 ms frame; it now measures the actual frame,
+     reports `renderWidth/renderHeight/renderScale`, and deletes cached
+     ping-pong FBOs once per frame instead of after every pass. The raytrace
+     shader caps DDA at 24 steps during preview (96 at rest) and scales its
+     viewport. The voxel probe's animated glowstone/lava ticks at 80 ms, so
+     idle animation caps on-demand frames at ~12 FPS on software GL; adaptive
+     preview scaling plus the 0.2 bucket lifted a BSL drag preview from 0.4
+     FPS to ~4 FPS on this SwiftShader host, while hardware renders stay at
+     full resolution because the first fast frames never enter adaptation.
+     `--` pack archive and scratch files remain under ignored `out/`.

@@ -2,7 +2,8 @@
 //
 // One pending rAF per state; every request clamps to the drag quality budget
 // and the pending frame takes the minimum requested quality so a full-quality
-// material tick cannot leapfrog a drag preview (AGENTS.md 119). The actual
+// material tick cannot leapfrog a drag preview
+// (docs/invariants/performance.md 119). The actual
 // drawing stays in scene3d; this module owns only the queue.
 
 export function requestFrameRender(state, quality, renderFn) {

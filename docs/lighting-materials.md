@@ -1,0 +1,166 @@
+# World lighting, HDRI and materials
+
+World settings popover, HDRI sky, the shared lighting model, and the generalized material graph v2 and composites.
+
+## World settings: HDRI and lighting
+
+The toolbar **World** button opens a popover that owns two optional parts of
+the scene document (`world` in `scene.json`, normalized by
+`engine/src/scene-schema.js`):
+
+- **HDRI Environment**: an equirectangular `.hdr` (Radiance RGBE, flat or
+  scanline RLE), `.exr` (OpenEXR scanline uncompressed/RLE/ZIPS/ZIP), or
+  ordinary equirectangular PNG/JPEG/WebP image, stored as a normal project
+  asset (`world.hdri.asset`). Controls: asset Clear, **Lighting intensity %**,
+  **Background opacity %**, Rotation in degrees, Show HDRI background in
+  Rendered, and HDRI lights the scene automatically. Lighting intensity and
+  background opacity are independent: both default to 100%, accept values
+  above 100%, and background opacity 0% hides the sky entirely while the HDRI
+  still lights the world. Sub-100% background opacity blends the sky over the
+  normal viewport gradient; above 100% brightens the cached sky before
+  tonemapping. The environment is kept only as derived data
+  (`worldEnvironment`, SH caches, background canvas); the document stores the
+  asset reference and the authored controls. `hdri.lighting` switches only the
+  automatic image-based lighting; material-graph **Environment (HDRI)** nodes
+  still sample the same environment independently.
+- **Lighting**: off by default, so Rendered mode is unlit and matches the
+  source vectors exactly. When on it has Exposure, Ambient colour/intensity,
+  HDRI light strength, Emitter strength, and a list of world lights. Add
+  Directional, Point or Spot lights from the panel; each card edits enabled,
+  name, type, colour, intensity, direction (`x/y/z` for directional and spot),
+  position, target, range, cone angle and softness. Up to eight world + emitter
+  lights are packed into the shared uniform block. `window.__scene3d`
+  exposes `worldState()`, `loadWorldHdriFromUrl()`, `setWorldLighting()`,
+  `addWorldLight()`, `updateWorldLight()`, `removeWorldLight()` and
+  `updateHdriSettings()` for checks and scripted setup.
+
+### HDRI sky
+
+`engine/src/hdr.js` decodes Radiance RGBE and common scanline OpenEXR files
+into linear float RGB, and exposes equirectangular bilinear sampling,
+9-coefficient real spherical harmonics (raw radiance and Lambert-convolved
+irradiance) and an ACES-tonemapped sRGB sky raster. OpenEXR decoding is
+browser-safe (zlib through standard `DecompressionStream('deflate')`),
+supports NONE/RLE/ZIPS/ZIP scanline blocks, HALF/FLOAT/UINT channels, RGB or Y,
+dataWindow offsets and line ordering, and downsamples to the same 2048x1024
+environment budget as bitmap HDRI. Tiled, deep, multipart, PIZ, PXR24, B44 and
+DWA EXRs are rejected with a readable message; a RLE block that some writers
+predict/reorder is detected by a plausibility check. `decodeHdrEnvironment`
+handles both `.hdr` and `.exr`; the editor, runtime and Lili renderer use it
+before the LDR bitmap fallback. The editor requests a 1024x512 canvas once per asset/rotation/intensity/
+exposure and caches it in `state.worldCaches`; `drawHdriBackground` draws that
+cached panorama with two tiled `drawImage` calls, so camera orbit only transforms
+a cached bitmap. **The editor backdrop stays the neutral workspace gradient.** In
+Rendered mode the sky is drawn underneath the artwork (the grid/page outlines
+are hidden in Rendered) and in Rendered viewport exports (`background: viewport`); Editor mode and explicit
+transparent/white/black exports never draw it. Rotating the HDRI shifts the
+sampled direction and the cached sky together so environment lighting and the
+visible sky agree.
+
+### Lighting model
+
+`engine/src/lighting.js` is the single model used by the CPU oracle, the
+WebGL2 vertex/fragment shaders, the material graph compiler and export:
+
+- ambient + HDRI spherical-harmonic irradiance + up to eight
+  directional/point/spot lights; point/spot use inverse-square attenuation over
+  `range`, spot uses `coneAngle`/`penumbra`; material emitters append point
+  lights derived from the graph's Emission output and `emitterStrength`.
+- diffuse Lambert + Blinn-Phong specular driven by roughness/metallic. The
+  lighting factor is **not** clamped before multiplying the albedo, so a bright
+  HDRI or key light raises a dark surface instead of washing it to white;
+  exposure is applied at the end.
+- Lighting math uses a gamma-2 approximation (`c*c` decode, `sqrt` encode)
+  consistently in CPU and GPU. Exact sRGB `pow` per channel measured 26 FPS on
+  SwiftShader; sqrt/c*c keeps lit retained frames at 59-60 FPS and makes CPU
+  and GPU agree closely.
+- Retained WebGL2 has **separate unlit and lit programs**. Unlit uses the
+  original shader unchanged (source vectors stay exact and fast). Lit quads and
+  meshes evaluate `lightingFactor` in the **vertex shader** (tiny vertex counts)
+  and perform only `sqrt(texture^2 * v_light + emission^2)` in the fragment
+  shader. Per-fragment lighting was 29 FPS on SwiftShader for the 1280x800 logo;
+  vertex lighting measured 60 FPS. Quads use the model's +Z normal, meshes use
+  vertex normals (voxel/extrusion/map-material paths all work).
+- Scenes with graph materials or other CPU-only effects keep the legacy
+  compositor; `shadeCanvasPlane` ray-casts each visible pixel onto the entry
+  plane and applies the same CPU oracle, and the CPU material mesh rasterizer
+  shades in its pixel loop. CPU vs retained lit rendering measured 2.23 % of
+  pixels changed, mean 7.76 levels on the logo probe.
+- WebGPU retained has no lit shader; when lighting is enabled an Auto/WebGPU
+  editor session falls back to the lit retained WebGL2 path. CPU mode, the
+  scene editor, image export, `runtime/runtime.js` and the Lili renderer plugin
+  all consume the same prepared lighting data.
+
+World snapshots/undo include `world`; HDRI asset bytes enter the project
+manifest/files and load back before the live scene is replaced. `world-check`
+measures: Editor/HDRI-hidden equality 0 px; Rendered HDRI background 98.92 % of
+a background patch changed; rotation pans 98.86 %; lighting changes 157,415 px
+(mean 37.1); direction changes 157,454 px (mean 66); disabling lighting restores
+0 px difference; automatic HDRI lighting changes 157,465 px (mean 82.8);
+emitter strength 4 vs 0 changes 37,982 px; Rendered viewport export includes the
+HDRI (100 % of the background patch vs Editor export); runtime lit vs unlit
+changes 84,955 px; continuous rendering measured 60 editor / 60 Rendered HDRI /
+59 lit FPS.
+
+## Material graph v2: generalized outputs and composites
+
+The original graph exposed one task-shaped Surface wave/Water surface node and
+a Material output with only Color, Alpha and Height. It is now a small general
+catalogue (`app/graph/nodes.js`) over generalized primitives:
+
+- Inputs: Texture coordinates, Surface position, Surface normal, Environment
+  (HDRI) (Radiance/Irradiance outputs), Time, Value, Object property, Color,
+  Vector.
+- Patterns: Perlin noise (1-4 dimensions, Scale/Detail sockets and controls),
+  Voronoi, Voronoi edges, Checker, Linear gradient.
+- Math/colour/vector: Math (add/subtract/multiply/divide/min/max/pow/mod/sin/
+  cos/abs/sqrt/floor/fract/clamp), Map range (all bounds sockets), Mix value,
+  Vector math (add/subtract/multiply/divide/cross/dot/normalize/scale), Color
+  ramp, Mix color, Brightness/contrast, Hue/saturation, Invert, Combine vector,
+  Split vector, Vector to color.
+- Material output sockets: **Surface** (colour), **Alpha**, **Emission**
+  (colour), **Offset** (vec3, normalized local object extents; zero = unchanged,
+  ±1 = one primitive extent along that local axis), **Normal**, **Roughness**
+  and **Metallic**. The old scalar `height` input exists only when loading an
+  old document (hidden legacy socket; scalar height maps to `(v-0.5)*2` on
+  Offset Z), so existing scenes still render. There is no Height button in the
+  new output node. Offset is compiled to a vec3 GLSL expression and consumed by
+  the displaced-surface mesh; X/Y/Z are all evaluated (tested exactly).
+- Emission drives both the emissive surface colour and a world point emitter
+  from the graph's average Emission sample; the object's own graph preview
+  excludes its own emitter to avoid feedback. An Environment node samples the
+  world HDRI regardless of the automatic-lighting toggle, so HDRI light can be
+  shaped by nodes (tested via `env-glow` + an emissive plane).
+
+### Composite nodes
+
+Task-shaped wrappers are now ordinary editable subgraphs: `Surface Wave`
+(crossing sine waves built from Math/Combine/Split primitives; outputs Height
+and Offset) and `Water Surface` (flowing noise/colour built from Noise, Map
+range, Mix color and Math primitives). Each definition stores only
+generalized primitives plus explicit `inputFloat/inputVector/inputColor` and
+`outputFloat/outputVector/outputColor` port nodes. The old `wave` and `water`
+primitive kinds are hidden legacy evaluators for old projects only.
+
+- **Add menu → Composites** lists built-ins and document composites plus
+  **New composite (empty)**. Creating one adds a wrapper over an editable
+  input→output subgraph.
+- **Group** wraps selected primitive nodes into a new composite: boundary
+  connections become typed input/output ports, internal nodes/connections move
+  into the definition, and external wires reconnect to the wrapper. Material
+  output and existing composite wrapper nodes are excluded so nesting stays
+  explicit rather than silently unsupported.
+- **Edit composite** (toolbar button, node Edit button, or double-click on a
+  composite node) opens its primitive subgraph with a `Material graph / Name`
+  breadcrumb and Back button. Primitive Input/Output port nodes are available
+  in the Add menu while editing; editing a built-in stores an override in
+  `graph.composites` on the document, serialized with the object graph and
+  preserved by scene snapshots/projects. Templates use composites but contain
+  no legacy wave/water nodes. `Cartoon Water Simulator` drives its top-surface
+  displacement through `Surface Wave.offset → Material output.Offset`;
+  `Environment Glow` uses `Environment (HDRI)` to produce emission.
+- Graph previews compile with `compileGraphOutputs`/`compileGraphShader` and
+  receive a lighting/surface context from the target object; CPU fallback uses
+  the same evaluator/composite expansion. `world-check` pins the Surface Wave
+  expansion to the closed-form primitive formula, composite editing/override,
+  grouping, empty-composite creation and snapshot persistence.
