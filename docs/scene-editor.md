@@ -666,6 +666,20 @@ PNG sequence packaging uses fflate's asynchronous streaming zip (fallback
 `zipSync`). There is no WebAssembly blob in the renderer; acceleration is the
 retained WebGL2 texture/quad path plus the browser's WebCodecs encoder.
 
+Rendered-style exports with a shader pack enabled render through the pack
+(including its deferred/composite/final passes) instead of the retained lit
+fallback. Static frames use the scene's current day/night `time`; paused or
+frozen scenes hold their authored time, while an auto-cycle animated export maps
+exported seconds onto `24000 / cycleSeconds` ticks per second from the current
+time (the settings are snapshotted so the editor's live cycle cannot drift
+frame times). Fisheye bypasses the rectilinear pack the same way the viewport
+does; mesh-only voxel fisheye exports use the retained six-face cube map on
+WebGL2, while textured-quad fisheye scenes still fall back to the CPU
+compositor. CPU-composited exports still receive the day/night sun when a pack
+is enabled so their voxels are not ambient-only flat. Export results report
+`shaderPack`, `shaderPackError` and `dayNightTime` (plus
+`dayNight.startTime/endTime/autoCycle` for animations).
+
 The same path is exposed as `window.__scene3d.exportImage({ source, width,
 height, format, background, quality, motion, rangeStart, rangeEnd, fps, input,
 onProgress })`, returning the encoded data URL and byte size (plus `blob` on

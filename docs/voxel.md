@@ -34,7 +34,11 @@ Fisheye cube faces are sized from the lens angular density (1:1 sampling,
 `sqrt(renderScale)` scaled), voxel emitter collection checks the palette for
 `lightEmission` before scanning cells and caches emitting positions per volume,
 and packed/traced/fisheye voxel frames join the adaptive preview sampler with a
-0.5 resolution floor (invariant 249).
+0.5 resolution floor (invariant 249). Image/video exports render the enabled
+shader pack with the scene's day/night time (auto-cycle animated exports advance
+it deterministically), and mesh-only voxel fisheye scenes export through the
+retained cube-map GPU path; export results report `shaderPack`,
+`shaderPackError` and `dayNightTime` (invariant 251).
 
 ## Voxel Studio
 

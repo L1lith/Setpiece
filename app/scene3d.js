@@ -2342,8 +2342,12 @@ function updateRaytracingSettings(patch = {}) {
   return cloneWorldSettings(state.world.raytracing);
 }
 
-function shaderPackRequest() {
-  if (state.renderMode !== 'rendered') return null;
+function shaderPackRequest({
+  rendered = state.renderMode === 'rendered',
+  dayNightTime = null,
+  timeSeconds = null,
+} = {}) {
+  if (!rendered) return null;
   if (!state.world?.shaderPack?.enabled) return null;
   if (!state.worldShaderPackParsed) return null;
   const sceneRadius = Math.max(1, Number(state.sceneRadius) || 100);
@@ -2351,12 +2355,22 @@ function shaderPackRequest() {
   // huge SVG page down so roughly a 12-block-radius scene reaches the pack;
   // voxel scenes already use block-sized cells and stay at scale 1.
   const worldScale = Math.max(0.02, Math.min(1, 12 / sceneRadius));
-  return {
+  const explicitTime = dayNightTime != null && Number.isFinite(Number(dayNightTime));
+  const ticks = explicitTime
+    ? ((Number(dayNightTime) % 24000) + 24000) % 24000
+    : ensureDayNightSettings().time;
+  const request = {
     pack: state.worldShaderPackParsed,
     textures: state.worldShaderPackTextures,
     worldScale,
-    time: ensureDayNightSettings().time,
+    time: ticks,
   };
+  // Export passes the exported frame clock so animated pack shaders (water,
+  // clouds) are deterministic per frame instead of following wall time.
+  if (timeSeconds != null && Number.isFinite(Number(timeSeconds))) {
+    request.timeSeconds = Math.max(0, Number(timeSeconds));
+  }
+  return request;
 }
 
 function worldShaderPackActive() {
@@ -2545,9 +2559,12 @@ function collectMaterialEmitters(excludeObjectId = null) {
   return emitters;
 }
 
-function dayNightSunLightSpecs(world) {
+function dayNightSunLightSpecs(world, dayNightTime = null) {
   const settings = world?.dayNight || {};
-  const sun = dayNightSunState(settings.time ?? 6000);
+  const ticks = dayNightTime != null && Number.isFinite(Number(dayNightTime))
+    ? Number(dayNightTime)
+    : (settings.time ?? 6000);
+  const sun = dayNightSunState(ticks);
   const day = sun.timeBrightness;
   const lights = [];
   if (sun.sunDir[1] > -0.05) {
@@ -2593,7 +2610,11 @@ function dayNightSunLightSpecs(world) {
   return lights;
 }
 
-function currentLightingFrame({ rendered = state.renderMode === 'rendered', excludeObjectId = null } = {}) {
+function currentLightingFrame({
+  rendered = state.renderMode === 'rendered',
+  excludeObjectId = null,
+  dayNightTime = null,
+} = {}) {
   const caches = ensureWorldCaches();
   const prepared = prepareLighting(state.world, state.worldEnvironment, {
     envSH: caches.envSH,
@@ -2604,8 +2625,11 @@ function currentLightingFrame({ rendered = state.renderMode === 'rendered', excl
     // A shader pack computes its own day/night sun. When the pack is bypassed
     // (fisheye camera, exports, fallbacks) the standard lit path still gets the
     // same sun/moon and sky fill so shading follows the day/night cycle
-    // instead of ambient-only flat colours.
-    extraLights: state.world?.shaderPack?.enabled ? dayNightSunLightSpecs(state.world) : [],
+    // instead of ambient-only flat colours. Exports pass the frame's day/night
+    // time explicitly so animated exports advance the cycle deterministically.
+    extraLights: state.world?.shaderPack?.enabled
+      ? dayNightSunLightSpecs(state.world, dayNightTime)
+      : [],
   });
   if (!rendered || !state.world?.lighting?.enabled) {
     return { ...prepared, enabled: false };
@@ -18182,11 +18206,13 @@ function zipArchive(entries, level = 6) {
  * minutes of blocked main thread). This session bakes each object's texture
  * and part layers once at the export pixel budget, then draws only retained
  * quads/meshes per frame on WebGL2. Unsupported scenes (filters/clips that
- * need CPU baking, fisheye, intersecting planes, material graphs in Rendered
- * style) return null so the caller falls back to the exact CPU compositor.
+ * need CPU baking, textured-quad fisheye, intersecting planes, material graphs
+ * in Rendered style) return null or a failed frame so the caller falls back to
+ * the exact CPU compositor. Mesh-only fisheye scenes (voxel artwork) use the
+ * retained six-face cube map path instead of falling back.
  */
 async function createGpuExportSession({ style = 'editor', width, height, camera }) {
-  if (!camera || camera.type === 'fisheye' || camera.nearClip === false) return null;
+  if (!camera) return null;
   const renderMode = style === 'editor' ? 'editor' : 'rendered';
   const visible = state.objects.filter(objectVisible);
   const reason = unsupportedSceneObjectsGL2(visible, renderMode);
@@ -18238,7 +18264,14 @@ async function createGpuExportSession({ style = 'editor', width, height, camera 
         viewportCanvas = null;
       }
     },
-    renderFrame(frameCamera, background = 'transparent') {
+    renderFrame(frameCamera, background = 'transparent', frameOptions = {}) {
+      const explicitDayNight = frameOptions.dayNightTime != null && Number.isFinite(Number(frameOptions.dayNightTime));
+      const dayNightTime = explicitDayNight
+        ? ((Number(frameOptions.dayNightTime) % 24000) + 24000) % 24000
+        : ensureDayNightSettings().time;
+      const timeSeconds = frameOptions.timeSeconds != null && Number.isFinite(Number(frameOptions.timeSeconds))
+        ? Math.max(0, Number(frameOptions.timeSeconds))
+        : null;
       const sorted = sceneEntriesForCamera(frameCamera, { outlines: false });
       if (sorted.length > 1 && compositeProblemRects(sorted, width, height, frameCamera, { forRetained: true }).length) {
         return { ok: false, reason: 'intersect' };
@@ -18252,6 +18285,14 @@ async function createGpuExportSession({ style = 'editor', width, height, camera 
         includeModal: false,
         preview: false,
       });
+      // Exports render the configured shader pack with the requested day/night
+      // time: dropping shaderPack here made a packed voxel scene export as an
+      // unlit flat frame even though Rendered mode and the pack were enabled.
+      // Match the viewport: fisheye cameras bypass the rectilinear pack and
+      // use the retained lit path with the day/night sun extraLights.
+      const shaderPack = renderMode === 'rendered' && frameCamera.type !== 'fisheye'
+        ? shaderPackRequest({ rendered: true, dayNightTime, timeSeconds })
+        : null;
       const result = renderer.render({
         entries,
         camera: frameCamera,
@@ -18260,7 +18301,10 @@ async function createGpuExportSession({ style = 'editor', width, height, camera 
         viewport: null,
         style: renderMode,
         clearColor: exportClearColorFor(background),
-        lighting: renderMode === 'rendered' ? currentLightingFrame({ rendered: true }) : null,
+        lighting: renderMode === 'rendered'
+          ? currentLightingFrame({ rendered: true, dayNightTime })
+          : null,
+        shaderPack,
         voxelTextures: state.voxelTextureSet,
       });
       if (!result.ok) return { ok: false, reason: result.reason || 'render' };
@@ -18284,6 +18328,9 @@ async function createGpuExportSession({ style = 'editor', width, height, camera 
         timings: { compile: 0, raster: result.frameMs || 0, composite: 0 },
         drawCalls: result.drawCalls || 0,
         acceleration: 'webgl2',
+        shaderPack: result.shaderPack || null,
+        shaderPackError: result.shaderPackError || null,
+        dayNightTime,
       };
     },
   };
@@ -18316,6 +18363,7 @@ function renderExportCanvas({
   height,
   background = 'transparent',
   camera: cameraOverride = null,
+  dayNightTime = null,
 } = {}) {
   if (source !== 'orbit' && source !== 'camera') throw new Error('unknown camera');
   const renderMode = style === 'editor' ? 'editor' : 'rendered';
@@ -18330,7 +18378,9 @@ function renderExportCanvas({
   out.height = h;
   const context = out.getContext('2d');
   paintExportBackground(context, w, h, background, { camera, rendered: renderMode === 'rendered' });
-  const lighting = renderMode === 'rendered' ? currentLightingFrame({ rendered: true }) : null;
+  const lighting = renderMode === 'rendered'
+    ? currentLightingFrame({ rendered: true, dayNightTime })
+    : null;
 
   const images = [];
   let compileMs = 0;
@@ -18673,17 +18723,29 @@ async function exportAnimatedScene(options) {
       state.exportOverride = { exclusive: true, entries };
       return rendered.camera || null;
     };
+    // Snapshot the day/night settings once: the editor's auto-cycle loop keeps
+    // advancing state.world.dayNight.time while frames yield, which would
+    // otherwise make an animated export's time-lapse drift between frames.
+    const exportDayNightSettings = { ...ensureDayNightSettings() };
     const renderAt = (time, session) => {
       const playCameraSpec = sampleFrame(time);
       const frameCamera = cameraForTime(time, playCameraSpec);
+      const dayNightTime = exportDayNightTimeAt(time, exportDayNightSettings);
       if (session) {
-        const frame = session.renderFrame(frameCamera, background);
+        const frame = session.renderFrame(frameCamera, background, { dayNightTime, timeSeconds: time });
         if (!frame.ok) {
           const error = new Error(`retained export unavailable: ${frame.reason || 'render'}`);
           error.gpuFallback = true;
           throw error;
         }
-        return { canvas: frame.canvas, timings: frame.timings, acceleration: 'webgl2' };
+        return {
+          canvas: frame.canvas,
+          timings: frame.timings,
+          acceleration: 'webgl2',
+          shaderPack: frame.shaderPack || null,
+          shaderPackError: frame.shaderPackError || null,
+          dayNightTime: frame.dayNightTime ?? dayNightTime,
+        };
       }
       const rendered = renderExportCanvas({
         source,
@@ -18692,13 +18754,32 @@ async function exportAnimatedScene(options) {
         height: h,
         background,
         camera: frameCamera,
+        dayNightTime,
       });
-      return { canvas: rendered.canvas, timings: rendered.timings, acceleration: 'cpu' };
+      return {
+        canvas: rendered.canvas,
+        timings: rendered.timings,
+        acceleration: 'cpu',
+        shaderPack: null,
+        shaderPackError: null,
+        dayNightTime,
+      };
     };
 
     const encodeWith = async (session) => {
       const acceleration = session ? 'webgl2' : 'cpu';
       const prepareMs = session?.prepareMs || 0;
+      let exportPackInfo = null;
+      let exportPackError = null;
+      const recordPack = (rendered) => {
+        if (rendered.shaderPack) exportPackInfo = rendered.shaderPack;
+        if (rendered.shaderPackError) exportPackError = rendered.shaderPackError;
+      };
+      const exportDayNightRange = {
+        startTime: exportDayNightTimeAt(rangeStart, exportDayNightSettings),
+        endTime: exportDayNightTimeAt(rangeStart + Math.max(0, frameCount - 1) / fps, exportDayNightSettings),
+        autoCycle: Boolean(exportDayNightSettings.autoCycle && !exportDayNightSettings.frozen),
+      };
       if (formatKey === 'png-sequence') {
         const zipEntries = {};
         let compileMs = 0;
@@ -18707,6 +18788,7 @@ async function exportAnimatedScene(options) {
         for (let index = 0; index < frameCount; index++) {
           const time = rangeStart + index / fps;
           const rendered = renderAt(time, session);
+          recordPack(rendered);
           const blob = await canvasToBlob(rendered.canvas, 'image/png');
           zipEntries[`frame-${String(index).padStart(4, '0')}.png`] = new Uint8Array(await blob.arrayBuffer());
           compileMs += rendered.timings.compile || 0;
@@ -18735,6 +18817,9 @@ async function exportAnimatedScene(options) {
             : (motion.mode === 'camera' ? `camera:${motion.cameraClip.id}` : 'play'),
           cameraClipId: cameraClip?.id || null,
           acceleration,
+          shaderPack: exportPackInfo,
+          shaderPackError: exportPackError,
+          dayNight: exportDayNightRange,
           timings: {
             compile: compileMs,
             raster: rasterMs,
@@ -18788,6 +18873,7 @@ async function exportAnimatedScene(options) {
           if (encoderError) throw encoderError;
           const time = rangeStart + index / fps;
           const rendered = renderAt(time, session);
+          recordPack(rendered);
           compileMs += rendered.timings.compile || 0;
           rasterMs += rendered.timings.raster || 0;
           compositeMs += rendered.timings.composite || 0;
@@ -18838,6 +18924,9 @@ async function exportAnimatedScene(options) {
           cameraClipId: cameraClip?.id || null,
           codec: codecInfo.codec,
           acceleration,
+          shaderPack: exportPackInfo,
+          shaderPackError: exportPackError,
+          dayNight: exportDayNightRange,
           timings: {
             compile: compileMs,
             raster: rasterMs,
@@ -18884,6 +18973,17 @@ async function exportAnimatedScene(options) {
   return result;
 }
 
+// Day/night time at an exported frame. The editor loop advances the cycle with
+// wall time; exports map animation seconds onto the same ticks/second rate so
+// a cycle-enabled scene exports a deterministic time-lapse from the current
+// dayNight.time, and paused/frozen scenes hold their authored time.
+function exportDayNightTimeAt(timeSeconds = 0, settingsOverride = null) {
+  const settings = settingsOverride || ensureDayNightSettings();
+  if (!settings.autoCycle || settings.frozen) return settings.time;
+  const rate = 24000 / Math.max(1, settings.cycleSeconds);
+  return (settings.time + Math.max(0, Number(timeSeconds) || 0) * rate) % 24000;
+}
+
 async function exportScene(options) {
   const format = EXPORT_FORMATS[options.format] || EXPORT_FORMATS.png;
   if (format.animated) return exportAnimatedScene({ ...options, format: options.format });
@@ -18912,11 +19012,12 @@ async function exportScene(options) {
   let rendered;
   let blob = null;
   let gpuSession = null;
+  const dayNightTime = ensureDayNightSettings().time;
   const quality = format.lossless ? undefined : clamp(Number(options.quality) || 0.92, 0.01, 1);
   try {
     gpuSession = await createGpuExportSession({ style, width: w, height: h, camera });
     if (gpuSession) {
-      const frame = gpuSession.renderFrame(camera, background);
+      const frame = gpuSession.renderFrame(camera, background, { dayNightTime, timeSeconds: 0 });
       if (frame.ok) {
         rendered = {
           canvas: frame.canvas,
@@ -18924,6 +19025,9 @@ async function exportScene(options) {
           height: h,
           timings: { ...frame.timings, prepare: gpuSession.prepareMs },
           acceleration: 'webgl2',
+          shaderPack: frame.shaderPack || null,
+          shaderPackError: frame.shaderPackError || null,
+          dayNightTime: frame.dayNightTime ?? dayNightTime,
         };
         // Encode before disposing the WebGL context: losing the context clears
         // its drawing buffer and toBlob would return null.
@@ -18934,8 +19038,11 @@ async function exportScene(options) {
       }
     }
     if (!rendered) {
-      rendered = renderExportCanvas({ ...options, style, source, background, camera });
+      rendered = renderExportCanvas({ ...options, style, source, background, camera, dayNightTime });
       rendered.acceleration = 'cpu';
+      rendered.shaderPack = null;
+      rendered.shaderPackError = null;
+      rendered.dayNightTime = dayNightTime;
       blob = await canvasToBlob(rendered.canvas, format.mime, quality);
     }
   } finally {
@@ -18954,6 +19061,9 @@ async function exportScene(options) {
     bytes: blob.size,
     background,
     acceleration: rendered.acceleration || 'cpu',
+    shaderPack: rendered.shaderPack || null,
+    shaderPackError: rendered.shaderPackError || null,
+    dayNightTime: rendered.dayNightTime ?? dayNightTime,
     timings: { ...rendered.timings, material: materialMs },
     materialTarget: material?.target || null,
     bakeTargets: bakePrep.targets,

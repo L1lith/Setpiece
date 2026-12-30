@@ -596,6 +596,58 @@ try {
     window.__scene3d.setDayNight({ time: 6000, autoCycle: false, frozen: false, cycleSeconds: 120 });
   });
 
+  // Export must render the enabled pack and its day/night cycle, including an
+  // animated PNG sequence whose auto-cycle advances from the current time.
+  const exportPackShot = async (time, filename) => {
+    await page.evaluate((value) => window.__scene3d.setDayNight({
+      time: value, autoCycle: false, frozen: false, cycleSeconds: 120,
+    }), time);
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    const result = await page.evaluate(async () => {
+      const r = await window.__scene3d.exportImage({
+        source: 'orbit', style: 'rendered', width: 320, height: 240,
+        format: 'png', background: 'viewport',
+      });
+      return {
+        dataUrl: r.dataUrl, acceleration: r.acceleration, bytes: r.bytes,
+        shaderPack: r.shaderPack, shaderPackError: r.shaderPackError, dayNightTime: r.dayNightTime,
+      };
+    });
+    const bytes = Buffer.from(result.dataUrl.split(',')[1], 'base64');
+    writeFileSync(join(OUT, filename), bytes);
+    return { ...result, image: decodePNG(bytes) };
+  };
+  const exportDay = await exportPackShot(6000, 'voxel-export-day.png');
+  const exportNight = await exportPackShot(18000, 'voxel-export-night.png');
+  check(exportDay.acceleration === 'webgl2' && exportDay.shaderPack?.pack === 'minimal.zip'
+    && exportDay.shaderPack?.passes?.includes('deferred1') && exportDay.shaderPack?.passes?.includes('final')
+    && exportDay.shaderPack?.timeTicks === 6000 && exportDay.shaderPackError === null
+    && exportDay.dayNightTime === 6000,
+  `packed voxel export runs the shader pack at the current day/night time (${exportDay.shaderPack?.passes?.join(',')}, ticks ${exportDay.shaderPack?.timeTicks})`);
+  const exportDiff = diffImages(exportDay.image, exportNight.image);
+  check(exportNight.shaderPack?.timeTicks === 18000 && exportDiff.mae > 1,
+    `packed voxel export follows day/night scrubbing (ticks ${exportNight.shaderPack?.timeTicks}, MAE ${exportDiff.mae.toFixed(2)})`);
+  const animExport = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    ed.setDayNight({ time: 6000, autoCycle: true, frozen: false, cycleSeconds: 2 });
+    const r = await ed.exportImage({
+      source: 'orbit', style: 'rendered', width: 160, height: 120, format: 'png-sequence',
+      background: 'viewport', fps: 2, rangeStart: 0, rangeEnd: 1, motion: 'play',
+    });
+    ed.setDayNight({ time: 6000, autoCycle: false, frozen: false, cycleSeconds: 120 });
+    return {
+      acceleration: r.acceleration, frames: r.frames, bytes: r.bytes,
+      pack: r.shaderPack?.pack || null, timeTicks: r.shaderPack?.timeTicks ?? null,
+      dayNight: r.dayNight,
+    };
+  });
+  check(animExport.acceleration === 'webgl2' && animExport.frames === 2 && animExport.pack === 'minimal.zip'
+    && animExport.dayNight?.autoCycle === true
+    && Math.abs(animExport.dayNight.startTime - 6000) < 1 && Math.abs(animExport.dayNight.endTime - 12000) < 1
+    && animExport.timeTicks === 12000,
+  `animated packed export advances the day/night cycle (start ${animExport.dayNight?.startTime?.toFixed(0)}, end ${animExport.dayNight?.endTime?.toFixed(0)}, pack ticks ${animExport.timeTicks})`);
+  await page.evaluate(() => window.__scene3d.setDayNight({ time: 6000, autoCycle: false, frozen: false, cycleSeconds: 120 }));
+
   // --- Projection alignment: pack output must match the engine camera exactly
   // (worldScale < 1). A vertical-FOV projection here rendered packs at
   // 1/aspect scale, so clicks in Voxel Studio hit a different block.

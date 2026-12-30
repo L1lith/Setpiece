@@ -1300,7 +1300,13 @@ export function createShaderPackRenderer(gl) {
     if (!noiseTexture) noiseTexture = createProceduralNoise();
     const view = params.view || IDENTITY;
     const camera = params.camera || { lens: 'perspective', fov: 60 };
-    const timeSeconds = Math.max(0, (performance.now() - startTime) / 1000);
+    // Export supplies an explicit frame clock (frame0 = 0, step = 1/fps) so
+    // animated pack shaders render deterministically instead of chasing wall
+    // time; the viewport keeps using elapsed time since the pack loaded.
+    const explicitSeconds = params.shaderPack?.timeSeconds;
+    const timeSeconds = explicitSeconds != null && Number.isFinite(Number(explicitSeconds))
+      ? Math.max(0, Number(explicitSeconds))
+      : Math.max(0, (performance.now() - startTime) / 1000);
     const timeState = packTimeState(currentPack, params.time ?? params.shaderPack?.time ?? 6000, { timeSeconds, frame });
     const ctx = buildMatrices(camera, view, widthValue, heightValue, packRequest.worldScale || 1, timeState.lightDir);
     ctx.texturesMap = texturesMap;

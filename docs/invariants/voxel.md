@@ -990,13 +990,14 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      (54 programs across the BSL/Solas smoke test; 11 draw calls each in the
      scene editor), and both produce visible lit logo and voxel frames; those
      archives stay under ignored `out/shader-packs/` and are never committed.
-     `tools/shader-pack-check.mjs` (62 assertions) generates a synthetic
+     `tools/shader-pack-check.mjs` (65 assertions) generates a synthetic
      OptiFine-style pack, uploads it through the real `#world-shader-pack-file`
      input, verifies the conditional pass chain, saves the `application/zip`
      asset into `scene.json` + `assets/` and reloads it, and confirms the
      uploaded pack survives project round-trip. It also covers the
      custom-uniform evaluator, day/night scrubber/cycle/freeze controls, pack
-     time uniforms and sky change, and day/night persistence.
+     time uniforms and sky change, day/night persistence, fisheye pack-bypass
+     shading and packed static/animated exports.
 
 231. **Ray tracing is opt-in deterministic voxel DDA in WebGL2, off by default.**
      `world.raytracing` defaults `{ enabled:false, reflections:true, shadows:true }`
@@ -1107,7 +1108,7 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      `setDayNight()/dayNightState()`. Scrub to 18:00 on a grass platform to see
      warm twilight, to 00:00 for a dark moonlit scene, and to 09:00/15:00 for
      direct sunlight on side faces; a sunlit top at noon is daylight, not
-     emission. `tools/shader-pack-check.mjs` (62 assertions) covers the
+     emission. `tools/shader-pack-check.mjs` (65 assertions) covers the
      evaluator's four key times, scrubber labels, pack uniform/sky change,
      automatic advancement, Freeze stopping it, and project round-trip;
      `tools/voxel-light-check.mjs` pins the grouped-flag regression.
@@ -1394,7 +1395,7 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
        pack is enabled the standard lit path receives `extraLights` from
        `dayNightSunLightSpecs`: a sun (or moon) plus an opposite-horizontal sky
        fill so shadowed voxel risers stay readable instead of black. Day/night
-       scrubbing now changes fisheye brightness (`shader-pack-check`: 62
+       scrubbing now changes fisheye brightness (`shader-pack-check`: 65
        assertions; noon mean 40.3 vs midnight 36.4, MAE 3.89 on a voxel with no
        authored lights).
      - **Emitter collection scanned every cell every call.** `measure()` and
@@ -1428,3 +1429,28 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      Orbit's dolly zoom still scales `view.zoom` 0.01..12. `voxel-render-check`
      wheel-zooms in and out in Flight mode and asserts FOV changes 42 -> 29.3
      -> 42 with eye drift 0.00000 (35 assertions).
+
+251. **Exports render the enabled shader pack and the day/night cycle, and
+     mesh-only fisheye scenes export on the retained GPU path.**
+     `createGpuExportSession.renderFrame` drew the retained lit path without a
+     `shaderPack`, so a voxel scene with lighting and BSL/Solas enabled exported
+     as an unlit flat landscape (and with no authored lights, ambient-only
+     darkness). It now builds `shaderPackRequest({ rendered: true, dayNightTime,
+     timeSeconds })` and passes it to the export renderer; the viewport's
+     fisheye rule still applies (fisheye bypasses the rectilinear pack and uses
+     the day/night sun `extraLights`). `shaderPackRequest` accepts an explicit
+     day/night time and frame clock, `shader-pack-gl.js` uses that frame clock
+     instead of wall time when provided, and `exportDayNightTimeAt` maps
+     exported seconds onto the viewport cycle rate (`24000 / cycleSeconds`
+     ticks/s from the current `dayNight.time`) while paused/frozen scenes hold
+     their authored time; animated exports snapshot the day/night settings so
+     the editor's live auto-cycle loop cannot drift frame times. `exportImage`
+     now reports `shaderPack`, `shaderPackError` and `dayNightTime` (plus
+     `dayNight.startTime/endTime/autoCycle` for animations). The GPU export
+     session no longer pre-rejects fisheye cameras: mesh-only voxel fisheye
+     scenes use the retained six-face cube map (textured-quad fisheye still
+     returns `fisheye` and falls back to the CPU compositor). On the operator's
+     706k-cell demo with BSL, orbit export renders all 9 pack passes at
+     `timeTicks` 8980 (day) and 18000 (night); `shader-pack-check` (65
+     assertions) covers packed voxel export at noon/midnight and a 2-frame
+     PNG-sequence auto-cycle (6000 -> 12000, ticks 12000).
