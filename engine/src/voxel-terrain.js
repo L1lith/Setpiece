@@ -12,10 +12,13 @@ import { storeVoxelShape } from './voxel-shapes.js';
 
 export const TERRAIN_PLUGIN_API_VERSION = 1;
 export const TERRAIN_MAX_DIMENSION = 512;
-// A 160×64×192 grid is 1.97M cells; generated output is capped separately
-// because a sparse platform at max dimensions stays cheap.
-export const TERRAIN_MAX_GRID_CELLS = 2_000_000;
-export const TERRAIN_MAX_OUTPUT_CELLS = 1_000_000;
+// A 256×64×256 grid is 4.19M cells and produces ~2.4M solid cells (~0.8 s
+// plugin time, ~250 MB JS heap); 160×64×160 (1.64M grid, ~0.9M cells) meshes
+// in ~0.5 s in Node. The previous 2M-grid / 1M-output caps rejected ordinary
+// 192–256-wide regions, so the grid cap is raised to 16M and output to 4M;
+// dimensions stay capped at 512 per axis and larger grids still fail clearly.
+export const TERRAIN_MAX_GRID_CELLS = 16_000_000;
+export const TERRAIN_MAX_OUTPUT_CELLS = 4_000_000;
 export const TERRAIN_MAX_ORIGIN = 1_000_000;
 export const TERRAIN_PREVIEW_MAX_SAMPLES = 128;
 export const TERRAIN_DEFAULT_DIMENSIONS = Object.freeze([64, 40, 64]);

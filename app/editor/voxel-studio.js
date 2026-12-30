@@ -354,6 +354,11 @@ export function createVoxelStudio(host) {
     terrainOrigin: [0, 0, 0],
     terrainBusy: false,
     terrainMessage: '',
+    terrainLiveBusy: false,
+    terrainLivePending: false,
+    terrainLiveTimer: 0,
+    terrainLiveMessage: '',
+    terrainLiveError: '',
     terrainPreview: {
       center: [0, 0],
       zoom: 1.15,
@@ -375,6 +380,7 @@ export function createVoxelStudio(host) {
       cssHeight: 148,
       dpr: 1,
       drag: null,
+      hoverHandle: null,
       raf: 0,
       paramTimer: 0,
       signature: '',
@@ -974,6 +980,79 @@ export function createVoxelStudio(host) {
       p.paramTimer = 0;
       terrainPreviewScheduleDraw();
     }, 90);
+    scheduleTerrainLiveUpdate();
+  }
+
+  // Debounced, single-flight live update of the voxel volume in the world
+  // view. Any input, selection move/resize or map pan schedules it; the
+  // Generate button only commits the live session in one undo step.
+  function cancelTerrainLiveUpdate() {
+    if (state.terrainLiveTimer) {
+      clearTimeout(state.terrainLiveTimer);
+      state.terrainLiveTimer = 0;
+    }
+    state.terrainLivePending = false;
+  }
+
+  function scheduleTerrainLiveUpdate({ immediate = false, delay = 120 } = {}) {
+    if (!state.active || state.tool !== 'terrain' || state.terrainBusy || state.terrainLiveBusy) {
+      if (state.terrainLiveBusy) state.terrainLivePending = true;
+      return;
+    }
+    if (typeof host.previewTerrainInWorld !== 'function' || !terrainPlugin()) return;
+    if (state.terrainLiveTimer) {
+      clearTimeout(state.terrainLiveTimer);
+      state.terrainLiveTimer = 0;
+    }
+    if (immediate) {
+      void runTerrainLiveUpdate();
+      return;
+    }
+    state.terrainLiveTimer = setTimeout(() => {
+      state.terrainLiveTimer = 0;
+      void runTerrainLiveUpdate();
+    }, delay);
+  }
+
+  async function runTerrainLiveUpdate() {
+    if (!state.active || state.tool !== 'terrain' || state.terrainBusy || state.terrainLiveBusy) {
+      if (state.terrainLiveBusy) state.terrainLivePending = true;
+      return;
+    }
+    const plugin = terrainPlugin();
+    if (!plugin || typeof host.previewTerrainInWorld !== 'function') return;
+    state.terrainLiveBusy = true;
+    state.terrainMessage = '';
+    state.terrainLiveError = '';
+    renderTerrainStatus();
+    try {
+      const result = await host.previewTerrainInWorld({
+        objectId: state.objectId,
+        pluginId: plugin.id,
+        seed: state.terrainSeed,
+        origin: state.terrainOrigin.slice(),
+        dimensions: state.terrainSize.slice(),
+        params: { ...terrainParamStore(plugin) },
+      });
+      if (result) {
+        state.terrainLiveError = '';
+        state.terrainLiveMessage = `Live ${result.dimensions.join('×')} @ ${result.origin.join(',')} · ${Number(result.cells).toLocaleString()} cells · ${Math.round(Number(result.elapsedMs) || 0)} ms`;
+        // The host resized the volume; keep the selection inputs authoritative
+        // (live pan/resize already updated them) and refresh the stats HUD.
+        updateStats();
+      }
+    } catch (error) {
+      state.terrainLiveError = error?.message || String(error);
+      state.terrainLiveMessage = '';
+    } finally {
+      state.terrainLiveBusy = false;
+      renderTerrainStatus();
+      if (state.terrainLivePending) {
+        state.terrainLivePending = false;
+        scheduleTerrainLiveUpdate({ immediate: true });
+      }
+      host.requestRender?.(1);
+    }
   }
 
   function terrainPreviewScreenToWorld(x, y) {
@@ -1005,6 +1084,53 @@ export function createVoxelStudio(host) {
       centerY: oy,
       centerZ: oz,
     };
+  }
+
+  const TERRAIN_RESIZE_HANDLE_PX = 9;
+
+  function terrainSelectionScreenRect() {
+    const selection = terrainSelectionWorldRect();
+    const p = state.terrainPreview;
+    const [sx, sy] = terrainPreviewWorldToScreen(selection.x, selection.z);
+    return {
+      x: sx,
+      y: sy,
+      width: selection.width * p.zoom,
+      height: selection.depth * p.zoom,
+    };
+  }
+
+  function terrainSelectionHandleAt(x, y) {
+    const rect = terrainSelectionScreenRect();
+    const nearLeft = Math.abs(x - rect.x) <= TERRAIN_RESIZE_HANDLE_PX;
+    const nearRight = Math.abs(x - (rect.x + rect.width)) <= TERRAIN_RESIZE_HANDLE_PX;
+    const nearTop = Math.abs(y - rect.y) <= TERRAIN_RESIZE_HANDLE_PX;
+    const nearBottom = Math.abs(y - (rect.y + rect.height)) <= TERRAIN_RESIZE_HANDLE_PX;
+    if (nearLeft && nearTop) return 'nw';
+    if (nearRight && nearTop) return 'ne';
+    if (nearLeft && nearBottom) return 'sw';
+    if (nearRight && nearBottom) return 'se';
+    return null;
+  }
+
+  function terrainHandleCursor(handle) {
+    if (handle === 'nw' || handle === 'se') return 'nwse-resize';
+    if (handle === 'ne' || handle === 'sw') return 'nesw-resize';
+    return null;
+  }
+
+  function applyTerrainPreviewHover(x, y) {
+    const canvas = dom.terrainPreview;
+    const p = state.terrainPreview;
+    const handle = terrainSelectionHandleAt(x, y);
+    const inside = terrainPreviewPointInSelection(x, y);
+    p.hoverHandle = handle;
+    if (canvas) {
+      const cursor = terrainHandleCursor(handle);
+      canvas.style.cursor = cursor || (inside ? 'move' : '');
+      canvas.classList.toggle('selection-hover', !handle && inside);
+    }
+    return { handle, inside };
   }
 
   function terrainPreviewSetZoom(zoom, anchor = null) {
@@ -1044,8 +1170,10 @@ export function createVoxelStudio(host) {
     p.queue.length = 0;
     p.inFlight.clear();
     p.drag = null;
+    p.hoverHandle = null;
     p.ready = false;
     p.busy = false;
+    cancelTerrainLiveUpdate();
     if (p.paramTimer) {
       clearTimeout(p.paramTimer);
       p.paramTimer = 0;
@@ -1055,7 +1183,10 @@ export function createVoxelStudio(host) {
       clearTimeout(p.raf);
       p.raf = 0;
     }
-    if (dom.terrainPreview) dom.terrainPreview.classList.remove('dragging', 'selection-hover');
+    if (dom.terrainPreview) {
+      dom.terrainPreview.classList.remove('dragging', 'selection-hover');
+      dom.terrainPreview.style.cursor = '';
+    }
   }
 
   async function pumpTerrainPreviewQueue() {
@@ -1229,7 +1360,7 @@ export function createVoxelStudio(host) {
     ctx.restore();
     p.lastDrawMs = Math.round((performance.now() - started) * 100) / 100;
     canvas.title = [
-      'Drag to pan · Shift/right-drag pans anywhere · drag the selection to move it · wheel to zoom · double-click to place the selection',
+      'Drag to pan · Shift/right-drag pans anywhere · drag the selection to move it · drag a corner to resize · wheel to zoom · double-click to place the selection',
       `Origin ${selection.centerX}, ${selection.centerY}, ${selection.centerZ} · Size ${selection.width}×${selection.height}×${selection.depth}`,
     ].join('\n');
   }
@@ -1258,25 +1389,44 @@ export function createVoxelStudio(host) {
     const p = state.terrainPreview;
     const pos = terrainPreviewPointerPosition(event);
     const forcePan = event.button !== 0 || event.shiftKey;
-    const inside = !forcePan && terrainPreviewPointInSelection(pos[0], pos[1]);
-    p.drag = inside
-      ? {
+    const handle = forcePan ? null : terrainSelectionHandleAt(pos[0], pos[1]);
+    const inside = !forcePan && !handle && terrainPreviewPointInSelection(pos[0], pos[1]);
+    if (handle) {
+      p.drag = {
+        kind: 'resize',
+        handle,
+        pointerId: event.pointerId,
+        startX: pos[0],
+        startY: pos[1],
+        startOrigin: state.terrainOrigin.slice(),
+        startSize: state.terrainSize.slice(),
+        moved: false,
+      };
+    } else if (inside) {
+      p.drag = {
         kind: 'selection',
         pointerId: event.pointerId,
         startX: pos[0],
         startY: pos[1],
         startOrigin: state.terrainOrigin.slice(),
-      }
-      : {
+        moved: false,
+      };
+    } else {
+      p.drag = {
         kind: 'pan',
         pointerId: event.pointerId,
         startX: pos[0],
         startY: pos[1],
         startCenter: p.center.slice(),
+        startOrigin: state.terrainOrigin.slice(),
+        moved: false,
       };
+    }
+    p.hoverHandle = handle;
     try { canvas.setPointerCapture(event.pointerId); } catch { /* optional */ }
     canvas.classList.add('dragging');
     canvas.classList.remove('selection-hover');
+    canvas.style.cursor = 'grabbing';
   }
 
   function terrainPreviewPointerMove(event) {
@@ -1286,7 +1436,7 @@ export function createVoxelStudio(host) {
     if (!p.drag || p.drag.pointerId !== event.pointerId) {
       if (event.buttons === 0) {
         const pos = terrainPreviewPointerPosition(event);
-        canvas.classList.toggle('selection-hover', terrainPreviewPointInSelection(pos[0], pos[1]));
+        applyTerrainPreviewHover(pos[0], pos[1]);
       }
       return;
     }
@@ -1297,18 +1447,64 @@ export function createVoxelStudio(host) {
     const dx = pos[0] - drag.startX;
     const dy = pos[1] - drag.startY;
     if (drag.kind === 'pan') {
-      p.center = [
+      const nextCenter = [
         Math.max(-TERRAIN_MAX_ORIGIN, Math.min(TERRAIN_MAX_ORIGIN, drag.startCenter[0] - dx / p.zoom)),
         Math.max(-TERRAIN_MAX_ORIGIN, Math.min(TERRAIN_MAX_ORIGIN, drag.startCenter[1] - dy / p.zoom)),
       ];
+      // Panning slides the map under the selection: the selection keeps its
+      // screen position while its world origin follows the view, so the live
+      // world-view preview tracks the map as you pan.
+      const nextX = Math.max(-TERRAIN_MAX_ORIGIN, Math.min(TERRAIN_MAX_ORIGIN,
+        drag.startOrigin[0] + Math.round(nextCenter[0] - drag.startCenter[0])));
+      const nextZ = Math.max(-TERRAIN_MAX_ORIGIN, Math.min(TERRAIN_MAX_ORIGIN,
+        drag.startOrigin[2] + Math.round(nextCenter[1] - drag.startCenter[1])));
+      p.center = nextCenter;
+      if (nextX !== state.terrainOrigin[0] || nextZ !== state.terrainOrigin[2]) {
+        state.terrainOrigin = [nextX, state.terrainOrigin[1], nextZ];
+        syncTerrainOriginInputs();
+        drag.moved = true;
+        scheduleTerrainLiveUpdate();
+      }
       terrainPreviewScheduleDraw();
+    } else if (drag.kind === 'resize') {
+      const [w0, , d0] = drag.startSize;
+      const [ox0, , oz0] = drag.startOrigin;
+      const x0 = ox0 - Math.floor(w0 / 2);
+      const z0 = oz0 - Math.floor(d0 / 2);
+      const x1 = x0 + w0;
+      const z1 = z0 + d0;
+      const dxw = Math.round(dx / p.zoom);
+      const dzw = Math.round(dy / p.zoom);
+      let nx0 = x0;
+      let nx1 = x1;
+      let nz0 = z0;
+      let nz1 = z1;
+      if (drag.handle.includes('w')) nx0 = Math.max(x1 - TERRAIN_MAX_DIMENSION, Math.min(x1 - 1, x0 + dxw));
+      if (drag.handle.includes('e')) nx1 = Math.min(x0 + TERRAIN_MAX_DIMENSION, Math.max(x0 + 1, x1 + dxw));
+      if (drag.handle.includes('n')) nz0 = Math.max(z1 - TERRAIN_MAX_DIMENSION, Math.min(z1 - 1, z0 + dzw));
+      if (drag.handle.includes('s')) nz1 = Math.min(z0 + TERRAIN_MAX_DIMENSION, Math.max(z0 + 1, z1 + dzw));
+      const nextWidth = nx1 - nx0;
+      const nextDepth = nz1 - nz0;
+      const nextOriginX = nx0 + Math.floor(nextWidth / 2);
+      const nextOriginZ = nz0 + Math.floor(nextDepth / 2);
+      if (nextWidth !== state.terrainSize[0] || nextDepth !== state.terrainSize[2]
+        || nextOriginX !== state.terrainOrigin[0] || nextOriginZ !== state.terrainOrigin[2]) {
+        state.terrainSize = [nextWidth, state.terrainSize[1], nextDepth];
+        state.terrainOrigin = [nextOriginX, state.terrainOrigin[1], nextOriginZ];
+        syncTerrainInputs();
+        drag.moved = true;
+        terrainPreviewScheduleDraw();
+        scheduleTerrainLiveUpdate();
+      }
     } else {
       const nextX = Math.max(-TERRAIN_MAX_ORIGIN, Math.min(TERRAIN_MAX_ORIGIN, drag.startOrigin[0] + Math.round(dx / p.zoom)));
       const nextZ = Math.max(-TERRAIN_MAX_ORIGIN, Math.min(TERRAIN_MAX_ORIGIN, drag.startOrigin[2] + Math.round(dy / p.zoom)));
       if (nextX !== state.terrainOrigin[0] || nextZ !== state.terrainOrigin[2]) {
         state.terrainOrigin = [nextX, state.terrainOrigin[1], nextZ];
         syncTerrainOriginInputs();
+        drag.moved = true;
         terrainPreviewScheduleDraw();
+        scheduleTerrainLiveUpdate();
       }
     }
   }
@@ -1317,12 +1513,14 @@ export function createVoxelStudio(host) {
     const p = state.terrainPreview;
     const canvas = dom.terrainPreview;
     if (!p.drag || p.drag.pointerId !== event.pointerId) return;
+    const drag = p.drag;
     p.drag = null;
     if (!canvas) return;
     try { canvas.releasePointerCapture(event.pointerId); } catch { /* optional */ }
     canvas.classList.remove('dragging');
     const pos = terrainPreviewPointerPosition(event);
-    canvas.classList.toggle('selection-hover', terrainPreviewPointInSelection(pos[0], pos[1]));
+    applyTerrainPreviewHover(pos[0], pos[1]);
+    if (drag?.moved) scheduleTerrainLiveUpdate({ immediate: true });
     terrainPreviewScheduleDraw();
   }
 
@@ -1356,7 +1554,8 @@ export function createVoxelStudio(host) {
     if (dom.terrainOriginZ) dom.terrainOriginZ.value = String(z);
   }
 
-  function readTerrainOriginInputs({ recenter = true } = {}) {
+  function readTerrainOriginInputs({ recenter = true, live = true } = {}) {
+    const before = state.terrainOrigin.join(',');
     state.terrainOrigin = normalizeTerrainOrigin([
       dom.terrainOriginX?.value ?? state.terrainOrigin[0],
       dom.terrainOriginY?.value ?? state.terrainOrigin[1],
@@ -1365,13 +1564,17 @@ export function createVoxelStudio(host) {
     syncTerrainOriginInputs();
     if (recenter) state.terrainPreview.center = [state.terrainOrigin[0], state.terrainOrigin[2]];
     terrainPreviewScheduleDraw();
+    if (live && state.terrainOrigin.join(',') !== before) scheduleTerrainLiveUpdate();
   }
 
-  function setTerrainOrigin(origin, { recenter = true } = {}) {
-    state.terrainOrigin = normalizeTerrainOrigin(Array.isArray(origin) ? origin : [origin?.x, origin?.y, origin?.z]);
+  function setTerrainOrigin(origin, { recenter = true, live = true } = {}) {
+    const next = normalizeTerrainOrigin(Array.isArray(origin) ? origin : [origin?.x, origin?.y, origin?.z]);
+    const changed = next.join(',') !== state.terrainOrigin.join(',');
+    state.terrainOrigin = next;
     syncTerrainOriginInputs();
     if (recenter) state.terrainPreview.center = [state.terrainOrigin[0], state.terrainOrigin[2]];
     terrainPreviewScheduleDraw();
+    if (live && changed) scheduleTerrainLiveUpdate();
   }
 
   function initialTerrainSize(v) {
@@ -1556,7 +1759,7 @@ export function createVoxelStudio(host) {
     syncTerrainOriginInputs();
   }
 
-  function readTerrainInputs() {
+  function readTerrainInputs({ live = true } = {}) {
     const readDimension = (input, fallback) => {
       const value = Math.trunc(Number(input?.value));
       if (!Number.isFinite(value)) return fallback;
@@ -1570,7 +1773,11 @@ export function createVoxelStudio(host) {
     ];
     state.terrainSeed = normalizeTerrainSeed(dom.terrainSeed?.value ?? state.terrainSeed);
     syncTerrainInputs();
-    if (`${state.terrainSize.join(',')}|${state.terrainSeed}` !== before) terrainPreviewScheduleDraw();
+    const changed = `${state.terrainSize.join(',')}|${state.terrainSeed}` !== before;
+    if (changed) {
+      terrainPreviewScheduleDraw();
+      if (live) scheduleTerrainLiveUpdate();
+    }
   }
 
   function syncTerrainBusy() {
@@ -1602,8 +1809,14 @@ export function createVoxelStudio(host) {
     const lines = [];
     if (state.terrainBusy) {
       lines.push(state.terrainMessage || 'Generating terrain…');
+    } else if (state.terrainLiveBusy) {
+      lines.push(state.terrainLiveMessage ? `Updating live preview… ${state.terrainLiveMessage}` : 'Updating live preview…');
+    } else if (state.terrainLiveError) {
+      lines.push(`Live preview error: ${state.terrainLiveError}`);
     } else if (state.terrainMessage) {
       lines.push(state.terrainMessage);
+    } else if (state.terrainLiveMessage) {
+      lines.push(state.terrainLiveMessage);
     } else {
       const last = host.getTerrainLastGeneration?.();
       if (last) {
@@ -1645,12 +1858,15 @@ export function createVoxelStudio(host) {
     state.terrainPluginId = id;
     terrainParamStore(terrainPlugin());
     state.terrainMessage = '';
+    state.terrainLiveMessage = '';
+    state.terrainLiveError = '';
     renderTerrainSelect();
     renderTerrainParams();
     updateTerrainDescription();
     syncTerrainBusy();
     renderTerrainStatus();
     terrainPreviewScheduleDraw();
+    scheduleTerrainLiveUpdate();
     return true;
   }
 
@@ -1662,7 +1878,10 @@ export function createVoxelStudio(host) {
       renderTerrainStatus();
       return false;
     }
-    readTerrainInputs();
+    readTerrainInputs({ live: false });
+    cancelTerrainLiveUpdate();
+    state.terrainLiveMessage = '';
+    state.terrainLiveError = '';
     state.terrainBusy = true;
     state.terrainMessage = `Generating ${plugin.name}…`;
     syncTerrainBusy();
@@ -1757,6 +1976,7 @@ export function createVoxelStudio(host) {
     state.terrainSeed = normalizeTerrainSeed(value);
     if (dom.terrainSeed) dom.terrainSeed.value = String(state.terrainSeed);
     terrainPreviewScheduleDraw();
+    scheduleTerrainLiveUpdate();
   }
 
   function useCurrentTerrainSize() {
@@ -1765,6 +1985,7 @@ export function createVoxelStudio(host) {
     state.terrainSize = dims.map((value) => Math.max(1, Math.min(TERRAIN_MAX_DIMENSION, Math.trunc(Number(value)) || 1)));
     syncTerrainInputs();
     terrainPreviewScheduleDraw();
+    scheduleTerrainLiveUpdate();
   }
 
   function toolHintFor() {
@@ -1807,7 +2028,7 @@ export function createVoxelStudio(host) {
       if (state.paintMode === 'eyedropper') return 'Click a voxel to pick its colour';
       return 'Left-drag to paint voxels · RMB orbit';
     }
-    if (state.tool === 'terrain') return 'Drag map to pan · drag selection to move · Generate applies region · RMB orbit';
+    if (state.tool === 'terrain') return 'Drag map to pan · drag selection to move · drag corners to resize · live preview · Generate commits · RMB orbit';
     return 'RMB orbit · Middle-drag pan · Wheel zoom';
   }
 
@@ -1927,7 +2148,13 @@ export function createVoxelStudio(host) {
   function setTool(tool) {
     if (!['brush', 'shape', 'select', 'paint', 'terrain'].includes(tool)) return;
     const previous = state.tool;
-    if (previous === 'terrain' && tool !== 'terrain') terrainPreviewDeactivate();
+    if (previous === 'terrain' && tool !== 'terrain') {
+      cancelTerrainLiveUpdate();
+      // Leaving the Terrain tool keeps the live-previewed terrain and commits
+      // it in one undo step instead of discarding the operator's edits.
+      host.commitTerrainLivePreview?.();
+      terrainPreviewDeactivate();
+    }
     state.tool = tool;
     state.stroke = null;
     state.shapeDrag = null;
@@ -3840,6 +4067,12 @@ export function createVoxelStudio(host) {
     }
     state.terrainBusy = false;
     state.terrainMessage = '';
+    state.terrainLiveBusy = false;
+    state.terrainLivePending = false;
+    state.terrainLiveMessage = '';
+    state.terrainLiveError = '';
+    cancelTerrainLiveUpdate();
+    state.terrainPreview.hoverHandle = null;
     state.hover = null;
     state.previewCells = [];
     state.previewShape = null;
@@ -3914,6 +4147,8 @@ export function createVoxelStudio(host) {
       cancelAnimationFrame(statsFrame);
       statsFrame = 0;
     }
+    cancelTerrainLiveUpdate();
+    if (state.tool === 'terrain') host.commitTerrainLivePreview?.();
     if (state.stroke) {
       cancelPendingStrokeMove(state.stroke);
       if (state.stroke.frame) cancelAnimationFrame(state.stroke.frame);
@@ -3925,6 +4160,10 @@ export function createVoxelStudio(host) {
     state.objectId = null;
     state.terrainBusy = false;
     state.terrainMessage = '';
+    state.terrainLiveBusy = false;
+    state.terrainLivePending = false;
+    state.terrainLiveMessage = '';
+    state.terrainLiveError = '';
     terrainPreviewDeactivate();
     state.hover = null;
     state.previewCells = [];
@@ -4536,11 +4775,17 @@ export function createVoxelStudio(host) {
           errors: state.terrainErrors.map((entry) => ({ ...entry })),
           busy: state.terrainBusy === true,
           message: state.terrainMessage,
+          liveBusy: state.terrainLiveBusy === true,
+          livePending: state.terrainLivePending === true,
+          liveMessage: state.terrainLiveMessage,
+          liveError: state.terrainLiveError,
+          live: host.getTerrainLivePreview?.() || null,
           last: host.getTerrainLastGeneration?.() || null,
           preview: {
             active: state.active && state.tool === 'terrain',
             ready: state.terrainPreview.ready === true,
             busy: state.terrainPreview.busy === true,
+            hoverHandle: state.terrainPreview.hoverHandle || null,
             center: state.terrainPreview.center.slice(),
             zoom: state.terrainPreview.zoom,
             lod: state.terrainPreview.lod,

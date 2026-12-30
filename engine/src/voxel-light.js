@@ -271,7 +271,7 @@ function lightOpaqueEntry(entry) {
  */
 export function createVoxelLightField(volume, blockTable, {
   sky = false,
-  maxCells = 2_000_000,
+  maxCells = 8_000_000,
 } = {}) {
   const dims = Array.isArray(volume?.dimensions) ? volume.dimensions.map((n) => Math.max(0, Math.trunc(Number(n) || 0))) : [0, 0, 0];
   const [dx, dy, dz] = dims;

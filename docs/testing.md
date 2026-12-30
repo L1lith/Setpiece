@@ -254,26 +254,31 @@ interpretable.
   scene.json restoration, and screenshots `out/voxel-edit-check/studio.png`,
   `blank-studio.png` and `boundary-mode.png`.
 
-- Terrain generation plugin checks: `node tools/terrain-check.mjs` (89
+- Terrain generation plugin checks: `node tools/terrain-check.mjs` (95
   assertions) exercises the deterministic noise/parameter/validation contract,
   origin normalization and world-coordinate mapping, preview context/world
-  sampling and no-preview generate fallback, both built-in plugins (Terrain
-  Diffusion and Realistic Terrain Generation, determinism, seed/parameter
-  effects, surface balance, strata and trees), exact preview-vs-generated
-  parity at a shifted origin, expansion around the same origin preserving every
-  previous world cell (0 missing, 0 changed), texture layers decoded before
-  Generate resolves (sand/terracotta/water for Terrain Diffusion; leaves/log/
-  sand for Realistic Terrain) so newly generated blocks never render with
-  flat fallback colours, and the browser Voxel Studio Terrain panel: built-in
-  selection, hover tooltips replacing visible
-  descriptions, parameter rows, live preview tiles, mouse panning in X and Z,
-  selection dragging updating origin inputs, wheel LOD zoom, explicit X/Y/Z
-  origin generation, one-step UI undo/redo and palette refresh, custom plugin
-  file upload covering every parameter type and fallback preview, project
-  snapshot file/metadata/origin round-trip, relative helper imports under
-  `scripts/terrain/lib/`, invalid plugin error isolation and screenshots
-  `out/terrain-check/terrain-preview.png`,
-  `terrain-diffusion.png`, `realistic-terrain.png` and `custom-plugin.png`.
+  sampling and no-preview generate fallback, raised limits (16M-grid / 4M-output
+  constants, a 2.56M-cell grid probe and a Realistic Terrain 192×64×192 volume
+  past the old 1M-cell cap), both built-in plugins (Terrain Diffusion and
+  Realistic Terrain Generation, determinism, seed/parameter effects, surface
+  balance, strata and trees), exact preview-vs-generated parity at a shifted
+  origin, expansion around the same origin preserving every previous world cell
+  (0 missing, 0 changed), tinted preview map colours for grass/leaves matching
+  the world view, texture layers decoded before Generate resolves
+  (sand/terracotta/water for Terrain Diffusion; leaves/log/sand for Realistic
+  Terrain) so newly generated blocks never render with flat fallback colours,
+  and the browser Voxel Studio Terrain panel: built-in selection, hover
+  tooltips replacing visible descriptions, parameter rows, live preview tiles,
+  mouse panning in X and Z moving the selection origin and live-updating the
+  world view, selection dragging updating origin inputs, corner-handle resize
+  live-updating dimensions, wheel LOD zoom, explicit X/Y/Z origin generation
+  with a live world preview before Generate commits, one-step UI undo/redo and
+  palette refresh, custom plugin file upload covering every parameter type and
+  fallback preview, project snapshot file/metadata/origin round-trip, relative
+  helper imports under `scripts/terrain/lib/`, invalid plugin error isolation
+  and screenshots `out/terrain-check/terrain-preview.png`,
+  `terrain-live.png`, `terrain-diffusion.png`, `realistic-terrain.png` and
+  `custom-plugin.png`.
 
 - File viewer and project-script checks: `node tools/files-script-check.mjs`
   (50 assertions) opens Project > Files on the slice demo, verifies SVG image

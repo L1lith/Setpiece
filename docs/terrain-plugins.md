@@ -2,13 +2,14 @@
 
 Voxel objects support whole-volume terrain generation through deterministic JavaScript plugins. The generator list lives in **Voxel Studio → Terrain**; two built-in plugins ship with the editor and users can add any number of project-local `.js`/`.mjs` files.
 
-## Infinite preview and origin selection
+## Infinite preview, live world preview and origin selection
 
-The Terrain panel shows a live top-down map of the selected generator around the requested world origin. The map is a lazy, world-space tiled preview, not a static thumbnail: panning in X and Z loads new tiles as the view moves, and there is no fixed map boundary. The preview uses level-of-detail tiles (1, 2, 4 or 8 world cells per sample) and keeps a bounded cache so panning stays responsive.
+The Terrain panel shows a live top-down map of the selected generator around the requested world origin. The map is a lazy, world-space tiled preview, not a static thumbnail: panning in X and Z loads new tiles as the view moves, and there is no fixed map boundary. The preview uses level-of-detail tiles (1, 2, 4 or 8 world cells per sample) and keeps a bounded cache so panning stays responsive. Map colours use the block model's top-face texture average multiplied by its tint (grass `#79c05a`, leaves `#77ab2f`, water `#3f76e4`, …), matching the tinted voxel world view instead of raw grey texture averages or side-face colours.
 
-- **Pan:** drag the map outside the selection box (both X and Z directions), or Shift/right-drag anywhere. Wheel and the `−` / `+` buttons zoom; **Center** recenters the map on the selection; double-clicking places the selection at that world position.
-- **Selection:** drag inside the selection box to move it, or edit the **Origin** X/Y/Z inputs. Origin is the world-space centre of the selected volume. **Size** X/Y/Z selects the generated box dimensions (1–512 per axis). The selection rectangle shows exactly which world region `Generate` will sample.
-- **Generate:** passes `origin` and `dimensions` to the plugin. `object.terrain.origin` is stored beside the plugin id, seed, dimensions and parameters, so re-entering Voxel Studio restores the same world region. Increasing Size around the same origin expands the selection; both built-ins are world-space stable, so every world cell from the smaller volume is preserved in the larger one.
+- **Pan:** drag the map outside the selection box (both X and Z directions), or Shift/right-drag anywhere. The selection keeps its screen position while its world origin follows the view, and the world view live-updates as you pan. Wheel and the `−` / `+` buttons zoom; **Center** recenters the map on the selection; double-clicking places the selection at that world position.
+- **Selection:** drag inside the selection box to move it, drag any of its four corner handles to resize X/Z, or edit the **Origin** X/Y/Z inputs. Origin is the world-space centre of the selected volume. **Size** X/Y/Z selects the generated box dimensions (1–512 per axis; current grid limit 16,000,000 cells, output limit 4,000,000 cells). The selection rectangle shows exactly which world region `Generate` will commit.
+- **Live preview:** changing the plugin, seed, parameter, origin or size — or panning/moving/resizing the map selection — regenerates the volume in the background (debounced, single-flight) and applies it to the voxel object in the world view without touching undo history or project-dirty state. The status line reports `Live <size> @ <origin> · <cells> · <ms>`.
+- **Generate:** commits the live-previewed volume (or generates it directly if no preview ran) in one undo step and stores `object.terrain` (`origin`, plugin id/seed/dimensions/params), so re-entering Voxel Studio restores the same world region. **Undo** restores the volume from before the live-preview session started; leaving the Terrain tool also commits any uncommitted live preview in one undo step. Increasing Size around the same origin expands the selection; both built-ins are world-space stable, so every world cell from the smaller volume is preserved in the larger one.
 - **Descriptions:** generator and parameter descriptions are hover `title` tooltips (on the dropdown, parameter labels/rows and preview canvas) rather than permanent paragraph blocks in the panel.
 
 ## Built-in plugins
@@ -24,8 +25,8 @@ Both plugins are ordinary plugin files in `app/terrain-plugins/` and use the sam
 
 1. Open a voxel object in Voxel Studio and choose the **Terrain** tab.
 2. Select **Add plugin…** and pick one or more `.js`/`.mjs` files. Each file is stored in the project at `scripts/terrain/<name>.js`.
-3. Choose the plugin in the Generator dropdown, adjust its declared parameters, Origin X/Y/Z, Size X/Y/Z (1–512 each), and seed, then press **Generate**.
-4. Generation replaces the object's volume with the generated terrain in one undo step. The previous volume is restored by **Undo**; the plugin id/name/path, seed, origin, dimensions and parameter values are stored as `object.terrain` in `scene.json`.
+3. Choose the plugin in the Generator dropdown, adjust its declared parameters, Origin X/Y/Z, Size X/Y/Z (1–512 each), and seed. Every edit live-updates the voxel volume in the world view; press **Generate** when you are done to commit it in one undo step.
+4. Commit replaces the object's volume with the generated terrain in one undo step. The previous volume is restored by **Undo**; the plugin id/name/path, seed, origin, dimensions and parameter values are stored as `object.terrain` in `scene.json`.
 5. Project saves, ZIP bundles and Lili exports include the `scripts/terrain/` files. The Files dialog can edit them too, since they are ordinary project scripts under `scripts/`.
 
 Plugin files under `scripts/terrain/lib/` are *not* loaded as plugin entry modules; use them for helpers imported with relative specifiers from a top-level plugin file. Bad files are reported in the Terrain panel without removing valid plugins or the built-ins. Duplicate ids are rejected.
@@ -111,7 +112,7 @@ Common fields: `key` (required, `/^[A-Za-z_][A-Za-z0-9_-]{0,47}$/`, unique), `la
 | `noise` | Deterministic seeded helpers (below), already mixed with `ctx.seed`; pass an optional `salt` (number/string) to decorrelate fields. |
 | `rng(salt?)` | Deterministic PRNG from the context seed: `next()`, `float(min,max)`, `int(min,max)`, `chance(p)`, `pick(list)`, `fork(salt)`. |
 | `math` | `clamp(v,min,max)`, `lerp(a,b,t)`, `mix`, `smoothstep(e0,e1,v)`, `saturate(v)`. |
-| `maxCells`, `maxDimension` | Current limits: 1,000,000 output cells, 512 cells per axis. |
+| `maxCells`, `maxDimension` | Current limits: 4,000,000 output cells, 512 cells per axis (16,000,000 grid cells per generation). |
 
 Noise API:
 
@@ -146,7 +147,7 @@ Return `{ cells: [...] }` or `{ dimensions, palette, cells, cellSize?, faces? }`
 - Semantic cells: `{ x, y, z, block: 'minecraft:grass_block' }` (or `color: '#rrggbb'`). The host builds the palette in first-seen order.
 - Palette-indexed cells: `{ x, y, z, c: index }` with `palette: [blockOrColor, ...]`.
 - Optional cell `shape`/`s`: a voxel shape code such as `'slab'`, `'slab_top'`, or `'slope:+x:2'`.
-- `dimensions` defaults to the requested size; if returned it must still fit the 512-axis and 2,000,000-grid-cell limits.
+- `dimensions` defaults to the requested size; if returned it must still fit the 512-axis and 16,000,000-grid-cell limits (output capped at 4,000,000 cells).
 - Out-of-bounds cells, missing palette indices, extra palette slots and unknown plugin signatures throw clear errors that appear in the Terrain panel.
 - Optional `faces` is copied onto the volume, matching the voxel face-override format.
 
@@ -160,5 +161,8 @@ Manual brushes/edits after generation keep `object.terrain` as provenance of the
 - `importTerrainPluginFile(file)` / `importTerrainPluginText(name, source)` — save a plugin under `scripts/terrain/` and reload the catalogue.
 - `generateVoxelTerrain({ objectId, pluginId, seed, origin, dimensions, params })` — async generation with one undo step; returns `{ objectId, pluginId, pluginName, seed, origin, dimensions, cells, palette, elapsedMs, metadata, digest }`.
 - `previewVoxelTerrain({ pluginId, seed, origin, dimensions, worldWidth, worldDepth, width, depth, params })` — sample a preview tile and return RGBA `colors`, `tops`, `blocks`, `fallback` and timing.
+- `previewVoxelTerrainInWorld({ objectId, pluginId, seed, origin, dimensions, params })` — generate and apply a live preview volume to the object without history; returns the same fields as `generateVoxelTerrain` plus `live: true`.
+- `commitTerrainLivePreview({ objectId })` — commit an active live-preview session in one undo step and store `object.terrain`.
+- `terrainLivePreviewState()` — `{ active, objectId, metadata, token }` for the current uncommitted live preview.
 
-The pure contract lives in `engine/src/voxel-terrain.js`; the built-in modules and project-file catalogue are in `app/terrain-plugins/`. `node tools/terrain-check.mjs` (89 assertions) covers the API, world origin/expansion alignment, preview parity and fallback, both built-ins, texture-layer readiness before Generate resolves, panel pan/selection/zoom/origin controls, uploads, undo/redo, snapshots, relative helper imports and error isolation.
+The pure contract lives in `engine/src/voxel-terrain.js`; the built-in modules and project-file catalogue are in `app/terrain-plugins/`. `node tools/terrain-check.mjs` (95 assertions) covers the API, world origin/expansion alignment, raised limits, preview parity and fallback and tinted map colours, both built-ins, texture-layer readiness before Generate resolves, live world updates on input/pan/selection/corner-resize, Generate/undo commit semantics, uploads, undo/redo, snapshots, relative helper imports and error isolation.

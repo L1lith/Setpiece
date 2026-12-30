@@ -1265,11 +1265,14 @@ async function generateVoxelTerrainForObject(options = {}) {
   const origin = normalizeTerrainOrigin(options.origin);
   const params = options.params && typeof options.params === 'object' ? options.params : {};
   const libraryReady = loadBuiltinVoxelPacks().catch(() => state.builtinVoxelPacks);
+  const live = state.terrainLive && state.terrainLive.objectId === object.id ? state.terrainLive : null;
+  const historyBefore = live?.baseHistory || captureHistorySnapshot();
   const started = performance.now();
   const generated = await generateTerrainVolume(plugin, { dimensions, seed, params, origin });
   const elapsedMs = Math.round((performance.now() - started) * 100) / 100;
   await libraryReady;
-  const historyBefore = captureHistorySnapshot();
+  // Any in-flight live preview is superseded by this commit.
+  state.terrainPreviewToken = (state.terrainPreviewToken || 0) + 1;
   const applied = applyVoxelVolumeResult(object.id, {
     volume: generated.volume,
     localOffset: [0, 0, 0],
@@ -1277,6 +1280,7 @@ async function generateVoxelTerrainForObject(options = {}) {
     resizeBounds: true,
   }, { history: false, before: historyBefore });
   if (!applied) throw new Error('generated terrain could not be applied');
+  state.terrainLive = null;
   // Register the palette's block definitions and let their texture layers land
   // before resolving, so the first frame after Generate is already textured
   // rather than showing flat fallback colours for the new blocks.
@@ -1309,12 +1313,157 @@ async function generateVoxelTerrainForObject(options = {}) {
   return result;
 }
 
+// Live in-world terrain preview used while the Terrain panel inputs change,
+// the selection is moved/resized, or the map is panned. It applies the
+// generated volume to the object without pushing history or marking the
+// project dirty; Generate (generateVoxelTerrainForObject) or leaving the
+// Terrain tool commits the live session in one undo step via
+// commitTerrainLivePreview.
+async function previewVoxelTerrainInWorld(options = {}) {
+  const objectId = options.objectId || state.voxelStudioObjectId || state.selected?.id;
+  const object = state.objects.find((entry) => entry.id === objectId);
+  if (!object || object.kind !== 'voxel' || !object.voxel) {
+    throw new Error('terrain preview needs a voxel object');
+  }
+  const requestedId = options.pluginId || null;
+  let plugin = terrainPluginById(requestedId);
+  if (!plugin) {
+    await refreshTerrainPlugins({ rescan: true });
+    plugin = terrainPluginById(requestedId) || (!requestedId ? state.terrainPlugins[0] : null);
+  }
+  if (!plugin) throw new Error(`terrain plugin not found: ${requestedId || '(none loaded)'}`);
+  const dimensions = normalizeTerrainDimensions(options.dimensions ?? TERRAIN_DEFAULT_DIMENSIONS);
+  const seed = normalizeTerrainSeed(options.seed ?? 1337);
+  const origin = normalizeTerrainOrigin(options.origin);
+  const params = options.params && typeof options.params === 'object' ? options.params : {};
+  const token = (state.terrainPreviewToken = (state.terrainPreviewToken || 0) + 1);
+  const libraryReady = loadBuiltinVoxelPacks().catch(() => state.builtinVoxelPacks);
+  const started = performance.now();
+  const generated = await generateTerrainVolume(plugin, { dimensions, seed, params, origin });
+  const elapsedMs = Math.round((performance.now() - started) * 100) / 100;
+  await libraryReady;
+  if (token !== state.terrainPreviewToken) return null;
+  const firstLive = !state.terrainLive || state.terrainLive.objectId !== objectId;
+  const previousDims = Array.isArray(object.voxel?.dimensions) ? object.voxel.dimensions.join(',') : '';
+  if (firstLive) {
+    state.terrainLive = {
+      objectId,
+      baseHistory: captureHistorySnapshot(),
+      metadata: null,
+    };
+  }
+  const applied = applyVoxelVolumeResult(objectId, {
+    volume: generated.volume,
+    localOffset: [0, 0, 0],
+    terrain: undefined,
+    resizeBounds: true,
+  }, { history: false, live: true });
+  if (!applied) throw new Error('terrain preview could not be applied');
+  state.terrainLive.metadata = generated.metadata;
+  const nextDims = Array.isArray(object.voxel?.dimensions) ? object.voxel.dimensions.join(',') : '';
+  if (voxelStudio?.active() && state.voxelStudioObjectId === object.id
+    && (firstLive || nextDims !== previousDims)) {
+    // Frame the live volume when it first appears or is resized, but keep the
+    // camera still while panning so only the terrain changes in the viewport.
+    frameVoxelStudioObject(object);
+  }
+  voxelBlockTableForObject(object);
+  await scheduleVoxelTextureSync();
+  invalidateVoxelRenderCaches();
+  if (token !== state.terrainPreviewToken) return null;
+  requestRender(1);
+  return {
+    objectId: object.id,
+    pluginId: plugin.id,
+    pluginName: plugin.name,
+    seed,
+    origin: generated.metadata.origin.slice(),
+    dimensions: generated.stats.dimensions.slice(),
+    cells: object.voxel.cells.length,
+    palette: object.voxel.palette.length,
+    elapsedMs,
+    live: true,
+    digest: voxelVolumeDigest(object.voxel),
+  };
+}
+
+function commitTerrainLivePreview({ objectId = null } = {}) {
+  const live = state.terrainLive;
+  if (!live || (objectId && live.objectId !== objectId)) return null;
+  const object = state.objects.find((entry) => entry.id === live.objectId);
+  state.terrainLive = null;
+  state.terrainPreviewToken = (state.terrainPreviewToken || 0) + 1;
+  if (!object || object.kind !== 'voxel') return null;
+  if (live.metadata) {
+    const nextTerrain = normalizeTerrainMetadata(live.metadata);
+    if (nextTerrain) object.terrain = nextTerrain;
+  }
+  pushHistory(live.baseHistory);
+  markProjectDirty();
+  if (voxelStudio?.active() && state.voxelStudioObjectId === live.objectId) {
+    voxelStudio.refreshFromHistory?.();
+  } else if (state.selected?.id === live.objectId) {
+    updateInspector();
+  }
+  requestRender(1);
+  return { objectId: live.objectId, committed: true };
+}
+
 function parseTerrainPreviewColor(value) {
   const text = String(value || '').trim().toLowerCase();
   const match = /^#([0-9a-f]{6})$/.exec(text);
   if (!match) return [124, 124, 124];
   const packed = parseInt(match[1], 16);
   return [(packed >> 16) & 255, (packed >> 8) & 255, packed & 255];
+}
+
+function terrainPreviewModelTop(model) {
+  if (!model) return null;
+  if (model.cubeFaces?.top) {
+    return { textureRef: model.cubeFaces.top.textureRef || null, tint: model.cubeFaces.top.tint || null };
+  }
+  const quads = Array.isArray(model.quads) ? model.quads : [];
+  if (!quads.length) return null;
+  const withTexture = quads.filter((quad) => quad.textureRef);
+  if (!withTexture.length) return null;
+  // The map is a top-down view: prefer up-facing faces, then any tinted quad
+  // (grass/leaf side planes) so tinted blocks such as grass_block still read as
+  // green in the preview even when the model has no cubeFaces shortcut.
+  const topQuads = withTexture.filter((quad) => quad.face === 'top');
+  const pool = topQuads.length ? topQuads : withTexture;
+  const quad = pool.find((entry) => entry.tint) || pool[0];
+  return { textureRef: quad.textureRef || null, tint: quad.tint || null };
+}
+
+function terrainPreviewBlockColor(block) {
+  const raw = String(block ?? '').trim();
+  const key = normalizeVoxelPaletteValue(raw || '#7c7c7c', '#7c7c7c');
+  if (isVoxelColorValue(key)) return parseTerrainPreviewColor(key);
+  const section = ensureVoxelSection();
+  let model = section.blockTypes[key]?.model || null;
+  if (!model) {
+    const layers = voxelModelLayers();
+    if (layers.length) model = compileBlockModel(layers, key);
+  }
+  const style = terrainPreviewModelTop(model);
+  let base = null;
+  if (style?.textureRef) {
+    const layer = state.voxelTextureSet?.byKey?.get?.(style.textureRef);
+    if (layer?.avg) base = layer.avg;
+  }
+  if (!base) {
+    const entry = voxelBlockEntryForValue(key);
+    base = entry?.color || '#7c7c7c';
+  }
+  const rgb = parseTerrainPreviewColor(base);
+  if (style?.tint) {
+    return [
+      rgb[0] * style.tint[0],
+      rgb[1] * style.tint[1],
+      rgb[2] * style.tint[2],
+    ];
+  }
+  return rgb;
 }
 
 async function previewVoxelTerrain(options = {}) {
@@ -1357,8 +1506,7 @@ async function previewVoxelTerrain(options = {}) {
     const key = String(block || '').toLowerCase();
     let rgb = colorCache.get(key);
     if (!rgb) {
-      const entry = voxelBlockEntryForValue(block);
-      rgb = parseTerrainPreviewColor(entry?.color || '#7c7c7c');
+      rgb = terrainPreviewBlockColor(block);
       colorCache.set(key, rgb);
     }
     return rgb;
@@ -2941,6 +3089,9 @@ function pushHistory(before) {
 function restoreHistorySnapshot(snapshot) {
   cancelViewSnap();
   stopCameraShotPreview({ restore: false, request: false });
+  // Undo/redo supersedes any in-flight or uncommitted live terrain preview.
+  state.terrainLive = null;
+  state.terrainPreviewToken = (state.terrainPreviewToken || 0) + 1;
   state.history.restoring = true;
   state.objects = snapshot.objects.map((object) => ({
     ...object,
@@ -5920,7 +6071,7 @@ function reframeActiveVoxelStudio() {
   requestFullRender();
 }
 
-function applyVoxelVolumeResult(objectId, result, { history = false, before = null } = {}) {
+function applyVoxelVolumeResult(objectId, result, { history = false, before = null, live = false } = {}) {
   const object = state.objects.find((entry) => entry.id === objectId);
   if (!object || object.kind !== 'voxel' || !result?.volume) return false;
   if (object.autoGrow === false && !result.resizeBounds) {
@@ -5965,8 +6116,8 @@ function applyVoxelVolumeResult(objectId, result, { history = false, before = nu
   if (!changed) return false;
   if (object.renderCacheMap) object.renderCacheMap.clear();
   if (history) pushHistory(historyBefore);
-  markProjectDirty();
-  if (state.selected?.id === objectId && !voxelStudio?.active()) updateInspector();
+  if (!live) markProjectDirty();
+  if (!live && state.selected?.id === objectId && !voxelStudio?.active()) updateInspector();
   requestRender(1);
   return true;
 }
@@ -6076,6 +6227,20 @@ function initVoxelStudio() {
     },
     previewTerrain(options = {}) {
       return previewVoxelTerrain(options);
+    },
+    previewTerrainInWorld(options = {}) {
+      return previewVoxelTerrainInWorld(options);
+    },
+    commitTerrainLivePreview(options = {}) {
+      return commitTerrainLivePreview(options);
+    },
+    getTerrainLivePreview() {
+      return {
+        active: Boolean(state.terrainLive),
+        objectId: state.terrainLive?.objectId || null,
+        metadata: state.terrainLive?.metadata ? { ...state.terrainLive.metadata } : null,
+        token: state.terrainPreviewToken || 0,
+      };
     },
     getTerrainLastGeneration() {
       return state.terrainLastGeneration
@@ -26743,6 +26908,20 @@ window.__scene3d = {
   },
   previewVoxelTerrain(options = {}) {
     return previewVoxelTerrain(options);
+  },
+  previewVoxelTerrainInWorld(options = {}) {
+    return previewVoxelTerrainInWorld(options);
+  },
+  commitTerrainLivePreview(options = {}) {
+    return commitTerrainLivePreview(options);
+  },
+  terrainLivePreviewState() {
+    return {
+      active: Boolean(state.terrainLive),
+      objectId: state.terrainLive?.objectId || null,
+      metadata: state.terrainLive?.metadata ? { ...state.terrainLive.metadata } : null,
+      token: state.terrainPreviewToken || 0,
+    };
   },
   voxelRulesState(objectId = state.voxelStudioObjectId || state.selected?.id) {
     return { objectId: objectId || null, rules: voxelRulesForObject(objectId), animation: voxelAnimationState(), renderMode: state.renderMode };

@@ -1244,15 +1244,18 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      disabling other plugins; a file's exports are staged before registration so
      a bad second export cannot leave half a module active. Voxel Studio exposes
      a **Terrain** tab with generator select, live preview map, Origin X/Y/Z,
-     Size X/Y/Z (1–512, 2,000,000-grid cell limit, 1,000,000 output-cell limit),
-     seed/random and generated parameter controls, Generate and Add plugin…
-     (multi-file `.js`/`.mjs` input writing `scripts/terrain/<stem>.js`).
+     Size X/Y/Z (1–512, 16,000,000-grid cell limit, 4,000,000 output-cell
+     limit), seed/random and generated parameter controls, Generate and Add
+     plugin… (multi-file `.js`/`.mjs` input writing `scripts/terrain/<stem>.js`).
      Generator/parameter descriptions live in hover `title` tooltips, not
-     visible paragraphs. Generate replaces the object volume in one undo step,
-     stores `object.terrain` (`apiVersion`, `pluginId`, `pluginName`,
-     `pluginPath`, `builtin`, `seed`, `origin`, `dimensions`, primitive
-     `params`) in history snapshots and `scene.json`, clears stale
-     selection/clipboard, and refreshes the palette/studio state.
+     visible paragraphs. Every input edit, pan, selection move/resize and
+     corner-handle drag live-updates the voxel volume in the world view; the
+     status reports `Live <size> @ <origin>`. Generate (or leaving the Terrain
+     tool) commits the live session in one undo step, stores `object.terrain`
+     (`apiVersion`, `pluginId`, `pluginName`, `pluginPath`, `builtin`, `seed`,
+     `origin`, `dimensions`, primitive `params`) in history snapshots and
+     `scene.json`, clears stale selection/clipboard, and refreshes the
+     palette/studio state.
      `objectFromDocument`/`objectToDocument` and `historySnapshotKey` include
      it; bundles and Lili exports include the plugin files because they are
      project scripts, and `SETPIECE_VENDOR_FILES` lists
@@ -1261,12 +1264,15 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      project resolves every module (`files-script-check`, `lilis-check`). The
      public API exposes `terrainPlugins`, `terrainPluginState`,
      `refreshTerrainPlugins`, `importTerrainPluginFile`/`Text`,
-     `generateVoxelTerrain` and `previewVoxelTerrain`. `tools/terrain-check.mjs`
-     (89 assertions) covers the contract, origin/preview parity and expansion,
-     both built-ins, hover descriptions, pointer pan/selection/zoom, origin
-     generation, UI undo/redo and palette refresh, custom all-type plugin
-     generation and fallback preview, snapshot file/metadata/origin round-trip,
-     relative helper imports, error isolation and screenshots.
+     `generateVoxelTerrain`, `previewVoxelTerrain`,
+     `previewVoxelTerrainInWorld`, `commitTerrainLivePreview` and
+     `terrainLivePreviewState`. `tools/terrain-check.mjs` (95 assertions) covers
+     the contract, origin/preview parity, tinted map colours and raised limits,
+     both built-ins, hover descriptions, pointer pan/selection/corner-resize/zoom,
+     live world updates, origin commit, UI undo/redo and palette refresh, custom
+     all-type plugin generation and fallback preview, snapshot
+     file/metadata/origin round-trip, relative helper imports, error isolation
+     and screenshots.
 
 244. **Terrain Diffusion uses pointwise world-space quantile fields.**
      `app/terrain-plugins/terrain-diffusion.js` is an original zero-dependency
@@ -1343,5 +1349,31 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      resolving, and `restoreHistorySnapshot` reschedules for voxel scenes.
      `terrain-check` asserts `loading === false` with sand/terracotta/water
      refs after Terrain Diffusion and leaves/log/sand refs after Realistic
-     Terrain (89 assertions), and the rendered screenshots show textured
+     Terrain (95 assertions), and the rendered screenshots show textured
      leaves, bark and sand.
+
+248. **Terrain edits live-update the world view; Generate commits, limits and
+     preview colours match the world.** The map preview now derives each
+     block's colour from its compiled top-face texture average multiplied by
+     the model tint (grass `#79c05a`, leaves `#77ab2f`, water `#3f76e4`) and
+     falls back to the manifest average when the texture layer is not decoded
+     yet; grass preview samples average rgb `74,119,57` versus the rendered
+     world's `~79,112,55`, instead of the old grey `#9d9ea1`. Selection
+     corners have 9 px hit targets with `nwse`/`nesw` cursors and drag-resize
+     X/Z while keeping the opposite edge fixed; panning slides the map under
+     the selection so its world origin follows the viewport. Any plugin, seed,
+     parameter, origin or dimension edit and any pan/move/resize schedules a
+     debounced (120 ms) single-flight `previewVoxelTerrainInWorld` that applies
+     the volume without history or dirty state and reframes only on first
+     preview/dimension change; `terrainLivePreviewState` exposes the session.
+     Generate (or switching away from the Terrain tool) commits the live
+     session in one undo step from the captured base snapshot, and
+     `restoreHistorySnapshot` cancels in-flight previews. Limits are raised
+     from 2M-grid/1M-output to 16M-grid/4M-output (512 per axis, light field
+     cap 8M): measured Realistic Terrain generates 192×64×192 (2.36M grid,
+     1.32M cells) in ~0.53 s raw/0.63 s normalized and meshes its 74,125
+     visible faces in ~0.53 s in Node; 256×64×256 (4.19M grid, 2.38M cells)
+     takes ~0.79 s raw at ~244 MB heap. `terrain-check` (95 assertions) covers
+     tinted preview colours, pan origin following, corner resize, live world
+     updates before Generate, one-step undo of the live session and the raised
+     limits, with `terrain-live.png` recording the live-preview panel.

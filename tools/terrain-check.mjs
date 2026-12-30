@@ -23,6 +23,8 @@ import {
   previewTerrainColumns,
   resolveTerrainParams,
   ridged2,
+  TERRAIN_MAX_GRID_CELLS,
+  TERRAIN_MAX_OUTPUT_CELLS,
   terrainPluginSummary,
   valueNoise2,
 } from '../engine/src/voxel-terrain.js';
@@ -506,6 +508,31 @@ for (const [label, plugin, seed, params] of [
   metrics[`expansion_${label}`] = { small: smallMap.size, large: largeMap.size, missing, changed };
 }
 
+// Raised terrain limits: the old 2M-grid / 1M-output caps rejected ordinary
+// 192-256-wide regions. Verify the constants, a 2.56M-cell grid probe, and a
+// built-in volume whose output exceeds the old 1M-cell cap.
+check(TERRAIN_MAX_GRID_CELLS >= 16_000_000 && TERRAIN_MAX_OUTPUT_CELLS >= 4_000_000,
+  `terrain limits raised to ${TERRAIN_MAX_GRID_CELLS.toLocaleString()} grid / ${TERRAIN_MAX_OUTPUT_CELLS.toLocaleString()} output cells`);
+const gridProbe = normalizeTerrainPlugin({
+  id: 'grid-limit-probe',
+  name: 'Grid Limit Probe',
+  parameters: [],
+  generate: () => ({ cells: [] }),
+});
+const largeGrid = await generateTerrainVolume(gridProbe, {
+  dimensions: [200, 64, 200], seed: 1, params: {}, origin: [0, 0, 0],
+});
+check(largeGrid.stats.dimensions.join(',') === '200,64,200' && largeGrid.volume.cells.length === 0,
+  `terrain grid accepts a 2,560,000-cell volume that the old 2M limit rejected (${largeGrid.stats.dimensions.join('×')})`);
+const largeStart = performance.now();
+const largeBuiltIn = await generateTerrainVolume(rtgPlugin, {
+  dimensions: [192, 64, 192], seed: 2026, params: { trees: false },
+});
+const largeMs = Math.round(performance.now() - largeStart);
+check(largeBuiltIn.stats.cells > 1_000_000 && largeBuiltIn.stats.dimensions.join(',') === '192,64,192',
+  `Realistic Terrain generates ${largeBuiltIn.stats.cells.toLocaleString()} cells in a 192×64×192 volume past the old 1M output cap (${largeMs} ms)`);
+metrics.largeVolume = { gridCells: 192 * 64 * 192, cells: largeBuiltIn.stats.cells, ms: largeMs };
+
 // --- Browser: Voxel Studio Terrain panel, uploads, undo, snapshots ----------
 
 const server = await startWorkspaceServer();
@@ -580,6 +607,40 @@ const terrainPreviewPixels = () => page.evaluate(() => {
   }
   return { hash, colors: colors.size, width: canvas.width, height: canvas.height };
 });
+const waitLive = async ({ origin = null, dimensions = null } = {}) => {
+  await page.waitForFunction(({ expectedOrigin, expectedDimensions }) => {
+    const terrain = window.__scene3d.voxelStudioState().terrain;
+    const meta = terrain?.live?.metadata;
+    if (!terrain?.live?.active || !meta || terrain.liveBusy || terrain.livePending) return false;
+    if (!String(terrain.liveMessage || '').startsWith('Live')) return false;
+    if (expectedOrigin && meta.origin.join(',') !== expectedOrigin.join(',')) return false;
+    if (expectedDimensions && meta.dimensions.join(',') !== expectedDimensions.join(',')) return false;
+    return true;
+  }, { timeout: 30000 }, { expectedOrigin: origin, expectedDimensions: dimensions });
+  await wait(80);
+  return page.evaluate(() => {
+    const terrain = window.__scene3d.voxelStudioState().terrain;
+    const object = window.__scene3d.measure().objects.find((entry) => entry.kind === 'voxel');
+    return {
+      terrain,
+      voxel: object.voxel,
+      objectTerrain: object.terrain,
+      status: document.getElementById('voxel-terrain-status')?.textContent || '',
+      inputs: ['x', 'y', 'z'].map((axis) => document.getElementById(`voxel-terrain-origin-${axis}`)?.value ?? ''),
+    };
+  });
+};
+const terrainSelectionCorner = (handle) => page.evaluate((which) => {
+  const terrain = window.__scene3d.voxelStudioState().terrain;
+  const preview = terrain.preview;
+  const selection = preview.selection;
+  const rect = document.getElementById('voxel-terrain-preview').getBoundingClientRect();
+  const sx = (selection.x - preview.center[0]) * preview.zoom + preview.width / 2;
+  const sy = (selection.z - preview.center[1]) * preview.zoom + preview.height / 2;
+  const x = sx + (which.includes('e') ? selection.width * preview.zoom : 0);
+  const y = sy + (which.includes('s') ? selection.depth * preview.zoom : 0);
+  return { x: rect.x + x, y: rect.y + y };
+}, handle);
 
 try {
   await page.goto(`${server.url}/app/scene.html`, { waitUntil: 'load', timeout: 30000 });
@@ -637,7 +698,43 @@ try {
     && initialPixels.colors > 8,
   `infinite preview renders live Terrain Diffusion tiles around the selection (${initialPreview.tiles} tiles, ${initialPixels.colors} colours)`);
 
-  // Real pointer panning of the preview map, in both X and Z directions.
+  // Map colours follow the world material: grass/leaves carry their tint
+  // instead of the raw grey texture average.
+  const previewColorProbe = await page.evaluate(async () => {
+    const res = await window.__scene3d.previewVoxelTerrain({
+      pluginId: 'realistic-terrain', seed: 1, origin: [-40, 4, 48], dimensions: [56, 28, 56],
+      worldWidth: 56, worldDepth: 56, width: 48, depth: 48, params: {},
+    });
+    const sums = {
+      grass: [0, 0, 0, 0],
+      leaves: [0, 0, 0, 0],
+    };
+    for (let i = 0; i < res.blocks.length; i += 1) {
+      const slot = res.blocks[i] === 'minecraft:grass_block'
+        ? sums.grass
+        : (res.blocks[i] === 'minecraft:oak_leaves' ? sums.leaves : null);
+      if (!slot) continue;
+      slot[0] += res.colors[i * 4];
+      slot[1] += res.colors[i * 4 + 1];
+      slot[2] += res.colors[i * 4 + 2];
+      slot[3] += 1;
+    }
+    const avg = (s) => (s[3]
+      ? [Math.round(s[0] / s[3]), Math.round(s[1] / s[3]), Math.round(s[2] / s[3]), s[3]]
+      : [0, 0, 0, 0]);
+    return { grass: avg(sums.grass), leaves: avg(sums.leaves) };
+  });
+  check(previewColorProbe.grass[3] > 100
+    && previewColorProbe.grass[1] > previewColorProbe.grass[0] + 25
+    && previewColorProbe.grass[1] > previewColorProbe.grass[2] + 35
+    && previewColorProbe.leaves[3] > 20
+    && previewColorProbe.leaves[1] > previewColorProbe.leaves[0]
+    && previewColorProbe.leaves[1] > previewColorProbe.leaves[2],
+  `preview map colours match the tinted world view (grass rgb ${previewColorProbe.grass.slice(0, 3).join(',')}, leaves rgb ${previewColorProbe.leaves.slice(0, 3).join(',')})`);
+
+  // Real pointer panning of the preview map: the selection keeps its screen
+  // position while its world origin follows the view, and the world view
+  // updates live as you pan.
   const canvasBox = await page.evaluate(() => {
     const rect = document.getElementById('voxel-terrain-preview').getBoundingClientRect();
     return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
@@ -648,15 +745,24 @@ try {
   await page.mouse.up();
   const pannedPreview = await waitTerrainPreview();
   const pannedPixels = await terrainPreviewPixels();
+  const pannedLive = await waitLive({ dimensions: [64, 40, 64] });
+  const pannedOriginX = Math.round(pannedPreview.center[0]);
+  const pannedOriginZ = Math.round(pannedPreview.center[1]);
   check(pannedPreview.center[0] < -20 && pannedPreview.center[1] < -15
-    && pannedPixels.hash !== initialPixels.hash && pannedPreview.tiles > initialPreview.tiles,
-  `dragging the map pans X and Z and loads new terrain tiles (center ${pannedPreview.center.map((v) => v.toFixed(1)).join(', ')}, ${pannedPreview.tiles} tiles)`);
+    && pannedPixels.hash !== initialPixels.hash && pannedPreview.tiles > initialPreview.tiles
+    && Math.abs(pannedLive.terrain.origin[0] - pannedOriginX) <= 1
+    && Math.abs(pannedLive.terrain.origin[2] - pannedOriginZ) <= 1
+    && pannedLive.inputs.join(',') === pannedLive.terrain.origin.join(',')
+    && pannedLive.voxel.dimensions.join(',') === '64,40,64' && pannedLive.voxel.cells > 0
+    && pannedLive.objectTerrain === null && pannedLive.terrain.live?.active === true,
+  `dragging the map pans X and Z, moves the selection origin and live-updates the world view (center ${pannedPreview.center.map((v) => v.toFixed(1)).join(', ')}, origin ${pannedLive.terrain.origin.join(',')})`);
 
   // Center the map, then drag the selection box to move the origin.
   await page.click('#voxel-terrain-center');
   await wait(180);
   const canvasCenterX = canvasBox.x + canvasBox.width / 2;
   const canvasCenterY = canvasBox.y + canvasBox.height / 2;
+  const beforeSelectionDrag = await page.evaluate(() => window.__scene3d.voxelStudioState().terrain);
   await page.mouse.move(canvasCenterX, canvasCenterY);
   await page.mouse.down();
   await page.mouse.move(canvasCenterX + 46, canvasCenterY + 23, { steps: 6 });
@@ -666,11 +772,18 @@ try {
     terrain: window.__scene3d.voxelStudioState().terrain,
     inputs: ['x', 'y', 'z'].map((axis) => document.getElementById(`voxel-terrain-origin-${axis}`)?.value ?? ''),
   }));
-  check(draggedSelection.terrain.origin[0] >= 35 && draggedSelection.terrain.origin[0] <= 45
-    && draggedSelection.terrain.origin[2] >= 15 && draggedSelection.terrain.origin[2] <= 25
+  const draggedLive = await waitLive({
+    origin: draggedSelection.terrain.origin,
+    dimensions: [64, 40, 64],
+  });
+  const movedX = draggedSelection.terrain.origin[0] - beforeSelectionDrag.origin[0];
+  const movedZ = draggedSelection.terrain.origin[2] - beforeSelectionDrag.origin[2];
+  check(movedX >= 38 && movedX <= 42 && movedZ >= 18 && movedZ <= 22
     && draggedSelection.terrain.origin[1] === 0
-    && draggedSelection.inputs.join(',') === draggedSelection.terrain.origin.join(','),
-  `dragging the selection moves the world origin and syncs the X/Y/Z inputs (${draggedSelection.inputs.join(', ')})`);
+    && draggedSelection.inputs.join(',') === draggedSelection.terrain.origin.join(',')
+    && draggedLive.voxel.cells > 0
+    && draggedLive.terrain.origin.join(',') === draggedSelection.terrain.origin.join(','),
+  `dragging the selection moves the world origin, syncs the X/Y/Z inputs and live-updates the world view (${draggedSelection.inputs.join(', ')})`);
 
   // Wheel zoom changes LOD and reloads the preview.
   await page.mouse.move(canvasCenterX, canvasCenterY);
@@ -678,6 +791,37 @@ try {
   const zoomedPreview = await waitTerrainPreview();
   check(zoomedPreview.zoom > 1.5 && zoomedPreview.lod === 1,
     `wheel zoom raises scale and switches to the fine preview LOD (${zoomedPreview.zoom.toFixed(2)}x, lod ${zoomedPreview.lod})`);
+  // Keep the zoomed selection inside the canvas before grabbing its corner.
+  await page.click('#voxel-terrain-center');
+  await wait(180);
+
+  // Drag the selection's bottom-right corner handle to resize X/Z live.
+  const beforeResize = await page.evaluate(() => window.__scene3d.voxelStudioState().terrain);
+  const corner = await terrainSelectionCorner('se');
+  await page.mouse.move(corner.x, corner.y);
+  await wait(80);
+  const resizeHover = await page.evaluate(() => window.__scene3d.voxelStudioState().terrain.preview.hoverHandle);
+  await page.mouse.down();
+  await page.mouse.move(corner.x + 28, corner.y + 17, { steps: 8 });
+  await page.mouse.up();
+  await wait(150);
+  const afterResize = await page.evaluate(() => window.__scene3d.voxelStudioState().terrain);
+  const resizeLive = await waitLive({ origin: afterResize.origin, dimensions: afterResize.dimensions });
+  const resizeDx = Math.round(28 / zoomedPreview.zoom);
+  const resizeDz = Math.round(17 / zoomedPreview.zoom);
+  const resizeX0 = beforeResize.origin[0] - Math.floor(beforeResize.dimensions[0] / 2);
+  const resizeZ0 = beforeResize.origin[2] - Math.floor(beforeResize.dimensions[2] / 2);
+  check(resizeHover === 'se'
+    && beforeResize.dimensions[0] + resizeDx > beforeResize.dimensions[0]
+    && afterResize.dimensions[0] === beforeResize.dimensions[0] + resizeDx
+    && afterResize.dimensions[2] === beforeResize.dimensions[2] + resizeDz
+    && afterResize.dimensions[1] === beforeResize.dimensions[1]
+    && afterResize.origin[0] === resizeX0 + Math.floor((beforeResize.dimensions[0] + resizeDx) / 2)
+    && afterResize.origin[2] === resizeZ0 + Math.floor((beforeResize.dimensions[2] + resizeDz) / 2)
+    && resizeLive.inputs.join(',') === `${afterResize.origin[0]},${afterResize.origin[1]},${afterResize.origin[2]}`
+    && resizeLive.voxel.dimensions.join(',') === afterResize.dimensions.join(',')
+    && resizeLive.voxel.cells > 0,
+  `dragging a selection corner resizes X/Z, updates origin inputs and live-updates the world view (${beforeResize.dimensions.join('×')} -> ${afterResize.dimensions.join('×')})`);
 
   // Terrain Diffusion through the real panel controls, with an explicit origin.
   await setField('voxel-terrain-origin-x', 64);
@@ -693,6 +837,14 @@ try {
     && selectedPreview.selection.width === 56 && selectedPreview.selection.depth === 56
     && selectedPreview.fallback === false,
   `origin and size inputs reposition the selection and recenter the world preview (${selectedPreview.selection.x},${selectedPreview.selection.z})`);
+  // Changing values must update the world view live, before Generate is pressed.
+  const tdLive = await waitLive({ origin: [64, 0, -32], dimensions: [56, 32, 56] });
+  check(tdLive.voxel.dimensions.join(',') === '56,32,56' && tdLive.voxel.cells > 10000
+    && tdLive.objectTerrain === null && tdLive.terrain.live?.active === true
+    && tdLive.status.startsWith('Live ') && tdLive.status.includes('56×32×56')
+    && tdLive.status.includes('@ 64,0,-32'),
+  `changing terrain values updates the world view live before Generate (${tdLive.voxel.cells} cells, "${tdLive.status.split('\n')[0]}")`);
+  await page.screenshot({ path: join(OUT, 'terrain-live.png'), timeout: 30000 });
   const tdSelectedPixels = await terrainPreviewPixels();
   {
     const clip = await page.evaluate(() => {
@@ -796,6 +948,7 @@ try {
   await setField('voxel-terrain-depth', 56);
   await setField('voxel-terrain-seed', 1);
   await waitTerrainPreview();
+  await waitLive({ origin: [-40, 4, 48], dimensions: [56, 28, 56] });
   await page.click('#voxel-terrain-generate');
   await waitGenerated('realistic-terrain');
   const rtgBrowser = await page.evaluate(() => {
@@ -867,6 +1020,7 @@ try {
   await setTerrainParam('stripe', 'color', '#00ffcc');
   await setTerrainParam('mode', 'select', 'checker');
   await setTerrainParam('slope', 'range', 0.75);
+  await waitLive({ origin: [8, 0, -8], dimensions: [12, 10, 12] });
   await page.click('#voxel-terrain-generate');
   await waitGenerated('my-terrain');
   const customResult = await page.evaluate(() => {
