@@ -690,6 +690,7 @@ state.voxelTexturePixelCache = new Map();
 state.voxelPackBlobUrls = new Map();
 state.voxelTextureRefsKey = '';
 state.voxelTextureLoading = null;
+state.voxelTextureResync = false;
 state.voxelTextureEpoch = 0;
 state.voxelAnimationPaused = false;
 state.voxelAnimationTimeMs = 0;
@@ -1276,6 +1277,11 @@ async function generateVoxelTerrainForObject(options = {}) {
     resizeBounds: true,
   }, { history: false, before: historyBefore });
   if (!applied) throw new Error('generated terrain could not be applied');
+  // Register the palette's block definitions and let their texture layers land
+  // before resolving, so the first frame after Generate is already textured
+  // rather than showing flat fallback colours for the new blocks.
+  voxelBlockTableForObject(object);
+  await scheduleVoxelTextureSync();
   invalidateVoxelRenderCaches();
   pushHistory(historyBefore);
   markProjectDirty();
@@ -1690,7 +1696,19 @@ function scheduleVoxelTextureSync() {
     syncVoxelAnimationLoop();
     return Promise.resolve(state.voxelTextureSet);
   }
-  if (state.voxelTextureLoading) return state.voxelTextureLoading;
+  if (state.voxelTextureLoading) {
+    // A palette change (e.g. a freshly generated terrain) can add texture refs
+    // while an earlier pass is still decoding. That pass was built from the old
+    // ref list, so flag one follow-up pass unless it already covers every ref
+    // needed now; without it the new blocks keep tile=-1 and render as flat
+    // fallback colours until something else happens to reschedule textures.
+    const inFlight = state.voxelTextureLoadingRefs;
+    const covered = Boolean(inFlight)
+      && refs.every((ref) => inFlight.has(ref) || state.voxelTexturePixelCache.has(ref));
+    if (!covered) state.voxelTextureResync = true;
+    return state.voxelTextureLoading;
+  }
+  state.voxelTextureLoadingRefs = new Set(refs);
   state.voxelTextureLoading = buildVoxelTextureSet(refs, {
     pixelCache: state.voxelTexturePixelCache,
     loadBytes: async (ref) => {
@@ -1705,14 +1723,21 @@ function scheduleVoxelTextureSync() {
       return cached && !cached.failed;
     }).join('|');
     state.voxelTextureLoading = null;
+    state.voxelTextureLoadingRefs = null;
     invalidateVoxelRenderCaches();
     rebuildVoxelBlockLibrary();
     syncVoxelAnimationLoop();
     requestRender(1);
+    if (state.voxelTextureResync) {
+      state.voxelTextureResync = false;
+      return scheduleVoxelTextureSync();
+    }
     return set;
   }).catch((error) => {
     console.warn('voxel texture sync failed', error);
     state.voxelTextureLoading = null;
+    state.voxelTextureLoadingRefs = null;
+    state.voxelTextureResync = false;
     return state.voxelTextureSet;
   });
   return state.voxelTextureLoading;
@@ -3017,6 +3042,9 @@ function restoreHistorySnapshot(snapshot) {
   updateInspector();
   state.history.restoring = false;
   syncHistoryButtons();
+  if (state.objects.some((object) => object.kind === 'voxel')) {
+    scheduleVoxelTextureSync();
+  }
   if (state.workbenchPanel === 'timeline') {
     syncTimelineUI();
     if (state.animationPreview) applyTimelinePreview();
@@ -24135,6 +24163,7 @@ async function applySceneDocument(input, sources = {}) {
   state.voxelConnectionResolver = null;
   state.voxelTexturePixelCache = new Map();
   state.voxelTextureRefsKey = '';
+  state.voxelTextureResync = false;
   state.voxelPackBlobUrls = new Map();
   state.voxelPackSeq = Math.max(0, ...Object.keys(state.voxel.packs || {}).map((id) => Number(String(id).replace(/\D+/g, '')) || 0));
   state.scripts = sections.scripts || defaultScriptsSection();
@@ -24704,6 +24733,7 @@ function newProject() {
   state.voxelTextureSet = { version: 0, layerSize: 1, layers: [], byKey: new Map() };
   state.voxelTexturePixelCache = new Map();
   state.voxelTextureRefsKey = '';
+  state.voxelTextureResync = false;
   state.voxelPackBlobUrls = new Map();
   state.voxelUploadedLayers = new Map();
   rebuildVoxelBlockLibrary();

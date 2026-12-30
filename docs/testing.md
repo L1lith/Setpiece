@@ -254,15 +254,18 @@ interpretable.
   scene.json restoration, and screenshots `out/voxel-edit-check/studio.png`,
   `blank-studio.png` and `boundary-mode.png`.
 
-- Terrain generation plugin checks: `node tools/terrain-check.mjs` (87
+- Terrain generation plugin checks: `node tools/terrain-check.mjs` (89
   assertions) exercises the deterministic noise/parameter/validation contract,
   origin normalization and world-coordinate mapping, preview context/world
   sampling and no-preview generate fallback, both built-in plugins (Terrain
   Diffusion and Realistic Terrain Generation, determinism, seed/parameter
   effects, surface balance, strata and trees), exact preview-vs-generated
   parity at a shifted origin, expansion around the same origin preserving every
-  previous world cell (0 missing, 0 changed), and the browser Voxel Studio
-  Terrain panel: built-in selection, hover tooltips replacing visible
+  previous world cell (0 missing, 0 changed), texture layers decoded before
+  Generate resolves (sand/terracotta/water for Terrain Diffusion; leaves/log/
+  sand for Realistic Terrain) so newly generated blocks never render with
+  flat fallback colours, and the browser Voxel Studio Terrain panel: built-in
+  selection, hover tooltips replacing visible
   descriptions, parameter rows, live preview tiles, mouse panning in X and Z,
   selection dragging updating origin inputs, wheel LOD zoom, explicit X/Y/Z
   origin generation, one-step UI undo/redo and palette refresh, custom plugin

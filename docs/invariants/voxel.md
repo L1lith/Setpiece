@@ -1262,7 +1262,7 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      public API exposes `terrainPlugins`, `terrainPluginState`,
      `refreshTerrainPlugins`, `importTerrainPluginFile`/`Text`,
      `generateVoxelTerrain` and `previewVoxelTerrain`. `tools/terrain-check.mjs`
-     (87 assertions) covers the contract, origin/preview parity and expansion,
+     (89 assertions) covers the contract, origin/preview parity and expansion,
      both built-ins, hover descriptions, pointer pan/selection/zoom, origin
      generation, UI undo/redo and palette refresh, custom all-type plugin
      generation and fallback preview, snapshot file/metadata/origin round-trip,
@@ -1326,3 +1326,22 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      rounded origin, wheel zoom switches from LOD 2 to LOD 1, origin fields
      update the selection and recenter the preview, custom plugin upload
      renders a fallback preview, and `terrain-preview.png` records the panel.
+
+247. **Voxel texture sync tracks resyncs and Generate waits for its palette's
+     layers.** `scheduleVoxelTextureSync` used to return an in-flight
+     `buildVoxelTextureSet` promise built from an older ref list, so a palette
+     added while decoding (e.g. Realistic Terrain's leaf/log/sand blocks right
+     after Terrain Diffusion) never got a follow-up pass and rendered as flat
+     fallback colours (`tile = -1`: lime `#77ab2f` leaves, tan `#b3946d` logs)
+     until an unrelated reschedule happened; sequential image decodes also took
+     ~1.7 s in software GL. The sync now records `voxelTextureLoadingRefs` and
+     sets `voxelTextureResync` when the current refs are not covered, chaining
+     one extra pass before resolving; `buildVoxelTextureSet` decodes uncached
+     refs in parallel while keeping layers in sorted ref order;
+     `generateVoxelTerrainForObject` registers the palette via
+     `voxelBlockTableForObject` and awaits `scheduleVoxelTextureSync()` before
+     resolving, and `restoreHistorySnapshot` reschedules for voxel scenes.
+     `terrain-check` asserts `loading === false` with sand/terracotta/water
+     refs after Terrain Diffusion and leaves/log/sand refs after Realistic
+     Terrain (89 assertions), and the rendered screenshots show textured
+     leaves, bark and sand.

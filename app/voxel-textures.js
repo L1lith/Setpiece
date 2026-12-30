@@ -169,29 +169,34 @@ export async function buildVoxelTextureSet(refs, {
   maxSide = 256,
 } = {}) {
   const unique = [...new Set(refs.filter((ref) => typeof ref === 'string' && ref))].sort();
-  for (const ref of unique) {
-    if (pixelCache.has(ref)) continue;
-    if (!loadBytes) continue;
-    try {
-      const bytes = await loadBytes(ref);
-      if (!bytes) continue;
-      const decoded = await decodeVoxelTextureBytes(bytes);
-      const info = textureFrameInfo(decoded);
-      const firstFrame = firstTextureFrame(decoded);
-      const stats = averageColour(firstFrame);
-      pixelCache.set(ref, {
-        ...decoded,
-        frameCount: info.frameCount,
-        frameWidth: info.frameWidth,
-        frameHeight: info.frameHeight,
-        avg: stats.avg,
-        chroma: stats.chroma,
-        alphaMode: stats.alphaMode,
-      });
-    } catch (error) {
-      console.warn('voxel texture failed', ref, error?.message || error);
-      pixelCache.set(ref, { failed: true });
-    }
+  // Decode the uncached refs in parallel: a terrain palette adds 5-20 textures
+  // at once and sequential createImageBitmap+canvas decodes kept the blocks
+  // untextured for ~2 s in the software-GL check environment. Layer order still
+  // comes from the sorted `unique` list below, not completion order.
+  if (loadBytes) {
+    await Promise.all(unique.map(async (ref) => {
+      if (pixelCache.has(ref)) return;
+      try {
+        const bytes = await loadBytes(ref);
+        if (!bytes) return;
+        const decoded = await decodeVoxelTextureBytes(bytes);
+        const info = textureFrameInfo(decoded);
+        const firstFrame = firstTextureFrame(decoded);
+        const stats = averageColour(firstFrame);
+        pixelCache.set(ref, {
+          ...decoded,
+          frameCount: info.frameCount,
+          frameWidth: info.frameWidth,
+          frameHeight: info.frameHeight,
+          avg: stats.avg,
+          chroma: stats.chroma,
+          alphaMode: stats.alphaMode,
+        });
+      } catch (error) {
+        console.warn('voxel texture failed', ref, error?.message || error);
+        pixelCache.set(ref, { failed: true });
+      }
+    }));
   }
   const available = unique.filter((ref) => pixelCache.get(ref) && !pixelCache.get(ref).failed);
   const maxDim = available.reduce((max, ref) => {

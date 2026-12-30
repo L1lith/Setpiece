@@ -41,7 +41,7 @@ Full index: [`docs/README.md`](docs/README.md).
 
 ### Numbered invariants
 
-The former "Non-negotiables, learned the hard way" log (invariants 1–246) is split by subsystem under `docs/invariants/`. Each entry preserves its original number so code comments and cross-references still resolve. Load only the subsystem log you need, or search one by number:
+The former "Non-negotiables, learned the hard way" log (invariants 1–247) is split by subsystem under `docs/invariants/`. Each entry preserves its original number so code comments and cross-references still resolve. Load only the subsystem log you need, or search one by number:
 
 ```sh
 rg '^103\.' docs/invariants

@@ -705,12 +705,14 @@ try {
   await waitGenerated('terrain-diffusion');
   const tdBrowser = await page.evaluate(() => {
     const object = window.__scene3d.measure().objects.find((entry) => entry.kind === 'voxel');
+    const textures = window.__scene3d.voxelTextureState();
     return {
       terrain: object.terrain,
       voxel: object.voxel,
       status: document.getElementById('voxel-terrain-status')?.textContent || '',
       studio: window.__scene3d.voxelStudioState().terrain,
       swatches: document.querySelectorAll('#voxel-palette .voxel-swatch').length,
+      textures: { loading: textures.loading, layers: textures.layers, refs: textures.refs },
     };
   });
   check(tdBrowser.voxel.dimensions.join(',') === '56,32,56'
@@ -729,6 +731,12 @@ try {
     && tdBrowser.studio.preview?.selection?.centerZ === -32
     && typeof tdBrowser.studio.last.digest === 'string',
   'Terrain panel reports generated dimensions, origin, cells, timing and keeps the preview selection');
+  check(!tdBrowser.textures.loading
+    && tdBrowser.textures.refs.some((ref) => ref.endsWith('/sand.png'))
+    && tdBrowser.textures.refs.some((ref) => ref.includes('/terracotta/1.png'))
+    && tdBrowser.textures.refs.some((ref) => ref.endsWith('/red_sand.png'))
+    && tdBrowser.textures.refs.some((ref) => ref.endsWith('/water_still.png')),
+  `Generate resolves only after the Terrain Diffusion texture layers decode (${tdBrowser.textures.layers} layers loaded before the first frame)`);
 
   // One undo restores the blank volume; redo restores the generated terrain.
   await page.click('#voxel-undo');
@@ -792,7 +800,13 @@ try {
   await waitGenerated('realistic-terrain');
   const rtgBrowser = await page.evaluate(() => {
     const object = window.__scene3d.measure().objects.find((entry) => entry.kind === 'voxel');
-    return { terrain: object.terrain, voxel: object.voxel, status: document.getElementById('voxel-terrain-status')?.textContent || '' };
+    const textures = window.__scene3d.voxelTextureState();
+    return {
+      terrain: object.terrain,
+      voxel: object.voxel,
+      status: document.getElementById('voxel-terrain-status')?.textContent || '',
+      textures: { loading: textures.loading, layers: textures.layers, refs: textures.refs },
+    };
   });
   check(rtgBrowser.terrain?.pluginId === 'realistic-terrain'
     && rtgBrowser.terrain.seed === 1
@@ -802,6 +816,11 @@ try {
     && rtgBrowser.voxel.dimensions.join(',') === '56,28,56'
     && rtgBrowser.voxel.cells > 0,
   'Realistic Terrain panel generation stores seed, dimensions, defaults and a vertical origin');
+  check(!rtgBrowser.textures.loading
+    && rtgBrowser.textures.refs.some((ref) => ref.endsWith('/leaves/oak.png'))
+    && rtgBrowser.textures.refs.some((ref) => ref.endsWith('/oak_log/1.png'))
+    && rtgBrowser.textures.refs.some((ref) => ref.endsWith('/sand.png')),
+  `Realistic Terrain resolves with leaf, log and sand textures loaded (${rtgBrowser.textures.layers} layers, leaves/log/sand present)`);
   await wait(1300);
   await page.screenshot({ path: join(OUT, 'realistic-terrain.png'), timeout: 30000 });
 
