@@ -32,7 +32,7 @@ doc.
 - **Scene editor, outliner, cameras, timeline, export, undo, gizmo:** [`docs/scene-editor.md`](docs/scene-editor.md)
 - **HDRI, world lighting, material graph:** [`docs/lighting-materials.md`](docs/lighting-materials.md)
 - **Voxel Studio, voxel data/meshing, shader packs, light fields, ray tracing:** [`docs/voxel.md`](docs/voxel.md)
-- **Terrain generation plugin API, built-ins, uploads:** [`docs/terrain-plugins.md`](docs/terrain-plugins.md)
+- **Terrain generation plugin API, infinite preview/origin selection, built-ins, uploads:** [`docs/terrain-plugins.md`](docs/terrain-plugins.md)
 - **Project documents, storage, bundles:** [`docs/projects.md`](docs/projects.md)
 - **Testing protocol, probes/checks, environment:** [`docs/testing.md`](docs/testing.md)
 - **Renderer and game-authoring roadmap, known gaps:** [`docs/roadmap.md`](docs/roadmap.md)
@@ -41,7 +41,7 @@ Full index: [`docs/README.md`](docs/README.md).
 
 ### Numbered invariants
 
-The former "Non-negotiables, learned the hard way" log (invariants 1–245) is split by subsystem under `docs/invariants/`. Each entry preserves its original number so code comments and cross-references still resolve. Load only the subsystem log you need, or search one by number:
+The former "Non-negotiables, learned the hard way" log (invariants 1–246) is split by subsystem under `docs/invariants/`. Each entry preserves its original number so code comments and cross-references still resolve. Load only the subsystem log you need, or search one by number:
 
 ```sh
 rg '^103\.' docs/invariants

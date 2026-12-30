@@ -228,7 +228,9 @@ import {
   generateTerrainVolume,
   normalizeTerrainDimensions,
   normalizeTerrainMetadata,
+  normalizeTerrainOrigin,
   normalizeTerrainSeed,
+  previewTerrainColumns,
   terrainPluginSummary,
   TERRAIN_DEFAULT_DIMENSIONS,
 } from '../engine/src/voxel-terrain.js';
@@ -1259,10 +1261,11 @@ async function generateVoxelTerrainForObject(options = {}) {
   if (!plugin) throw new Error(`terrain plugin not found: ${requestedId || '(none loaded)'}`);
   const dimensions = normalizeTerrainDimensions(options.dimensions ?? TERRAIN_DEFAULT_DIMENSIONS);
   const seed = normalizeTerrainSeed(options.seed ?? 1337);
+  const origin = normalizeTerrainOrigin(options.origin);
   const params = options.params && typeof options.params === 'object' ? options.params : {};
   const libraryReady = loadBuiltinVoxelPacks().catch(() => state.builtinVoxelPacks);
   const started = performance.now();
-  const generated = await generateTerrainVolume(plugin, { dimensions, seed, params });
+  const generated = await generateTerrainVolume(plugin, { dimensions, seed, params, origin });
   const elapsedMs = Math.round((performance.now() - started) * 100) / 100;
   await libraryReady;
   const historyBefore = captureHistorySnapshot();
@@ -1281,6 +1284,7 @@ async function generateVoxelTerrainForObject(options = {}) {
     pluginId: plugin.id,
     pluginName: plugin.name,
     seed,
+    origin: generated.metadata.origin.slice(),
     dimensions: generated.stats.dimensions.slice(),
     cells: object.voxel.cells.length,
     palette: object.voxel.palette.length,
@@ -1297,6 +1301,92 @@ async function generateVoxelTerrainForObject(options = {}) {
   }
   requestRender(1);
   return result;
+}
+
+function parseTerrainPreviewColor(value) {
+  const text = String(value || '').trim().toLowerCase();
+  const match = /^#([0-9a-f]{6})$/.exec(text);
+  if (!match) return [124, 124, 124];
+  const packed = parseInt(match[1], 16);
+  return [(packed >> 16) & 255, (packed >> 8) & 255, packed & 255];
+}
+
+async function previewVoxelTerrain(options = {}) {
+  const requestedId = options.pluginId || null;
+  let plugin = terrainPluginById(requestedId);
+  if (!plugin) {
+    if (!requestedId) plugin = state.terrainPlugins[0] || null;
+    if (!plugin) {
+      await refreshTerrainPlugins({ rescan: true });
+      plugin = terrainPluginById(requestedId) || (!requestedId ? state.terrainPlugins[0] : null);
+    }
+  }
+  if (!plugin) throw new Error(`terrain plugin not found: ${requestedId || '(none loaded)'}`);
+  const dimensions = normalizeTerrainDimensions(options.dimensions ?? TERRAIN_DEFAULT_DIMENSIONS);
+  const samples = Math.max(1, Math.min(96, Math.trunc(Number(options.samples) || 48)));
+  const width = Math.max(1, Math.min(96, Math.trunc(Number(options.width) || samples)));
+  const depth = Math.max(1, Math.min(96, Math.trunc(Number(options.depth) || samples)));
+  const worldWidth = Math.max(1, Number(options.worldWidth) || width);
+  const worldDepth = Math.max(1, Number(options.worldDepth) || depth);
+  const origin = normalizeTerrainOrigin(options.origin);
+  const seed = normalizeTerrainSeed(options.seed ?? 1337);
+  const params = options.params && typeof options.params === 'object' ? options.params : {};
+  await loadBuiltinVoxelPacks().catch(() => state.builtinVoxelPacks);
+  const started = performance.now();
+  const sample = await previewTerrainColumns(plugin, {
+    width,
+    depth,
+    height: dimensions[1],
+    origin,
+    worldWidth,
+    worldDepth,
+    seed,
+    params,
+  });
+  const w = sample.width;
+  const d = sample.depth;
+  const colors = new Uint8ClampedArray(w * d * 4);
+  const colorCache = new Map();
+  const colorFor = (block) => {
+    const key = String(block || '').toLowerCase();
+    let rgb = colorCache.get(key);
+    if (!rgb) {
+      const entry = voxelBlockEntryForValue(block);
+      rgb = parseTerrainPreviewColor(entry?.color || '#7c7c7c');
+      colorCache.set(key, rgb);
+    }
+    return rgb;
+  };
+  for (let z = 0; z < d; z += 1) {
+    for (let x = 0; x < w; x += 1) {
+      const index = z * w + x;
+      const block = sample.blocks[index];
+      const left = sample.tops[z * w + Math.max(0, x - 1)];
+      const right = sample.tops[z * w + Math.min(w - 1, x + 1)];
+      const up = sample.tops[Math.max(0, z - 1) * w + x];
+      const down = sample.tops[Math.min(d - 1, z + 1) * w + x];
+      const isWater = /water$/i.test(String(block)) || /:ice$/i.test(String(block));
+      let shade = isWater
+        ? 0.96 + Math.max(-0.04, Math.min(0.04, ((down - up) - (right - left)) * 0.02))
+        : 1 + ((down - up) - (right - left)) * 0.11;
+      shade = Math.max(0.52, Math.min(1.34, shade));
+      const [r, g, b] = colorFor(block);
+      const offset = index * 4;
+      colors[offset] = Math.max(0, Math.min(255, Math.round(r * shade)));
+      colors[offset + 1] = Math.max(0, Math.min(255, Math.round(g * shade)));
+      colors[offset + 2] = Math.max(0, Math.min(255, Math.round(b * shade)));
+      colors[offset + 3] = 255;
+    }
+  }
+  return {
+    width: w,
+    depth: d,
+    colors,
+    tops: sample.tops,
+    blocks: sample.blocks,
+    fallback: sample.fallback === true,
+    elapsedMs: Math.round((performance.now() - started) * 100) / 100,
+  };
 }
 
 function registerVoxelBlockDefinition(entry) {
@@ -5955,6 +6045,9 @@ function initVoxelStudio() {
     },
     generateTerrain(options = {}) {
       return generateVoxelTerrainForObject(options);
+    },
+    previewTerrain(options = {}) {
+      return previewVoxelTerrain(options);
     },
     getTerrainLastGeneration() {
       return state.terrainLastGeneration
@@ -26618,6 +26711,9 @@ window.__scene3d = {
   generateVoxelTerrain(options = {}) {
     return generateVoxelTerrainForObject(options);
   },
+  previewVoxelTerrain(options = {}) {
+    return previewVoxelTerrain(options);
+  },
   voxelRulesState(objectId = state.voxelStudioObjectId || state.selected?.id) {
     return { objectId: objectId || null, rules: voxelRulesForObject(objectId), animation: voxelAnimationState(), renderMode: state.renderMode };
   },
@@ -27581,7 +27677,12 @@ window.__scene3d = {
         boundsAnchors: object.kind === 'voxel' ? normalizeVoxelBoundsAnchors(object.boundsAnchors) : null,
         infiniteWalls: object.kind === 'voxel' ? normalizeVoxelInfiniteWalls(object.infiniteWalls) : null,
         terrain: object.kind === 'voxel' && object.terrain
-          ? { ...object.terrain, dimensions: object.terrain.dimensions?.slice?.(), params: { ...(object.terrain.params || {}) } }
+          ? {
+            ...object.terrain,
+            origin: object.terrain.origin?.slice?.() || [0, 0, 0],
+            dimensions: object.terrain.dimensions?.slice?.(),
+            params: { ...(object.terrain.params || {}) },
+          }
           : null,
         voxel: (() => {
           if (object.kind !== 'voxel' || !object.voxel) return null;

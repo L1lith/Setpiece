@@ -1243,55 +1243,86 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      bundler. Invalid files and duplicate ids are reported per file without
      disabling other plugins; a file's exports are staged before registration so
      a bad second export cannot leave half a module active. Voxel Studio exposes
-     a **Terrain** tab with generator select, X/Y/Z size (1–512, 2,000,000-grid
-     cell limit, 1,000,000 output-cell limit), seed/random, generated parameter
-     controls, Generate and Add plugin… (multi-file `.js`/`.mjs` input writing
-     `scripts/terrain/<stem>.js`). Generate replaces the object volume in one
-     undo step, stores `object.terrain` (`apiVersion`, `pluginId`, `pluginName`,
-     `pluginPath`, `builtin`, `seed`, `dimensions`, primitive `params`) in
-     history snapshots and `scene.json`, clears stale selection/clipboard, and
-     refreshes the palette/studio state. `objectFromDocument`/`objectToDocument`
-     and `historySnapshotKey` include it; bundles and Lili exports include the
-     plugin files because they are project scripts, and `SETPIECE_VENDOR_FILES`
-     lists `engine/src/voxel-terrain.js` plus the voxel-minecraft/light,
-     shader-pack and shader-pack-gl modules imported by the vendored runtime so
-     an exported project resolves every module (`files-script-check`,
-     `lilis-check`). The public API exposes
-     `terrainPlugins`, `terrainPluginState`, `refreshTerrainPlugins`,
-     `importTerrainPluginFile`/`Text`, and `generateVoxelTerrain`.
-     `tools/terrain-check.mjs` (68 assertions) covers the contract, both
-     built-ins, UI upload/generate, UI undo/redo and palette refresh, custom
-     all-type plugin generation, snapshot file/metadata round-trip, relative
-     helper imports, error isolation and screenshots.
+     a **Terrain** tab with generator select, live preview map, Origin X/Y/Z,
+     Size X/Y/Z (1–512, 2,000,000-grid cell limit, 1,000,000 output-cell limit),
+     seed/random and generated parameter controls, Generate and Add plugin…
+     (multi-file `.js`/`.mjs` input writing `scripts/terrain/<stem>.js`).
+     Generator/parameter descriptions live in hover `title` tooltips, not
+     visible paragraphs. Generate replaces the object volume in one undo step,
+     stores `object.terrain` (`apiVersion`, `pluginId`, `pluginName`,
+     `pluginPath`, `builtin`, `seed`, `origin`, `dimensions`, primitive
+     `params`) in history snapshots and `scene.json`, clears stale
+     selection/clipboard, and refreshes the palette/studio state.
+     `objectFromDocument`/`objectToDocument` and `historySnapshotKey` include
+     it; bundles and Lili exports include the plugin files because they are
+     project scripts, and `SETPIECE_VENDOR_FILES` lists
+     `engine/src/voxel-terrain.js` plus the voxel-minecraft/light, shader-pack
+     and shader-pack-gl modules imported by the vendored runtime so an exported
+     project resolves every module (`files-script-check`, `lilis-check`). The
+     public API exposes `terrainPlugins`, `terrainPluginState`,
+     `refreshTerrainPlugins`, `importTerrainPluginFile`/`Text`,
+     `generateVoxelTerrain` and `previewVoxelTerrain`. `tools/terrain-check.mjs`
+     (87 assertions) covers the contract, origin/preview parity and expansion,
+     both built-ins, hover descriptions, pointer pan/selection/zoom, origin
+     generation, UI undo/redo and palette refresh, custom all-type plugin
+     generation and fallback preview, snapshot file/metadata/origin round-trip,
+     relative helper imports, error isolation and screenshots.
 
-244. **Terrain Diffusion adapts the repository's procedural synthetic-map
-     stage.** `app/terrain-plugins/terrain-diffusion.js` is an original
-     zero-dependency JS port of the coarse-map ideas in
-     `xandergos/terrain-diffusion` (MIT), not the learned PyTorch checkpoints:
-     five perlin-fBm fields (elevation, temperature, temperature spread,
-     precipitation, precipitation spread) are empirically rank/quantile mapped
-     before a sea cutoff and climate-preset shifts, lapse cooling lowers
-     temperature with elevation, land heights receive `diffusionSteps`
-     passes of a weighted 3x3 diffusion filter and then slope-weighted coarse
-     and fine detail noise, with optional terraced heights and desert
-     terracotta bands. At 48×24×48 seed 2026 it produces 31,586 cells and a
-     23-block palette (top columns: 641 grass, 700 water, 537 snow, 186 red
-     sand, 89 sand, 76 clay, 49 ice). Same seed/params are byte-identical;
-     seed, terraces, climate preset and diffusion-step changes all alter the
-     digest. Parameter defaults are temperature-spread/precipitation-spread
-     aware and balanced at roughly the requested sea fraction, not the earlier
-     frozen-looking distribution (1,534 snow + 504 ice columns before tuning).
+244. **Terrain Diffusion uses pointwise world-space quantile fields.**
+     `app/terrain-plugins/terrain-diffusion.js` is an original zero-dependency
+     JS adaptation of `xandergos/terrain-diffusion` (MIT), not the learned
+     PyTorch checkpoints: five perlin-fBm fields (elevation, temperature,
+     temperature spread, precipitation, precipitation spread) pass through an
+     analytic normal-CDF quantile map before a sea cutoff and climate-preset
+     shifts, lapse cooling lowers temperature with elevation, a fixed-support
+     cross kernel applies `diffusionSteps` smoothing in world coordinates, and
+     slope-weighted coarse/fine detail noise restores relief, with optional
+     terraced heights and desert terracotta bands. Wavelengths are fixed in
+     world units and vertical bands use world Y, so preview tiles, origin
+     shifts and larger selections agree exactly. At 48×24×48 seed 2026 it
+     produces 31,868 cells and a 21-block palette (top columns: 914 snow, 820
+     water, 227 red sand, 176 grass, 63 ice, 50 sand, 37 clay, 17 coarse dirt).
+     Same seed/params are byte-identical; seed, terraces, climate preset and
+     diffusion-step changes alter the digest. Preview columns match generate
+     exactly at origin [32,0,-16] (0 block, 0 top mismatches); expanding
+     12×12×12 to 20×20×20 at the same origin preserves all 1,440 small cells
+     in the 4,000-cell volume (0 missing, 0 changed).
 
-245. **Realistic Terrain Generation ports terrain-shaping ideas, not Java
-     source.** `app/terrain-plugins/realistic-terrain.js` is an original JS
-     implementation inspired by `whichonespink44/Realistic-Terrain-Generation`
-     (GPL-3.0): a continental land/ocean field with coast detail and land bias,
-     regional climate/erosion/ridge/upland/plateau masks, a warped jittered
-     Voronoi river network (`cellular2`) with channel and valley-shoulder
-     carving, beaches, snow lines, steep rock, mesa terracotta strata and
-     sparse oak trunk/leaf decoration. At 48×24×48 seed 1337 it produces 31,181
-     cells and a 14-block palette with 806 leaf cells and 27 log cells; seed 1
-     produces 298 terracotta cells; turning trees off removes every trunk and
-     leaf; river-spacing changes move valleys. In the browser panel, 56×28×56
-     seed 42 generates 51,028 cells in ~189 ms with trees/strata defaults on
-     and a rendered voxel screenshot.
+245. **Realistic Terrain Generation uses fixed world wavelengths and a
+     world tree grid.** `app/terrain-plugins/realistic-terrain.js` is an
+     original JS implementation inspired by
+     `whichonespink44/Realistic-Terrain-Generation` (GPL-3.0): a continental
+     land/ocean field with coast detail and land bias, regional
+     climate/erosion/ridge/upland/plateau masks, a warped jittered Voronoi
+     river network (`cellular2`) with channel and valley-shoulder carving,
+     beaches, snow lines, steep rock, mesa terracotta strata and sparse oak
+     trunk/leaf decoration sampled from a world-aligned jittered grid. All
+     wavelengths are world constants (reference span 64) rather than derived
+     from the selection size. At 48×24×48 seed 1337 it produces 33,456 cells
+     and a 12-block palette (top columns: 891 grass, 552 water, 436 snow, 289
+     leaves); seed 1 produces terracotta strata; turning trees off removes
+     every trunk and leaf; river-spacing changes move valleys. Preview without
+     trees matches generate exactly at origin [32,0,-16] (0 block, 0 top
+     mismatches) and with trees overlays leaf canopies; expanding 12³ to 20³
+     preserves all 769 cells (0 missing/changed); in the browser panel
+     56×28×56 seed 1 at origin [-40,4,48] produces a rendered voxel scene.
+
+246. **The terrain preview is an unbounded world-space tile cache and the
+     selection is an origin-addressed volume.** The Terrain panel canvas draws
+     48×48-sample tiles aligned to a world grid, with LOD 1/2/4/8 based on
+     zoom, a 96-tile cache cap, one-generation token to discard stale async
+     tiles, and a queue filtered to currently visible tiles so fast panning
+     does not accumulate off-screen work. Dragging outside the selection pans
+     X and Z (Shift/right-drag pans anywhere), wheel and ± zoom around the
+     cursor, Center recenters, and double-click places the selection. Dragging
+     inside the selection updates `origin[0]/[2]` and the X/Y/Z inputs live.
+     Origin is the world-space centre of the volume (`minOrigin = origin -
+     floor(dimensions/2)`), and preview tile signature covers plugin id, seed,
+     selection height, origin Y and parameter JSON, clearing the cache when
+     any changes. Built-ins implement `preview(ctx)` sharing `generate()`'s
+     world-space column profile; uploaded plugins without `preview()` fall back
+     to a bounded `generate()` sample (`fallback: true`). A pointer pan test
+     moves both axes/starts new tiles, selection drag yields the expected
+     rounded origin, wheel zoom switches from LOD 2 to LOD 1, origin fields
+     update the selection and recenter the preview, custom plugin upload
+     renders a fallback preview, and `terrain-preview.png` records the panel.

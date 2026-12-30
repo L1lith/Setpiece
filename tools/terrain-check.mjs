@@ -10,14 +10,17 @@ import {
   cellular2,
   coerceTerrainParameterValue,
   createTerrainContext,
+  createTerrainPreviewContext,
   createTerrainRng,
   fbm2,
   generateTerrainVolume,
   hash2,
   normalizeTerrainDimensions,
   normalizeTerrainMetadata,
+  normalizeTerrainOrigin,
   normalizeTerrainPlugin,
   perlin2,
+  previewTerrainColumns,
   resolveTerrainParams,
   ridged2,
   terrainPluginSummary,
@@ -151,6 +154,72 @@ check(invalidRejected === 4, `invalid plugin definitions are rejected (${invalid
 check(normalizeTerrainDimensions([0, 9999, -2]) .join(',') === '1,512,1',
   'terrain dimensions clamp to 1..512');
 check(normalizeTerrainDimensions(undefined).join(',') === '64,40,64', 'terrain dimensions default to 64×40×64');
+check(normalizeTerrainOrigin([12, -7, 3.9]).join(',') === '12,-7,3'
+  && normalizeTerrainOrigin([99999999, -99999999, 'bad']).join(',') === '1000000,-1000000,0',
+'terrain origins normalize to clamped world integers');
+const originContext = createTerrainContext({
+  plugin: tempPlugin, seed: 1, dimensions: [8, 4, 6], origin: [10, -5, 20],
+});
+check(originContext.origin.join(',') === '10,-5,20'
+  && originContext.minOrigin.join(',') === '6,-7,17'
+  && originContext.worldX(2) === 8 && originContext.worldY(3) === -4 && originContext.worldZ(5) === 22,
+'terrain context maps local cells through the selected world origin');
+const previewCtx = createTerrainPreviewContext({
+  plugin: tempPlugin,
+  seed: 1,
+  height: 4,
+  width: 4,
+  depth: 3,
+  worldWidth: 8,
+  worldDepth: 6,
+  origin: [10, 0, 20],
+  params: {},
+});
+check(previewCtx.stepX === 2 && previewCtx.stepZ === 2
+  && previewCtx.minX === 6 && previewCtx.minZ === 17
+  && previewCtx.worldX(0) === 6 && previewCtx.worldX(3) === 12
+  && previewCtx.worldZ(0) === 17 && previewCtx.worldZ(2) === 21,
+'terrain preview context samples world columns with a fixed LOD step');
+const previewProbeSamples = await previewTerrainColumns({
+  id: 'preview-probe',
+  name: 'Preview Probe',
+  generate() { return { cells: [] }; },
+  preview(ctx) {
+    const tops = new Float32Array(ctx.width * ctx.depth);
+    const blocks = new Array(ctx.width * ctx.depth);
+    for (let z = 0; z < ctx.depth; z += 1) {
+      for (let x = 0; x < ctx.width; x += 1) {
+        const index = z * ctx.width + x;
+        tops[index] = ctx.worldX(x);
+        blocks[index] = ctx.worldZ(z) === 21 ? '#00ff00' : '#0000ff';
+      }
+    }
+    return { width: ctx.width, depth: ctx.depth, tops, blocks };
+  },
+}, {
+  width: 4, depth: 3, height: 4, origin: [10, 0, 20], worldWidth: 8, worldDepth: 6, seed: 1, params: {},
+});
+check(previewProbeSamples.width === 4 && previewProbeSamples.depth === 3
+  && previewProbeSamples.tops[0] === 6 && previewProbeSamples.tops[3] === 12
+  && previewProbeSamples.blocks[0] === '#0000ff'
+  && previewProbeSamples.blocks[2 * 4 + 1] === '#00ff00',
+'preview() receives world sample coordinates and returns normalized columns');
+const fallbackProbeSamples = await previewTerrainColumns({
+  id: 'fallback-probe',
+  name: 'Fallback Probe',
+  generate(ctx) {
+    const cells = [];
+    for (let z = 0; z < ctx.depth; z += 1) {
+      for (let x = 0; x < ctx.width; x += 1) cells.push({ x, y: 0, z, block: 'minecraft:stone' });
+    }
+    return { cells };
+  },
+}, {
+  width: 4, depth: 3, height: 4, origin: [0, 0, 0], worldWidth: 4, worldDepth: 3, seed: 1, params: {},
+});
+check(fallbackProbeSamples.fallback === true
+  && fallbackProbeSamples.blocks.every((block) => block === 'minecraft:stone'),
+'plugins without preview() still get a bounded generate() preview fallback');
 
 const paletteProbe = normalizeTerrainPlugin({
   id: 'palette-probe',
@@ -221,11 +290,13 @@ check(metadataPath.pluginPath === null && metadataPath.params.a === 1 && !('nest
 const tdPlugin = normalizeTerrainPlugin(terrainDiffusion, { builtin: true });
 const rtgPlugin = normalizeTerrainPlugin(realisticTerrain, { builtin: true });
 check(tdPlugin.id === 'terrain-diffusion' && tdPlugin.name === 'Terrain Diffusion'
-  && tdPlugin.parameters.length === 10 && tdPlugin.builtin === true,
-'Terrain Diffusion built-in plugin descriptor');
+  && tdPlugin.parameters.length === 10 && tdPlugin.builtin === true
+  && typeof tdPlugin.preview === 'function' && terrainPluginSummary(tdPlugin).hasPreview === true,
+'Terrain Diffusion built-in plugin descriptor exposes generate and preview');
 check(rtgPlugin.id === 'realistic-terrain' && rtgPlugin.name === 'Realistic Terrain Generation'
-  && rtgPlugin.parameters.length === 11 && rtgPlugin.builtin === true,
-'Realistic Terrain Generation built-in plugin descriptor');
+  && rtgPlugin.parameters.length === 11 && rtgPlugin.builtin === true
+  && typeof rtgPlugin.preview === 'function' && terrainPluginSummary(rtgPlugin).hasPreview === true,
+'Realistic Terrain Generation built-in plugin descriptor exposes generate and preview');
 const tdContext = createTerrainContext({ plugin: tdPlugin, seed: 7, dimensions: [8, 4, 8] });
 check(tdContext.width === 8 && tdContext.height === 4 && tdContext.depth === 8
   && tdContext.blocks.grass === 'minecraft:grass_block'
@@ -291,13 +362,19 @@ const tdDoc = migrateSceneDocument({
 });
 check(tdDoc.objects[0].terrain?.pluginId === 'terrain-diffusion'
   && tdDoc.objects[0].terrain.seed === 2026
+  && tdDoc.objects[0].terrain.origin.join(',') === '0,0,0'
   && tdDoc.objects[0].terrain.dimensions.join(',') === '48,24,48'
   && tdDoc.objects[0].terrain.params.biomePreset === 'balanced',
-'terrain metadata survives scene migration');
-const tdSerialized = objectToDocument({ ...tdDoc.objects[0], voxel: td1.volume, terrain: tdDoc.objects[0].terrain });
+'terrain metadata (including origin) survives scene migration');
+const tdSerialized = objectToDocument({
+  ...tdDoc.objects[0],
+  voxel: td1.volume,
+  terrain: { ...tdDoc.objects[0].terrain, origin: [12, 4, -8] },
+});
 check(tdSerialized.terrain?.pluginId === 'terrain-diffusion'
-  && tdSerialized.terrain.params.featureScale === 1,
-'terrain metadata is serialized by objectToDocument');
+  && tdSerialized.terrain.params.featureScale === 1
+  && tdSerialized.terrain.origin.join(',') === '12,4,-8',
+'terrain metadata origin is serialized by objectToDocument');
 
 // --- Pure engine: built-in Realistic Terrain Generation plugin --------------
 
@@ -331,6 +408,103 @@ check(rtgBlockCount(rtgStrata, 'minecraft:terracotta') > 0
 check(rtgStrata.volume.cells.some((cell) => rtgStrata.volume.palette[cell.c].includes('terracotta')),
   'mesa strata parameter bands terracotta blocks');
 check(rtgDigest !== tdDigest, 'Terrain Diffusion and Realistic Terrain produce distinct worlds');
+
+// --- Pure engine: world origin, infinite preview alignment and expansion -----
+
+const terrainWorldMap = (generated) => {
+  const [width, height, depth] = generated.volume.dimensions;
+  const [ox, oy, oz] = generated.metadata.origin;
+  const minX = ox - Math.floor(width / 2);
+  const minY = oy - Math.floor(height / 2);
+  const minZ = oz - Math.floor(depth / 2);
+  const map = new Map();
+  for (const cell of generated.volume.cells) {
+    map.set(`${minX + cell.x},${minY + cell.y},${minZ + cell.z}`, generated.volume.palette[cell.c]);
+  }
+  return map;
+};
+const comparePreviewToGenerated = async (plugin, generated) => {
+  const [width, height, depth] = generated.volume.dimensions;
+  const [ox, oy, oz] = generated.metadata.origin;
+  const preview = await previewTerrainColumns(plugin, {
+    width,
+    depth,
+    height,
+    origin: [ox, oy, oz],
+    worldWidth: width,
+    worldDepth: depth,
+    seed: generated.metadata.seed,
+    params: generated.metadata.params,
+  });
+  const minY = oy - Math.floor(height / 2);
+  const tops = new Map();
+  for (const cell of generated.volume.cells) {
+    const key = cell.z * width + cell.x;
+    const worldY = minY + cell.y;
+    const previous = tops.get(key);
+    if (!previous || worldY > previous.y) {
+      tops.set(key, { y: worldY, block: generated.volume.palette[cell.c] });
+    }
+  }
+  let blockMismatch = 0;
+  let topMismatch = 0;
+  for (let index = 0; index < width * depth; index += 1) {
+    const top = tops.get(index);
+    if (!top || top.block !== preview.blocks[index]) blockMismatch += 1;
+    if (!top || Math.abs(preview.tops[index] - top.y) > 0.01) topMismatch += 1;
+  }
+  return { preview, blockMismatch, topMismatch, columns: width * depth };
+};
+
+const tdZero = await generateTerrainVolume(tdPlugin, { dimensions: [28, 18, 28], seed: 2026, params: {} });
+const tdOrigin = await generateTerrainVolume(tdPlugin, {
+  dimensions: [28, 18, 28], seed: 2026, params: {}, origin: [32, 0, -16],
+});
+check(tdOrigin.metadata.origin.join(',') === '32,0,-16'
+  && voxelVolumeDigest(tdOrigin.volume) !== voxelVolumeDigest(tdZero.volume),
+'Terrain Diffusion samples a different world region for a non-zero origin');
+const tdOriginPreview = await comparePreviewToGenerated(tdPlugin, tdOrigin);
+check(tdOriginPreview.preview.fallback === false
+  && tdOriginPreview.blockMismatch === 0 && tdOriginPreview.topMismatch === 0,
+`Terrain Diffusion preview matches its generated world columns at a shifted origin (${tdOriginPreview.blockMismatch} blocks, ${tdOriginPreview.topMismatch} tops)`);
+metrics.terrainDiffusion.previewMismatch = tdOriginPreview.blockMismatch + tdOriginPreview.topMismatch;
+
+const rtgOrigin = await generateTerrainVolume(rtgPlugin, {
+  dimensions: [28, 18, 28], seed: 1337, params: { trees: false }, origin: [32, 0, -16],
+});
+check(rtgOrigin.metadata.origin.join(',') === '32,0,-16'
+  && voxelVolumeDigest(rtgOrigin.volume) !== voxelVolumeDigest(rtgNoTrees.volume),
+'Realistic Terrain samples a different world region for a non-zero origin');
+const rtgOriginPreview = await comparePreviewToGenerated(rtgPlugin, rtgOrigin);
+check(rtgOriginPreview.preview.fallback === false
+  && rtgOriginPreview.blockMismatch === 0 && rtgOriginPreview.topMismatch === 0,
+`Realistic Terrain preview matches its generated world columns at a shifted origin (${rtgOriginPreview.blockMismatch} blocks, ${rtgOriginPreview.topMismatch} tops)`);
+const rtgTreePreview = await previewTerrainColumns(rtgPlugin, {
+  width: 28, depth: 28, height: 18, origin: [32, 0, -16],
+  worldWidth: 28, worldDepth: 28, seed: 1337, params: { trees: true },
+});
+check(rtgTreePreview.blocks.some((block) => block === 'minecraft:oak_leaves'),
+  'Realistic Terrain preview overlays surface tree canopies');
+
+for (const [label, plugin, seed, params] of [
+  ['Terrain Diffusion', tdPlugin, 2026, {}],
+  ['Realistic Terrain', rtgPlugin, 1337, {}],
+]) {
+  const origin = [32, 0, -16];
+  const small = await generateTerrainVolume(plugin, { dimensions: [12, 12, 12], seed, params, origin });
+  const large = await generateTerrainVolume(plugin, { dimensions: [20, 12, 20], seed, params, origin });
+  const smallMap = terrainWorldMap(small);
+  const largeMap = terrainWorldMap(large);
+  let missing = 0;
+  let changed = 0;
+  for (const [key, block] of smallMap) {
+    if (!largeMap.has(key)) missing += 1;
+    else if (largeMap.get(key) !== block) changed += 1;
+  }
+  check(smallMap.size > 500 && largeMap.size > smallMap.size && missing === 0 && changed === 0,
+    `${label} expansion around the same origin preserves every previous world cell (${smallMap.size} -> ${largeMap.size}, ${missing} missing, ${changed} changed)`);
+  metrics[`expansion_${label}`] = { small: smallMap.size, large: largeMap.size, missing, changed };
+}
 
 // --- Browser: Voxel Studio Terrain panel, uploads, undo, snapshots ----------
 
@@ -381,6 +555,31 @@ const waitGenerated = async (pluginId) => {
       && message.includes('Generated');
   }, { timeout: 20000 }, pluginId);
 };
+const waitTerrainPreview = async () => {
+  await wait(120);
+  await page.waitForFunction(() => {
+    const terrain = window.__scene3d.voxelStudioState().terrain;
+    return terrain?.preview?.active === true
+      && terrain.preview.ready === true
+      && terrain.preview.busy === false
+      && terrain.preview.tiles > 0;
+  }, { timeout: 30000 });
+  await wait(80);
+  return page.evaluate(() => window.__scene3d.voxelStudioState().terrain.preview);
+};
+const terrainPreviewPixels = () => page.evaluate(() => {
+  const canvas = document.getElementById('voxel-terrain-preview');
+  if (!canvas) return { hash: 0, colors: 0, width: 0, height: 0 };
+  const data = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+  const colors = new Set();
+  let hash = 2166136261;
+  for (let i = 0; i < data.length; i += 4) {
+    const value = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
+    hash = Math.imul(hash ^ value, 16777619) >>> 0;
+    if (colors.size < 256) colors.add(value);
+  }
+  return { hash, colors: colors.size, width: canvas.width, height: canvas.height };
+});
 
 try {
   await page.goto(`${server.url}/app/scene.html`, { waitUntil: 'load', timeout: 30000 });
@@ -389,13 +588,31 @@ try {
   await wait(700);
   await page.click('[data-voxel-tool="terrain"]');
   await wait(700);
+  await waitTerrainPreview();
+  const initialPreview = await page.evaluate(() => {
+    const terrain = window.__scene3d.voxelStudioState().terrain;
+    return { ...terrain.preview, plugins: terrain.plugins };
+  });
+  const initialPixels = await terrainPreviewPixels();
   const initialPanel = await page.evaluate(() => ({
     options: [...document.querySelectorAll('#voxel-terrain-plugin option')].map((option) => ({
       value: option.value, label: option.textContent,
     })),
     params: document.querySelectorAll('#voxel-terrain-params .voxel-terrain-param').length,
     controls: document.querySelectorAll('#voxel-terrain-params input, #voxel-terrain-params select').length,
-    description: document.getElementById('voxel-terrain-description')?.textContent || '',
+    hasDescriptionElement: Boolean(document.getElementById('voxel-terrain-description')),
+    pluginTitle: document.getElementById('voxel-terrain-plugin')?.title || '',
+    paramTitles: [...document.querySelectorAll('#voxel-terrain-params .voxel-terrain-param')]
+      .slice(0, 4).map((row) => row.title),
+    helpNodes: document.querySelectorAll('.voxel-terrain-help').length,
+    panelHints: document.querySelectorAll('[data-voxel-panel="terrain"] .voxel-hint').length,
+    originInputs: ['x', 'y', 'z'].map((axis) => document.getElementById(`voxel-terrain-origin-${axis}`)?.value ?? ''),
+    previewCanvas: (() => {
+      const canvas = document.getElementById('voxel-terrain-preview');
+      if (!canvas) return null;
+      const rect = canvas.getBoundingClientRect();
+      return { width: rect.width, height: rect.height, backingWidth: canvas.width, backingHeight: canvas.height };
+    })(),
     tabPressed: document.querySelector('[data-voxel-tool="terrain"]')?.getAttribute('aria-pressed'),
     panelHidden: document.querySelector('[data-voxel-panel="terrain"]')?.hidden,
   }));
@@ -403,15 +620,87 @@ try {
     && initialPanel.options.some((option) => option.value === 'realistic-terrain'),
   `Terrain panel lists both built-in generators (${initialPanel.options.map((option) => option.label).join(', ')})`);
   check(initialPanel.params === 10 && initialPanel.controls === 18
-    && initialPanel.description.includes('terrain-diffusion')
+    && !initialPanel.hasDescriptionElement
+    && initialPanel.pluginTitle.includes('terrain-diffusion')
+    && initialPanel.paramTitles.every((title) => title.length > 0)
+    && initialPanel.helpNodes === 0 && initialPanel.panelHints === 0
+    && initialPanel.originInputs.join(',') === '0,0,0'
+    && initialPanel.previewCanvas && initialPanel.previewCanvas.width > 100
+    && initialPanel.previewCanvas.height > 80
     && initialPanel.tabPressed === 'true' && initialPanel.panelHidden === false,
-  `Terrain tab renders the plugin selector, description and 10 parameter rows (${initialPanel.params} rows, ${initialPanel.controls} controls)`);
+  `Terrain tab renders the plugin selector, hover descriptions, origin inputs, preview canvas and 10 parameter rows (${initialPanel.params} rows, ${initialPanel.controls} controls)`);
+  check(initialPreview.plugins.filter((plugin) => plugin.builtin).length === 2
+    && initialPreview.plugins.filter((plugin) => plugin.builtin).every((plugin) => plugin.hasPreview === true)
+    && initialPreview.ready && !initialPreview.fallback && initialPreview.tiles > 0
+    && initialPreview.selection.x === -32 && initialPreview.selection.z === -32
+    && initialPreview.selection.width === 64 && initialPreview.selection.depth === 64
+    && initialPixels.colors > 8,
+  `infinite preview renders live Terrain Diffusion tiles around the selection (${initialPreview.tiles} tiles, ${initialPixels.colors} colours)`);
 
-  // Terrain Diffusion through the real panel controls.
+  // Real pointer panning of the preview map, in both X and Z directions.
+  const canvasBox = await page.evaluate(() => {
+    const rect = document.getElementById('voxel-terrain-preview').getBoundingClientRect();
+    return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+  });
+  await page.mouse.move(canvasBox.x + 16, canvasBox.y + 16);
+  await page.mouse.down();
+  await page.mouse.move(canvasBox.x + 84, canvasBox.y + 60, { steps: 10 });
+  await page.mouse.up();
+  const pannedPreview = await waitTerrainPreview();
+  const pannedPixels = await terrainPreviewPixels();
+  check(pannedPreview.center[0] < -20 && pannedPreview.center[1] < -15
+    && pannedPixels.hash !== initialPixels.hash && pannedPreview.tiles > initialPreview.tiles,
+  `dragging the map pans X and Z and loads new terrain tiles (center ${pannedPreview.center.map((v) => v.toFixed(1)).join(', ')}, ${pannedPreview.tiles} tiles)`);
+
+  // Center the map, then drag the selection box to move the origin.
+  await page.click('#voxel-terrain-center');
+  await wait(180);
+  const canvasCenterX = canvasBox.x + canvasBox.width / 2;
+  const canvasCenterY = canvasBox.y + canvasBox.height / 2;
+  await page.mouse.move(canvasCenterX, canvasCenterY);
+  await page.mouse.down();
+  await page.mouse.move(canvasCenterX + 46, canvasCenterY + 23, { steps: 6 });
+  await page.mouse.up();
+  await wait(180);
+  const draggedSelection = await page.evaluate(() => ({
+    terrain: window.__scene3d.voxelStudioState().terrain,
+    inputs: ['x', 'y', 'z'].map((axis) => document.getElementById(`voxel-terrain-origin-${axis}`)?.value ?? ''),
+  }));
+  check(draggedSelection.terrain.origin[0] >= 35 && draggedSelection.terrain.origin[0] <= 45
+    && draggedSelection.terrain.origin[2] >= 15 && draggedSelection.terrain.origin[2] <= 25
+    && draggedSelection.terrain.origin[1] === 0
+    && draggedSelection.inputs.join(',') === draggedSelection.terrain.origin.join(','),
+  `dragging the selection moves the world origin and syncs the X/Y/Z inputs (${draggedSelection.inputs.join(', ')})`);
+
+  // Wheel zoom changes LOD and reloads the preview.
+  await page.mouse.move(canvasCenterX, canvasCenterY);
+  await page.mouse.wheel({ deltaY: -400 });
+  const zoomedPreview = await waitTerrainPreview();
+  check(zoomedPreview.zoom > 1.5 && zoomedPreview.lod === 1,
+    `wheel zoom raises scale and switches to the fine preview LOD (${zoomedPreview.zoom.toFixed(2)}x, lod ${zoomedPreview.lod})`);
+
+  // Terrain Diffusion through the real panel controls, with an explicit origin.
+  await setField('voxel-terrain-origin-x', 64);
+  await setField('voxel-terrain-origin-y', 0);
+  await setField('voxel-terrain-origin-z', -32);
   await setField('voxel-terrain-width', 56);
   await setField('voxel-terrain-height', 32);
   await setField('voxel-terrain-depth', 56);
   await setField('voxel-terrain-seed', 2026);
+  const selectedPreview = await waitTerrainPreview();
+  check(selectedPreview.center[0] === 64 && selectedPreview.center[1] === -32
+    && selectedPreview.selection.centerX === 64 && selectedPreview.selection.centerZ === -32
+    && selectedPreview.selection.width === 56 && selectedPreview.selection.depth === 56
+    && selectedPreview.fallback === false,
+  `origin and size inputs reposition the selection and recenter the world preview (${selectedPreview.selection.x},${selectedPreview.selection.z})`);
+  const tdSelectedPixels = await terrainPreviewPixels();
+  {
+    const clip = await page.evaluate(() => {
+      const rect = document.getElementById('voxel-panel').getBoundingClientRect();
+      return { x: Math.max(0, rect.x - 8), y: Math.max(0, rect.y - 8), width: rect.width + 16, height: rect.height + 16 };
+    });
+    await page.screenshot({ path: join(OUT, 'terrain-preview.png'), clip, timeout: 30000 });
+  }
   await page.click('#voxel-terrain-generate');
   await waitGenerated('terrain-diffusion');
   const tdBrowser = await page.evaluate(() => {
@@ -428,13 +717,18 @@ try {
     && tdBrowser.voxel.cells > 10000
     && tdBrowser.terrain?.pluginId === 'terrain-diffusion'
     && tdBrowser.terrain.seed === 2026
+    && tdBrowser.terrain.origin.join(',') === '64,0,-32'
     && tdBrowser.terrain.params.biomePreset === 'balanced'
     && tdBrowser.swatches === tdBrowser.voxel.palette,
-  `Generate button creates Terrain Diffusion voxels and metadata (${tdBrowser.voxel.cells} cells, ${tdBrowser.swatches} palette swatches)`);
+  `Generate button creates Terrain Diffusion voxels and metadata at the selected origin (${tdBrowser.voxel.cells} cells, origin ${tdBrowser.terrain.origin.join(',')})`);
   check(tdBrowser.status.includes('Generated 56×32×56')
+    && tdBrowser.status.includes('@ 64,0,-32')
     && tdBrowser.studio.last?.pluginId === 'terrain-diffusion'
+    && tdBrowser.studio.last?.origin?.join(',') === '64,0,-32'
+    && tdBrowser.studio.preview?.selection?.centerX === 64
+    && tdBrowser.studio.preview?.selection?.centerZ === -32
     && typeof tdBrowser.studio.last.digest === 'string',
-  'Terrain panel reports generated dimensions, cells and timing');
+  'Terrain panel reports generated dimensions, origin, cells, timing and keeps the preview selection');
 
   // One undo restores the blank volume; redo restores the generated terrain.
   await page.click('#voxel-undo');
@@ -455,28 +749,45 @@ try {
   check(afterRedo.voxel.dimensions.join(',') === '56,32,56'
     && afterRedo.voxel.cells === tdBrowser.voxel.cells
     && afterRedo.terrain.pluginId === 'terrain-diffusion'
+    && afterRedo.terrain.origin.join(',') === '64,0,-32'
     && afterRedo.swatches === tdBrowser.voxel.palette,
-  'Voxel Studio redo restores the generated volume, metadata and palette in one step');
+  'Voxel Studio redo restores the generated volume, origin metadata and palette in one step');
   await page.click('#voxel-render-rendered');
   await wait(1500);
   await page.screenshot({ path: join(OUT, 'terrain-diffusion.png'), timeout: 30000 });
 
   // Realistic Terrain Generation through the panel.
   await page.select('#voxel-terrain-plugin', 'realistic-terrain');
-  await wait(250);
+  const rtgPreview = await waitTerrainPreview();
   const rtgControls = await page.evaluate(() => ({
     rows: document.querySelectorAll('#voxel-terrain-params .voxel-terrain-param').length,
     controls: document.querySelectorAll('#voxel-terrain-params input, #voxel-terrain-params select').length,
     checks: document.querySelectorAll('#voxel-terrain-params input[type="checkbox"]').length,
-    description: document.getElementById('voxel-terrain-description')?.textContent || '',
+    pluginTitle: document.getElementById('voxel-terrain-plugin')?.title || '',
+    previewHash: (() => {
+      const canvas = document.getElementById('voxel-terrain-preview');
+      const data = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+      let hash = 2166136261;
+      for (let i = 0; i < data.length; i += 4) {
+        hash = Math.imul(hash ^ ((data[i] << 16) | (data[i + 1] << 8) | data[i + 2]), 16777619) >>> 0;
+      }
+      return hash;
+    })(),
   }));
   check(rtgControls.rows === 11 && rtgControls.controls === 20 && rtgControls.checks === 2
-    && rtgControls.description.includes('Realistic Terrain'),
-  `switching to Realistic Terrain redraws its 11 parameter rows (${rtgControls.rows} rows, ${rtgControls.controls} controls)`);
+    && rtgControls.pluginTitle.includes('Realistic Terrain'),
+  `switching to Realistic Terrain redraws its 11 parameter rows and hover description (${rtgControls.rows} rows, ${rtgControls.controls} controls)`);
+  check(rtgPreview.ready && !rtgPreview.fallback && rtgPreview.signature.startsWith('realistic-terrain|')
+    && rtgControls.previewHash !== tdSelectedPixels.hash,
+  'Realistic Terrain renders a live preview map distinct from Terrain Diffusion');
+  await setField('voxel-terrain-origin-x', -40);
+  await setField('voxel-terrain-origin-y', 4);
+  await setField('voxel-terrain-origin-z', 48);
   await setField('voxel-terrain-width', 56);
   await setField('voxel-terrain-height', 28);
   await setField('voxel-terrain-depth', 56);
-  await setField('voxel-terrain-seed', 42);
+  await setField('voxel-terrain-seed', 1);
+  await waitTerrainPreview();
   await page.click('#voxel-terrain-generate');
   await waitGenerated('realistic-terrain');
   const rtgBrowser = await page.evaluate(() => {
@@ -484,11 +795,13 @@ try {
     return { terrain: object.terrain, voxel: object.voxel, status: document.getElementById('voxel-terrain-status')?.textContent || '' };
   });
   check(rtgBrowser.terrain?.pluginId === 'realistic-terrain'
-    && rtgBrowser.terrain.seed === 42
+    && rtgBrowser.terrain.seed === 1
+    && rtgBrowser.terrain.origin.join(',') === '-40,4,48'
     && rtgBrowser.terrain.params.trees === true
     && rtgBrowser.terrain.params.strata === true
-    && rtgBrowser.voxel.dimensions.join(',') === '56,28,56',
-  'Realistic Terrain panel generation stores seed, dimensions and defaults');
+    && rtgBrowser.voxel.dimensions.join(',') === '56,28,56'
+    && rtgBrowser.voxel.cells > 0,
+  'Realistic Terrain panel generation stores seed, dimensions, defaults and a vertical origin');
   await wait(1300);
   await page.screenshot({ path: join(OUT, 'realistic-terrain.png'), timeout: 30000 });
 
@@ -518,7 +831,14 @@ try {
   check(importedPlugin.plugins.some((plugin) => plugin.id === 'my-terrain'
     && plugin.builtin === false && plugin.path === 'scripts/terrain/my-terrain.js'),
   'uploaded plugin file is stored under scripts/terrain/');
+  const customPreview = await waitTerrainPreview();
+  const customPreviewPixels = await terrainPreviewPixels();
+  check(customPreview.fallback === true && customPreview.ready && customPreviewPixels.colors > 2,
+    `a custom plugin without preview() still gets a live map preview (${customPreviewPixels.colors} colours, fallback ${customPreview.fallback})`);
 
+  await setField('voxel-terrain-origin-x', 8);
+  await setField('voxel-terrain-origin-y', 0);
+  await setField('voxel-terrain-origin-z', -8);
   await setField('voxel-terrain-width', 12);
   await setField('voxel-terrain-height', 10);
   await setField('voxel-terrain-depth', 12);
@@ -537,6 +857,7 @@ try {
       terrain: object.terrain,
       voxel: object.voxel,
       last: state.last,
+      origin: state.origin,
       status: document.getElementById('voxel-terrain-status')?.textContent || '',
     };
   });
@@ -544,14 +865,17 @@ try {
     && customResult.voxel.palette === 2 && customResult.voxel.faces > 0,
   `custom plugin generated its checker volume (${customResult.voxel.cells} cells, ${customResult.voxel.palette} palette)`);
   check(customResult.terrain?.pluginId === 'my-terrain'
+    && customResult.terrain.origin.join(',') === '8,0,-8'
     && customResult.terrain.params.height === 4
     && customResult.terrain.params.mode === 'checker'
     && customResult.terrain.params.stripe === '#00ffcc'
     && customResult.terrain.params.slope === 0.75
     && customResult.terrain.pluginPath === 'scripts/terrain/my-terrain.js'
+    && customResult.origin.join(',') === '8,0,-8'
     && customResult.last?.elapsedMs >= 0
-    && customResult.status.includes('Generated 12×10×12'),
-  'custom plugin parameters, path and result metadata survive the panel flow');
+    && customResult.status.includes('Generated 12×10×12')
+    && customResult.status.includes('@ 8,0,-8'),
+  'custom plugin parameters, origin, path and result metadata survive the panel flow');
   await wait(800);
   await page.screenshot({ path: join(OUT, 'custom-plugin.png'), timeout: 30000 });
 
@@ -560,8 +884,9 @@ try {
   const snapshot = await page.evaluate(() => window.__scene3d.sceneSnapshot());
   check(snapshot.files.some((file) => file.src === 'scripts/terrain/my-terrain.js'),
     'scene snapshot includes the uploaded terrain plugin script file');
-  check(snapshot.doc.objects.find((entry) => entry.kind === 'voxel')?.terrain?.pluginId === 'my-terrain',
-    'scene snapshot scene.json includes voxel terrain metadata');
+  check(snapshot.doc.objects.find((entry) => entry.kind === 'voxel')?.terrain?.pluginId === 'my-terrain'
+    && snapshot.doc.objects.find((entry) => entry.kind === 'voxel')?.terrain?.origin?.join(',') === '8,0,-8',
+  'scene snapshot scene.json includes voxel terrain metadata and origin');
   const encoder = new TextEncoder();
   const helperSource = 'export const helperBlock = "minecraft:emerald_block";\n';
   const relativeSource = `import { helperBlock } from './lib/helper.js';

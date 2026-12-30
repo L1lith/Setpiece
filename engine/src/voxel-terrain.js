@@ -16,6 +16,8 @@ export const TERRAIN_MAX_DIMENSION = 512;
 // because a sparse platform at max dimensions stays cheap.
 export const TERRAIN_MAX_GRID_CELLS = 2_000_000;
 export const TERRAIN_MAX_OUTPUT_CELLS = 1_000_000;
+export const TERRAIN_MAX_ORIGIN = 1_000_000;
+export const TERRAIN_PREVIEW_MAX_SAMPLES = 128;
 export const TERRAIN_DEFAULT_DIMENSIONS = Object.freeze([64, 40, 64]);
 export const TERRAIN_PARAMETER_TYPES = Object.freeze(['number', 'range', 'select', 'checkbox', 'color', 'text']);
 
@@ -73,6 +75,16 @@ export function normalizeTerrainSeed(value) {
   const number = Number(value);
   if (!Number.isFinite(number)) return 0;
   return Math.trunc(number) >>> 0;
+}
+
+/** Normalize a world-space terrain origin (centre of the generated volume). */
+export function normalizeTerrainOrigin(origin, fallback = [0, 0, 0]) {
+  const source = Array.isArray(origin) ? origin : fallback;
+  return [0, 1, 2].map((axis) => {
+    const number = Math.trunc(Number(source?.[axis]));
+    if (!Number.isFinite(number)) return fallback[axis] || 0;
+    return clampNumber(number, -TERRAIN_MAX_ORIGIN, TERRAIN_MAX_ORIGIN);
+  });
 }
 
 function mix32(value) {
@@ -490,6 +502,7 @@ export function normalizeTerrainPlugin(raw, {
     parameters,
     generate: raw.generate.bind(raw),
   };
+  if (typeof raw.preview === 'function') normalized.preview = raw.preview.bind(raw);
   normalized.defaults = resolveTerrainParams(normalized);
   return normalized;
 }
@@ -505,6 +518,7 @@ export function terrainPluginSummary(plugin) {
     version: plugin.version || '',
     builtin: plugin.builtin === true,
     path: plugin.path || '',
+    hasPreview: typeof plugin.preview === 'function',
     parameters: (plugin.parameters || []).map((def) => ({ ...def, options: def.options?.map((option) => ({ ...option })) })),
     defaults: { ...(plugin.defaults || {}) },
   };
@@ -529,10 +543,22 @@ export function assertTerrainGrid(dimensions, { maxGridCells = TERRAIN_MAX_GRID_
   return cells;
 }
 
-export function createTerrainContext({ plugin, seed = 0, dimensions = TERRAIN_DEFAULT_DIMENSIONS, params = {} } = {}) {
+export function createTerrainContext({
+  plugin,
+  seed = 0,
+  dimensions = TERRAIN_DEFAULT_DIMENSIONS,
+  params = {},
+  origin = [0, 0, 0],
+} = {}) {
   const normalizedSeed = normalizeTerrainSeed(seed);
   const dims = normalizeTerrainDimensions(dimensions);
   const [width, height, depth] = dims;
+  const center = normalizeTerrainOrigin(origin);
+  const minOrigin = [
+    center[0] - Math.floor(width / 2),
+    center[1] - Math.floor(height / 2),
+    center[2] - Math.floor(depth / 2),
+  ];
   const seedFor = (salt = 0) => seedForSalt(normalizedSeed, salt);
   const resolvedParams = resolveTerrainParams(plugin, params);
   return {
@@ -542,6 +568,14 @@ export function createTerrainContext({ plugin, seed = 0, dimensions = TERRAIN_DE
     height,
     depth,
     dimensions: dims.slice(),
+    origin: center.slice(),
+    minOrigin: minOrigin.slice(),
+    // Local volume indices map to integers in world/terrain space. Origin is the
+    // centre of the volume so a centred voxel mesh and the sampled world region
+    // share one coordinate system.
+    worldX(x) { return minOrigin[0] + x; },
+    worldY(y) { return minOrigin[1] + y; },
+    worldZ(z) { return minOrigin[2] + z; },
     params: resolvedParams,
     maxCells: TERRAIN_MAX_OUTPUT_CELLS,
     maxDimension: TERRAIN_MAX_DIMENSION,
@@ -572,6 +606,204 @@ export function createTerrainContext({ plugin, seed = 0, dimensions = TERRAIN_DE
     },
     rng(salt = 0) { return createTerrainRng(seedFor(salt)); },
   };
+}
+
+/**
+ * Context for a synchronous top-down preview tile. A plugin's optional
+ * preview(ctx) samples world columns at `ctx.worldX(x)` / `ctx.worldZ(z)`
+ * (cell coordinates of each sample) using the same world-space functions as
+ * generate(). `height` is the requested volume height (vertical scale), while
+ * `origin` is the tile centre.
+ */
+export function createTerrainPreviewContext({
+  plugin,
+  seed = 0,
+  height = TERRAIN_DEFAULT_DIMENSIONS[1],
+  width,
+  depth,
+  worldWidth,
+  worldDepth,
+  origin = [0, 0, 0],
+  params = {},
+} = {}) {
+  const sampleWidth = clampNumber(Math.trunc(Number(width)) || 1, 1, TERRAIN_PREVIEW_MAX_SAMPLES);
+  const sampleDepth = clampNumber(Math.trunc(Number(depth)) || 1, 1, TERRAIN_PREVIEW_MAX_SAMPLES);
+  const vertical = clampNumber(Math.trunc(Number(height)) || TERRAIN_DEFAULT_DIMENSIONS[1], 1, TERRAIN_MAX_DIMENSION);
+  const spanX = Number.isFinite(Number(worldWidth)) && Number(worldWidth) > 0
+    ? Number(worldWidth)
+    : sampleWidth;
+  const spanZ = Number.isFinite(Number(worldDepth)) && Number(worldDepth) > 0
+    ? Number(worldDepth)
+    : sampleDepth;
+  const base = createTerrainContext({
+    plugin,
+    seed,
+    dimensions: [sampleWidth, vertical, sampleDepth],
+    params,
+    origin,
+  });
+  const stepX = spanX / sampleWidth;
+  const stepZ = spanZ / sampleDepth;
+  const minX = base.origin[0] - Math.floor(spanX / 2);
+  const minZ = base.origin[2] - Math.floor(spanZ / 2);
+  return {
+    ...base,
+    height: vertical,
+    worldWidth: spanX,
+    worldDepth: spanZ,
+    stepX,
+    stepZ,
+    minX,
+    minZ,
+    maxX: minX + spanX - stepX,
+    maxZ: minZ + spanZ - stepZ,
+    worldX(x) { return minX + x * stepX; },
+    worldZ(z) { return minZ + z * stepZ; },
+  };
+}
+
+function normalizePreviewColumns(raw, width, depth) {
+  if (Array.isArray(raw)) raw = { blocks: raw };
+  if (!raw || typeof raw !== 'object') throw new Error('terrain preview must return { tops, blocks }');
+  let outWidth = raw.width == null ? width : Math.trunc(Number(raw.width));
+  let outDepth = raw.depth == null ? depth : Math.trunc(Number(raw.depth));
+  if (!Number.isFinite(outWidth) || !Number.isFinite(outDepth) || outWidth < 1 || outDepth < 1) {
+    throw new Error('terrain preview returned invalid dimensions');
+  }
+  if (outWidth * outDepth > TERRAIN_PREVIEW_MAX_SAMPLES * TERRAIN_PREVIEW_MAX_SAMPLES) {
+    throw new Error('terrain preview returned too many samples');
+  }
+  const count = outWidth * outDepth;
+  const tops = new Float32Array(count);
+  const blocks = new Array(count);
+  if (Array.isArray(raw.columns)) {
+    for (let index = 0; index < raw.columns.length; index += 1) {
+      const column = raw.columns[index];
+      if (!column || typeof column !== 'object') continue;
+      const x = Math.trunc(Number(column.x));
+      const z = Math.trunc(Number(column.z));
+      if (!Number.isInteger(x) || !Number.isInteger(z) || x < 0 || z < 0 || x >= outWidth || z >= outDepth) continue;
+      const slot = z * outWidth + x;
+      const top = Number(column.top ?? column.height ?? column.y ?? 0);
+      tops[slot] = Number.isFinite(top) ? top : 0;
+      blocks[slot] = String(column.block ?? column.color ?? '#7c7c7c');
+    }
+  } else {
+    const sourceTops = raw.tops ?? raw.heights;
+    if (!sourceTops || sourceTops.length !== count || !raw.blocks || raw.blocks.length !== count) {
+      throw new Error(`terrain preview must return ${outWidth * outDepth} tops and blocks`);
+    }
+    for (let index = 0; index < count; index += 1) {
+      const top = Number(sourceTops[index]);
+      tops[index] = Number.isFinite(top) ? top : 0;
+      blocks[index] = String(raw.blocks[index] ?? '#7c7c7c');
+    }
+  }
+  return { width: outWidth, depth: outDepth, tops, blocks, fallback: false };
+}
+
+async function fallbackTerrainPreview(plugin, {
+  width, depth, height, origin, seed, params,
+}) {
+  // A plugin without preview() still gets a live map, sampled from its real
+  // generate() output at a bounded resolution. Built-ins implement preview()
+  // to keep panning exact and fast.
+  const fw = clampNumber(Math.min(width, 48), 1, TERRAIN_PREVIEW_MAX_SAMPLES);
+  const fd = clampNumber(Math.min(depth, 48), 1, TERRAIN_PREVIEW_MAX_SAMPLES);
+  const generated = await generateTerrainVolume(plugin, {
+    dimensions: [fw, height, fd],
+    origin,
+    seed,
+    params,
+  });
+  const [vw, vh, vd] = generated.volume.dimensions;
+  const palette = generated.volume.palette;
+  const topsWorld = new Float32Array(vw * vd);
+  const blockIds = new Array(vw * vd).fill(palette[0] || '#7c7c7c');
+  for (let i = 0; i < topsWorld.length; i += 1) topsWorld[i] = -Infinity;
+  const minWorldY = generated.metadata.origin[1] - Math.floor(vh / 2);
+  for (const cell of generated.volume.cells) {
+    const slot = cell.z * vw + cell.x;
+    const worldY = minWorldY + cell.y;
+    if (worldY >= topsWorld[slot]) {
+      topsWorld[slot] = worldY;
+      blockIds[slot] = palette[cell.c];
+    }
+  }
+  const fallbackTops = new Float32Array(fw * fd);
+  const fallbackBlocks = new Array(fw * fd);
+  for (let z = 0; z < fd; z += 1) {
+    for (let x = 0; x < fw; x += 1) {
+      const slot = z * fw + x;
+      const top = Number.isFinite(topsWorld[slot]) ? topsWorld[slot] : minWorldY + Math.floor(vh / 2);
+      fallbackTops[slot] = top;
+      fallbackBlocks[slot] = blockIds[slot];
+    }
+  }
+  const tops = new Float32Array(width * depth);
+  const blocks = new Array(width * depth);
+  for (let z = 0; z < depth; z += 1) {
+    const sz = clampNumber(Math.floor(((z + 0.5) / depth) * fd), 0, fd - 1);
+    for (let x = 0; x < width; x += 1) {
+      const sx = clampNumber(Math.floor(((x + 0.5) / width) * fw), 0, fw - 1);
+      const sourceSlot = sz * fw + sx;
+      tops[z * width + x] = fallbackTops[sourceSlot];
+      blocks[z * width + x] = fallbackBlocks[sourceSlot];
+    }
+  }
+  return { width, depth, tops, blocks, fallback: true };
+}
+
+/**
+ * Sample a top-down terrain preview tile. Built-in plugins use their preview()
+ * hook; other plugins fall back to a bounded generate() sample so uploaded
+ * plugins still work. `tops` are world Y heights and `blocks` are block ids.
+ */
+export async function previewTerrainColumns(rawPlugin, {
+  width,
+  depth,
+  height = TERRAIN_DEFAULT_DIMENSIONS[1],
+  origin = [0, 0, 0],
+  worldWidth,
+  worldDepth,
+  seed = 0,
+  params = {},
+} = {}) {
+  if (!rawPlugin) throw new Error('terrain plugin is missing');
+  const plugin = rawPlugin.normalized === true ? rawPlugin : normalizeTerrainPlugin(rawPlugin);
+  const sampleWidth = clampNumber(Math.trunc(Number(width)) || 1, 1, TERRAIN_PREVIEW_MAX_SAMPLES);
+  const sampleDepth = clampNumber(Math.trunc(Number(depth)) || 1, 1, TERRAIN_PREVIEW_MAX_SAMPLES);
+  const vertical = clampNumber(Math.trunc(Number(height)) || TERRAIN_DEFAULT_DIMENSIONS[1], 1, TERRAIN_MAX_DIMENSION);
+  const spanX = Number.isFinite(Number(worldWidth)) && Number(worldWidth) > 0 ? Number(worldWidth) : sampleWidth;
+  const spanZ = Number.isFinite(Number(worldDepth)) && Number(worldDepth) > 0 ? Number(worldDepth) : sampleDepth;
+  const normalizedSeed = normalizeTerrainSeed(seed);
+  const resolvedParams = resolveTerrainParams(plugin, params);
+  const tileOrigin = normalizeTerrainOrigin(origin);
+  if (typeof plugin.preview === 'function') {
+    const ctx = createTerrainPreviewContext({
+      plugin,
+      seed: normalizedSeed,
+      height: vertical,
+      width: sampleWidth,
+      depth: sampleDepth,
+      worldWidth: spanX,
+      worldDepth: spanZ,
+      origin: tileOrigin,
+      params: resolvedParams,
+    });
+    const raw = await plugin.preview(ctx);
+    return normalizePreviewColumns(raw, sampleWidth, sampleDepth);
+  }
+  return fallbackTerrainPreview(plugin, {
+    width: sampleWidth,
+    depth: sampleDepth,
+    height: vertical,
+    origin: tileOrigin,
+    worldWidth: spanX,
+    worldDepth: spanZ,
+    seed: normalizedSeed,
+    params: resolvedParams,
+  });
 }
 
 function packCellKey(x, y, z, dims) {
@@ -611,6 +843,7 @@ export function normalizeTerrainMetadata(raw) {
     pluginPath,
     builtin: raw.builtin === true,
     seed: normalizeTerrainSeed(raw.seed),
+    origin: normalizeTerrainOrigin(raw.origin),
     dimensions: dims,
     params: sanitizeParamsForMetadata(raw.params),
   };
@@ -625,14 +858,22 @@ export async function generateTerrainVolume(rawPlugin, {
   dimensions = TERRAIN_DEFAULT_DIMENSIONS,
   seed = 0,
   params = {},
+  origin = [0, 0, 0],
 } = {}) {
   if (!rawPlugin) throw new Error('terrain plugin is missing');
   const plugin = rawPlugin.normalized === true ? rawPlugin : normalizeTerrainPlugin(rawPlugin);
   const requestedDims = normalizeTerrainDimensions(dimensions);
   assertTerrainGrid(requestedDims);
   const normalizedSeed = normalizeTerrainSeed(seed);
+  const normalizedOrigin = normalizeTerrainOrigin(origin);
   const resolvedParams = resolveTerrainParams(plugin, params);
-  const ctx = createTerrainContext({ plugin, seed: normalizedSeed, dimensions: requestedDims, params: resolvedParams });
+  const ctx = createTerrainContext({
+    plugin,
+    seed: normalizedSeed,
+    dimensions: requestedDims,
+    params: resolvedParams,
+    origin: normalizedOrigin,
+  });
   let raw = await plugin.generate(ctx);
   if (Array.isArray(raw)) raw = { cells: raw };
   if (!raw || typeof raw !== 'object' || !Array.isArray(raw.cells)) {
@@ -714,6 +955,7 @@ export async function generateTerrainVolume(rawPlugin, {
     pluginPath: plugin.builtin ? null : plugin.path || null,
     builtin: plugin.builtin === true,
     seed: normalizedSeed,
+    origin: normalizedOrigin,
     dimensions: resultDims,
     params: resolveTerrainParams(plugin, resolvedParams),
   });
@@ -723,6 +965,7 @@ export async function generateTerrainVolume(rawPlugin, {
     stats: {
       pluginId: plugin.id,
       pluginName: plugin.name,
+      origin: normalizedOrigin.slice(),
       dimensions: resultDims.slice(),
       cells: cells.length,
       palette: palette.length,

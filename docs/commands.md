@@ -50,7 +50,7 @@ node tools/raytrace-check.mjs                  # packed raytrace volume + DDA re
 node tools/shader-pack-check.mjs               # upload/persist addon pack, voxel lighting/raytracing
 node tools/voxel-check.mjs                     # voxel import, mesh, pick, collision, parity
 node tools/voxel-edit-check.mjs               # Voxel Studio: shapes, slabs, slopes, brushes, undo
-node tools/terrain-check.mjs                 # terrain plugin API, built-ins, uploads, generated volumes
+node tools/terrain-check.mjs                 # terrain plugin API, infinite preview/origin, built-ins, uploads
 node tools/demo-check.mjs                      # /demo and /play startup paths, slice gameplay
 node tools/video-encode.mjs clip.zip out.webm --fps=30  # external ffmpeg encode fallback
 npm run build:graph                           # rebuild the committed Rete bundle
