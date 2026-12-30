@@ -990,7 +990,7 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      (54 programs across the BSL/Solas smoke test; 11 draw calls each in the
      scene editor), and both produce visible lit logo and voxel frames; those
      archives stay under ignored `out/shader-packs/` and are never committed.
-     `tools/shader-pack-check.mjs` (61 assertions) generates a synthetic
+     `tools/shader-pack-check.mjs` (62 assertions) generates a synthetic
      OptiFine-style pack, uploads it through the real `#world-shader-pack-file`
      input, verifies the conditional pass chain, saves the `application/zip`
      asset into `scene.json` + `assets/` and reloads it, and confirms the
@@ -1107,7 +1107,7 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      `setDayNight()/dayNightState()`. Scrub to 18:00 on a grass platform to see
      warm twilight, to 00:00 for a dark moonlit scene, and to 09:00/15:00 for
      direct sunlight on side faces; a sunlit top at noon is daylight, not
-     emission. `tools/shader-pack-check.mjs` (61 assertions) covers the
+     emission. `tools/shader-pack-check.mjs` (62 assertions) covers the
      evaluator's four key times, scrubber labels, pack uniform/sky change,
      automatic advancement, Freeze stopping it, and project round-trip;
      `tools/voxel-light-check.mjs` pins the grouped-flag regression.
@@ -1266,7 +1266,7 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      `refreshTerrainPlugins`, `importTerrainPluginFile`/`Text`,
      `generateVoxelTerrain`, `previewVoxelTerrain`,
      `previewVoxelTerrainInWorld`, `commitTerrainLivePreview` and
-     `terrainLivePreviewState`. `tools/terrain-check.mjs` (95 assertions) covers
+     `terrainLivePreviewState`. `tools/terrain-check.mjs` (97 assertions) covers
      the contract, origin/preview parity, tinted map colours and raised limits,
      both built-ins, hover descriptions, pointer pan/selection/corner-resize/zoom,
      live world updates, origin commit, UI undo/redo and palette refresh, custom
@@ -1349,7 +1349,7 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      resolving, and `restoreHistorySnapshot` reschedules for voxel scenes.
      `terrain-check` asserts `loading === false` with sand/terracotta/water
      refs after Terrain Diffusion and leaves/log/sand refs after Realistic
-     Terrain (95 assertions), and the rendered screenshots show textured
+     Terrain (97 assertions), and the rendered screenshots show textured
      leaves, bark and sand.
 
 248. **Terrain edits live-update the world view; Generate commits, limits and
@@ -1366,14 +1366,53 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      debounced (120 ms) single-flight `previewVoxelTerrainInWorld` that applies
      the volume without history or dirty state and reframes only on first
      preview/dimension change; `terrainLivePreviewState` exposes the session.
-     Generate (or switching away from the Terrain tool) commits the live
-     session in one undo step from the captured base snapshot, and
-     `restoreHistorySnapshot` cancels in-flight previews. Limits are raised
-     from 2M-grid/1M-output to 16M-grid/4M-output (512 per axis, light field
-     cap 8M): measured Realistic Terrain generates 192×64×192 (2.36M grid,
-     1.32M cells) in ~0.53 s raw/0.63 s normalized and meshes its 74,125
-     visible faces in ~0.53 s in Node; 256×64×256 (4.19M grid, 2.38M cells)
-     takes ~0.79 s raw at ~244 MB heap. `terrain-check` (95 assertions) covers
+     Entering the Terrain tool on a blank/uncommitted voxel schedules that
+     first live preview immediately after the plugin list resolves (previously
+     the world stayed blank until a field was edited). Generate (or switching
+     away from the Terrain tool) commits the live session in one undo step
+     from the captured base snapshot, and `restoreHistorySnapshot` cancels
+     in-flight previews. Limits are raised from 2M-grid/1M-output to
+     16M-grid/4M-output (512 per axis, light field cap 8M): measured Realistic
+     Terrain generates 192×64×192 (2.36M grid, 1.32M cells) in ~0.53 s
+     raw/0.63 s normalized and meshes its 74,125 visible faces in ~0.53 s in
+     Node; 256×64×256 (4.19M grid, 2.38M cells) takes ~0.79 s raw at ~244 MB
+     heap. `terrain-check` (97 assertions) covers the automatic first preview,
      tinted preview colours, pan origin following, corner resize, live world
      updates before Generate, one-step undo of the live session and the raised
      limits, with `terrain-live.png` recording the live-preview panel.
+
+249. **Large packed/fisheye voxel worlds shade correctly and hold their frame
+     budget.** Three measured causes of the "large world + fisheye, 2-3 fps,
+     no shading in fisheye" report were fixed together:
+     - **Fisheye had no directional light.** `renderWebGL2Retained` bypasses
+       the rectilinear shader-pack renderer for fisheye cameras, leaving the
+       retained lit path with only authored lights; the demo scene had none, so
+       fisheye was ambient-only flat colour. `engine/src/lighting.js` now owns
+       `SUN_PATH_ROTATION = -40` and `dayNightSunState(timeTicks)` (the Iris/BSL
+       sun-path formula already used by `shader-pack-gl.js`), and when a shader
+       pack is enabled the standard lit path receives `extraLights` from
+       `dayNightSunLightSpecs`: a sun (or moon) plus an opposite-horizontal sky
+       fill so shadowed voxel risers stay readable instead of black. Day/night
+       scrubbing now changes fisheye brightness (`shader-pack-check`: 62
+       assertions; noon mean 40.3 vs midnight 36.4, MAE 3.89 on a voxel with no
+       authored lights).
+     - **Emitter collection scanned every cell every call.** `measure()` and
+       every render call `currentLightingFrame()`; `collectVoxelEmitters` ran
+       `voxelBlockLightInfo` per cell, costing ~650 ms/call on the operator's
+       706,511-cell demo (`measure()` probe: 650 ms -> 0.5 ms). It now checks
+       the palette's compiled `lightEmission` first (terrain palettes usually
+       have none, so the cell loop is skipped) and caches emitting positions in
+       a `WeakMap` keyed per volume by block-table signature, cell size and
+       display matrix, distance-sorting a capped list per eye.
+     - **Fisheye cube faces and voxel preview scale were fixed-cost.**
+       `runtime/backend-webgl2.js` sized every cube face at 0.75×min(w,h)
+       (675 px faces at 900 px height, ~8× the output solid angle). Faces are
+       now sized to the lens angular density: `radius * (PI/2) / rimAngle`
+       where `rimAngle = A + warp * (PI - A)`, clamped 128-1024 and multiplied
+       by `sqrt(renderScale)` (demo: 260 px faces, ~6.7× fewer face pixels)
+       with the same six-face cube-map compositing, so no per-vertex fisheye
+       artifacts are reintroduced. Packed/traced/fisheye voxel frames now also
+       pass through the adaptive premium sampler with a 0.5 floor (relaxing
+       invariant 237's `renderScale = 1` rule only for over-budget frames;
+       plain voxel frames still render at 1). `terrain-check` also asserts a
+       264,033-cell volume measures in 0.1 ms (97 assertions total).

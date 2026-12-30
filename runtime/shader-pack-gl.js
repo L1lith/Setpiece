@@ -12,6 +12,7 @@
 // Iris uniforms, textures and pass schedule.
 
 import * as M4 from '../engine/src/mat4.js';
+import { dayNightSunState, SUN_PATH_ROTATION } from '../engine/src/lighting.js';
 import {
   translateShaderPackProgram,
   shaderPackProgramPath,
@@ -66,8 +67,6 @@ void main() {
   outColor = vec4(sky, 1.0);
 }`;
 
-const SUN_PATH_ROTATION = -40;
-
 function clamp01(value) {
   return Math.max(0, Math.min(1, Number(value) || 0));
 }
@@ -94,31 +93,22 @@ function packTimeState(pack, timeTicks, { timeSeconds = 0, frame = 0 } = {}) {
     wetness: 0,
   });
   const custom = evaluated.uniforms || {};
-  const timeAngle = Number.isFinite(custom.timeAngle) ? custom.timeAngle : sunAngle;
-  const timeBrightness = clamp01(Number.isFinite(custom.timeBrightness)
-    ? custom.timeBrightness
-    : Math.max(0, Math.sin(sunAngle * Math.PI * 2)));
+  const sun = dayNightSunState(ticks, {
+    timeAngle: Number.isFinite(custom.timeAngle) ? custom.timeAngle : null,
+    timeBrightness: Number.isFinite(custom.timeBrightness) ? custom.timeBrightness : null,
+  });
   const shadowFade = clamp01(Number.isFinite(custom.shadowFade) ? custom.shadowFade : 1);
-  let ang = timeAngle - 0.25;
-  ang -= Math.floor(ang);
-  ang = (ang + (Math.cos(ang * Math.PI) * -0.5 + 0.5 - ang) / 3) * Math.PI * 2;
-  const path = (SUN_PATH_ROTATION * Math.PI) / 180;
-  const rawSun = [-Math.sin(ang), Math.cos(ang) * Math.cos(path), Math.cos(ang) * -Math.sin(path)];
-  const sunLength = Math.hypot(rawSun[0], rawSun[1], rawSun[2]) || 1;
-  const sunDir = rawSun.map((value) => value / sunLength);
-  const sunUp = timeAngle < 0.5325 || timeAngle > 0.9675;
-  const lightDir = sunUp ? sunDir : sunDir.map((value) => -value);
   return {
     ticks,
     worldTime: Math.floor(ticks),
     worldDay: 3,
     moonPhase: 0,
-    sunAngle,
-    timeAngle,
-    timeBrightness,
+    sunAngle: sun.sunAngle,
+    timeAngle: sun.timeAngle,
+    timeBrightness: sun.timeBrightness,
     shadowFade,
-    sunDir,
-    lightDir,
+    sunDir: sun.sunDir,
+    lightDir: sun.lightDir,
     uniforms: custom,
   };
 }

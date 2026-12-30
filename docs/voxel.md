@@ -4,7 +4,7 @@ Voxel Studio, sparse palette volumes, block models and rendering, edit performan
 
 ## Terrain generation
 
-Voxel Studio's **Terrain** tab generates whole terrain volumes from deterministic JS plugins. Two built-ins ship by default — Terrain Diffusion (`terrain-diffusion`) and Realistic Terrain Generation (`realistic-terrain`) — and users can add any number of plugin files through **Add plugin…**, stored under `scripts/terrain/` in the project (helpers under `scripts/terrain/lib/`). The panel includes a tinted, lazy, world-space preview map that pans in X/Z and zooms over an unbounded generated landscape; drag the selection (or its corner handles) or edit **Origin** X/Y/Z and **Size** X/Y/Z to choose the region. Every edit, pan, move or corner resize live-updates the voxel volume in the world view (debounced, without history); **Generate** commits the live preview in one undo step. Origin is the world-space centre of the volume, is stored in `object.terrain.origin` and restored on re-entry; increasing Size around the same centre expands the selection while preserving existing world cells for the built-ins. Sizes go up to 512 per axis with a 16,000,000-grid / 4,000,000-output cell budget. Generator and parameter descriptions are hover `title` tooltips rather than visible paragraph text. Committed volume and `object.terrain` metadata are stored in `scene.json`. The full plugin API, preview hook, context/noise helpers, parameter types, output contract and built-in descriptions live in [terrain-plugins.md](terrain-plugins.md); `tools/terrain-check.mjs` covers it.
+Voxel Studio's **Terrain** tab generates whole terrain volumes from deterministic JS plugins. Two built-ins ship by default — Terrain Diffusion (`terrain-diffusion`) and Realistic Terrain Generation (`realistic-terrain`) — and users can add any number of plugin files through **Add plugin…**, stored under `scripts/terrain/` in the project (helpers under `scripts/terrain/lib/`). The panel includes a tinted, lazy, world-space preview map that pans in X/Z and zooms over an unbounded generated landscape; drag the selection (or its corner handles) or edit **Origin** X/Y/Z and **Size** X/Y/Z to choose the region. Opening the Terrain tool on a blank/uncommitted voxel generates a live world preview immediately; every edit, pan, move or corner resize then live-updates the voxel volume in the world view (debounced, without history), and **Generate** commits the live preview in one undo step. Origin is the world-space centre of the volume, is stored in `object.terrain.origin` and restored on re-entry; increasing Size around the same centre expands the selection while preserving existing world cells for the built-ins. Sizes go up to 512 per axis with a 16,000,000-grid / 4,000,000-output cell budget. Generator and parameter descriptions are hover `title` tooltips rather than visible paragraph text. Committed volume and `object.terrain` metadata are stored in `scene.json`. The full plugin API, preview hook, context/noise helpers, parameter types, output contract and built-in descriptions live in [terrain-plugins.md](terrain-plugins.md); `tools/terrain-check.mjs` covers it.
 
 ## Block light, shader packs and ray tracing
 
@@ -26,6 +26,15 @@ voxel DDA pass for directional shadows and reflected voxel colour
 `clearWorldShaderPack()`, `setRaytracing()` and `worldState()`, whose
 `shaderPack` / `raytracing` blocks report loaded pack, pass list, errors and
 ray-tracing volume/draw stats.
+
+Fisheye cameras bypass the rectilinear pack renderer, so the retained lit path
+adds the same day/night sun (or moon) and a sky fill light when a pack is
+enabled; scrubbing day/night shading works in fisheye views as well as Orbit.
+Fisheye cube faces are sized from the lens angular density (1:1 sampling,
+`sqrt(renderScale)` scaled), voxel emitter collection checks the palette for
+`lightEmission` before scanning cells and caches emitting positions per volume,
+and packed/traced/fisheye voxel frames join the adaptive preview sampler with a
+0.5 resolution floor (invariant 249).
 
 ## Voxel Studio
 

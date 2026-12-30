@@ -1448,9 +1448,10 @@ export function createWebGL2Backend(canvas, options = {}) {
       gl.clearColor(Number(clearColor[0]) || 0, Number(clearColor[1]) || 0, Number(clearColor[2]) || 0, Number(clearColor[3]) || 0);
     }
     const fisheye = camera.lens === 'fisheye';
+    const fisheyeCube = fisheye;
     const requestedScale = Math.max(0.2, Math.min(1, Number(renderScale) || 1));
-    // The fisheye path renders six cube faces at full resolution and samples
-    // them per pixel; a scaled ray-preview target does not apply there.
+    // The cube-map fisheye path renders six faces and samples them per pixel;
+    // a scaled ray-preview target does not apply there.
     const usingRayPreview = !fisheye && Boolean(raytracing?.enabled) && requestedScale < 0.999;
     const renderWidth = usingRayPreview ? Math.max(1, Math.round(width * requestedScale)) : width;
     const renderHeight = usingRayPreview ? Math.max(1, Math.round(height * requestedScale)) : height;
@@ -1718,15 +1719,30 @@ export function createWebGL2Backend(canvas, options = {}) {
       return { drawCalls: state.drawCalls, frameMs: state.frameMs, raytracing: state.raytracing };
     }
 
-    if (fisheye) {
+    if (fisheyeCube) {
       // Render the scene into six 90-degree cube faces, then reconstruct the
       // fisheye ray for every output pixel with the same inverse radial
       // formula as engine/src/camera.js. This avoids per-vertex radial
-      // distortion on unit voxel faces (a face directly under/behind the
-      // camera otherwise stretches across the rim as ghost blocks) and lets
-      // the perspective-correct rasterizer handle depth, textures and
+      // distortion on large quads (a floor/wall panel directly under/behind
+      // the camera otherwise stretches across the rim as ghost blocks) and
+      // lets the perspective-correct rasterizer handle depth, textures and
       // translation/rotation on each face.
-      const cubeSize = Math.max(256, Math.min(1024, Math.round(Math.min(width, height) * 0.75)));
+      // Texel density: the fisheye disc radius is min(width,height)/2 and its
+      // rim maps to `rimAngle = A + warp * (PI - A)` radians of view direction,
+      // so one output pixel spans ~rimAngle/radius radians. A 90-degree cube
+      // face spans PI/2 radians, so radius * (PI/2) / rimAngle matches 1:1
+      // angular sampling. The old 0.75*min faces (675 px for 900 px height)
+      // over-sampled the cube ~6-8x in area and drove fisheye frame time.
+      const halfFov = Math.max(1e-4, Math.min(Math.PI / 2 - 1e-4, (Number(camera.fov) || 60) * Math.PI / 360));
+      const warpValue = Math.max(0, Math.min(1, Number(camera.warp) || 0));
+      const rimAngle = warpValue > 0.999999
+        ? Math.PI
+        : (warpValue < 1e-6 ? halfFov : halfFov + warpValue * (Math.PI - halfFov));
+      // renderScale < 1 lowers the cube radius by sqrt(scale) (half the fill at
+      // the 0.5 voxel floor) while the fisheye composite still fills the viewport.
+      const radiusPx = Math.min(width, height) * 0.5 * Math.sqrt(requestedScale);
+      const cubeSize = Math.max(128, Math.min(1024,
+        Math.round(radiusPx * (Math.PI * 0.5) / Math.max(0.05, rimAngle))));
       const cube = ensureFisheyeTarget(cubeSize);
       const clear = Array.isArray(clearColor) && clearColor.length >= 4
         ? [Number(clearColor[0]) || 0, Number(clearColor[1]) || 0, Number(clearColor[2]) || 0, Number(clearColor[3]) || 0]

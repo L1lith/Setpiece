@@ -254,7 +254,7 @@ interpretable.
   scene.json restoration, and screenshots `out/voxel-edit-check/studio.png`,
   `blank-studio.png` and `boundary-mode.png`.
 
-- Terrain generation plugin checks: `node tools/terrain-check.mjs` (95
+- Terrain generation plugin checks: `node tools/terrain-check.mjs` (97
   assertions) exercises the deterministic noise/parameter/validation contract,
   origin normalization and world-coordinate mapping, preview context/world
   sampling and no-preview generate fallback, raised limits (16M-grid / 4M-output
@@ -267,6 +267,9 @@ interpretable.
   the world view, texture layers decoded before Generate resolves
   (sand/terracotta/water for Terrain Diffusion; leaves/log/sand for Realistic
   Terrain) so newly generated blocks never render with flat fallback colours,
+  an automatic live world preview on opening the Terrain tool before any field
+  is edited, a 264,033-cell Realistic Terrain volume whose `measure()`
+  lighting/emitter scan stays ~0.1 ms (palette pre-check + cached emitters),
   and the browser Voxel Studio Terrain panel: built-in selection, hover
   tooltips replacing visible descriptions, parameter rows, live preview tiles,
   mouse panning in X and Z moving the selection origin and live-updating the

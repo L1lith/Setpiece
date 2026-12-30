@@ -698,6 +698,14 @@ try {
     && initialPixels.colors > 8,
   `infinite preview renders live Terrain Diffusion tiles around the selection (${initialPreview.tiles} tiles, ${initialPixels.colors} colours)`);
 
+  // Opening the Terrain tool on a blank voxel previews the current settings in
+  // the world view immediately — no field edit is required first.
+  const initialLive = await waitLive({ origin: [0, 0, 0], dimensions: [64, 40, 64] });
+  check(initialLive.voxel.dimensions.join(',') === '64,40,64' && initialLive.voxel.cells > 0
+    && initialLive.objectTerrain === null && initialLive.terrain.live?.active === true
+    && initialLive.status.startsWith('Live '),
+  `opening the Terrain tool generates a live world preview without editing a value (${initialLive.voxel.cells} cells)`);
+
   // Map colours follow the world material: grass/leaves carry their tint
   // instead of the raw grey texture average.
   const previewColorProbe = await page.evaluate(async () => {
@@ -976,6 +984,30 @@ try {
   `Realistic Terrain resolves with leaf, log and sand textures loaded (${rtgBrowser.textures.layers} layers, leaves/log/sand present)`);
   await wait(1300);
   await page.screenshot({ path: join(OUT, 'realistic-terrain.png'), timeout: 30000 });
+
+  // Large-world lighting probe: measure() builds the lighting key and emitter
+  // list. A per-cell emission sweep over ~100k cells took ~100 ms per frame in
+  // the 700k-cell fisheye demo (2-3 fps); the palette pre-check and cached
+  // emitter list must keep measure() cheap on a large volume.
+  const perfProbe = await page.evaluate(async () => {
+    const object = window.__scene3d.measure().objects.find((entry) => entry.kind === 'voxel');
+    await window.__scene3d.generateVoxelTerrain({
+      objectId: object.id, pluginId: 'realistic-terrain', seed: 2026,
+      dimensions: [120, 32, 120], params: { trees: false },
+    });
+    const samples = [];
+    for (let i = 0; i < 4; i += 1) {
+      const started = performance.now();
+      window.__scene3d.measure();
+      samples.push(performance.now() - started);
+    }
+    const voxel = window.__scene3d.measure().objects.find((entry) => entry.kind === 'voxel').voxel;
+    return { samples, voxel };
+  });
+  const measureMs = Math.max(...perfProbe.samples.slice(1));
+  check(perfProbe.voxel.cells > 50_000 && measureMs < 40,
+    `lighting/emitter scan stays cheap on a ${perfProbe.voxel.cells.toLocaleString()}-cell volume (measure ${perfProbe.samples.map((ms) => ms.toFixed(1)).join(', ')} ms)`);
+  metrics.emitterPerf = { cells: perfProbe.voxel.cells, samples: perfProbe.samples };
 
   // Upload a user plugin JS file through the real file input.
   const fileInput = await page.$('#voxel-terrain-plugin-file');

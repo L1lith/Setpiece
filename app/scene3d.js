@@ -277,6 +277,7 @@ import {
 import {
   prepareLighting,
   lightingUniforms,
+  dayNightSunState,
   hexToLinearRgb,
   linearRgbToHex,
   srgbChannelToLinear,
@@ -1952,16 +1953,27 @@ function voxelSkyLightActive() {
   return Boolean(state.world?.raytracing?.enabled || state.world?.shaderPack?.enabled);
 }
 
+const voxelEmitterCache = new WeakMap();
+
 function collectVoxelEmitters(excludeObjectId = null) {
   if (!state.world?.lighting?.enabled) return [];
-  const emitters = [];
   const eye = state.lastCamera?.eye || null;
+  const emitters = [];
   for (const object of state.objects) {
     if (excludeObjectId && object.id === excludeObjectId) continue;
     if (!objectVisible(object)) continue;
     if (object.kind !== 'voxel' || !object.voxel?.cells?.length) continue;
-    const table = voxelBlockTableForObject(object);
     const volume = object.voxel;
+    const table = voxelBlockTableForObject(object);
+    // Palette check first: terrain palettes usually contain no emitting block,
+    // so the per-cell scan can be skipped entirely (measured ~650 ms/frame for
+    // this 706k-cell demo volume when every cell called voxelBlockLightInfo).
+    const paletteLength = Math.min(Array.isArray(volume.palette) ? volume.palette.length : 0, table.length);
+    let emits = false;
+    for (let index = 0; index < paletteLength; index += 1) {
+      if ((table[index]?.lightEmission || 0) > 0) { emits = true; break; }
+    }
+    if (!emits) continue;
     const dims = volume.dimensions || [0, 0, 0];
     const cellSize = Math.max(1e-6, Number(volume.cellSize) || 1);
     const offsets = [dims[0] / 2, dims[1] / 2, dims[2] / 2];
@@ -1975,33 +1987,55 @@ function collectVoxelEmitters(excludeObjectId = null) {
     const scaleY = Math.hypot(matrix[4], matrix[5], matrix[6]) || 1;
     const scaleZ = Math.hypot(matrix[8], matrix[9], matrix[10]) || 1;
     const cellScale = Math.max(scaleX, scaleY, scaleZ) * cellSize;
-    for (const cell of volume.cells) {
-      const entry = table[cell.c];
-      if (!entry) continue;
-      const info = voxelBlockLightInfo(entry);
-      if (!(info.emission > 0)) continue;
-      const world = M4.transformPoint(
-        matrix,
-        (cell.x + 0.5 - offsets[0]) * cellSize,
-        (cell.y + 0.5 - offsets[1]) * cellSize,
-        (cell.z + 0.5 - offsets[2]) * cellSize,
-      );
-      const base = VOXEL_LIGHT_COLORS[info.colorIndex] || VOXEL_LIGHT_COLORS[0];
-      const dist = eye ? Math.hypot(world[0] - eye[0], world[1] - eye[1], world[2] - eye[2]) : 0;
-      emitters.push({
-        position: world,
-        color: base.slice(),
-        // emitterStrength (default 4) multiplies this in prepareLighting, so
-        // 0.22 yields a ~0.88 linear peak at level 15.
-        intensity: 0.22 * (info.emission / 15),
-        range: Math.max(cellScale, info.emission * cellScale * 1.2),
-        source: 'voxel',
-        sortKey: dist - info.emission * 0.5,
-      });
+    const cacheKey = `${voxelBlockTableSignature(table, 0)}|${cellSize}|${matrix.join(',')}`;
+    let cached = voxelEmitterCache.get(volume);
+    if (!cached || cached.key !== cacheKey) {
+      const list = [];
+      for (const cell of volume.cells) {
+        const entry = table[cell.c];
+        if (!entry) continue;
+        const emission = Number(entry.lightEmission) || 0;
+        if (emission <= 0) continue;
+        const world = M4.transformPoint(
+          matrix,
+          (cell.x + 0.5 - offsets[0]) * cellSize,
+          (cell.y + 0.5 - offsets[1]) * cellSize,
+          (cell.z + 0.5 - offsets[2]) * cellSize,
+        );
+        const base = VOXEL_LIGHT_COLORS[entry.lightColor] || VOXEL_LIGHT_COLORS[0];
+        list.push({
+          position: world,
+          color: base.slice(),
+          // emitterStrength (default 4) multiplies this in prepareLighting, so
+          // 0.22 yields a ~0.88 linear peak at level 15.
+          intensity: 0.22 * (emission / 15),
+          range: Math.max(cellScale, emission * cellScale * 1.2),
+          emission,
+          source: 'voxel',
+        });
+      }
+      cached = { key: cacheKey, emitters: list };
+      voxelEmitterCache.set(volume, cached);
     }
+    for (const emitter of cached.emitters) emitters.push(emitter);
   }
-  emitters.sort((a, b) => a.sortKey - b.sortKey);
-  return emitters.slice(0, 48).map(({ sortKey, ...emitter }) => emitter);
+  if (!emitters.length) return [];
+  // Distance ordering follows the current eye; the cached emitter positions do
+  // not depend on the camera.
+  const scored = emitters.map((emitter) => {
+    const dist = eye
+      ? Math.hypot(emitter.position[0] - eye[0], emitter.position[1] - eye[1], emitter.position[2] - eye[2])
+      : 0;
+    return { emitter, sortKey: dist - emitter.emission * 0.5 };
+  });
+  scored.sort((a, b) => a.sortKey - b.sortKey);
+  return scored.slice(0, 48).map(({ emitter }) => ({
+    position: emitter.position,
+    color: emitter.color,
+    intensity: emitter.intensity,
+    range: emitter.range,
+    source: emitter.source,
+  }));
 }
 
 function simulateVoxelObjectRules(object) {
@@ -2511,6 +2545,54 @@ function collectMaterialEmitters(excludeObjectId = null) {
   return emitters;
 }
 
+function dayNightSunLightSpecs(world) {
+  const settings = world?.dayNight || {};
+  const sun = dayNightSunState(settings.time ?? 6000);
+  const day = sun.timeBrightness;
+  const lights = [];
+  if (sun.sunDir[1] > -0.05) {
+    lights.push({
+      id: 'daynight-sun',
+      name: 'Day/night sun',
+      kind: 'directional',
+      direction: sun.sunDir,
+      color: '#fff1d6',
+      // timeBrightness peaks at noon; keep a faint warm horizon sun at
+      // dawn/dusk. Kept moderate so terrain terrace risers stay readable
+      // instead of collapsing to black beside sunlit tops.
+      intensity: 1.8 * (0.15 + 0.85 * day),
+    });
+    // Cool sky/bounce fill from the opposite horizontal side so shadowed
+    // faces approach the shader pack's ambient-lit look.
+    lights.push({
+      id: 'daynight-sky',
+      name: 'Day/night sky fill',
+      kind: 'directional',
+      direction: [-sun.sunDir[0], 0.35, -sun.sunDir[2]],
+      color: '#9fb9e8',
+      intensity: 0.55 * (0.2 + 0.8 * day),
+    });
+  } else {
+    lights.push({
+      id: 'daynight-moon',
+      name: 'Day/night moon',
+      kind: 'directional',
+      direction: [-sun.sunDir[0], -sun.sunDir[1], -sun.sunDir[2]],
+      color: '#9db4e6',
+      intensity: 0.34 * (0.35 + 0.65 * (1 - day)),
+    });
+    lights.push({
+      id: 'daynight-sky',
+      name: 'Night sky fill',
+      kind: 'directional',
+      direction: [-sun.sunDir[0], 0.35, -sun.sunDir[2]],
+      color: '#6f8fc8',
+      intensity: 0.12,
+    });
+  }
+  return lights;
+}
+
 function currentLightingFrame({ rendered = state.renderMode === 'rendered', excludeObjectId = null } = {}) {
   const caches = ensureWorldCaches();
   const prepared = prepareLighting(state.world, state.worldEnvironment, {
@@ -2519,6 +2601,11 @@ function currentLightingFrame({ rendered = state.renderMode === 'rendered', excl
       ...collectMaterialEmitters(excludeObjectId),
       ...collectVoxelEmitters(excludeObjectId),
     ],
+    // A shader pack computes its own day/night sun. When the pack is bypassed
+    // (fisheye camera, exports, fallbacks) the standard lit path still gets the
+    // same sun/moon and sky fill so shading follows the day/night cycle
+    // instead of ambient-only flat colours.
+    extraLights: state.world?.shaderPack?.enabled ? dayNightSunLightSpecs(state.world) : [],
   });
   if (!rendered || !state.world?.lighting?.enabled) {
     return { ...prepared, enabled: false };
@@ -17501,17 +17588,19 @@ function renderWebGL2Retained(quality) {
     raytracing.preview = Boolean(state.dragging || Number(quality) < 0.999);
   }
   // Retained vector frames are a handful of textured quads and stay at full
-  // resolution while dragging. Shader packs (9+ fullscreen passes) and the
-  // voxel ray tracer are per-pixel expensive; for non-voxel frames the preview
-  // may lower resolution, but a voxel scene is all geometry and textures, so
-  // scaling it to 0.2 made the entire artwork blurry while the camera moved.
-  // Voxel frames always render at full resolution and only shorten ray steps.
+  // resolution while dragging. Shader packs (9+ fullscreen passes), the voxel
+  // ray tracer and packed/fisheye voxel frames are per-pixel expensive, so when
+  // frames exceed the budget the adaptive sampler lowers resolution. Vector
+  // frames may drop to 0.2; voxel scenes floor at 0.5 because 0.2 blurred the
+  // whole artwork, but never adapting left a 700k-cell packed world at 2-3 fps.
   const renderStartedAt = performance.now();
-  const premiumPreview = Boolean(shaderPack || raytracing);
+  const fisheyePacked = camera.type === 'fisheye' && Boolean(state.world?.shaderPack?.enabled);
+  const premiumPreview = Boolean(shaderPack || raytracing || fisheyePacked);
   const voxelScene = state.objects.some((object) => object.kind === 'voxel' && objectVisible(object));
-  const premiumScaleAllowed = premiumPreview && !voxelScene;
+  const premiumScaleAllowed = premiumPreview;
+  const requestedScale = Math.min(previewScaleBucket(quality), previewScaleBucket(state.premiumQuality));
   const renderScale = premiumScaleAllowed
-    ? Math.min(previewScaleBucket(quality), previewScaleBucket(state.premiumQuality))
+    ? Math.max(voxelScene ? 0.5 : 0.2, requestedScale)
     : 1;
   const result = state.sceneGL2.render({
     entries: renderEntries,

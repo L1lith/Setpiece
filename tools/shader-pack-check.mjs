@@ -557,6 +557,45 @@ try {
   const bothPixels = Array.from({ length: Math.floor(bothShot.data.length / 4) }, (_, i) => bothShot.data[i * 4] + bothShot.data[i * 4 + 1] + bothShot.data[i * 4 + 2]);
   check(bothPixels.some((value) => value > 60), 'pack + ray tracing frame is not black');
 
+  // Fisheye camera with the pack enabled: the rectilinear pack renderer cannot
+  // project fisheye, so the retained fisheye path must still shade from the
+  // same day/night sun/moon instead of rendering ambient-only flat colours.
+  await page.evaluate(() => {
+    const ed = window.__scene3d;
+    ed.setRaytracing({ enabled: false });
+    ed.setDayNight({ time: 6000, autoCycle: false, frozen: false, cycleSeconds: 120 });
+    for (const light of ed.worldState().settings.lighting.lights) ed.removeWorldLight(light.id);
+    ed.setLens('fisheye');
+    ed.setWarp(0.84);
+  });
+  await page.click('[data-view="camera"]');
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  const fisheyeState = await page.evaluate(() => {
+    const world = window.__scene3d.worldState();
+    return { packEnabled: world.shaderPack.enabled, lights: world.settings.lighting.lights.length };
+  });
+  const fisheyeDay = await shot('voxel-fisheye-day');
+  await page.evaluate(() => window.__scene3d.setDayNight({ time: 18000, autoCycle: false, frozen: false, cycleSeconds: 120 }));
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  const fisheyeNight = await shot('voxel-fisheye-night');
+  const fisheyeDiff = diffImages(fisheyeDay, fisheyeNight);
+  const meanAll = (image) => {
+    let sum = 0;
+    for (let i = 0; i < image.data.length; i += 4) sum += image.data[i] + image.data[i + 1] + image.data[i + 2];
+    return sum / Math.max(1, image.data.length / 4) / 3;
+  };
+  const fisheyeDayMean = meanAll(fisheyeDay);
+  const fisheyeNightMean = meanAll(fisheyeNight);
+  check(fisheyeState.packEnabled && fisheyeState.lights === 0
+    && fisheyeDiff.mae > 1 && fisheyeDayMean > fisheyeNightMean + 1.5,
+  `fisheye camera shades from the day/night sun when the shader pack is bypassed (mean ${fisheyeDayMean.toFixed(1)} vs ${fisheyeNightMean.toFixed(1)}, MAE ${fisheyeDiff.mae.toFixed(2)})`);
+  await page.click('[data-view="orbit"]');
+  await page.evaluate(() => {
+    window.__scene3d.setLens('perspective');
+    window.__scene3d.setWarp(0);
+    window.__scene3d.setDayNight({ time: 6000, autoCycle: false, frozen: false, cycleSeconds: 120 });
+  });
+
   // --- Projection alignment: pack output must match the engine camera exactly
   // (worldScale < 1). A vertical-FOV projection here rendered packs at
   // 1/aspect scale, so clicks in Voxel Studio hit a different block.

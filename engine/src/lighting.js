@@ -13,12 +13,50 @@ export const MAX_LIGHTS = 8;
 export const DEFAULT_LIGHT_DIRECTION = [0.45, 0.82, 0.36];
 export const DEFAULT_LIGHT_POSITION = [80, 120, 80];
 export const DEFAULT_LIGHT_TARGET = [0, 0, 0];
+export const SUN_PATH_ROTATION = -40;
 
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 const finite = (value, fallback) => {
   const number = Number(value);
   return Number.isFinite(number) ? number : fallback;
 };
+const clamp01 = (value) => clamp(Number(value) || 0, 0, 1);
+
+/**
+ * Day/night sun path shared by the shader-pack renderer and the standard lit
+ * path (fisheye camera bypass, exports). Iris exposes sunAngle = ticks / 24000;
+ * BSL and Solas smooth it and assume their -40 degree sun path rotation.
+ * `timeAngle`/`timeBrightness` may be overridden by pack custom uniforms.
+ */
+export function dayNightSunState(timeTicks = 6000, {
+  timeAngle: angleOverride = null,
+  timeBrightness: brightnessOverride = null,
+} = {}) {
+  const ticks = ((Number(timeTicks) || 0) % 24000 + 24000) % 24000;
+  const sunAngle = ticks / 24000;
+  const timeAngle = Number.isFinite(angleOverride) ? Number(angleOverride) : sunAngle;
+  const timeBrightness = clamp01(Number.isFinite(brightnessOverride)
+    ? Number(brightnessOverride)
+    : Math.max(0, Math.sin(sunAngle * Math.PI * 2)));
+  let ang = timeAngle - 0.25;
+  ang -= Math.floor(ang);
+  ang = (ang + (Math.cos(ang * Math.PI) * -0.5 + 0.5 - ang) / 3) * Math.PI * 2;
+  const path = (SUN_PATH_ROTATION * Math.PI) / 180;
+  const rawSun = [-Math.sin(ang), Math.cos(ang) * Math.cos(path), Math.cos(ang) * -Math.sin(path)];
+  const sunLength = Math.hypot(rawSun[0], rawSun[1], rawSun[2]) || 1;
+  const sunDir = rawSun.map((value) => value / sunLength);
+  const sunUp = timeAngle < 0.5325 || timeAngle > 0.9675;
+  const lightDir = sunUp ? sunDir : sunDir.map((value) => -value);
+  return {
+    ticks,
+    sunAngle,
+    timeAngle,
+    timeBrightness,
+    sunDir,
+    lightDir,
+    sunUp,
+  };
+}
 
 export function hexToLinearRgb(value, fallback = [1, 1, 1]) {
   const text = String(value || '').trim().toLowerCase();
@@ -104,6 +142,14 @@ export function prepareLighting(world = {}, environment = null, options = {}) {
       : null;
   const lights = [];
   for (const raw of Array.isArray(lighting.lights) ? lighting.lights : []) {
+    const light = normalizeWorldLight(raw, lights.length);
+    if (!light.enabled) continue;
+    lights.push(prepareLight(light));
+  }
+  // Caller-supplied lights (e.g. the day/night sun when a shader pack is
+  // bypassed under a fisheye camera) come after authored world lights.
+  for (const raw of Array.isArray(options.extraLights) ? options.extraLights : []) {
+    if (lights.length >= MAX_LIGHTS) break;
     const light = normalizeWorldLight(raw, lights.length);
     if (!light.enabled) continue;
     lights.push(prepareLight(light));

@@ -2164,8 +2164,24 @@ export function createVoxelStudio(host) {
       refreshTerrainPanel();
       terrainPreviewResizeCanvas();
       terrainPreviewScheduleDraw();
+      const startInitialPreview = () => {
+        if (!state.active || state.tool !== 'terrain') return;
+        const current = object();
+        // A fresh or blank voxel has no generated volume yet; show the panel's
+        // current settings in the world view immediately instead of waiting
+        // for the operator to edit a value first.
+        if (!current?.terrain) scheduleTerrainLiveUpdate({ immediate: true });
+      };
       const pending = host.refreshTerrainPlugins?.({ rescan: true });
-      if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+      if (pending && typeof pending.then === 'function') {
+        pending.then(() => {
+          if (!state.active || state.tool !== 'terrain') return;
+          refreshTerrainPanel();
+          startInitialPreview();
+        }).catch(() => {});
+      } else {
+        startInitialPreview();
+      }
     }
     syncControls();
     refreshPreview();
