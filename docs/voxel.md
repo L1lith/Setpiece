@@ -2,6 +2,10 @@
 
 Voxel Studio, sparse palette volumes, block models and rendering, edit performance, Minecraft-style rules, block light, OptiFine/Iris shader pack support, day/night, and ray tracing.
 
+## Terrain generation
+
+Voxel Studio's **Terrain** tab generates whole terrain volumes from deterministic JS plugins. Two built-ins ship by default — Terrain Diffusion (`terrain-diffusion`) and Realistic Terrain Generation (`realistic-terrain`) — and users can add any number of plugin files through **Add plugin…**, stored under `scripts/terrain/` in the project (helpers under `scripts/terrain/lib/`). Generated volumes replace the current voxel in one undo step and record `object.terrain` metadata in `scene.json`. The full plugin API, context/noise helpers, parameter types, output contract and built-in descriptions live in [terrain-plugins.md](terrain-plugins.md); `tools/terrain-check.mjs` covers it.
+
 ## Block light, shader packs and ray tracing
 
 The World popover also owns `world.shaderPack` and `world.raytracing`.

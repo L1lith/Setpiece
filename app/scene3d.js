@@ -119,6 +119,11 @@ import {
 } from './editor/store.js';
 import { createVoxelStudio } from './editor/voxel-studio.js';
 import {
+  loadTerrainPluginCatalog,
+  isTerrainPluginPath,
+  TERRAIN_PLUGIN_FOLDER,
+} from './terrain-plugins/catalog.js';
+import {
   attachmentKey,
   attachmentRefKey,
   attachmentParentLocalMatrix,
@@ -219,6 +224,14 @@ import {
   volumeSize,
 } from '../engine/src/voxel.js';
 import { addVoxelPaletteColor, recordVoxelEditInfo, voxelVolumeDigest } from '../engine/src/voxel-edit.js';
+import {
+  generateTerrainVolume,
+  normalizeTerrainDimensions,
+  normalizeTerrainMetadata,
+  normalizeTerrainSeed,
+  terrainPluginSummary,
+  TERRAIN_DEFAULT_DIMENSIONS,
+} from '../engine/src/voxel-terrain.js';
 import {
   createVoxelLightField,
   voxelBlockLightInfo,
@@ -699,6 +712,12 @@ state.voxelCatalogMeta = new Map();
 state.builtinVoxelPacksLoading = null;
 state.voxelBlockLibrary = [];
 state.voxelAssetBaseUrl = null;
+state.terrainPlugins = [];
+state.terrainPluginErrors = [];
+state.terrainPluginCatalog = null;
+state.terrainPluginLoading = null;
+state.terrainLastGeneration = null;
+void refreshTerrainPlugins({ rescan: false }).catch((error) => console.warn('terrain plugins failed to load', error));
 
 
 // --- world: HDRI environment and lighting ----------------------------------
@@ -1096,6 +1115,188 @@ async function loadBuiltinVoxelPacks() {
   } finally {
     state.builtinVoxelPacksLoading = null;
   }
+}
+
+// --- terrain generation plugins ---------------------------------------------
+
+async function readTerrainPluginText(path) {
+  const normalized = normalizeProjectPath(path);
+  if (state.scriptFiles?.has?.(normalized)) return state.scriptFiles.get(normalized);
+  if (state.extraFiles?.has?.(normalized)) {
+    const value = state.extraFiles.get(normalized);
+    return value instanceof Uint8Array ? new TextDecoder().decode(value) : String(value ?? '');
+  }
+  if (state.project?.readText) {
+    try {
+      const text = await state.project.readText(normalized);
+      if (!(state.scriptFiles instanceof Map)) state.scriptFiles = new Map();
+      state.scriptFiles.set(normalized, text);
+      return text;
+    } catch {
+      // Fall through to URL/static sources below.
+    }
+  }
+  if (state.scriptSourceBaseUrl) {
+    try {
+      const response = await fetch(new URL(normalized, state.scriptSourceBaseUrl));
+      if (response.ok) {
+        const text = await response.text();
+        if (!(state.scriptFiles instanceof Map)) state.scriptFiles = new Map();
+        state.scriptFiles.set(normalized, text);
+        return text;
+      }
+    } catch {
+      // Reported as not found below.
+    }
+  }
+  throw new Error(`terrain plugin file not found: ${normalized}`);
+}
+
+async function refreshTerrainPlugins({ rescan = true } = {}) {
+  const run = async () => {
+    if (rescan && state.project) await refreshProjectScriptFiles();
+    const entries = [...(state.scriptFiles?.keys?.() || [])].filter(isTerrainPluginPath);
+    const catalog = await loadTerrainPluginCatalog({
+      entries,
+      readText: (path) => readTerrainPluginText(path),
+    });
+    if (state.terrainPluginCatalog) {
+      try { state.terrainPluginCatalog.dispose(); } catch { /* already revoked */ }
+    }
+    state.terrainPluginCatalog = catalog;
+    state.terrainPlugins = catalog.plugins;
+    state.terrainPluginErrors = catalog.errors;
+    voxelStudio?.refreshTerrainPanel?.();
+    return {
+      plugins: state.terrainPlugins.map(terrainPluginSummary),
+      errors: state.terrainPluginErrors.map((entry) => ({ ...entry })),
+      paths: catalog.paths.slice(),
+    };
+  };
+  const previous = state.terrainPluginLoading ? state.terrainPluginLoading.catch(() => {}) : Promise.resolve();
+  const task = previous.then(run);
+  state.terrainPluginLoading = task;
+  try {
+    return await task;
+  } finally {
+    if (state.terrainPluginLoading === task) state.terrainPluginLoading = null;
+  }
+}
+
+async function resetTerrainPluginCatalog() {
+  if (state.terrainPluginCatalog) {
+    try { state.terrainPluginCatalog.dispose(); } catch { /* already revoked */ }
+  }
+  state.terrainPluginCatalog = null;
+  state.terrainPlugins = [];
+  state.terrainPluginErrors = [];
+  state.terrainLastGeneration = null;
+  try {
+    return await refreshTerrainPlugins({ rescan: false });
+  } catch (error) {
+    state.terrainPluginErrors = [{ path: '', message: error?.message || String(error) }];
+    voxelStudio?.refreshTerrainPanel?.();
+    return { plugins: [], errors: state.terrainPluginErrors.slice(), paths: [] };
+  }
+}
+
+function terrainPluginById(id) {
+  if (!id) return null;
+  return state.terrainPlugins.find((plugin) => plugin.id === id) || null;
+}
+
+function terrainPluginState() {
+  return {
+    plugins: state.terrainPlugins.map(terrainPluginSummary),
+    errors: state.terrainPluginErrors.map((entry) => ({ ...entry })),
+    loading: Boolean(state.terrainPluginLoading),
+    last: state.terrainLastGeneration ? { ...state.terrainLastGeneration, metadata: state.terrainLastGeneration.metadata ? { ...state.terrainLastGeneration.metadata } : null } : null,
+  };
+}
+
+async function importTerrainPluginFiles(fileList) {
+  const files = [...(fileList || [])];
+  if (!files.length) throw new Error('no terrain plugin files selected');
+  const existing = new Set(await listWorkspaceFilePaths());
+  const imported = [];
+  for (const file of files) {
+    if (!file || typeof file.text !== 'function') continue;
+    let rawName = String(file.name || 'terrain-plugin.js')
+      .replaceAll('/', '-')
+      .replaceAll(String.fromCharCode(92), '-');
+    while (rawName.startsWith('.')) rawName = rawName.slice(1);
+    if (!rawName) rawName = 'terrain-plugin.js';
+    const lowerName = rawName.toLowerCase();
+    if (!lowerName.endsWith('.js') && !lowerName.endsWith('.mjs')) rawName += '.js';
+    const finalLower = rawName.toLowerCase();
+    const extension = finalLower.endsWith('.mjs') ? '.mjs' : '.js';
+    let stem = rawName;
+    if (finalLower.endsWith('.mjs')) stem = stem.slice(0, -4);
+    else if (finalLower.endsWith('.js')) stem = stem.slice(0, -3);
+    stem = (stem.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60)) || 'terrain-plugin';
+    const target = await uniqueWorkspacePath(`${TERRAIN_PLUGIN_FOLDER}${stem}${extension}`, existing);
+    await writeProjectScriptText(target, await file.text());
+    existing.add(target);
+    imported.push(target);
+  }
+  if (!imported.length) throw new Error('no .js or .mjs terrain plugin files selected');
+  const refreshed = await refreshTerrainPlugins({ rescan: false });
+  return { imported, ...refreshed };
+}
+
+async function generateVoxelTerrainForObject(options = {}) {
+  const objectId = options.objectId || state.voxelStudioObjectId || state.selected?.id;
+  const object = state.objects.find((entry) => entry.id === objectId);
+  if (!object || object.kind !== 'voxel' || !object.voxel) {
+    throw new Error('terrain generation needs a voxel object');
+  }
+  const requestedId = options.pluginId || null;
+  let plugin = terrainPluginById(requestedId);
+  if (!plugin) {
+    await refreshTerrainPlugins({ rescan: true });
+    plugin = terrainPluginById(requestedId) || (!requestedId ? state.terrainPlugins[0] : null);
+  }
+  if (!plugin) throw new Error(`terrain plugin not found: ${requestedId || '(none loaded)'}`);
+  const dimensions = normalizeTerrainDimensions(options.dimensions ?? TERRAIN_DEFAULT_DIMENSIONS);
+  const seed = normalizeTerrainSeed(options.seed ?? 1337);
+  const params = options.params && typeof options.params === 'object' ? options.params : {};
+  const libraryReady = loadBuiltinVoxelPacks().catch(() => state.builtinVoxelPacks);
+  const started = performance.now();
+  const generated = await generateTerrainVolume(plugin, { dimensions, seed, params });
+  const elapsedMs = Math.round((performance.now() - started) * 100) / 100;
+  await libraryReady;
+  const historyBefore = captureHistorySnapshot();
+  const applied = applyVoxelVolumeResult(object.id, {
+    volume: generated.volume,
+    localOffset: [0, 0, 0],
+    terrain: generated.metadata,
+    resizeBounds: true,
+  }, { history: false, before: historyBefore });
+  if (!applied) throw new Error('generated terrain could not be applied');
+  invalidateVoxelRenderCaches();
+  pushHistory(historyBefore);
+  markProjectDirty();
+  const result = {
+    objectId: object.id,
+    pluginId: plugin.id,
+    pluginName: plugin.name,
+    seed,
+    dimensions: generated.stats.dimensions.slice(),
+    cells: object.voxel.cells.length,
+    palette: object.voxel.palette.length,
+    elapsedMs,
+    metadata: normalizeTerrainMetadata(object.terrain),
+    digest: voxelVolumeDigest(object.voxel),
+  };
+  state.terrainLastGeneration = result;
+  if (voxelStudio?.active() && state.voxelStudioObjectId === object.id) {
+    voxelStudio.refreshFromHistory?.();
+    reframeActiveVoxelStudio();
+  } else if (state.selected?.id === object.id) {
+    updateInspector();
+  }
+  requestRender(1);
+  return result;
 }
 
 function registerVoxelBlockDefinition(entry) {
@@ -5619,6 +5820,16 @@ function applyVoxelVolumeResult(objectId, result, { history = false, before = nu
     object.size = volumeSize(result.volume);
     changed = true;
   }
+  if (result.terrain !== undefined) {
+    const nextTerrain = normalizeTerrainMetadata(result.terrain);
+    const previousKey = object.terrain ? JSON.stringify(object.terrain) : '';
+    const nextKey = nextTerrain ? JSON.stringify(nextTerrain) : '';
+    if (previousKey !== nextKey) {
+      if (nextTerrain) object.terrain = nextTerrain;
+      else delete object.terrain;
+      changed = true;
+    }
+  }
   if (changed && simulateVoxelObjectRules(object)) {
     changed = true;
   }
@@ -5729,6 +5940,26 @@ function initVoxelStudio() {
     },
     importVoxelPack(file) {
       return importVoxelPackFile(file);
+    },
+    getTerrainPlugins() {
+      return state.terrainPlugins.map(terrainPluginSummary);
+    },
+    getTerrainPluginErrors() {
+      return state.terrainPluginErrors.map((entry) => ({ ...entry }));
+    },
+    refreshTerrainPlugins(options = {}) {
+      return refreshTerrainPlugins(options);
+    },
+    importTerrainPluginFiles(files) {
+      return importTerrainPluginFiles(files);
+    },
+    generateTerrain(options = {}) {
+      return generateVoxelTerrainForObject(options);
+    },
+    getTerrainLastGeneration() {
+      return state.terrainLastGeneration
+        ? { ...state.terrainLastGeneration, metadata: state.terrainLastGeneration.metadata ? { ...state.terrainLastGeneration.metadata } : null }
+        : null;
     },
     getVoxelRules(objectId) {
       return voxelRulesForObject(objectId);
@@ -23419,6 +23650,8 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
     base.boundsAnchors = normalizeVoxelBoundsAnchors(entry.boundsAnchors);
     base.infiniteWalls = normalizeVoxelInfiniteWalls(entry.infiniteWalls);
     base.minecraftRules = normalizeVoxelMinecraftRules(entry.minecraftRules);
+    const terrain = normalizeTerrainMetadata(entry.terrain);
+    if (terrain) base.terrain = terrain;
   }
   if (kind === 'voxel' && entry.voxel) base.voxel = entry.voxel;
 
@@ -23818,6 +24051,7 @@ async function applySceneDocument(input, sources = {}) {
   for (const [path, bytes] of extraFiles) {
     if (path.startsWith('voxel-packs/')) cacheVoxelBlobUrl(path, bytes);
   }
+  await resetTerrainPluginCatalog();
   state.voxelUploadedLayers = new Map();
   restoreUploadedVoxelLayers();
   rebuildVoxelBlockLibrary();
@@ -24367,6 +24601,7 @@ function newProject() {
   state.scriptFiles = new Map();
   state.extraFiles = new Map();
   state.scriptSourceBaseUrl = null;
+  void resetTerrainPluginCatalog();
   state.voxel = {
     cellSize: 1, defaultDepth: 4, alphaThreshold: 128,
     objects: {}, blockTypes: {}, packs: {},
@@ -26361,6 +26596,28 @@ window.__scene3d = {
   applyVoxelGamepadInput(input = {}, dt = 1 / 60) {
     return applyVoxelGamepadInput(input, dt);
   },
+  terrainPlugins() {
+    return state.terrainPlugins.map(terrainPluginSummary);
+  },
+  terrainPluginState() {
+    return terrainPluginState();
+  },
+  refreshTerrainPlugins(options = {}) {
+    return refreshTerrainPlugins(options);
+  },
+  importTerrainPluginFile(file) {
+    return importTerrainPluginFiles([file]);
+  },
+  importTerrainPluginText(name, source) {
+    const file = {
+      name: String(name || 'terrain-plugin.js'),
+      text: async () => String(source ?? ''),
+    };
+    return importTerrainPluginFiles([file]);
+  },
+  generateVoxelTerrain(options = {}) {
+    return generateVoxelTerrainForObject(options);
+  },
   voxelRulesState(objectId = state.voxelStudioObjectId || state.selected?.id) {
     return { objectId: objectId || null, rules: voxelRulesForObject(objectId), animation: voxelAnimationState(), renderMode: state.renderMode };
   },
@@ -27323,6 +27580,9 @@ window.__scene3d = {
         minDimensions: object.kind === 'voxel' ? normalizeVoxelMinDimensions(object.minDimensions) : null,
         boundsAnchors: object.kind === 'voxel' ? normalizeVoxelBoundsAnchors(object.boundsAnchors) : null,
         infiniteWalls: object.kind === 'voxel' ? normalizeVoxelInfiniteWalls(object.infiniteWalls) : null,
+        terrain: object.kind === 'voxel' && object.terrain
+          ? { ...object.terrain, dimensions: object.terrain.dimensions?.slice?.(), params: { ...(object.terrain.params || {}) } }
+          : null,
         voxel: (() => {
           if (object.kind !== 'voxel' || !object.voxel) return null;
           const stats = voxelMeshStats(object.voxel);

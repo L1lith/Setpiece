@@ -12,13 +12,14 @@
 | [`docs/scene-editor.md`](scene-editor.md) | Mouse modes/extrusion, selection, alignment, outliner, sidebar, camera controls, timeline/camera animation, image export, face camera, snapping, undo, gizmo. |
 | [`docs/lighting-materials.md`](lighting-materials.md) | HDRI sky, shared lighting model, material graph v2 and composites. |
 | [`docs/voxel.md`](voxel.md) | Voxel Studio, voxel data/meshing, light fields, OptiFine/Iris shader packs, day/night, ray tracing. |
+| [`docs/terrain-plugins.md`](terrain-plugins.md) | Terrain generation plugin API, built-in Terrain Diffusion and Realistic Terrain plugins, project plugin uploads, output and context contracts. |
 | [`docs/projects.md`](projects.md) | Scene document schema, asset storage, bundle export/import and HTTP project loading. |
 | [`docs/testing.md`](testing.md) | Testing protocol, corpus/probes, per-subsystem checks, reference Inkscape and browser/GPU environment. |
 | [`docs/roadmap.md`](roadmap.md) | Renderer roadmap, game-authoring milestones, ordering rationale, known gaps. |
 
 ## Numbered invariant logs
 
-The old `AGENTS.md` non-negotiables list (invariants 1–242) is split by subsystem below. Original numbers are preserved; code comments and rules refer to them by number. Search a single file instead of loading them all:
+The old `AGENTS.md` non-negotiables list (invariants 1–245) is split by subsystem below. Original numbers are preserved; code comments and rules refer to them by number. Search a single file instead of loading them all:
 
 ```sh
 rg '^103\.' docs/invariants
@@ -32,13 +33,13 @@ rg '^103\.' docs/invariants
 | [`docs/invariants/scene-editor.md`](invariants/scene-editor.md) | Scene editor, outliner, tools and export invariants | 29, 32, 43–48, 50–55, 57–60, 75–76, 83–86, 88–91, 94, 125–129, 131–132, 151–153, 156–157, 160–163, 165–177, 179, 192, 203, 205–208, 212, 214–215 |
 | [`docs/invariants/performance.md`](invariants/performance.md) | Preview, drag, retained rendering and performance invariants | 31, 95–98, 111–119, 121–124, 130, 149, 155, 164, 178 |
 | [`docs/invariants/runtime-game.md`](invariants/runtime-game.md) | Runtime, Play, Lili, animation and game invariants | 102, 133–137, 139–140, 147, 158–159, 185, 188, 193–194, 196–199 |
-| [`docs/invariants/voxel.md`](invariants/voxel.md) | Voxel, block model, light, shader pack and ray-tracing invariants | 141–145, 201–202, 204, 209–211, 213, 216–233, 235–242 |
+| [`docs/invariants/voxel.md`](invariants/voxel.md) | Voxel, terrain plugin, block model, light, shader pack and ray-tracing invariants | 141–145, 201–202, 204, 209–211, 213, 216–245 |
 
 ## Dependency order
 
 - Renderer/SVG work: `architecture.md`, `invariants/svg-raster.md`, then `invariants/rendering.md`.
 - Scene-editor UI/camera work: `scene-editor.md`, `invariants/scene-editor.md`, and `invariants/camera-grid.md` or `invariants/performance.md` as needed.
 - Runtime/Play/Lili/video work: `runtime.md`, `invariants/runtime-game.md`, then `testing.md` for the matching checks.
-- Voxel/shader-pack/ray-tracing work: `voxel.md` and `invariants/voxel.md`.
+- Voxel/terrain-plugin/shader-pack/ray-tracing work: `voxel.md`, `terrain-plugins.md` and `invariants/voxel.md`.
 - Project/schema/storage work: `projects.md` and the relevant `scene-editor` invariants.
 - Planning or triage: `roadmap.md`.

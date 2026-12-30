@@ -52,7 +52,8 @@
     "check:voxel-light": "node tools/voxel-light-check.mjs",
     "check:raytrace": "node tools/raytrace-check.mjs",
     "check:shader-pack": "node tools/shader-pack-check.mjs",
-    "check:voxel-render": "node tools/voxel-render-check.mjs"
+    "check:voxel-render": "node tools/voxel-render-check.mjs",
+    "check:terrain": "node tools/terrain-check.mjs"
   },
   "engines": {
     "node": ">=22"

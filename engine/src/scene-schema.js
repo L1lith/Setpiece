@@ -19,6 +19,7 @@ import { storeVoxelShape } from './voxel-shapes.js';
 import { MAX_EDIT_DIMENSION } from './voxel.js';
 import { normalizeVoxelPaletteValue, normalizeVoxelBlockTypes, normalizeVoxelPacks } from './voxel-blocks.js';
 import { normalizeVoxelMinecraftRules } from './voxel-minecraft.js';
+import { normalizeTerrainMetadata } from './voxel-terrain.js';
 
 export const SCENE_FORMAT = 'setpiece.scene';
 export const SCENE_VERSION = 2;
@@ -549,6 +550,8 @@ function normalizeObject(entry) {
     out.boundsAnchors = normalizeVoxelBoundsAnchors(entry.boundsAnchors);
     out.infiniteWalls = normalizeVoxelInfiniteWalls(entry.infiniteWalls);
     out.minecraftRules = normalizeVoxelMinecraftRules(entry.minecraftRules);
+    const terrain = normalizeTerrainMetadata(entry.terrain);
+    if (terrain) out.terrain = terrain;
   }
   // Authored extras that belong to the object rather than a section: material
   // binding, level membership, and the material graph (kept for compatibility
@@ -1169,6 +1172,8 @@ export function objectToDocument(object) {
     entry.boundsAnchors = normalizeVoxelBoundsAnchors(object.boundsAnchors);
     entry.infiniteWalls = normalizeVoxelInfiniteWalls(object.infiniteWalls);
     entry.minecraftRules = normalizeVoxelMinecraftRules(object.minecraftRules);
+    const terrain = normalizeTerrainMetadata(object.terrain);
+    if (terrain) entry.terrain = terrain;
   }
   if (object.partTransforms && typeof object.partTransforms === 'object'
     && !Array.isArray(object.partTransforms)) {

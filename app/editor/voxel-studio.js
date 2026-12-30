@@ -7,6 +7,12 @@
 // identity-driven.
 
 import {
+  TERRAIN_DEFAULT_DIMENSIONS,
+  TERRAIN_MAX_DIMENSION,
+  coerceTerrainParameterValue,
+  normalizeTerrainSeed,
+} from '../../engine/src/voxel-terrain.js';
+import {
   MAX_EDIT_DIMENSION,
   addVoxelPaletteColor,
   boxShapeCells,
@@ -259,6 +265,19 @@ export function createVoxelStudio(host) {
     libraryCount: byId('voxel-library-count'),
     packLicense: byId('voxel-pack-license'),
     hud: byId('voxel-hud'),
+    terrainPlugin: byId('voxel-terrain-plugin'),
+    terrainDescription: byId('voxel-terrain-description'),
+    terrainUseSize: byId('voxel-terrain-use-size'),
+    terrainWidth: byId('voxel-terrain-width'),
+    terrainHeight: byId('voxel-terrain-height'),
+    terrainDepth: byId('voxel-terrain-depth'),
+    terrainSeed: byId('voxel-terrain-seed'),
+    terrainRandom: byId('voxel-terrain-random'),
+    terrainParams: byId('voxel-terrain-params'),
+    terrainGenerate: byId('voxel-terrain-generate'),
+    terrainAddPlugin: byId('voxel-terrain-add-plugin'),
+    terrainPluginFile: byId('voxel-terrain-plugin-file'),
+    terrainStatus: byId('voxel-terrain-status'),
   };
 
   const state = {
@@ -317,6 +336,14 @@ export function createVoxelStudio(host) {
     fillMode: 'solid',
     fillWalls: { '-x': true, '+x': true, '-y': true, '+y': true, '-z': true, '+z': true },
     paletteSignature: '',
+    terrainPlugins: [],
+    terrainErrors: [],
+    terrainPluginId: '',
+    terrainParamValues: {},
+    terrainSeed: 1337,
+    terrainSize: TERRAIN_DEFAULT_DIMENSIONS.slice(),
+    terrainBusy: false,
+    terrainMessage: '',
   };
 
   let bound = false;
@@ -783,6 +810,394 @@ export function createVoxelStudio(host) {
     dom.selectionInfo.textContent = `Selection ${bounds.min.join(',')} → ${bounds.max.join(',')} · ${count} cells${regions > 1 ? ` · ${regions} regions` : ''}`;
   }
 
+  // --- terrain generation panel --------------------------------------------
+
+  function terrainPlugin() {
+    if (!state.terrainPlugins.length) return null;
+    return state.terrainPlugins.find((plugin) => plugin.id === state.terrainPluginId)
+      || state.terrainPlugins[0];
+  }
+
+  function terrainParamStore(plugin) {
+    if (!plugin) return {};
+    if (!state.terrainParamValues[plugin.id] || typeof state.terrainParamValues[plugin.id] !== 'object') {
+      state.terrainParamValues[plugin.id] = { ...(plugin.defaults || {}) };
+    }
+    const store = state.terrainParamValues[plugin.id];
+    for (const def of plugin.parameters || []) {
+      if (!(def.key in store)) store[def.key] = def.default;
+      else store[def.key] = coerceTerrainParameterValue(def, store[def.key]);
+    }
+    return store;
+  }
+
+  function initialTerrainSize(v) {
+    const dims = Array.isArray(v?.dimensions) ? v.dimensions : [];
+    if ((v?.cells?.length || 0) > 0 && dims.length === 3) {
+      return dims.map((value) => Math.max(1, Math.min(TERRAIN_MAX_DIMENSION, Math.trunc(Number(value)) || 1)));
+    }
+    return TERRAIN_DEFAULT_DIMENSIONS.slice();
+  }
+
+  function renderTerrainSelect() {
+    if (!dom.terrainPlugin) return;
+    const select = dom.terrainPlugin;
+    select.replaceChildren();
+    const groups = [
+      ['Built-in', state.terrainPlugins.filter((plugin) => plugin.builtin)],
+      ['Project plugins', state.terrainPlugins.filter((plugin) => !plugin.builtin)],
+    ];
+    for (const [label, plugins] of groups) {
+      if (!plugins.length) continue;
+      const group = document.createElement('optgroup');
+      group.label = label;
+      for (const plugin of plugins) {
+        const option = document.createElement('option');
+        option.value = plugin.id;
+        option.textContent = plugin.name || plugin.id;
+        group.appendChild(option);
+      }
+      select.appendChild(group);
+    }
+    const active = terrainPlugin();
+    if (!active) {
+      const option = document.createElement('option');
+      option.value = '';
+      option.textContent = state.terrainPlugins.length ? 'No generator' : 'Loading terrain plugins…';
+      select.appendChild(option);
+      select.disabled = true;
+      select.value = '';
+    } else {
+      state.terrainPluginId = active.id;
+      select.value = active.id;
+    }
+  }
+
+  function renderTerrainParams() {
+    if (!dom.terrainParams) return;
+    dom.terrainParams.replaceChildren();
+    const plugin = terrainPlugin();
+    if (!plugin) return;
+    const store = terrainParamStore(plugin);
+    for (const def of plugin.parameters || []) {
+      const row = document.createElement('div');
+      row.className = 'voxel-terrain-param';
+      const field = document.createElement('div');
+      field.className = 'voxel-field';
+      const label = document.createElement('span');
+      label.textContent = def.label || def.key;
+      if (def.help) label.title = def.help;
+      field.appendChild(label);
+      let control;
+      if (def.type === 'range') {
+        const pair = document.createElement('div');
+        pair.className = 'voxel-slider-pair';
+        const range = document.createElement('input');
+        range.type = 'range';
+        range.min = String(def.min ?? 0);
+        range.max = String(def.max ?? 100);
+        range.step = String(def.step ?? 'any');
+        range.value = String(store[def.key]);
+        range.dataset.terrainParam = def.key;
+        range.setAttribute('aria-label', def.label || def.key);
+        const number = document.createElement('input');
+        number.type = 'number';
+        if (def.min != null) number.min = String(def.min);
+        if (def.max != null) number.max = String(def.max);
+        if (def.step != null) number.step = String(def.step);
+        number.value = String(store[def.key]);
+        number.dataset.terrainNumber = def.key;
+        number.setAttribute('aria-label', `${def.label || def.key} value`);
+        const apply = (raw) => {
+          const next = coerceTerrainParameterValue(def, raw);
+          store[def.key] = next;
+          range.value = String(next);
+          number.value = String(next);
+        };
+        range.addEventListener('input', () => apply(range.value));
+        number.addEventListener('input', () => {
+          if (number.value.trim() === '') return;
+          apply(number.value);
+        });
+        pair.append(range, number);
+        control = pair;
+      } else if (def.type === 'select') {
+        const select = document.createElement('select');
+        select.dataset.terrainParam = def.key;
+        select.setAttribute('aria-label', def.label || def.key);
+        for (const option of def.options || []) {
+          const node = document.createElement('option');
+          node.value = option.value;
+          node.textContent = option.label;
+          select.appendChild(node);
+        }
+        select.value = store[def.key];
+        select.addEventListener('change', () => { store[def.key] = select.value; });
+        control = select;
+      } else if (def.type === 'checkbox') {
+        const input = document.createElement('input');
+        input.type = 'checkbox';
+        input.checked = Boolean(store[def.key]);
+        input.dataset.terrainParam = def.key;
+        input.setAttribute('aria-label', def.label || def.key);
+        input.addEventListener('change', () => { store[def.key] = Boolean(input.checked); });
+        control = input;
+      } else if (def.type === 'color') {
+        const input = document.createElement('input');
+        input.type = 'color';
+        input.value = store[def.key];
+        input.dataset.terrainParam = def.key;
+        input.setAttribute('aria-label', def.label || def.key);
+        input.addEventListener('input', () => { store[def.key] = input.value; });
+        control = input;
+      } else if (def.type === 'number') {
+        const input = document.createElement('input');
+        input.type = 'number';
+        if (def.min != null) input.min = String(def.min);
+        if (def.max != null) input.max = String(def.max);
+        if (def.step != null) input.step = String(def.step);
+        input.value = String(store[def.key]);
+        input.dataset.terrainParam = def.key;
+        input.setAttribute('aria-label', def.label || def.key);
+        const apply = () => {
+          if (input.value.trim() === '') return;
+          const next = coerceTerrainParameterValue(def, input.value);
+          store[def.key] = next;
+          input.value = String(next);
+        };
+        input.addEventListener('change', apply);
+        control = input;
+      } else {
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.value = String(store[def.key] ?? '');
+        input.dataset.terrainParam = def.key;
+        input.setAttribute('aria-label', def.label || def.key);
+        input.addEventListener('input', () => { store[def.key] = input.value; });
+        control = input;
+      }
+      field.appendChild(control);
+      row.appendChild(field);
+      if (def.help) {
+        const help = document.createElement('div');
+        help.className = 'voxel-terrain-help';
+        help.textContent = def.help;
+        row.appendChild(help);
+      }
+      dom.terrainParams.appendChild(row);
+    }
+  }
+
+  function updateTerrainDescription() {
+    if (!dom.terrainDescription) return;
+    const plugin = terrainPlugin();
+    if (!plugin) {
+      dom.terrainDescription.textContent = 'No terrain plugin loaded. Use Add plugin… to load a .js or .mjs plugin file.';
+      return;
+    }
+    const source = plugin.builtin ? 'Built-in' : (plugin.path || 'Project plugin');
+    dom.terrainDescription.textContent = `${plugin.description || `${plugin.name} terrain generator`} (${source})`;
+  }
+
+  function syncTerrainInputs() {
+    const [width, height, depth] = state.terrainSize;
+    if (dom.terrainWidth) dom.terrainWidth.value = String(width);
+    if (dom.terrainHeight) dom.terrainHeight.value = String(height);
+    if (dom.terrainDepth) dom.terrainDepth.value = String(depth);
+    if (dom.terrainSeed) dom.terrainSeed.value = String(state.terrainSeed);
+  }
+
+  function readTerrainInputs() {
+    const readDimension = (input, fallback) => {
+      const value = Math.trunc(Number(input?.value));
+      if (!Number.isFinite(value)) return fallback;
+      return Math.max(1, Math.min(TERRAIN_MAX_DIMENSION, value));
+    };
+    state.terrainSize = [
+      readDimension(dom.terrainWidth, state.terrainSize[0]),
+      readDimension(dom.terrainHeight, state.terrainSize[1]),
+      readDimension(dom.terrainDepth, state.terrainSize[2]),
+    ];
+    state.terrainSeed = normalizeTerrainSeed(dom.terrainSeed?.value ?? state.terrainSeed);
+    syncTerrainInputs();
+  }
+
+  function syncTerrainBusy() {
+    const plugin = terrainPlugin();
+    const busy = state.terrainBusy === true;
+    if (dom.terrainGenerate) dom.terrainGenerate.disabled = busy || !plugin;
+    if (dom.terrainPlugin) dom.terrainPlugin.disabled = busy || !state.terrainPlugins.length;
+    if (dom.terrainAddPlugin) dom.terrainAddPlugin.disabled = busy;
+    if (dom.terrainRandom) dom.terrainRandom.disabled = busy;
+    if (dom.terrainUseSize) dom.terrainUseSize.disabled = busy;
+    for (const input of [dom.terrainWidth, dom.terrainHeight, dom.terrainDepth, dom.terrainSeed]) {
+      if (input) input.disabled = busy;
+    }
+    for (const control of dom.terrainParams?.querySelectorAll('input, select') || []) {
+      control.disabled = busy;
+    }
+  }
+
+  function renderTerrainStatus() {
+    if (!dom.terrainStatus) return;
+    const lines = [];
+    if (state.terrainBusy) {
+      lines.push(state.terrainMessage || 'Generating terrain…');
+    } else if (state.terrainMessage) {
+      lines.push(state.terrainMessage);
+    } else {
+      const plugin = terrainPlugin();
+      if (plugin) lines.push(`${plugin.name} · ${plugin.builtin ? 'Built-in' : (plugin.path || 'project plugin')}`);
+      const last = host.getTerrainLastGeneration?.();
+      if (last) {
+        lines.push(`Last: ${last.dimensions.join('×')} · ${Number(last.cells).toLocaleString()} cells · ${Math.round(Number(last.elapsedMs) || 0)} ms`);
+      }
+    }
+    for (const error of state.terrainErrors || []) {
+      lines.push(`Plugin error (${error.path || 'unknown'}): ${error.message}`);
+    }
+    dom.terrainStatus.textContent = lines.join('\n');
+  }
+
+  function refreshTerrainPanel() {
+    if (typeof host.getTerrainPlugins === 'function') {
+      state.terrainPlugins = host.getTerrainPlugins() || [];
+    }
+    if (typeof host.getTerrainPluginErrors === 'function') {
+      state.terrainErrors = host.getTerrainPluginErrors() || [];
+    }
+    if (!state.terrainPlugins.some((plugin) => plugin.id === state.terrainPluginId)) {
+      state.terrainPluginId = state.terrainPlugins[0]?.id || '';
+    }
+    if (state.terrainPluginId) terrainParamStore(terrainPlugin());
+    renderTerrainSelect();
+    renderTerrainParams();
+    updateTerrainDescription();
+    syncTerrainInputs();
+    syncTerrainBusy();
+    renderTerrainStatus();
+  }
+
+  function setTerrainPluginId(id) {
+    if (!state.terrainPlugins.some((plugin) => plugin.id === id)) return false;
+    state.terrainPluginId = id;
+    terrainParamStore(terrainPlugin());
+    state.terrainMessage = '';
+    renderTerrainSelect();
+    renderTerrainParams();
+    updateTerrainDescription();
+    syncTerrainBusy();
+    renderTerrainStatus();
+    return true;
+  }
+
+  async function generateTerrainFromPanel() {
+    if (state.terrainBusy || !state.active) return false;
+    const plugin = terrainPlugin();
+    if (!plugin) {
+      state.terrainMessage = 'Add a terrain plugin before generating';
+      renderTerrainStatus();
+      return false;
+    }
+    readTerrainInputs();
+    state.terrainBusy = true;
+    state.terrainMessage = `Generating ${plugin.name}…`;
+    syncTerrainBusy();
+    renderTerrainStatus();
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const params = { ...terrainParamStore(plugin) };
+      const result = await host.generateTerrain?.({
+        objectId: state.objectId,
+        pluginId: plugin.id,
+        seed: state.terrainSeed,
+        dimensions: state.terrainSize.slice(),
+        params,
+      });
+      if (!result) throw new Error('terrain generation returned no result');
+      state.terrainSize = result.dimensions.slice();
+      state.terrainSeed = result.seed;
+      state.selection = null;
+      state.clipboard = null;
+      state.pastePending = false;
+      state.stroke = null;
+      refreshFromHistory();
+      syncTerrainInputs();
+      state.terrainMessage = `Generated ${result.dimensions.join('×')} · ${Number(result.cells).toLocaleString()} cells · ${Math.round(Number(result.elapsedMs) || 0)} ms`;
+      return true;
+    } catch (error) {
+      state.terrainMessage = `Error: ${error?.message || error}`;
+      host.notify?.(`terrain: ${error?.message || error}`);
+      return false;
+    } finally {
+      state.terrainBusy = false;
+      syncTerrainBusy();
+      syncControls();
+      renderTerrainStatus();
+      host.requestRender?.(1);
+    }
+  }
+
+  async function importTerrainPluginsFromPanel(files) {
+    const list = [...(files || [])];
+    if (!list.length) return false;
+    const beforeIds = new Set(state.terrainPlugins.map((plugin) => plugin.id));
+    state.terrainBusy = true;
+    state.terrainMessage = `Loading ${list.length === 1 ? 'plugin' : `${list.length} plugins`}…`;
+    syncTerrainBusy();
+    renderTerrainStatus();
+    try {
+      const result = await host.importTerrainPluginFiles?.(list);
+      state.terrainPlugins = host.getTerrainPlugins?.() || [];
+      state.terrainErrors = host.getTerrainPluginErrors?.() || [];
+      const added = (result?.plugins || []).filter((plugin) => !beforeIds.has(plugin.id));
+      if (added.length) state.terrainPluginId = added[0].id;
+      else if (!state.terrainPlugins.some((plugin) => plugin.id === state.terrainPluginId)) {
+        state.terrainPluginId = state.terrainPlugins[0]?.id || '';
+      }
+      if (state.terrainPluginId) terrainParamStore(terrainPlugin());
+      renderTerrainSelect();
+      renderTerrainParams();
+      updateTerrainDescription();
+      syncTerrainInputs();
+      const errorCount = result?.errors?.length || 0;
+      state.terrainMessage = added.length
+        ? `Added ${added.map((plugin) => plugin.name).join(', ')}${errorCount ? ` · ${errorCount} plugin error${errorCount === 1 ? '' : 's'}` : ''}`
+        : (errorCount ? `Plugin did not load · see errors below` : 'No new terrain plugins found');
+      if (result?.imported?.length) host.notify?.(`terrain plugin: ${result.imported.join(', ')}`);
+      return added.length > 0;
+    } catch (error) {
+      state.terrainMessage = `Error: ${error?.message || error}`;
+      host.notify?.(`terrain plugin: ${error?.message || error}`);
+      return false;
+    } finally {
+      state.terrainBusy = false;
+      syncTerrainBusy();
+      renderTerrainStatus();
+    }
+  }
+
+  function randomTerrainSeed() {
+    let value = null;
+    try {
+      if (globalThis.crypto?.getRandomValues) {
+        const buffer = new Uint32Array(1);
+        globalThis.crypto.getRandomValues(buffer);
+        value = buffer[0];
+      }
+    } catch { /* fall back to Math.random */ }
+    if (value == null) value = Math.floor(Math.random() * 0x100000000) >>> 0;
+    state.terrainSeed = normalizeTerrainSeed(value);
+    if (dom.terrainSeed) dom.terrainSeed.value = String(state.terrainSeed);
+  }
+
+  function useCurrentTerrainSize() {
+    const dims = dims();
+    if (dims.length !== 3) return;
+    state.terrainSize = dims.map((value) => Math.max(1, Math.min(TERRAIN_MAX_DIMENSION, Math.trunc(Number(value)) || 1)));
+    syncTerrainInputs();
+  }
+
   function toolHintFor() {
     if (state.pastePending) return 'Click a surface to place the clipboard · Esc cancels';
     if (state.tool === 'brush') {
@@ -823,6 +1238,7 @@ export function createVoxelStudio(host) {
       if (state.paintMode === 'eyedropper') return 'Click a voxel to pick its colour';
       return 'Left-drag to paint voxels · RMB orbit';
     }
+    if (state.tool === 'terrain') return 'Choose a generator and press Generate · RMB orbit';
     return 'RMB orbit · Middle-drag pan · Wheel zoom';
   }
 
@@ -846,7 +1262,9 @@ export function createVoxelStudio(host) {
       ? `${state.brushShape} ${state.brushRadius} · ${state.brushMode} · ${placementLabel}`
       : (state.tool === 'shape'
         ? `${state.shapeKind} · ${state.shapeOrigin}`
-        : (state.tool === 'paint' ? state.paintMode : state.tool));
+        : (state.tool === 'paint'
+          ? state.paintMode
+          : (state.tool === 'terrain' ? `terrain · ${terrainPlugin()?.name || 'none'}` : state.tool)));
     const shape = blockShapeCode() === 'cube' ? 'cube' : blockShapeCode();
     const boundsInfo = `${dims().join('×')}${state.autoGrow === false ? ' fixed' : ''}`;
     dom.hud.textContent = `${hintFor()}  ·  ${mode}  ·  ${shape}  ·  boundary ${state.boundaryMode}${state.boundaryWallsFirst ? ' (walls first)' : ''}  ·  ${boundsInfo}  ·  ${coords}`;
@@ -932,17 +1350,23 @@ export function createVoxelStudio(host) {
     }
     if (dom.paste) dom.paste.disabled = !state.clipboard;
     if (dom.stack) dom.stack.disabled = !state.clipboard;
+    syncTerrainBusy();
     updateSelectionInfo();
     updateHud();
   }
 
   function setTool(tool) {
-    if (!['brush', 'shape', 'select', 'paint'].includes(tool)) return;
+    if (!['brush', 'shape', 'select', 'paint', 'terrain'].includes(tool)) return;
     state.tool = tool;
     state.stroke = null;
     state.shapeDrag = null;
     state.selectDrag = null;
     clearPreviewTransient();
+    if (tool === 'terrain') {
+      refreshTerrainPanel();
+      const pending = host.refreshTerrainPlugins?.({ rescan: true });
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+    }
     syncControls();
     refreshPreview();
     host.requestRender(1);
@@ -1822,6 +2246,10 @@ export function createVoxelStudio(host) {
         state.selectDrag = null;
         refreshPreview();
       }
+      return true;
+    }
+    if (state.tool === 'terrain') {
+      refreshPreview();
       return true;
     }
     if (state.pastePending && state.clipboard) {
@@ -2728,6 +3156,19 @@ export function createVoxelStudio(host) {
     dom.rotate?.addEventListener('click', () => transformSelection({ rotateY: 90 }));
     dom.flipX?.addEventListener('click', () => transformSelection({ flipX: true }));
     dom.flipZ?.addEventListener('click', () => transformSelection({ flipZ: true }));
+    dom.terrainPlugin?.addEventListener('change', () => setTerrainPluginId(dom.terrainPlugin.value));
+    for (const input of [dom.terrainWidth, dom.terrainHeight, dom.terrainDepth, dom.terrainSeed]) {
+      input?.addEventListener('change', () => readTerrainInputs());
+    }
+    dom.terrainRandom?.addEventListener('click', randomTerrainSeed);
+    dom.terrainUseSize?.addEventListener('click', useCurrentTerrainSize);
+    dom.terrainGenerate?.addEventListener('click', () => { generateTerrainFromPanel(); });
+    dom.terrainAddPlugin?.addEventListener('click', () => dom.terrainPluginFile?.click());
+    dom.terrainPluginFile?.addEventListener('change', () => {
+      const files = [...(dom.terrainPluginFile.files || [])];
+      dom.terrainPluginFile.value = '';
+      if (files.length) importTerrainPluginsFromPanel(files);
+    });
   }
 
   function refreshFromHistory() {
@@ -2784,6 +3225,24 @@ export function createVoxelStudio(host) {
     state.active = true;
     state.objectId = objectId;
     state.tool = 'brush';
+    state.terrainPlugins = host.getTerrainPlugins?.() || state.terrainPlugins || [];
+    state.terrainErrors = host.getTerrainPluginErrors?.() || [];
+    state.terrainPlugins = state.terrainPlugins.filter((plugin) => plugin && plugin.id);
+    state.terrainSize = Array.isArray(obj.terrain?.dimensions) && obj.terrain.dimensions.length === 3
+      ? obj.terrain.dimensions.map((value) => Math.max(1, Math.min(TERRAIN_MAX_DIMENSION, Math.trunc(Number(value)) || 1)))
+      : initialTerrainSize(obj.voxel);
+    state.terrainSeed = normalizeTerrainSeed(obj.terrain?.seed ?? 1337);
+    state.terrainPluginId = obj.terrain?.pluginId && state.terrainPlugins.some((plugin) => plugin.id === obj.terrain.pluginId)
+      ? obj.terrain.pluginId
+      : (state.terrainPlugins.some((plugin) => plugin.id === state.terrainPluginId)
+        ? state.terrainPluginId
+        : (state.terrainPlugins[0]?.id || ''));
+    state.terrainParamValues = {};
+    if (obj.terrain?.pluginId && obj.terrain.params) {
+      state.terrainParamValues[obj.terrain.pluginId] = { ...obj.terrain.params };
+    }
+    state.terrainBusy = false;
+    state.terrainMessage = '';
     state.hover = null;
     state.previewCells = [];
     state.previewShape = null;
@@ -2846,6 +3305,7 @@ export function createVoxelStudio(host) {
     state.paletteSignature = (obj.voxel.palette || []).join('|');
     refreshLibrary();
     renderPalette();
+    refreshTerrainPanel();
     syncControls();
     updateStats();
     return true;
@@ -2866,6 +3326,8 @@ export function createVoxelStudio(host) {
     }
     state.active = false;
     state.objectId = null;
+    state.terrainBusy = false;
+    state.terrainMessage = '';
     state.hover = null;
     state.previewCells = [];
     state.previewShape = null;
@@ -2940,7 +3402,7 @@ export function createVoxelStudio(host) {
       return false;
     }
     if (event.key === '[' || event.key === ']') {
-      if (state.tool === 'shape') return false;
+      if (state.tool === 'shape' || state.tool === 'terrain') return false;
       event.preventDefault();
       const delta = event.key === ']' ? 1 : -1;
       if (state.tool === 'paint') state.paintRadius = Math.max(0, Math.min(32, state.paintRadius + delta));
@@ -3356,6 +3818,10 @@ export function createVoxelStudio(host) {
     refreshFromHistory,
     refresh: refreshFromHistory,
     refreshRules,
+    refreshTerrainPanel,
+    generateTerrain: generateTerrainFromPanel,
+    importTerrainPlugins: importTerrainPluginsFromPanel,
+    setTerrainPlugin: setTerrainPluginId,
     refreshCameraMode() {
       state.cameraMode = host.getVoxelCameraMode?.() === 'flight' ? 'flight' : 'orbit';
       syncControls();
@@ -3442,6 +3908,23 @@ export function createVoxelStudio(host) {
           }
           : null,
         previewKind: state.previewKind,
+        terrain: {
+          pluginId: terrainPlugin()?.id || '',
+          pluginName: terrainPlugin()?.name || '',
+          seed: state.terrainSeed,
+          dimensions: state.terrainSize.slice(),
+          params: terrainPlugin() ? { ...terrainParamStore(terrainPlugin()) } : {},
+          plugins: state.terrainPlugins.map((plugin) => ({
+            id: plugin.id,
+            name: plugin.name,
+            builtin: plugin.builtin === true,
+            path: plugin.path || '',
+          })),
+          errors: state.terrainErrors.map((entry) => ({ ...entry })),
+          busy: state.terrainBusy === true,
+          message: state.terrainMessage,
+          last: host.getTerrainLastGeneration?.() || null,
+        },
       };
     },
     setTool,

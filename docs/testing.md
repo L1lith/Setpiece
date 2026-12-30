@@ -254,6 +254,18 @@ interpretable.
   scene.json restoration, and screenshots `out/voxel-edit-check/studio.png`,
   `blank-studio.png` and `boundary-mode.png`.
 
+- Terrain generation plugin checks: `node tools/terrain-check.mjs` (68
+  assertions) exercises the deterministic noise/parameter/validation contract,
+  both built-in plugins (Terrain Diffusion and Realistic Terrain Generation,
+  determinism, seed/parameter effects, surface balance, strata and trees), and
+  the browser Voxel Studio Terrain panel: built-in selection, parameter rows,
+  Generate, one-step UI undo/redo and palette refresh, custom plugin file
+  upload covering every parameter type, project snapshot file/metadata
+  round-trip, relative helper imports under `scripts/terrain/lib/`, invalid
+  plugin error isolation and rendered screenshots
+  `out/terrain-check/terrain-diffusion.png`,
+  `realistic-terrain.png` and `custom-plugin.png`.
+
 - File viewer and project-script checks: `node tools/files-script-check.mjs`
   (50 assertions) opens Project > Files on the slice demo, verifies SVG image
   preview, highlighted source toggle, Import file left of New script, context

@@ -2268,6 +2268,31 @@
   .voxel-wall-grid button { padding: 4px 0 !important; font-size: 10.5px !important; }
   .voxel-wall-grid button.active { background: #2b3a57; border-color: #4d6fa9; color: #fff; }
   .voxel-panel button { padding: 5px 6px; }
+  .voxel-terrain-size-head { display: flex; align-items: center; justify-content: space-between; }
+  .voxel-terrain-size-head button { padding: 2px 7px !important; font-size: 10px; }
+  .voxel-terrain-size { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .voxel-terrain-size label { display: flex; align-items: center; gap: 5px; color: var(--faint); font-size: 10.5px; }
+  .voxel-terrain-size input {
+    width: 100%; min-width: 0; box-sizing: border-box;
+    background: #1b1d21; color: var(--text); border: 1px solid var(--line);
+    border-radius: 5px; padding: 4px 5px; font: inherit; font-size: 11px; outline: none;
+  }
+  .voxel-terrain-params { display: flex; flex-direction: column; gap: 7px; }
+  .voxel-terrain-param { display: flex; flex-direction: column; gap: 3px; }
+  .voxel-terrain-param .voxel-field input[type="text"] {
+    min-width: 0; flex: 1 1 auto; max-width: 152px;
+    background: #1b1d21; color: var(--text); border: 1px solid var(--line);
+    border-radius: 5px; padding: 4px 6px; font: inherit; font-size: 11.5px; outline: none;
+  }
+  .voxel-terrain-param .voxel-field input[type="color"] {
+    width: 36px; height: 24px; padding: 2px; border: 1px solid var(--line);
+    border-radius: 5px; background: #1b1d21; cursor: pointer;
+  }
+  .voxel-terrain-param .voxel-field input[type="checkbox"] { accent-color: var(--accent); }
+  .voxel-terrain-help { color: var(--faint); font-size: 9.5px; line-height: 1.3; }
+  #voxel-terrain-generate { background: #2b3a57; border-color: #4d6fa9; color: #fff; font-weight: 600; }
+  #voxel-terrain-generate:disabled { opacity: .4; cursor: default; }
+  #voxel-terrain-status { white-space: pre-line; }
   .voxel-hint { color: var(--faint); font-size: 10.5px; line-height: 1.35; }
   .voxel-info { color: var(--muted); font-size: 10.5px; line-height: 1.35; font-variant-numeric: tabular-nums; }
   .voxel-shared { padding-bottom: 8px; border-bottom: 1px solid var(--line); }
@@ -3148,6 +3173,7 @@
         <button type="button" data-voxel-tool="shape" aria-pressed="false" title="Shapes">Shapes</button>
         <button type="button" data-voxel-tool="select" aria-pressed="false" title="Select and clipboard">Select</button>
         <button type="button" data-voxel-tool="paint" aria-pressed="false" title="Paint and eyedropper">Paint</button>
+        <button type="button" data-voxel-tool="terrain" aria-pressed="false" title="Terrain generation plugins">Terrain</button>
       </div>
       <span class="voxel-top-spacer"></span>
       <div class="voxel-anim-controls" role="group" aria-label="Block animation playback">
@@ -3450,6 +3476,36 @@
           </div>
         </div>
         <div class="voxel-hint">Voxel paint recolours cells and keeps their block shape. Face paint overrides one face. Eyedropper copies a voxel colour into the palette colour.</div>
+      </div>
+
+      <div class="voxel-tool-panel" data-voxel-panel="terrain" hidden>
+        <div class="voxel-field"><span>Generator</span>
+          <select id="voxel-terrain-plugin" aria-label="Terrain generator"></select>
+        </div>
+        <div class="voxel-info" id="voxel-terrain-description"></div>
+        <div class="voxel-terrain-size-head">
+          <span class="voxel-panel-title">Size</span>
+          <button type="button" id="voxel-terrain-use-size" title="Copy the current volume dimensions">Current</button>
+        </div>
+        <div class="voxel-terrain-size">
+          <label><span>X</span><input type="number" id="voxel-terrain-width" min="1" max="512" step="1" value="64" aria-label="Terrain width X"></label>
+          <label><span>Y</span><input type="number" id="voxel-terrain-height" min="1" max="512" step="1" value="40" aria-label="Terrain height Y"></label>
+          <label><span>Z</span><input type="number" id="voxel-terrain-depth" min="1" max="512" step="1" value="64" aria-label="Terrain depth Z"></label>
+        </div>
+        <div class="voxel-row">
+          <div class="voxel-field"><span>Seed</span>
+            <input type="number" id="voxel-terrain-seed" min="0" max="4294967295" step="1" value="1337" aria-label="Terrain seed">
+          </div>
+          <button type="button" id="voxel-terrain-random" title="Generate a new random seed">Random</button>
+        </div>
+        <div class="voxel-terrain-params" id="voxel-terrain-params"></div>
+        <div class="voxel-grid">
+          <button type="button" id="voxel-terrain-generate" title="Generate terrain into this voxel object">Generate</button>
+          <button type="button" id="voxel-terrain-add-plugin" title="Load terrain plugin JavaScript files (.js or .mjs)">Add plugin…</button>
+        </div>
+        <input type="file" id="voxel-terrain-plugin-file" accept=".js,.mjs,text/javascript" multiple hidden>
+        <div class="voxel-info" id="voxel-terrain-status"></div>
+        <div class="voxel-hint">Generate replaces this object's cells with the plugin's terrain; Undo restores the previous volume. Plugin files live under scripts/terrain/ and save with the project.</div>
       </div>
 
     </div>

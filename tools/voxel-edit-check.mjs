@@ -799,8 +799,8 @@ try {
   check(studio.bodyClass && !studio.rootHidden, 'Voxel Studio shell is visible');
   check(studio.entries.length === 1 && studio.entries[0] === 'railing',
     `Voxel Studio hides every other object (${JSON.stringify(studio.entries)})`);
-  check(studio.tabs.join('|') === 'brush|shape|select|paint' && studio.swatches >= 2,
-    `toolbox has Brush/Shapes/Select/Paint and palette, with no redundant Sculpt tab (${studio.tabs.join(', ')})`);
+  check(studio.tabs.join('|') === 'brush|shape|select|paint|terrain' && studio.swatches >= 2,
+    `toolbox has Brush/Shapes/Select/Paint/Terrain and palette, with no redundant Sculpt tab (${studio.tabs.join(', ')})`);
   check(!studio.hasSculptPanel, 'Sculpt tool and panel are removed');
   check(studio.brushPlacementOptions.join('|') === 'auto|moving|single' && studio.shapeOriginOptions.join('|') === 'corner|center'
     && !studio.hasRemovedShapeSize,
