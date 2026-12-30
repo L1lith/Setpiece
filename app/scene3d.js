@@ -3059,6 +3059,7 @@ function stopDayNightLoop() {
   if (state.dayNightRaf) cancelAnimationFrame(state.dayNightRaf);
   state.dayNightRaf = 0;
   state.dayNightLast = 0;
+  state.dayNightAnchor = null;
 }
 
 function syncDayNightLoop() {
@@ -3066,15 +3067,31 @@ function syncDayNightLoop() {
     stopDayNightLoop();
     return;
   }
+  const settings = ensureDayNightSettings();
+  // Anchor the cycle to wall time instead of accumulating capped frame deltas:
+  // a 6 s loop stays 6 s even when a heavy packed frame lowers fps, and the
+  // modulo wrap lands on the exact starting time for a seamless loop.
+  if (!state.dayNightAnchor) {
+    state.dayNightAnchor = {
+      time: settings.time,
+      cycleSeconds: settings.cycleSeconds,
+      at: performance.now(),
+    };
+  }
   if (state.dayNightRaf) return;
   state.dayNightLast = performance.now();
   const step = (now) => {
     state.dayNightRaf = 0;
     if (!dayNightRuntimeActive()) return;
-    const elapsed = Math.min(0.25, Math.max(0, (now - (state.dayNightLast || now)) / 1000));
-    state.dayNightLast = now;
     const dayNight = ensureDayNightSettings();
-    dayNight.time = (dayNight.time + elapsed * (24000 / Math.max(1, dayNight.cycleSeconds))) % 24000;
+    const anchor = state.dayNightAnchor || {
+      time: dayNight.time,
+      cycleSeconds: dayNight.cycleSeconds,
+      at: now,
+    };
+    const elapsed = Math.max(0, (now - anchor.at) / 1000);
+    const next = (anchor.time + elapsed * (24000 / Math.max(1, anchor.cycleSeconds))) % 24000;
+    if (Number.isFinite(next)) dayNight.time = next;
     syncDayNightUI();
     if (state.renderMode === 'rendered') requestRender(1);
     state.dayNightRaf = requestAnimationFrame(step);
@@ -3086,6 +3103,9 @@ function updateDayNightSettings(patch = {}, { history = false } = {}) {
   const before = history ? captureHistorySnapshot() : null;
   const current = ensureDayNightSettings();
   state.world.dayNight = normalizeDayNightSettings({ ...current, ...patch });
+  // Any authored edit re-anchors the loop so scrubbing while cyclical does not
+  // snap back to the old cycle base.
+  state.dayNightAnchor = null;
   if (before) pushHistory(before);
   syncDayNightUI();
   syncDayNightLoop();
@@ -18581,6 +18601,7 @@ async function supportedMp4Codec(width, height, fps) {
 function animationMotionValue(options) {
   const motion = String(options.motion || 'play');
   if (motion === 'play') return { mode: 'play', clip: null, cameraClip: null };
+  if (motion === 'daynight') return { mode: 'daynight', clip: null, cameraClip: null };
   if (motion.startsWith('camera:')) {
     const cameraClip = (state.cameraAnimations || []).find((entry) => entry.id === motion.slice(7)) || null;
     if (cameraClip) return { mode: 'camera', clip: null, cameraClip };
@@ -18695,7 +18716,7 @@ async function exportAnimatedScene(options) {
         };
         return null;
       }
-      if (motion.mode === 'camera') {
+      if (motion.mode === 'camera' || motion.mode === 'daynight') {
         state.exportOverride = null;
         return null;
       }
@@ -18726,7 +18747,14 @@ async function exportAnimatedScene(options) {
     const renderAt = (time, session) => {
       const playCameraSpec = sampleFrame(time);
       const frameCamera = cameraForTime(time, playCameraSpec);
-      const dayNightTime = exportDayNightTimeAt(time, exportDayNightSettings);
+      // The dedicated day/night motion always loops a full cycle even when the
+      // project's auto-cycle setting is off; other motions only follow it when
+      // the project auto-cycle is enabled.
+      const dayNightTime = exportDayNightTimeAt(
+        time,
+        exportDayNightSettings,
+        motion.mode === 'daynight',
+      );
       if (session) {
         const frame = session.renderFrame(frameCamera, background, { dayNightTime, timeSeconds: time });
         if (!frame.ok) {
@@ -18771,10 +18799,25 @@ async function exportAnimatedScene(options) {
         if (rendered.shaderPack) exportPackInfo = rendered.shaderPack;
         if (rendered.shaderPackError) exportPackError = rendered.shaderPackError;
       };
+      const forcedDayNight = motion.mode === 'daynight';
+      const dayNightAnimated = forcedDayNight
+        || Boolean(exportDayNightSettings.autoCycle && !exportDayNightSettings.frozen);
+      const loopSeconds = Math.max(1e-6, Number(exportDayNightSettings.cycleSeconds) || 120);
+      const loopCycles = (rangeEnd - rangeStart) / loopSeconds;
       const exportDayNightRange = {
-        startTime: exportDayNightTimeAt(rangeStart, exportDayNightSettings),
-        endTime: exportDayNightTimeAt(rangeStart + Math.max(0, frameCount - 1) / fps, exportDayNightSettings),
+        startTime: exportDayNightTimeAt(rangeStart, exportDayNightSettings, forcedDayNight),
+        endTime: exportDayNightTimeAt(
+          rangeStart + Math.max(0, frameCount - 1) / fps,
+          exportDayNightSettings,
+          forcedDayNight,
+        ),
         autoCycle: Boolean(exportDayNightSettings.autoCycle && !exportDayNightSettings.frozen),
+        animated: dayNightAnimated,
+        loop: dayNightAnimated,
+        loopSeconds,
+        cleanLoop: dayNightAnimated
+          && loopCycles >= 1 - 1e-6
+          && Math.abs(loopCycles - Math.round(loopCycles)) < 1e-4,
       };
       if (formatKey === 'png-sequence') {
         const zipEntries = {};
@@ -18810,7 +18853,9 @@ async function exportAnimatedScene(options) {
           range: [rangeStart, rangeEnd],
           motion: motion.mode === 'clip'
             ? `clip:${motion.clip.id}`
-            : (motion.mode === 'camera' ? `camera:${motion.cameraClip.id}` : 'play'),
+            : (motion.mode === 'camera'
+              ? `camera:${motion.cameraClip.id}`
+              : (motion.mode === 'daynight' ? 'daynight' : 'play')),
           cameraClipId: cameraClip?.id || null,
           acceleration,
           shaderPack: exportPackInfo,
@@ -18916,7 +18961,9 @@ async function exportAnimatedScene(options) {
           range: [rangeStart, rangeEnd],
           motion: motion.mode === 'clip'
             ? `clip:${motion.clip.id}`
-            : (motion.mode === 'camera' ? `camera:${motion.cameraClip.id}` : 'play'),
+            : (motion.mode === 'camera'
+              ? `camera:${motion.cameraClip.id}`
+              : (motion.mode === 'daynight' ? 'daynight' : 'play')),
           cameraClipId: cameraClip?.id || null,
           codec: codecInfo.codec,
           acceleration,
@@ -18972,10 +19019,12 @@ async function exportAnimatedScene(options) {
 // Day/night time at an exported frame. The editor loop advances the cycle with
 // wall time; exports map animation seconds onto the same ticks/second rate so
 // a cycle-enabled scene exports a deterministic time-lapse from the current
-// dayNight.time, and paused/frozen scenes hold their authored time.
-function exportDayNightTimeAt(timeSeconds = 0, settingsOverride = null) {
+// dayNight.time, and paused/frozen scenes hold their authored time. The dedicated
+// day/night export motion passes force = true so it animates even when the
+// project's live auto-cycle checkbox is off.
+function exportDayNightTimeAt(timeSeconds = 0, settingsOverride = null, force = false) {
   const settings = settingsOverride || ensureDayNightSettings();
-  if (!settings.autoCycle || settings.frozen) return settings.time;
+  if (!force && (!settings.autoCycle || settings.frozen)) return settings.time;
   const rate = 24000 / Math.max(1, settings.cycleSeconds);
   return (settings.time + Math.max(0, Number(timeSeconds) || 0) * rate) % 24000;
 }
@@ -19105,7 +19154,10 @@ function preferredExportMotion(source = exportSource?.value || 'orbit') {
   const machine = selected
     ? state.stateMachines.find((entry) => entry.objectId === selected.id)
     : null;
-  if (machine || !state.animations.length) return 'play';
+  if (machine || !state.animations.length) {
+    const dayNight = ensureDayNightSettings();
+    return dayNight.autoCycle && !dayNight.frozen ? 'daynight' : 'play';
+  }
   return `clip:${state.animations[0].id}`;
 }
 
@@ -19117,6 +19169,11 @@ function syncExportMotionOptions({ sourceChanged = false } = {}) {
   play.value = 'play';
   play.textContent = 'Play simulation';
   exportMotion.appendChild(play);
+  const dayNight = ensureDayNightSettings();
+  const dayOption = document.createElement('option');
+  dayOption.value = 'daynight';
+  dayOption.textContent = `Day/night cycle · ${dayNight.cycleSeconds}s loop`;
+  exportMotion.appendChild(dayOption);
   for (const clip of state.cameraAnimations || []) {
     const option = document.createElement('option');
     option.value = `camera:${clip.id}`;
@@ -19144,6 +19201,12 @@ function syncExportMotionOptions({ sourceChanged = false } = {}) {
 function setDefaultRangeForMotion() {
   if (!exportMotion || !exportRangeStart || !exportRangeEnd) return;
   const value = exportMotion.value;
+  if (value === 'daynight') {
+    const dayNight = ensureDayNightSettings();
+    exportRangeStart.value = '0';
+    exportRangeEnd.value = String(Math.max(0.1, Number(dayNight.cycleSeconds) || 120));
+    return;
+  }
   if (value.startsWith('camera:')) {
     const clip = (state.cameraAnimations || []).find((entry) => entry.id === value.slice(7));
     if (clip) {
@@ -19258,7 +19321,11 @@ function syncExportSettings({ resetSize = false, sourceChanged = false } = {}) {
   if (exportMotionRow) exportMotionRow.hidden = !animated;
   if (exportRangeRow) exportRangeRow.hidden = !animated;
   if (exportFpsRow) exportFpsRow.hidden = !animated;
-  if (animated) syncExportMotionOptions();
+  if (animated) {
+    const previousMotion = exportMotion?.value || '';
+    syncExportMotionOptions();
+    if (exportMotion?.value && exportMotion.value !== previousMotion) setDefaultRangeForMotion();
+  }
   exportQualityOutput.textContent = `${Math.round(Number(exportQuality.value))}%`;
   if (sourceChanged || resetSize) {
     const [defaultWidth, defaultHeight] = exportDefaultSize(
@@ -24579,6 +24646,7 @@ state.premiumSamplePending = false;
 state.premiumGraceUntil = 0;
 state.dayNightRaf = 0;
 state.dayNightLast = 0;
+state.dayNightAnchor = null;
   resolveSelectedShaderPack();
   invalidateWorldCaches();
   state.objectSeq = 0;

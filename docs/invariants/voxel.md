@@ -990,7 +990,7 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      (54 programs across the BSL/Solas smoke test; 11 draw calls each in the
      scene editor), and both produce visible lit logo and voxel frames; those
      archives stay under ignored `out/shader-packs/` and are never committed.
-     `tools/shader-pack-check.mjs` (69 assertions) generates a synthetic
+     `tools/shader-pack-check.mjs` (71 assertions) generates a synthetic
      OptiFine-style pack, uploads it through the real `#world-shader-pack-file`
      input, verifies the conditional pass chain, saves the `application/zip`
      asset into `scene.json` + `assets/` and reloads it, and confirms the
@@ -1088,8 +1088,9 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      clock, cycle length, Automatic time cycle and Freeze time. Scrubbing
      keeps undoing stable (no history entry per input tick), toggles record one
      entry, `frozen` pauses an enabled cycle without clearing `autoCycle`, and
-     the rAF cycle loop advances time only in Rendered mode. Time is saved in
-     scene.json and restored by project/bundle load and undo.
+     the rAF cycle loop advances time in Rendered mode. The loop later became
+     wall-clock anchored for seamless `cycleSeconds` loops (invariant 254).
+     Time is saved in scene.json and restored by project/bundle load and undo.
      Shader packs receive `worldTime` and `sunAngle = time / 24000`; the new
      `evaluatePackCustomUniforms` evaluates `variable.*` / `uniform.*`
      expressions from shaders.properties in order (`frac`, `if`, `clamp`,
@@ -1108,7 +1109,7 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      `setDayNight()/dayNightState()`. Scrub to 18:00 on a grass platform to see
      warm twilight, to 00:00 for a dark moonlit scene, and to 09:00/15:00 for
      direct sunlight on side faces; a sunlit top at noon is daylight, not
-     emission. `tools/shader-pack-check.mjs` (69 assertions) covers the
+     emission. `tools/shader-pack-check.mjs` (71 assertions) covers the
      evaluator's four key times, scrubber labels, pack uniform/sky change,
      automatic advancement, Freeze stopping it, and project round-trip;
      `tools/voxel-light-check.mjs` pins the grouped-flag regression.
@@ -1398,7 +1399,7 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
        `dayNightSunLightSpecs`: a sun (or moon) plus an opposite-horizontal sky
        fill so shadowed voxel risers stay readable instead of black. Day/night
        scrubbing changes fisheye brightness (initially via the retained fallback;
-       invariant 253 now runs the pack per cube face, `shader-pack-check`: 69
+       invariant 253 now runs the pack per cube face, `shader-pack-check`: 71
        assertions; noon mean 53.3 vs midnight 17.8, MAE 35.52 on a packed voxel
        with no authored lights).
      - **Emitter collection scanned every cell every call.** `measure()` and
@@ -1454,7 +1455,7 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      scenes use the retained six-face cube map (textured-quad fisheye still
      returns `fisheye` and falls back to the CPU compositor). On the operator's
      706k-cell demo with BSL, orbit export renders all 9 pack passes at
-     `timeTicks` 8980 (day) and 18000 (night); `shader-pack-check` (69
+     `timeTicks` 8980 (day) and 18000 (night); `shader-pack-check` (71
      assertions) covers packed voxel export at noon/midnight and a 2-frame
      PNG-sequence auto-cycle (6000 -> 12000, ticks 12000). Still pack exports
      render one discarded warm-up frame before capture so previous-frame
@@ -1477,7 +1478,7 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      (18000), water reflections went from blown-out white fields to dark blue
      night reflections matching the snow/terrain exposure; static pack exports
      also render one discarded warm-up frame so the still matches the live
-     viewport. `shader-pack-check` (69 assertions) adds a synthetic aux-probe
+     viewport. `shader-pack-check` (71 assertions) adds a synthetic aux-probe
      pack where deferred1 writes `(0.25, 0.5, 0.75)` to colortex5 and a
      composite pass blits `gaux2`; the exported frame measures `(64, 128, 191)`
      where the old white binding returned `(255, 255, 255)`.
@@ -1506,7 +1507,7 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      pack passes per face (85 draw calls in software GL) and BSL fish-eye
      export reports `acceleration: 'webgl2'`, `shaderPack.pack:
      BSL_v10.1.10.zip` with no error; the frame aligns with the retained
-     fisheye geometry (same silhouette/centre). `shader-pack-check` (69
+     fisheye geometry (same silhouette/centre). `shader-pack-check` (71
      assertions) enters Camera view before calling setLens/setWarp (the old
      check accidentally edited the Orbit lens and left Camera perspective),
      asserts the fisheye pack reports square face-sized buffers (128 px in the
@@ -1516,3 +1517,32 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      77.44). `voxel-render-check` (36 assertions) adds a fisheye camera export
      marker check: viewport projection error 3.49 px, exported image centroid
      error 2.03 px on the same engine camera.
+
+254. **Day/night cycles animate on a wall-clock loop and export as a dedicated
+     clean-loop motion.** `syncDayNightLoop` accumulated capped frame deltas
+     (`min(0.25, dt)`), so a 6 s cycle stretched whenever a heavy packed frame
+     lowered fps and never completed in real seconds. It now anchors
+     `{ time, cycleSeconds, at }` and computes
+     `(anchor.time + elapsed * 24000 / cycleSeconds) % 24000`; any authored edit
+     (scrub, freeze toggle, cycle length) or load re-anchors so scrubbing while
+     running does not snap back, and elapsed >= cycleSeconds wraps onto the exact
+     start phase. The animated export dialog adds
+     `Day/night cycle · <cycleSeconds>s loop` (`motion: 'daynight'`), which
+     forces a full 24 h loop even when live auto-cycle is off or frozen, defaults
+     its range to `cycleSeconds`, and is preferred when no clip/state machine is
+     selected and auto-cycle is on. `exportDayNightTimeAt(..., force)` drives
+     it, and results report `motion: 'daynight'` plus `dayNight` fields
+     `{ startTime, endTime, autoCycle, animated, loop, loopSeconds, cleanLoop }`;
+     `cleanLoop` is true when the export range spans a whole cycle, and frames
+     cover `[rangeStart, rangeStart + frameCount/fps)` so the frame after the
+     last lands back on `startTime`. The attached 706k-cell BSL fisheye project
+     was updated to `world.dayNight = { time: 6000, autoCycle: true,
+     frozen: false, cycleSeconds: 6 }` (kept outside the repo as
+     `out/large-world-fisheye-test-daynight-6s.setpiece.zip`): it loads running
+     at a 6 s loop, its export dialog preselects `Day/night cycle · 6s loop`
+     with range 0-6 (180 frames at 30 fps), and a 6-frame 1 fps fisheye BSL
+     export of it returns `acceleration: 'webgl2'`, all 9 passes, no error and
+     `cleanLoop: true`. `shader-pack-check` (71 assertions) adds a
+     `motion: 'daynight'` export with auto-cycle off/frozen (12 frames at 2 fps,
+     ticks 6000 -> 4000, next-frame wrap equals `startTime`, `cleanLoop: true`)
+     and checks the export dialog option/6 s default range.

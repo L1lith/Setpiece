@@ -625,11 +625,13 @@ back from the viewport.
 - **Format:** PNG (lossless), JPEG (compressed), WebP (compressed), animated
   PNG sequence (ZIP), WebM (WebCodecs VP9/VP8) and MP4 (WebCodecs H.264).
   JPEG and WebP show a 1–100 quality slider; static PNG hides it. Choosing an
-  animated format reveals Motion (Play simulation, a camera clip or an object
-  clip), Range seconds and FPS. A Camera-source export preselects the active
-  camera's selected/bound camera clip and its duration; changing the source
-  switches to that source's preferred motion, while a manually chosen motion is
-  preserved on reopen.
+  animated format reveals Motion (Play simulation, Day/night cycle · Ns loop, a
+  camera clip or an object clip), Range seconds and FPS. The day/night motion
+  defaults to the scene's cycle length (a clean loop over one 24 h cycle) and
+  works even when the live auto-cycle checkbox is off or frozen. A Camera-source
+  export preselects the active camera's selected/bound camera clip and its
+  duration; changing the source switches to that source's preferred motion,
+  while a manually chosen motion is preserved on reopen.
 - **Background:** Transparent, Viewport gradient, White or Black. PNG and WebP
   preserve alpha. JPEG and MP4 have no alpha, so Transparent becomes White and
   the option is disabled.
@@ -672,7 +674,13 @@ fallback. Static frames use the scene's current day/night `time`; paused or
 frozen scenes hold their authored time, while an auto-cycle animated export maps
 exported seconds onto `24000 / cycleSeconds` ticks per second from the current
 time (the settings are snapshotted so the editor's live cycle cannot drift
-frame times). Fisheye exports follow the viewport's pack-per-cube-face path on
+frame times). The dedicated `Day/night cycle` motion loops a full 24 h day from
+the current `dayNight.time` at `24000 / cycleSeconds` ticks per second, forces
+the loop even if auto-cycle is off/frozen, and reports `dayNight` fields
+`animated`, `loop`, `loopSeconds` and `cleanLoop` (true when the range spans a
+whole cycle; frames cover `[0, duration)` so the wrap lands on frame 0). The
+viewport's live auto-cycle is wall-clock anchored, so a 6 s cycle stays 6 s and
+wraps seamlessly regardless of frame cost. Fisheye exports follow the viewport's pack-per-cube-face path on
 WebGL2 (six 90-degree pack renders composited through the lens inverse) and
 mesh-only voxel fisheye scenes use the retained cube map when no pack is
 enabled; textured-quad fisheye scenes still fall back to the CPU compositor.

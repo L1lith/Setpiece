@@ -781,6 +781,59 @@ try {
     && Math.abs(animExport.dayNight.startTime - 6000) < 1 && Math.abs(animExport.dayNight.endTime - 12000) < 1
     && animExport.timeTicks === 12000,
   `animated packed export advances the day/night cycle (start ${animExport.dayNight?.startTime?.toFixed(0)}, end ${animExport.dayNight?.endTime?.toFixed(0)}, pack ticks ${animExport.timeTicks})`);
+  // Dedicated day/night cycle export: animates a full 24h loop from the
+  // authored time even when live auto-cycle is off/frozen, and reports the loop
+  // metadata needed for a seamless 6 s loop.
+  const dayNightExport = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    ed.setDayNight({ time: 6000, autoCycle: false, frozen: true, cycleSeconds: 6 });
+    const r = await ed.exportImage({
+      source: 'orbit', style: 'rendered', width: 64, height: 48, format: 'png-sequence',
+      background: 'viewport', fps: 2, rangeStart: 0, rangeEnd: 6, motion: 'daynight',
+    });
+    return {
+      acceleration: r.acceleration, frames: r.frames, motion: r.motion, pack: r.shaderPack?.pack || null,
+      ticks: r.shaderPack?.timeTicks ?? null, dayNight: r.dayNight,
+    };
+  });
+  const nextLoopTick = dayNightExport.dayNight
+    ? (dayNightExport.dayNight.endTime + 24000 / dayNightExport.dayNight.loopSeconds / 2) % 24000
+    : NaN;
+  check(dayNightExport.acceleration === 'webgl2' && dayNightExport.frames === 12
+    && dayNightExport.motion === 'daynight' && dayNightExport.pack === 'minimal.zip'
+    && dayNightExport.dayNight?.animated === true && dayNightExport.dayNight?.loop === true
+    && dayNightExport.dayNight?.loopSeconds === 6 && dayNightExport.dayNight?.cleanLoop === true
+    && Math.abs(dayNightExport.dayNight.startTime - 6000) < 1
+    && Math.abs(dayNightExport.dayNight.endTime - 4000) < 1
+    && Math.abs(nextLoopTick - dayNightExport.dayNight.startTime) < 1
+    && dayNightExport.ticks === 4000,
+  `day/night export motion loops a full 6 s day from the authored time (${dayNightExport.frames} frames, ticks ${dayNightExport.ticks}, loop ${dayNightExport.dayNight?.cleanLoop})`);
+  // Export dialog preselects the day/night cycle motion and its 6 s range when
+  // the project's auto-cycle is enabled.
+  await page.evaluate(() => window.__scene3d.setDayNight({ time: 6000, autoCycle: true, frozen: false, cycleSeconds: 6 }));
+  await page.click('#export-open');
+  await page.select('#export-format', 'png-sequence');
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const dayNightExportUI = await page.evaluate(() => {
+    const motion = document.getElementById('export-motion');
+    const rangeStart = document.getElementById('export-range-start');
+    const rangeEnd = document.getElementById('export-range-end');
+    const selected = motion?.selectedOptions?.[0];
+    return {
+      value: motion?.value || null,
+      label: selected?.textContent || null,
+      hasOption: [...(motion?.options || [])].some((option) => option.value === 'daynight'),
+      rangeStart: rangeStart?.value || null,
+      rangeEnd: rangeEnd?.value || null,
+      meta: document.getElementById('export-meta')?.textContent || null,
+    };
+  });
+  await page.click('#export-cancel');
+  check(dayNightExportUI.hasOption && dayNightExportUI.value === 'daynight'
+    && /6s loop/.test(dayNightExportUI.label || '')
+    && dayNightExportUI.rangeStart === '0' && dayNightExportUI.rangeEnd === '6'
+    && /180 frames at 30 fps/.test(dayNightExportUI.meta || ''),
+  `export dialog offers the day/night cycle and defaults to its 6 s loop (${dayNightExportUI.label}, ${dayNightExportUI.rangeStart}-${dayNightExportUI.rangeEnd}s, ${dayNightExportUI.meta})`);
   await page.evaluate(() => window.__scene3d.setDayNight({ time: 6000, autoCycle: false, frozen: false, cycleSeconds: 120 }));
 
   // gaux2 aliases colortex5 (the Iris aux buffer deferred1 writes as the

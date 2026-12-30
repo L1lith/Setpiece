@@ -35,10 +35,13 @@ or is unavailable the retained lit path adds the same day/night sun (or moon)
 and sky fill. Voxel emitter collection checks the palette for `lightEmission`
 before scanning cells and caches emitting positions per volume, and
 packed/traced/fisheye voxel frames join the adaptive preview sampler with a 0.5
-resolution floor (invariant 249). Image/video exports render the enabled shader
-pack with the scene's day/night time (auto-cycle animated exports advance it
-deterministically), including fisheye cameras; export results report
-`shaderPack`, `shaderPackError` and `dayNightTime` (invariants 251, 253). Pack
+resolution floor (invariant 249). The live day/night auto-cycle is anchored to
+wall time and wraps seamlessly at `cycleSeconds`; image/video exports render the
+enabled shader pack with the scene's day/night time, including a dedicated
+`Day/night cycle` clean-loop motion (auto-cycle animated exports advance it
+deterministically too), including fisheye cameras; export results report
+`shaderPack`, `shaderPackError`, `dayNightTime` and loop metadata
+(invariants 251, 253, 254). Pack
 aux samplers alias colortex targets (`gaux2` -> `colortex5`), so BSL water SSR
 reflects the previous frame's lit scene image and follows day/night instead of
 returning pure white (invariant 252).
