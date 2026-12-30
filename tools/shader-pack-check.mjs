@@ -632,27 +632,45 @@ try {
   const bothPixels = Array.from({ length: Math.floor(bothShot.data.length / 4) }, (_, i) => bothShot.data[i * 4] + bothShot.data[i * 4 + 1] + bothShot.data[i * 4 + 2]);
   check(bothPixels.some((value) => value > 60), 'pack + ray tracing frame is not black');
 
-  // Fisheye camera with the pack enabled: the rectilinear pack renderer cannot
-  // project fisheye, so the retained fisheye path must still shade from the
-  // same day/night sun/moon instead of rendering ambient-only flat colours.
+  // Fisheye camera with the pack enabled: the pack runs once per 90-degree
+  // cube face and is composited through the lens inverse, so BSL/Solas shading
+  // and sky apply to fisheye instead of being bypassed.
   await page.evaluate(() => {
     const ed = window.__scene3d;
     ed.setRaytracing({ enabled: false });
     ed.setDayNight({ time: 6000, autoCycle: false, frozen: false, cycleSeconds: 120 });
     for (const light of ed.worldState().settings.lighting.lights) ed.removeWorldLight(light.id);
+  });
+  // Enter Camera view first: setLens/setWarp target the Camera lens only while
+  // Camera view is active (otherwise they edit the Orbit view lens and Camera
+  // stays perspective, which is what the old test accidentally exercised).
+  await page.click('[data-view="camera"]');
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  await page.evaluate(() => {
+    const ed = window.__scene3d;
     ed.setLens('fisheye');
     ed.setWarp(0.84);
   });
-  await page.click('[data-view="camera"]');
-  await new Promise((resolve) => setTimeout(resolve, 900));
-  const fisheyeState = await page.evaluate(() => {
-    const world = window.__scene3d.worldState();
-    return { packEnabled: world.shaderPack.enabled, lights: world.settings.lighting.lights.length };
+  await new Promise((resolve) => setTimeout(resolve, 1400));
+  const fisheyePack = () => page.evaluate(() => {
+    const m = window.__scene3d.measure();
+    const info = m.world?.shaderPack?.info || m.renderer?.shaderPack || null;
+    return {
+      packEnabled: window.__scene3d.worldState().shaderPack.enabled,
+      pack: info?.pack || null,
+      passes: info?.passes || [],
+      width: info?.width ?? null,
+      height: info?.height ?? null,
+      timeTicks: info?.timeTicks ?? null,
+      error: m.world?.shaderPack?.error || m.renderer?.gl?.shaderPackError || null,
+    };
   });
+  const fisheyeState = await fisheyePack();
   const fisheyeDay = await shot('voxel-fisheye-day');
   await page.evaluate(() => window.__scene3d.setDayNight({ time: 18000, autoCycle: false, frozen: false, cycleSeconds: 120 }));
-  await new Promise((resolve) => setTimeout(resolve, 800));
+  await new Promise((resolve) => setTimeout(resolve, 900));
   const fisheyeNight = await shot('voxel-fisheye-night');
+  const fisheyeNightInfo = await fisheyePack();
   const fisheyeDiff = diffImages(fisheyeDay, fisheyeNight);
   const meanAll = (image) => {
     let sum = 0;
@@ -661,9 +679,51 @@ try {
   };
   const fisheyeDayMean = meanAll(fisheyeDay);
   const fisheyeNightMean = meanAll(fisheyeNight);
-  check(fisheyeState.packEnabled && fisheyeState.lights === 0
+  check(fisheyeState.packEnabled && fisheyeState.pack === 'minimal.zip'
+    && fisheyeState.passes.includes('deferred1') && fisheyeState.passes.includes('final')
+    && fisheyeState.width === fisheyeState.height
+    && fisheyeState.width >= 128 && fisheyeState.width <= 1024 && !fisheyeState.error,
+  `fisheye camera runs the shader pack per cube face (${fisheyeState.pack}, passes ${fisheyeState.passes.join(',')}, ${fisheyeState.width}px faces)`);
+  check(fisheyeNightInfo.timeTicks === 18000
     && fisheyeDiff.mae > 1 && fisheyeDayMean > fisheyeNightMean + 1.5,
-  `fisheye camera shades from the day/night sun when the shader pack is bypassed (mean ${fisheyeDayMean.toFixed(1)} vs ${fisheyeNightMean.toFixed(1)}, MAE ${fisheyeDiff.mae.toFixed(2)})`);
+  `fisheye pack frame follows day/night scrubbing (ticks ${fisheyeNightInfo.timeTicks}, mean ${fisheyeDayMean.toFixed(1)} vs ${fisheyeNightMean.toFixed(1)}, MAE ${fisheyeDiff.mae.toFixed(2)})`);
+  await page.evaluate(() => window.__scene3d.setDayNight({ time: 6000, autoCycle: false, frozen: false, cycleSeconds: 120 }));
+  await page.evaluate(() => window.__scene3d.setWorldShaderPackEnabled(false));
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  const fisheyeNoPack = await shot('voxel-fisheye-nopack');
+  const fisheyePackDiff = diffImages(fisheyeDay, fisheyeNoPack);
+  check(fisheyePackDiff.mae > 0.2,
+    `disabling the pack visibly changes the fisheye frame (MAE ${fisheyePackDiff.mae.toFixed(2)})`);
+
+  // Fisheye export must use the same per-face pack rendering as the viewport.
+  const fisheyeExport = async (filename) => {
+    const r = await page.evaluate(async () => {
+      const out = await window.__scene3d.exportImage({
+        source: 'camera', style: 'rendered', width: 256, height: 144,
+        format: 'png', background: 'viewport',
+      });
+      return {
+        dataUrl: out.dataUrl, acceleration: out.acceleration, shaderPack: out.shaderPack,
+        shaderPackError: out.shaderPackError, dayNightTime: out.dayNightTime,
+      };
+    });
+    const bytes = Buffer.from(r.dataUrl.split(',')[1], 'base64');
+    writeFileSync(join(OUT, filename), bytes);
+    return { ...r, image: decodePNG(bytes) };
+  };
+  const fisheyeNoPackExport = await fisheyeExport('voxel-fisheye-export-nopack.png');
+  await page.evaluate(() => window.__scene3d.setWorldShaderPackEnabled(true));
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  const fisheyePackExport = await fisheyeExport('voxel-fisheye-export-pack.png');
+  const fisheyeExportDiff = diffImages(fisheyePackExport.image, fisheyeNoPackExport.image);
+  check(fisheyePackExport.acceleration === 'webgl2'
+    && fisheyePackExport.shaderPack?.pack === 'minimal.zip'
+    && fisheyePackExport.shaderPack?.passes?.includes('deferred1')
+    && fisheyePackExport.shaderPack?.passes?.includes('final')
+    && fisheyePackExport.shaderPackError === null
+    && fisheyeNoPackExport.shaderPack === null
+    && fisheyeExportDiff.mae > 0.2,
+  `fisheye export runs the shader pack like the viewport (${fisheyePackExport.shaderPack?.passes?.join(',')}, pack-vs-none MAE ${fisheyeExportDiff.mae.toFixed(2)})`);
   await page.click('[data-view="orbit"]');
   await page.evaluate(() => {
     window.__scene3d.setLens('perspective');

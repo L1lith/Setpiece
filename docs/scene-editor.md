@@ -672,13 +672,14 @@ fallback. Static frames use the scene's current day/night `time`; paused or
 frozen scenes hold their authored time, while an auto-cycle animated export maps
 exported seconds onto `24000 / cycleSeconds` ticks per second from the current
 time (the settings are snapshotted so the editor's live cycle cannot drift
-frame times). Fisheye bypasses the rectilinear pack the same way the viewport
-does; mesh-only voxel fisheye exports use the retained six-face cube map on
-WebGL2, while textured-quad fisheye scenes still fall back to the CPU
-compositor. CPU-composited exports still receive the day/night sun when a pack
-is enabled so their voxels are not ambient-only flat. Export results report
-`shaderPack`, `shaderPackError` and `dayNightTime` (plus
-`dayNight.startTime/endTime/autoCycle` for animations).
+frame times). Fisheye exports follow the viewport's pack-per-cube-face path on
+WebGL2 (six 90-degree pack renders composited through the lens inverse) and
+mesh-only voxel fisheye scenes use the retained cube map when no pack is
+enabled; textured-quad fisheye scenes still fall back to the CPU compositor.
+CPU-composited exports still receive the day/night sun when a pack is enabled
+so their voxels are not ambient-only flat. Export results report `shaderPack`,
+`shaderPackError` and `dayNightTime` (plus `dayNight.startTime/endTime/
+autoCycle` for animations).
 
 The same path is exposed as `window.__scene3d.exportImage({ source, width,
 height, format, background, quality, motion, rangeStart, rangeEnd, fps, input,

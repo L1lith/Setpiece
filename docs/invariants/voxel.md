@@ -990,7 +990,7 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      (54 programs across the BSL/Solas smoke test; 11 draw calls each in the
      scene editor), and both produce visible lit logo and voxel frames; those
      archives stay under ignored `out/shader-packs/` and are never committed.
-     `tools/shader-pack-check.mjs` (66 assertions) generates a synthetic
+     `tools/shader-pack-check.mjs` (69 assertions) generates a synthetic
      OptiFine-style pack, uploads it through the real `#world-shader-pack-file`
      input, verifies the conditional pass chain, saves the `application/zip`
      asset into `scene.json` + `assets/` and reloads it, and confirms the
@@ -1108,7 +1108,7 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      `setDayNight()/dayNightState()`. Scrub to 18:00 on a grass platform to see
      warm twilight, to 00:00 for a dark moonlit scene, and to 09:00/15:00 for
      direct sunlight on side faces; a sunlit top at noon is daylight, not
-     emission. `tools/shader-pack-check.mjs` (66 assertions) covers the
+     emission. `tools/shader-pack-check.mjs` (69 assertions) covers the
      evaluator's four key times, scrubber labels, pack uniform/sky change,
      automatic advancement, Freeze stopping it, and project round-trip;
      `tools/voxel-light-check.mjs` pins the grouped-flag regression.
@@ -1155,7 +1155,7 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      opposing pairs and marks `cullBackfaces`, except for intentionally
      double-sided foliage/plants/leaves/rails/panes. Pane/bars variants now
      resolve as `pane` connections so adjacent panes form a wall instead of
-     isolated posts. `tools/voxel-render-check.mjs` (35 assertions) pins the
+     isolated posts. `tools/voxel-render-check.mjs` (36 assertions) pins the
      pane resolver, cull flags, cauldron winding, lens framing and controls.
 
 240. **Orthographic and fisheye lenses preserve framing for voxel scenes.**
@@ -1168,8 +1168,10 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      FOV baseline, `A_s = A + w*(PI-A)`, `k = 1/(1-w)`,
      `r = tan(min(theta, pole)/k)/tan(A_s/k)` (w=1 is theta/PI), radial depth
      from near 0.05 to `fisheyeFar`, and no backface culling under fisheye.
-     Textured quad SVGs still fall back to the CPU fisheye compositor; packs
-     are bypassed under fisheye because the pack projection is rectilinear.
+     Textured quad SVGs still fall back to the CPU fisheye compositor. Packs
+     were originally bypassed under fisheye because the pack projection is
+     rectilinear; invariant 253 supersedes that by running the pack once per
+     cube face and compositing with the same lens inverse.
      Orbit Home/Fit for fisheye solves distance from the actual projected AABB
      corners and keeps the eye outside the bounding sphere to avoid rim branch
      cuts. `voxel-render-check` asserts ortho perspective framing ratio,
@@ -1207,7 +1209,7 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      Once armed, deltas subtract the baseline and pass a 0.18 deadzone; orbit
      zoom uses a gentler 1.45^dt factor clamped 0.05..30. A disconnect prunes
      the calibration entry, and entering/exiting the studio resets it.
-     `tools/voxel-render-check.mjs` (35 assertions) verifies the toggle, aria
+     `tools/voxel-render-check.mjs` (36 assertions) verifies the toggle, aria
      state, HUD, controller move/look/pan/zoom, keyboard flight, flight wheel
      lens zoom holding the eye fixed, a fake off-centre pad staying disarmed
      on entry, calibration arming after centring, and right-drag orbit
@@ -1395,9 +1397,10 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
        pack is enabled the standard lit path receives `extraLights` from
        `dayNightSunLightSpecs`: a sun (or moon) plus an opposite-horizontal sky
        fill so shadowed voxel risers stay readable instead of black. Day/night
-       scrubbing now changes fisheye brightness (`shader-pack-check`: 66
-       assertions; noon mean 40.3 vs midnight 36.4, MAE 3.89 on a voxel with no
-       authored lights).
+       scrubbing changes fisheye brightness (initially via the retained fallback;
+       invariant 253 now runs the pack per cube face, `shader-pack-check`: 69
+       assertions; noon mean 53.3 vs midnight 17.8, MAE 35.52 on a packed voxel
+       with no authored lights).
      - **Emitter collection scanned every cell every call.** `measure()` and
        every render call `currentLightingFrame()`; `collectVoxelEmitters` ran
        `voxelBlockLightInfo` per cell, costing ~650 ms/call on the operator's
@@ -1428,7 +1431,7 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      derived flight eye (`target + distance / zoom * dir`) stays fixed;
      Orbit's dolly zoom still scales `view.zoom` 0.01..12. `voxel-render-check`
      wheel-zooms in and out in Flight mode and asserts FOV changes 42 -> 29.3
-     -> 42 with eye drift 0.00000 (35 assertions).
+     -> 42 with eye drift 0.00000 (36 assertions).
 
 251. **Exports render the enabled shader pack and the day/night cycle, and
      mesh-only fisheye scenes export on the retained GPU path.**
@@ -1436,9 +1439,9 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      `shaderPack`, so a voxel scene with lighting and BSL/Solas enabled exported
      as an unlit flat landscape (and with no authored lights, ambient-only
      darkness). It now builds `shaderPackRequest({ rendered: true, dayNightTime,
-     timeSeconds })` and passes it to the export renderer; the viewport's
-     fisheye rule still applies (fisheye bypasses the rectilinear pack and uses
-     the day/night sun `extraLights`). `shaderPackRequest` accepts an explicit
+     timeSeconds })` and passes it to the export renderer (invariant 253 later
+     extended the same pack-per-cube-face path to fisheye viewports and
+     exports). `shaderPackRequest` accepts an explicit
      day/night time and frame clock, `shader-pack-gl.js` uses that frame clock
      instead of wall time when provided, and `exportDayNightTimeAt` maps
      exported seconds onto the viewport cycle rate (`24000 / cycleSeconds`
@@ -1451,7 +1454,7 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      scenes use the retained six-face cube map (textured-quad fisheye still
      returns `fisheye` and falls back to the CPU compositor). On the operator's
      706k-cell demo with BSL, orbit export renders all 9 pack passes at
-     `timeTicks` 8980 (day) and 18000 (night); `shader-pack-check` (66
+     `timeTicks` 8980 (day) and 18000 (night); `shader-pack-check` (69
      assertions) covers packed voxel export at noon/midnight and a 2-frame
      PNG-sequence auto-cycle (6000 -> 12000, ticks 12000). Still pack exports
      render one discarded warm-up frame before capture so previous-frame
@@ -1474,7 +1477,42 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      (18000), water reflections went from blown-out white fields to dark blue
      night reflections matching the snow/terrain exposure; static pack exports
      also render one discarded warm-up frame so the still matches the live
-     viewport. `shader-pack-check` (66 assertions) adds a synthetic aux-probe
+     viewport. `shader-pack-check` (69 assertions) adds a synthetic aux-probe
      pack where deferred1 writes `(0.25, 0.5, 0.75)` to colortex5 and a
      composite pass blits `gaux2`; the exported frame measures `(64, 128, 191)`
      where the old white binding returned `(255, 255, 255)`.
+
+253. **Fisheye runs the shader pack once per cube face, in the viewport and in
+     exports.** BSL/Solas were skipped under fisheye because their projection
+     is rectilinear (`renderWebGL2Retained` passed `shaderPack = null` for
+     fisheye cameras and the export path did too), so fisheye showed only the
+     retained lit fallback while Orbit showed the pack. The backend fisheye
+     path now feeds `shaderPackRenderer` six 90-degree face views
+     (`cubeFaceView`, face size `fisheyeCubeSize` at 1:1 lens angular density
+     and `sqrt(renderScale)`) with `outputFramebuffer = cube.fbo`,
+     `frontFaceCW: false` (the face basis is reflected; without inverting
+     winding opaque voxels get culled), and `skipShadow` on faces 1-5 (all six
+     faces share the same eye/sun shadow map), then composites the cube with
+     the existing fisheye inverse shader. `shader-pack-gl.js` accepts
+     `outputFramebuffer`, `frontFaceCW` and `skipShadow`, and gives each face a
+     separate colortex set via `historySlot` so BSL's temporal buffers
+     (TAA/exposure colortex2, reflection image colortex5) persist per face
+     instead of ghosting the previous face's image during the six-face loop.
+     `scene3d` no longer nulls the pack request for fisheye, and the GPU export
+     session passes the same pack request for fisheye cameras, so live view and
+     exported stills use the identical 6-face pack path (textured-quad fisheye
+     scenes still return `reason: 'fisheye'` and fall back to the CPU
+     compositor). On the operator's 706k-cell BSL demo, fisheye view renders 9
+     pack passes per face (85 draw calls in software GL) and BSL fish-eye
+     export reports `acceleration: 'webgl2'`, `shaderPack.pack:
+     BSL_v10.1.10.zip` with no error; the frame aligns with the retained
+     fisheye geometry (same silhouette/centre). `shader-pack-check` (69
+     assertions) enters Camera view before calling setLens/setWarp (the old
+     check accidentally edited the Orbit lens and left Camera perspective),
+     asserts the fisheye pack reports square face-sized buffers (128 px in the
+     1100x760 harness), day/night scrubbing changes the packed fisheye frame
+     (mean 53.3 vs 17.8, MAE 35.52), disabling the pack changes it (MAE 30.57),
+     and fisheye export runs the pack like the viewport (pack-vs-none MAE
+     77.44). `voxel-render-check` (36 assertions) adds a fisheye camera export
+     marker check: viewport projection error 3.49 px, exported image centroid
+     error 2.03 px on the same engine camera.

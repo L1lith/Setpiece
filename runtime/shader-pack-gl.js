@@ -428,6 +428,31 @@ export function createShaderPackRenderer(gl) {
   let width = 1;
   let height = 1;
   let colortex = new Map(); // index -> { front, back }
+  // Per-face history sets for fisheye: each cube face gets its own colortex
+  // slot so temporal buffers (BSL TAA colortex2, reflection image colortex5,
+  // exposure history) never mix between faces.
+  const colortexSets = new Map();
+  colortexSets.set(0, colortex);
+  function selectColortexSet(slot = 0) {
+    const key = Math.max(0, Math.trunc(Number(slot) || 0));
+    let set = colortexSets.get(key);
+    if (!set) {
+      set = new Map();
+      colortexSets.set(key, set);
+    }
+    colortex = set;
+  }
+  function disposeColortexSets() {
+    for (const set of colortexSets.values()) {
+      for (const entry of set.values()) {
+        gl.deleteTexture(entry.front);
+        gl.deleteTexture(entry.back);
+      }
+    }
+    colortexSets.clear();
+    colortex = new Map();
+    colortexSets.set(0, colortex);
+  }
   let depthTexture = null;
   let depthCopyTexture = null;
   let depthCopyFbo = null;
@@ -499,11 +524,7 @@ export function createShaderPackRenderer(gl) {
     definitions = null;
     shadowDistance = extractShadowDistance(pack);
     shadowMapBias = 1 - 25.6 / shadowDistance;
-    for (const entry of colortex.values()) {
-      gl.deleteTexture(entry.front);
-      gl.deleteTexture(entry.back);
-    }
-    colortex = new Map();
+    disposeColortexSets();
     if (depthTexture) gl.deleteTexture(depthTexture);
     depthTexture = null;
     if (depthCopyTexture) gl.deleteTexture(depthCopyTexture);
@@ -664,11 +685,7 @@ export function createShaderPackRenderer(gl) {
     if (depthTexture && width === w && height === h) return;
     width = w;
     height = h;
-    for (const entry of colortex.values()) {
-      gl.deleteTexture(entry.front);
-      gl.deleteTexture(entry.back);
-    }
-    colortex = new Map();
+    disposeColortexSets();
     for (const fbo of geometryFbos.values()) gl.deleteFramebuffer(fbo);
     geometryFbos = new Map();
     for (const fbo of passFbos.values()) gl.deleteFramebuffer(fbo);
@@ -1234,7 +1251,10 @@ export function createShaderPackRenderer(gl) {
       if (object.cull) {
         gl.enable(gl.CULL_FACE);
         gl.cullFace(gl.BACK);
-        gl.frontFace(gl.CW);
+        // Fisheye cube faces use a reflected view basis; the retained path
+        // inverts its front-face rule per face and the pack path must do the
+        // same (params.frontFaceCW === false) or opaque voxels get culled.
+        gl.frontFace(ctx.frontFaceCW === false ? gl.CCW : gl.CW);
       } else {
         gl.disable(gl.CULL_FACE);
       }
@@ -1307,6 +1327,9 @@ export function createShaderPackRenderer(gl) {
     const widthValue = Math.max(1, Math.round(outputWidth * renderScale));
     const heightValue = Math.max(1, Math.round(outputHeight * renderScale));
     ensureTargetsSize(widthValue, heightValue, texturesMap);
+    // Fisheye passes supply face-indexed history slots so each cube face keeps
+    // its own temporal/reflection buffers across frames.
+    selectColortexSet(params.historySlot ?? 0);
     if (!noiseTexture) noiseTexture = createProceduralNoise();
     const view = params.view || IDENTITY;
     const camera = params.camera || { lens: 'perspective', fov: 60 };
@@ -1326,6 +1349,7 @@ export function createShaderPackRenderer(gl) {
     ctx.sunDir = timeState.sunDir;
     ctx.lightDir = timeState.lightDir;
     ctx.atlas = buildVoxelAtlas(params.voxelTextures || null);
+    ctx.frontFaceCW = params.frontFaceCW !== false;
     lastInfo = {
       pack: currentPack.name,
       passes: [],
@@ -1373,8 +1397,9 @@ export function createShaderPackRenderer(gl) {
     const opaque = objects.filter((object) => !object.translucent);
     const translucent = objects.filter((object) => object.translucent);
 
-    // Shadow map.
-    drawShadowMap(opaque, ctx);
+    // Shadow map. Fisheye face 0 renders it; the other five faces share the
+    // same eye and sun direction, so reusing it halves the geometry work.
+    if (params.skipShadow !== true) drawShadowMap(opaque, ctx);
 
     // Initial color buffers: clear every used colortex/front to black, then
     // draw the sky into colortex0 before geometry overwrites its pixels.
@@ -1443,7 +1468,9 @@ export function createShaderPackRenderer(gl) {
       }
       const routing = postPassTargets(prog, passName);
       if (routing.screen) {
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        // Cube-map fisheye passes render each final face into the cube face
+        // FBO instead of the canvas.
+        gl.bindFramebuffer(gl.FRAMEBUFFER, params.outputFramebuffer || null);
         const viewport = params.viewport;
         const vx = viewport ? (viewport.x ?? 0) : 0;
         const vy = viewport ? (viewport.y ?? 0) : 0;
@@ -1519,10 +1546,7 @@ export function createShaderPackRenderer(gl) {
       if (depthCopyTexture) gl.deleteTexture(depthCopyTexture);
       if (depthCopyFbo) gl.deleteFramebuffer(depthCopyFbo);
       if (shadow) { gl.deleteTexture(shadow.depth); gl.deleteFramebuffer(shadow.fbo); }
-      for (const entry of colortex.values()) {
-        gl.deleteTexture(entry.front);
-        gl.deleteTexture(entry.back);
-      }
+      disposeColortexSets();
       for (const fbo of geometryFbos.values()) gl.deleteFramebuffer(fbo);
       for (const fbo of passFbos.values()) gl.deleteFramebuffer(fbo);
       for (const texture of textures.values()) gl.deleteTexture(texture);

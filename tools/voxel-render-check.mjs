@@ -856,6 +856,40 @@ try {
   check(markerPixels.count > 30 && markerError < 10,
     `cubemap fisheye places a translated marker block like engine projection (${markerPixels.count} px, error ${markerError.toFixed(2)} px)`);
 
+  // Fisheye camera export must use the same GPU cube-map path as the viewport.
+  // Earlier it fell back to the CPU compositor and produced a broken frame.
+  const markerExportSize = {
+    width: Math.max(1, Math.round(markerGeometry.region.w)),
+    height: Math.max(1, Math.round(markerGeometry.region.h)),
+  };
+  const markerExportResult = await page.evaluate(async ({ width, height }) => {
+    const r = await window.__scene3d.exportImage({
+      source: 'camera', style: 'editor', width, height, format: 'png', background: 'transparent',
+    });
+    return { dataUrl: r.dataUrl, acceleration: r.acceleration, error: r.shaderPackError, bytes: r.bytes };
+  }, markerExportSize);
+  const markerExportBuffer = Buffer.from(markerExportResult.dataUrl.split(',')[1], 'base64');
+  writeFileSync(join(OUT, 'fisheye-marker-export.png'), markerExportBuffer);
+  const markerExportPixels = colorCentroid(
+    markerExportBuffer,
+    (r, g, b) => r > 170 && b > 170 && g < 90,
+    { x: 0, y: 0, w: markerExportSize.width, h: markerExportSize.height },
+  );
+  const markerExportError = markerExportPixels.center
+    ? Math.hypot(markerExportPixels.center[0] - markerProjected[0], markerExportPixels.center[1] - markerProjected[1])
+    : Infinity;
+  metrics.fisheyeMarkerExport = {
+    count: markerExportPixels.count,
+    rendered: markerExportPixels.center,
+    expected: markerProjected,
+    error: markerExportError,
+    acceleration: markerExportResult.acceleration,
+  };
+  check(markerExportResult.acceleration === 'webgl2'
+    && markerExportResult.error === null
+    && markerExportPixels.count > 30 && markerExportError < 10,
+  `fisheye camera export matches engine projection like the viewport (${markerExportPixels.count} px, error ${markerExportError.toFixed(2)} px)`);
+
   // Raytraced reflections must stay visible but never paint full-cell coloured
   // ghost blocks over the grazing-angle floor near a fisheye camera.
   await page.evaluate(async (url) => { await window.__scene3d.loadSceneFromUrl(url); }, `${server.url}/${OUT}/raytrace-house/scene.json`);

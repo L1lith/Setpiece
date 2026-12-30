@@ -1297,6 +1297,56 @@ export function createWebGL2Backend(canvas, options = {}) {
     return fisheyeTarget;
   }
 
+  // Cube face size from the lens angular density: the fisheye disc radius is
+  // min(width,height)/2 and its rim spans rimAngle = A + warp * (PI - A)
+  // radians, so 1:1 angular sampling needs radius * (PI/2) / rimAngle per
+  // 90-degree face. renderScale < 1 lowers the radius by sqrt(scale).
+  function fisheyeCubeSize(camera, width, height, renderScale = 1) {
+    const halfFov = Math.max(1e-4, Math.min(Math.PI / 2 - 1e-4, (Number(camera.fov) || 60) * Math.PI / 360));
+    const warpValue = Math.max(0, Math.min(1, Number(camera.warp) || 0));
+    const rimAngle = warpValue > 0.999999
+      ? Math.PI
+      : (warpValue < 1e-6 ? halfFov : halfFov + warpValue * (Math.PI - halfFov));
+    const requestedScale = Math.max(0.2, Math.min(1, Number(renderScale) || 1));
+    const radiusPx = Math.min(width, height) * 0.5 * Math.sqrt(requestedScale);
+    return Math.max(128, Math.min(1024,
+      Math.round(radiusPx * (Math.PI * 0.5) / Math.max(0.05, rimAngle))));
+  }
+
+  // Composite the six cube faces into the fisheye disc with the exact inverse
+  // radial formula from engine/src/camera.js.
+  function drawFisheyeComposite(cube, camera, width, height, viewport, clear) {
+    const vp = viewport || { x: 0, y: 0, width, height };
+    const vx = vp.x ?? 0;
+    const vy = vp.y ?? 0;
+    const vw = vp.width ?? vp.w ?? width;
+    const vh = vp.height ?? vp.h ?? height;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(vx, vy, vw, vh);
+    gl.depthMask(true);
+    gl.colorMask(true, true, true, true);
+    gl.disable(gl.CULL_FACE);
+    gl.clearColor(clear[0], clear[1], clear[2], clear[3]);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    gl.depthMask(false);
+    const fisheyeProgram = ensureFisheyeProgram();
+    gl.useProgram(fisheyeProgram.program);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_CUBE_MAP, cube.texture);
+    gl.uniform1i(fisheyeProgram.cube, 0);
+    gl.uniform4f(fisheyeProgram.region, vx, vy, vw, vh);
+    gl.uniform1f(
+      fisheyeProgram.halfFov,
+      Math.max(1e-4, Math.min(Math.PI / 2 - 1e-4, (Number(camera.fov) || 60) * Math.PI / 360)),
+    );
+    gl.uniform1f(fisheyeProgram.warp, Math.max(0, Math.min(1, Number(camera.warp) || 0)));
+    gl.bindVertexArray(vao);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+    gl.bindVertexArray(null);
+  }
+
   function deleteMesh(resource) {
     if (!resource) return;
     gl.deleteBuffer(resource.buffer);
@@ -1414,7 +1464,7 @@ export function createWebGL2Backend(canvas, options = {}) {
 
   function render({ objects, view, camera, width, height, viewport = null, flipY = false, clearColor = null, lighting = null, cameraPos = null, depthTest = false, shaderPack = null, voxelTextures = null, raytracing = null, renderScale = 1 }) {
     const started = performance.now();
-    if (shaderPack?.pack) {
+    if (shaderPack?.pack && camera.lens !== 'fisheye') {
       if (!shaderPackRenderer) shaderPackRenderer = createShaderPackRenderer(gl);
       try {
         const packed = shaderPackRenderer.render({
@@ -1438,7 +1488,7 @@ export function createWebGL2Backend(canvas, options = {}) {
       // to compile or link still displays the scene and reports the reason.
       state.shaderPack = null;
       state.shaderPackError = packState.error;
-    } else {
+    } else if (!shaderPack?.pack) {
       packState.info = null;
       packState.error = null;
       state.shaderPack = null;
@@ -1723,32 +1773,80 @@ export function createWebGL2Backend(canvas, options = {}) {
       // Render the scene into six 90-degree cube faces, then reconstruct the
       // fisheye ray for every output pixel with the same inverse radial
       // formula as engine/src/camera.js. This avoids per-vertex radial
-      // distortion on large quads (a floor/wall panel directly under/behind
-      // the camera otherwise stretches across the rim as ghost blocks) and
-      // lets the perspective-correct rasterizer handle depth, textures and
-      // translation/rotation on each face.
-      // Texel density: the fisheye disc radius is min(width,height)/2 and its
-      // rim maps to `rimAngle = A + warp * (PI - A)` radians of view direction,
-      // so one output pixel spans ~rimAngle/radius radians. A 90-degree cube
-      // face spans PI/2 radians, so radius * (PI/2) / rimAngle matches 1:1
-      // angular sampling. The old 0.75*min faces (675 px for 900 px height)
-      // over-sampled the cube ~6-8x in area and drove fisheye frame time.
-      const halfFov = Math.max(1e-4, Math.min(Math.PI / 2 - 1e-4, (Number(camera.fov) || 60) * Math.PI / 360));
-      const warpValue = Math.max(0, Math.min(1, Number(camera.warp) || 0));
-      const rimAngle = warpValue > 0.999999
-        ? Math.PI
-        : (warpValue < 1e-6 ? halfFov : halfFov + warpValue * (Math.PI - halfFov));
-      // renderScale < 1 lowers the cube radius by sqrt(scale) (half the fill at
-      // the 0.5 voxel floor) while the fisheye composite still fills the viewport.
-      const radiusPx = Math.min(width, height) * 0.5 * Math.sqrt(requestedScale);
-      const cubeSize = Math.max(128, Math.min(1024,
-        Math.round(radiusPx * (Math.PI * 0.5) / Math.max(0.05, rimAngle))));
+      // distortion on large quads and lets the perspective-correct rasterizer
+      // handle depth, textures and translation/rotation on each face. Face
+      // resolution comes from the lens angular density (fisheyeCubeSize).
+      const cubeSize = fisheyeCubeSize(camera, width, height, requestedScale);
       const cube = ensureFisheyeTarget(cubeSize);
       const clear = Array.isArray(clearColor) && clearColor.length >= 4
         ? [Number(clearColor[0]) || 0, Number(clearColor[1]) || 0, Number(clearColor[2]) || 0, Number(clearColor[3]) || 0]
         : [0, 0, 0, 0];
-      gl.clearColor(clear[0], clear[1], clear[2], clear[3]);
       let faceDraws = 0;
+
+      // Pack pipeline in fisheye: run the full pack (gbuffers, shadow,
+      // deferred/composite/final) once per 90-degree cube face, then sample
+      // the cube with the fisheye lens. Running the rectilinear pack once for
+      // the fisheye view left BSL/Solas unapplied; per-face rendering keeps
+      // its sky, deferred reflections and day/night tone in fisheye mode too.
+      if (shaderPack?.pack) {
+        if (!shaderPackRenderer) shaderPackRenderer = createShaderPackRenderer(gl);
+        let packError = null;
+        let packInfo = null;
+        try {
+          for (let face = 0; face < 6; face += 1) {
+            gl.bindFramebuffer(gl.FRAMEBUFFER, cube.fbo);
+            gl.framebufferTexture2D(
+              gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0,
+              gl.TEXTURE_CUBE_MAP_POSITIVE_X + face, cube.texture, 0,
+            );
+            const packed = shaderPackRenderer.render({
+              objects,
+              view: cubeFaceView(view, face),
+              camera: { lens: 'perspective', fov: 90, orthoHeight: cube.size },
+              width: cube.size,
+              height: cube.size,
+              viewport: { x: 0, y: 0, width: cube.size, height: cube.size },
+              flipY,
+              clearColor,
+              lighting,
+              cameraPos,
+              voxelTextures,
+              shaderPack,
+              renderScale: 1,
+              time: shaderPack.time,
+              outputFramebuffer: cube.fbo,
+              frontFaceCW: false,
+              skipShadow: face > 0,
+              historySlot: face + 1,
+            });
+            if (!packed?.ok) {
+              packError = packed?.error || 'shader pack did not render';
+              break;
+            }
+            faceDraws += packed.drawCalls || 0;
+            if (face === 0) packInfo = packed.info || null;
+          }
+        } catch (error) {
+          packError = String(error?.message || error);
+        }
+        if (!packError) {
+          drawFisheyeComposite(cube, camera, width, height, viewport, clear);
+          packState.info = packInfo;
+          packState.error = null;
+          state.shaderPack = packInfo;
+          state.shaderPackError = null;
+          state.drawCalls = faceDraws + 1;
+          return finalizeRender();
+        }
+        // Pack failed: fall through to the retained cube-map path and report
+        // the pack error through measure()/worldState().
+        packState.info = null;
+        packState.error = packError;
+        state.shaderPack = null;
+        state.shaderPackError = packError;
+      }
+
+      gl.clearColor(clear[0], clear[1], clear[2], clear[3]);
       for (let face = 0; face < 6; face += 1) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, cube.fbo);
         gl.framebufferTexture2D(
@@ -1772,35 +1870,7 @@ export function createWebGL2Backend(canvas, options = {}) {
         drawObjectsPass();
         faceDraws += state.drawCalls;
       }
-      const vp = viewport || { x: 0, y: 0, width, height };
-      const vx = vp.x ?? 0;
-      const vy = vp.y ?? 0;
-      const vw = vp.width ?? vp.w ?? width;
-      const vh = vp.height ?? vp.h ?? height;
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(vx, vy, vw, vh);
-      gl.depthMask(true);
-      gl.colorMask(true, true, true, true);
-      gl.disable(gl.CULL_FACE);
-      gl.clearColor(clear[0], clear[1], clear[2], clear[3]);
-      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-      gl.disable(gl.DEPTH_TEST);
-      gl.disable(gl.BLEND);
-      gl.depthMask(false);
-      const fisheyeProgram = ensureFisheyeProgram();
-      gl.useProgram(fisheyeProgram.program);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_CUBE_MAP, cube.texture);
-      gl.uniform1i(fisheyeProgram.cube, 0);
-      gl.uniform4f(fisheyeProgram.region, vx, vy, vw, vh);
-      gl.uniform1f(
-        fisheyeProgram.halfFov,
-        Math.max(1e-4, Math.min(Math.PI / 2 - 1e-4, (Number(camera.fov) || 60) * Math.PI / 360)),
-      );
-      gl.uniform1f(fisheyeProgram.warp, Math.max(0, Math.min(1, Number(camera.warp) || 0)));
-      gl.bindVertexArray(vao);
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
-      gl.bindVertexArray(null);
+      drawFisheyeComposite(cube, camera, width, height, viewport, clear);
       state.drawCalls = faceDraws + 1;
       return finalizeRender();
     }

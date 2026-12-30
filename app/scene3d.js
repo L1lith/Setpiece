@@ -17601,10 +17601,9 @@ function renderWebGL2Retained(quality) {
     lights: lighting?.lights?.length || 0,
     key: lightingCacheKey(lighting),
   };
-  // Pack renderer projection is only perspective/orthographic; a fisheye lens
-  // uses the retained mesh fisheye path instead of drawing a rectilinear pack
-  // frame. Switching back to Perspective/Ortho restores the pack.
-  const shaderPack = camera.type === 'fisheye' ? null : shaderPackRequest();
+  // Pack renderer supports fisheye by rasterizing the full pack chain into six
+  // cube faces and compositing with the lens inverse in the backend.
+  const shaderPack = shaderPackRequest();
   const raytracing = worldRaytracingRequest();
   if (raytracing) {
     // Keep the voxel scene sharp; reduce DDA step counts during interaction
@@ -17618,8 +17617,7 @@ function renderWebGL2Retained(quality) {
   // frames may drop to 0.2; voxel scenes floor at 0.5 because 0.2 blurred the
   // whole artwork, but never adapting left a 700k-cell packed world at 2-3 fps.
   const renderStartedAt = performance.now();
-  const fisheyePacked = camera.type === 'fisheye' && Boolean(state.world?.shaderPack?.enabled);
-  const premiumPreview = Boolean(shaderPack || raytracing || fisheyePacked);
+  const premiumPreview = Boolean(shaderPack || raytracing);
   const voxelScene = state.objects.some((object) => object.kind === 'voxel' && objectVisible(object));
   const premiumScaleAllowed = premiumPreview;
   const requestedScale = Math.min(previewScaleBucket(quality), previewScaleBucket(state.premiumQuality));
@@ -18286,11 +18284,9 @@ async function createGpuExportSession({ style = 'editor', width, height, camera 
         preview: false,
       });
       // Exports render the configured shader pack with the requested day/night
-      // time: dropping shaderPack here made a packed voxel scene export as an
-      // unlit flat frame even though Rendered mode and the pack were enabled.
-      // Match the viewport: fisheye cameras bypass the rectilinear pack and
-      // use the retained lit path with the day/night sun extraLights.
-      const shaderPack = renderMode === 'rendered' && frameCamera.type !== 'fisheye'
+      // time, including fisheye cameras (the backend runs the pack per cube
+      // face, matching the live viewport).
+      const shaderPack = renderMode === 'rendered'
         ? shaderPackRequest({ rendered: true, dayNightTime, timeSeconds })
         : null;
       const result = renderer.render({

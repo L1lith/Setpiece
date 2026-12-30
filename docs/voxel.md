@@ -27,21 +27,21 @@ voxel DDA pass for directional shadows and reflected voxel colour
 `shaderPack` / `raytracing` blocks report loaded pack, pass list, errors and
 ray-tracing volume/draw stats.
 
-Fisheye cameras bypass the rectilinear pack renderer, so the retained lit path
-adds the same day/night sun (or moon) and a sky fill light when a pack is
-enabled; scrubbing day/night shading works in fisheye views as well as Orbit.
-Fisheye cube faces are sized from the lens angular density (1:1 sampling,
-`sqrt(renderScale)` scaled), voxel emitter collection checks the palette for
-`lightEmission` before scanning cells and caches emitting positions per volume,
-and packed/traced/fisheye voxel frames join the adaptive preview sampler with a
-0.5 resolution floor (invariant 249). Image/video exports render the enabled
-shader pack with the scene's day/night time (auto-cycle animated exports advance
-it deterministically), and mesh-only voxel fisheye scenes export through the
-retained cube-map GPU path; export results report `shaderPack`,
-`shaderPackError` and `dayNightTime` (invariant 251). Pack aux samplers alias
-colortex targets (`gaux2` -> `colortex5`), so BSL water SSR reflects the
-previous frame's lit scene image and follows day/night instead of returning
-pure white (invariant 252).
+Fisheye cameras run the shader pack once per 90-degree cube face (1:1 face
+resolution from the lens angular density, shared shadow map and per-face
+colortex history so temporal/reflection buffers never mix faces) and composite
+through the lens inverse, in both the viewport and exports; when a pack fails
+or is unavailable the retained lit path adds the same day/night sun (or moon)
+and sky fill. Voxel emitter collection checks the palette for `lightEmission`
+before scanning cells and caches emitting positions per volume, and
+packed/traced/fisheye voxel frames join the adaptive preview sampler with a 0.5
+resolution floor (invariant 249). Image/video exports render the enabled shader
+pack with the scene's day/night time (auto-cycle animated exports advance it
+deterministically), including fisheye cameras; export results report
+`shaderPack`, `shaderPackError` and `dayNightTime` (invariants 251, 253). Pack
+aux samplers alias colortex targets (`gaux2` -> `colortex5`), so BSL water SSR
+reflects the previous frame's lit scene image and follows day/night instead of
+returning pure white (invariant 252).
 
 ## Voxel Studio
 
