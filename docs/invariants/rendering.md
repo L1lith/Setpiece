@@ -353,6 +353,8 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      on priority/depth painter order. `demo-check` stays on retained WebGL2 at
      60 FPS with the attached camera, `gpu-raster`/`gpu-parity`/`runtime-check`
      remain green, and `world-check`'s unlit artwork patch stays 0 px diff.
+     Opaque intersecting planar quads now also stay on retained WebGL2 via quad
+     depth writes (invariant 272).
 
 200. **Render priority 0 lets geometry depth decide visibility; retained WebGL2
      depth-tests across objects within a priority group.** The slice demo's
@@ -522,24 +524,29 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      walls included, even camera-culled faces), skips voxels/material meshes,
      and includes the shadow signature in the legacy raster cache key. The
      legacy viewport and CPU export pass the context to `shadeCanvasPlane`.
-     The attached jail-cell project (not committed) has intersecting planes,
-     so it always uses the CPU fallback; its bed casts a visible dark shadow
-     strip on the floor in camera/orbit Rendered views and exports. Measured:
-     `tools/shadow-check.mjs` (initially 16 assertions; extended to 25 by invariant 269) runs unit oracle checks (point
-     factor 2.481 lit -> 0.100 ambient shadow; directional offset shadow 0.100
-     vs clear 2.071; spot shadow 0.100, lit 1.729, cone miss 0.100; flipped quad 0.100; self
-     receiver 2.481) and a 480x360 synthetic CPU export (point shadow luma 58.0
-     vs lit 204.3 vs blocker 226.8; hiding the blocker 58.0 -> 225.0; light
-     object spot/point shadows 58.0 vs 204.3; unlit equal 150.7; raster 14.1 ms /
-     composite 2.5 ms) plus live viewport cache invalidation (floor 58.0 vs
-     blocker 226.9, hidden 225.0, restored 58.0). The 952x714 jail-cell CPU
+     The attached jail-cell project (not committed) originally took the CPU
+     fallback because of its intersecting planes; since invariants 272-273 its
+     flat planes stay on retained WebGL2 with the same soft bed shadow lightmap.
+     Measured:
+     `tools/shadow-check.mjs` (27 assertions after invariants 269 and 273) runs
+     unit oracle checks (point factor 2.481 lit -> 0.100 ambient shadow;
+     directional offset shadow 0.100 vs clear 2.071; spot shadow 0.100, lit
+     1.729, cone miss 0.100; flipped quad 0.100; self receiver 2.481) and a
+     480x360 synthetic intersecting export now on retained WebGL2 with shadow
+     lightmaps (point shadow luma 58.0 vs lit 207.7 vs blocker 226.4; hiding
+     the blocker 58.0 -> 224.6; light object spot/point shadows 58.0 vs 207.7;
+     unlit equal 150.7) plus live viewport cache invalidation (floor 58.0 vs
+     blocker 226.7, hidden 224.7, restored 58.0). The 952x714 jail-cell CPU
      probe measured 548.8 ms with shadows vs 552.0 ms before (SwiftShader CPU
-     compositor dominates; no measurable added frame cost). Screenshots:
+     compositor dominates; no measurable added frame cost); since invariants
+     272-273 the same scene is retained WebGL2 instead. Screenshots:
      `out/shadow-check/point-shadow.png`, `no-blocker.png`,
      `spot-light-object.png`, `point-light-object.png`, `viewport-shadow.png`.
-     Limitations: retained WebGL2 vertex-lit/runtime have no shadow map,
-     planar occluders use the full document rectangle (no SVG alpha mask), and
-     voxels keep their own ray-tracing shadow pass.
+     Limitations: retained WebGL2 flat planes now receive planar shadows via
+     lightmaps (invariant 273), but mesh/voxel/extrusion-side receivers and
+     parts/padded scenes still fall back to CPU for exact shadows; the runtime
+     has no shadow pass; planar occluders use the full document rectangle (no
+     SVG alpha mask), and voxels keep their own ray-tracing shadow pass.
 
 269. **Shadow softness is a per-light authored control with an analytic,
      noise-free penumbra.** Each world light and light object carries
@@ -548,8 +555,10 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      `engine/src/scene-schema.js`, serialized in `scene.json` and project
      bundles). `engine/src/shadows.js` maps it to a cone of angular radius up to
      `MAX_SHADOW_SOFTNESS_ANGLE = 25` degrees; at each occluder plane the cone's
-     disk radius is `t * tan(angle) / max(0.2, incidence)`, and the visible
-     fraction is the area of that disk inside the quad's two edge slabs
+     perpendicular disk radius is `t * tan(angle)` (deliberately not stretched
+     by `1/incidence`: a nearly edge-on bed-side plane inflated the penumbra and
+     smeared a pointed spike past the bed corner, so the radius is isotropic),
+     and the visible fraction is the area of that disk inside the quad's two edge slabs
      (`diskHalfPlaneFraction` circular-segment CDF per axis, multiplied). Full
      umbra deep inside, full light outside the tangent cone, smooth fades with
      zero slope at the tangent ends, and contact hardening because the cone
@@ -564,17 +573,77 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      `addLight/updateLight/lightObjects` and
      `addWorldLight/updateWorldLight/lightingFrame` expose `shadowSoftness`.
      `lightingCacheKey` includes the rounded softness so cached legacy rasters
-     refresh when the slider moves. Measured: `tools/shadow-check.mjs` 25
-     assertions (hard shadow unit 0.100/1.984 inside/outside; softness 0.8
-     1.001/1.120; softness 1 monotonic umbra-to-lit ramp; prepared default
-     0.35; viewport hard edge luma 113.3/223.8 vs softness 100 gradient
-     169.4/176.3; inspector default 35, slider ->100 mirrors number and writes
+     and retained shadow lightmaps refresh when the slider moves. Measured:
+     `tools/shadow-check.mjs` 27 assertions (hard shadow unit 0.100/1.984
+     inside/outside; softness 0.8 0.995/1.129 plus a grazing side-corner
+     regression; softness 1 monotonic umbra-to-lit ramp; prepared default 0.35;
+     retained viewport hard edge luma 135.6/223.1 vs softness 100 gradient
+     168.2/176.0; inspector default 35, slider ->100 mirrors number and writes
      1; world card 35 ->85 stores 0.85 and prepared light 0.85),
      `tools/light-object-check.mjs` 54 assertions (default/clamp/round-trip and
      inspector slider/number edits to 0.7), and all lighting/shadow regressions
      passing; screenshots `out/shadow-check/softness-inspector.png` and
      `out/shadow-check/softness-controls.png`. The
-     attached jail-cell scene now renders its bed shadow with a soft gradient
-     by default (0% on both lights returns the hard edge); retained
-     WebGL2/runtime still ignore `shadowSoftness` because they have no shadow
-     map.
+     attached jail-cell scene renders its bed shadow with a soft gradient by
+     default (0% on both lights returns the hard edge); retained WebGL2 flat
+     planes now honour `shadowSoftness` through cached lightmaps (invariant
+     273), while mesh/voxel receivers and the runtime still have no shadow
+     pass.
+
+
+272. **Retained WebGL2 resolves opaque intersecting planar quads and flat
+     material-graph shape quads instead of falling back to the whole-scene CPU
+     compositor.** Opaque textured quads (object opacity >= 0.999; zero-alpha
+     texels discarded) now write depth in the scene-editor depth pass, so
+     non-parallel opaque plane pairs resolve per pixel in the shared depth
+     buffer. `compositeProblemRects(... { forRetained: true })` still falls back
+     for transparent intersecting pairs and CPU/WebGPU keep their per-pixel
+     compositor rules. A non-displaced material graph on a `shape`
+     (`materialScene` + `materialRaster` data or canvas, no height/offset
+     expression) is uploaded as a single unlit graph-texture quad; its graph
+     preview already contains lighting, matching the CPU path's skip of
+     `shadeCanvasPlane` for graph objects. `scene-gl2` refreshes that texture
+     when `materialTextureVersion` changes, rebuilds base/flat resources when
+     Editor/Rendered or graph presence changes, and guards a one-frame
+     `pending` fallback while the async prepare pass catches up. Map-material
+     cubes/voxels/extrusions remain unchanged; displaced or non-shape graph
+     materials still return `material`. Measured: `tools/camera-perf-check.mjs`
+     keeps a jail-like matrix of intersecting planes + a toon-gradient shape on
+     retained WebGL2 with no fallback; the attached jail-cell project now stays
+     on retained WebGL2 with 6 draws (`fallback: null`) instead of the CPU
+     compositor, and a toon-gradient shape's retained vs CPU viewport differed
+     by mean 0.01 levels / 0% pixels in the local probe.
+
+273. **Retained WebGL2 planar receivers bake exact soft shadows into cached
+     receiver lightmaps and tessellate vertex-lit receivers.** Shadow
+     visibility depends on world surface position, lights and occluders, not
+     the camera, so `ensureShadowLightmap` rasterises each eligible flat
+     receiver's document rectangle into a 128x128 RGBA map (up to 4 lights per
+     texture, a second map for lights 5-8) using the same
+     `lightVisibility`/`buildShadowContext` oracle as the CPU path; the cache
+     key combines the visibility-relevant lighting fields, sorted shadow-context
+     key (`buildSceneShadowContext` sorts quads by id so camera depth order
+     cannot invalidate it), receiver root matrix, document size and receiver id.
+     Camera orbit/pan therefore reuses the maps with zero rebakes. The
+     shadowed lit quad shader keeps per-light diffuse/specular evaluation in
+     the vertex shader, passes `v_direct[8]` and samples the receiver lightmap(s)
+     in the fragment shader; receiver quads are drawn with an adaptively
+     tessellated grid (8-32 segments, ~one step per 10 world units) because
+     4-corner vertex lighting under a point/spot light interpolated dark corners
+     and measured up to 60 levels darker than CPU per-pixel shading. Eligible
+     receivers are flat svg/raster/shape quads with no parts, zero animation
+     padding, no material graph and lighting enabled; any other shadow receiver
+     (parts/padding/transparent or mesh scenes) falls back to CPU with reason
+     `shadow`, and material graph shapes are unlit just like the CPU path.
+     Measured: `tools/shadow-check.mjs` 27 assertions keeps the intersecting
+     synthetic scene on retained WebGL2, reuses 4 lightmaps across a camera move
+     (77.4 ms one-time bake), and matches the CPU oracle numbers (shadow 58.0,
+     lit 207.7, blocker 226.4; exporting `acceleration: "webgl2"`);
+     `tools/camera-perf-check.mjs` 11 assertions measures 5 lightmaps baked once
+     (~77-82 ms), orbit drag median 16.6-16.7 ms / avg 16.0-16.3 ms / p95
+     16.8-17.7 ms / backend max 5.6-5.9 ms at quality 1, release 0.2-0.3 ms,
+     and camera-view drag avg 16.0-19.6 ms (plus camera graph effect below);
+     the attached jail-cell project (not committed) bakes 6 lightmaps once in
+     76.8 ms and holds 16.7 ms orbit frames. Limitations: light position/direction/
+     softness edits invalidate and rebake lightmaps; mesh/voxel/extrusion-side
+     receivers and runtime have no planar shadow lightmaps.

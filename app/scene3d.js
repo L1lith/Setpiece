@@ -299,7 +299,7 @@ import {
   normalizeHexColor as normalizeLightHexColor,
 } from '../engine/src/light-objects.js';
 import { installColorPickers } from './color-picker.js';
-import { buildShadowContext, shadowQuadCorners } from '../engine/src/shadows.js';
+import { buildShadowContext, shadowQuadCorners, lightVisibility } from '../engine/src/shadows.js';
 
 // Replace every native color dialog with the shared bespoke picker while
 // keeping the original color inputs hidden as the value/event bridge.
@@ -418,6 +418,8 @@ const SIZE_UNITS_PREF_KEY = 'setpiece.sizeUnits';
 const opacityRow = document.getElementById('opacity-row');
 const opacityRange = document.getElementById('opacity-range');
 const opacityInput = document.getElementById('opacity-input');
+const objectDisableLightingRow = document.getElementById('object-disable-lighting-row');
+const objectDisableLightingInput = document.getElementById('object-disable-lighting');
 const materialProperties = document.getElementById('material-properties');
 const mapMaterialRow = document.getElementById('map-material-row');
 const mapMaterialSelect = document.getElementById('map-material');
@@ -2763,7 +2765,7 @@ function graphPreviewContext() {
   }
   const object = state.objects.find((entry) => entry.id === state.graphTargetId);
   const caches = ensureWorldCaches();
-  const lighting = currentLightingFrame({ excludeObjectId: state.graphTargetId });
+  const lighting = object?.disableLighting ? null : currentLightingFrame({ excludeObjectId: state.graphTargetId });
   const surface = previewSurfaceContext(object);
   return {
     world: state.world,
@@ -2860,6 +2862,10 @@ function buildSceneShadowContext(entries, camera) {
       corners: shadowQuadCorners(entry.root, width, height),
     });
   }
+  // Keep the shadow context key independent of camera sort order: otherwise
+  // orbiting reorders `entries`, changes `shadows.key`, and invalidates every
+  // receiver lightmap on every frame (200 ms+ rebake during a camera drag).
+  quads.sort((a, b) => String(a.id).localeCompare(String(b.id)));
   return buildShadowContext(quads);
 }
 
@@ -2871,6 +2877,7 @@ function buildSceneShadowContext(entries, camera) {
  */
 function shadeCanvasPlane(canvas, entry, camera, lighting, bounds = null, shadows = null) {
   if (!lighting?.enabled || !canvas || !camera) return;
+  if (entry?.object?.disableLighting) return;
   if (!entry?.root || objectUsesGraphLighting(entry.object)) return;
   if (entry.side === 'sides' || entry.voxelMesh || entry.meshMaterial) return;
   const width = canvas.width;
@@ -2938,6 +2945,132 @@ function shadeCanvasPlane(canvas, entry, camera, lighting, bounds = null, shadow
     }
   }
   context.putImageData(image, 0, 0);
+}
+
+// Retained WebGL2 planar shadow maps. Shadow visibility depends only on the
+// receiver surface point, the lights and the occluders, never on the camera.
+// Baking that visibility into a small world-space texture per receiver lets
+// camera orbit/pan reuse it at zero CPU cost, while the fragment shader still
+// combines it with per-vertex per-light diffuse/specular contributions. This
+// keeps the exact soft-shadow oracle (including the adjusted isotropic cone)
+// on retained WebGL2 instead of forcing the whole scene onto the CPU path.
+const SHADOW_LIGHTMAP_SIDE = 128;
+const SHADOW_LIGHTMAP_MAX = 64;
+
+function shadowEntrySupportsLightmap(entry) {
+  const object = entry?.object;
+  if (!object || object.kind === 'light') return false;
+  if (entry.voxelMesh || entry.meshMaterial || entry.side === 'sides') return false;
+  if (object.kind !== 'svg' && object.kind !== 'raster' && object.kind !== 'shape') return false;
+  if (object.disableLighting) return false;
+  if (object.materialScene || object.materialFlatScene || object.materialRaster
+    || object.materialSideScene || hasMaterialDisplacement(object)) return false;
+  const padding = normalizeAnimationPadding(object.animationPadding);
+  if (padding.left || padding.top || padding.right || padding.bottom) return false;
+  if (entry.partPlanKeys?.length || (entry.displayParts && Object.keys(entry.displayParts).length)) return false;
+  if (!entry.root || !entry.localSize) return false;
+  return Number(entry.localSize[0]) > 0 && Number(entry.localSize[1]) > 0;
+}
+
+function shadowVisibilityLightingKey(lighting) {
+  if (!lighting?.enabled) return '0';
+  const round = (value, digits) => Number(Number(value || 0).toFixed(digits));
+  return lighting.lights.map((light) => [
+    light.kind,
+    (light.position || []).map((value) => round(value, 2)),
+    (light.direction || []).map((value) => round(value, 3)),
+    round(light.range, 2), round(light.cosOuter, 4), round(light.cosInner, 4),
+    round(light.shadowSoftness, 3),
+  ]).join(';');
+}
+
+function ensureShadowLightmap(entry, lighting, shadows) {
+  if (!lighting?.enabled || !shadows?.enabled || !lighting.lights?.length) return null;
+  if (!shadowEntrySupportsLightmap(entry)) return null;
+  const receiverId = shadowEntryId(entry);
+  if (!shadows.occluders.some((occluder) => occluder.id !== receiverId)) return null;
+  const width = Number(entry.localSize[0]);
+  const height = Number(entry.localSize[1]);
+  const key = [
+    shadowVisibilityLightingKey(lighting),
+    shadows.key,
+    entry.root.map((value) => Number(value).toFixed(3)).join(','),
+    width.toFixed(3), height.toFixed(3), receiverId,
+  ].join('|');
+  const cacheKey = `${entry.object.id}|${receiverId}`;
+  if (!state.shadowLightmaps) state.shadowLightmaps = new Map();
+  const cache = state.shadowLightmaps;
+  const cached = cache.get(cacheKey);
+  if (cached?.key === key) return cached;
+  const bakeStarted = performance.now();
+  const side = SHADOW_LIGHTMAP_SIDE;
+  const count = side * side;
+  const data = new Uint8Array(count * 4);
+  const data2 = lighting.lights.length > 4 ? new Uint8Array(count * 4) : null;
+  const lightCount = Math.min(lighting.lights.length, 8);
+  for (let y = 0; y < side; y++) {
+    const docY = ((y + 0.5) / side) * height;
+    for (let x = 0; x < side; x++) {
+      const docX = ((x + 0.5) / side) * width;
+      const worldPos = M4.transformPoint(entry.root, docX, docY, 0);
+      const offset = (y * side + x) * 4;
+      for (let index = 0; index < lightCount; index++) {
+        const visibility = lightVisibility({
+          shadows,
+          worldPos,
+          light: lighting.lights[index],
+          receiverId,
+        });
+        const byte = Math.round(clamp(visibility, 0, 1) * 255);
+        if (index < 4) data[offset + index] = byte;
+        else data2[offset + (index - 4)] = byte;
+      }
+    }
+  }
+  // Dense-enough receiver mesh for vertex-lit point/spot falloff: about one
+  // grid step per 10 world units, clamped to 8..32 segments. Small jail-scale
+  // planes stay light; a 600-unit floor still gets a 32x32 receiver mesh.
+  const corners = shadowQuadCorners(entry.root, width, height);
+  const edgeU = Math.hypot(corners[1][0] - corners[0][0], corners[1][1] - corners[0][1], corners[1][2] - corners[0][2]);
+  const edgeV = Math.hypot(corners[3][0] - corners[0][0], corners[3][1] - corners[0][1], corners[3][2] - corners[0][2]);
+  const grid = clamp(Math.ceil(Math.max(edgeU, edgeV) / 10), 8, 32);
+  const record = { key, receiverId, width: side, height: side, data, data2, grid };
+  state.shadowLightmapBakes = (state.shadowLightmapBakes || 0) + 1;
+  state.shadowLightmapMs = (state.shadowLightmapMs || 0) + (performance.now() - bakeStarted);
+  cache.set(cacheKey, record);
+  if (cache.size > SHADOW_LIGHTMAP_MAX) {
+    const oldest = cache.keys().next().value;
+    cache.delete(oldest);
+  }
+  return record;
+}
+
+function attachShadowLightmaps(entries, lighting, shadows) {
+  if (!lighting?.enabled || !shadows?.enabled) return entries;
+  let changed = false;
+  const mapped = entries.map((entry) => {
+    const shadowLightmap = ensureShadowLightmap(entry, lighting, shadows);
+    if (!shadowLightmap) return entry;
+    changed = true;
+    return { ...entry, shadowLightmap };
+  });
+  return changed ? mapped : entries;
+}
+
+function retainedShadowUnsupported(entries, lighting, shadows) {
+  if (!lighting?.enabled || !shadows?.enabled || !lighting.lights?.length) return false;
+  for (const entry of entries) {
+    const object = entry?.object;
+    if (!object || object.kind === 'light') continue;
+    if (entry.voxelMesh || entry.meshMaterial || entry.side === 'sides') continue;
+    if (object.kind !== 'svg' && object.kind !== 'raster' && object.kind !== 'shape') continue;
+    if (object.disableLighting || object.materialScene || object.materialFlatScene
+      || object.materialRaster || object.materialSideScene || hasMaterialDisplacement(object)) continue;
+    const receiverId = shadowEntryId(entry);
+    if (!shadows.occluders.some((occluder) => occluder.id !== receiverId)) continue;
+    if (!shadowEntrySupportsLightmap(entry)) return true;
+  }
+  return false;
 }
 
 function refreshGraphLightingContext() {
@@ -4928,6 +5061,13 @@ function primarySelectionEntry() {
   return object ? { kind: 'object', id: object.id, object } : null;
 }
 
+// First-selected is the mirror of primarySelectionEntry: the first ordered
+// part/object entry (camera last when included, matching selectionEntries()).
+function firstSelectionEntry() {
+  const entries = selectionEntries();
+  return entries.length ? entries[0] : null;
+}
+
 function selectionEntries() {
   const parts = partAlignmentEntries();
   if (parts.length) return parts;
@@ -5341,21 +5481,27 @@ function alignSelected(mode, axis) {
   const relative = alignRelative.value;
   const primary = primarySelectionEntry();
   const primaryUnit = primary ? unitForEntry(units, primary) : null;
+  const first = relative === 'first' ? firstSelectionEntry() : null;
+  const firstUnit = first ? unitForEntry(units, first) : null;
   const targetBounds = relative === 'selection'
     ? unitsWorldBounds(units)
-    : relative === 'last' && primaryUnit ? unitWorldBounds(primaryUnit) : null;
+    : relative === 'last' && primaryUnit
+      ? unitWorldBounds(primaryUnit)
+      : relative === 'first' && firstUnit ? unitWorldBounds(firstUnit) : null;
   if (relative !== 'origin' && !targetBounds) return;
   const targetValue = relative === 'origin'
     ? 0
     : mode === 'min' ? targetBounds.min[index]
       : mode === 'max' ? targetBounds.max[index] : targetBounds.center[index];
-  const moving = units.filter((unit) => !(relative === 'last' && unit === primaryUnit));
+  const anchorUnit = relative === 'last' ? primaryUnit : relative === 'first' ? firstUnit : null;
+  const moving = units.filter((unit) => !(anchorUnit && unit === anchorUnit));
   if (!moving.length) return;
   const historyBefore = captureHistorySnapshot();
   if (state.alignAsGroup) {
     // Inkscape's "treat selection as a group": move one block, preserving the
-    // internal layout. With Relative to: Last selected the primary/anchor is
-    // excluded, so the rest of the selection can be positioned against it.
+    // internal layout. With Relative to: Last/First selected the primary or
+    // first-selected anchor is excluded, so the rest can be positioned
+    // against it.
     const bounds = unitsWorldBounds(moving);
     const value = mode === 'min' ? bounds.min[index]
       : mode === 'max' ? bounds.max[index] : bounds.center[index];
@@ -5376,7 +5522,9 @@ function alignSelectedToAnchor(axis, mode) {
   const units = alignmentUnits();
   if (!units.length) return;
   const relative = alignRelative.value;
-  const anchorEntry = primarySelectionEntry() || selectionEntries()[selectionEntries().length - 1];
+  const anchorEntry = relative === 'first'
+    ? firstSelectionEntry()
+    : (primarySelectionEntry() || selectionEntries()[selectionEntries().length - 1]);
   const anchor = unitForEntry(units, anchorEntry);
   if (!anchor) return;
   if (units.length < 2 && relative !== 'origin') return;
@@ -5871,7 +6019,12 @@ function showCameraContextMenu(event, camera, { worldView = false } = {}) {
   objectContextMenu.replaceChildren();
   const submenuClosers = [];
   const record = cameraRecordById(camera.id) || camera;
+  const selectedObjectCount = state.objects.filter((object) => state.selectedIds.includes(object.id)).length;
   if (record.id !== state.activeCameraId) {
+    objectContextMenu.appendChild(contextMenuButton('View', () => {
+      selectCamera({ id: record.id });
+      setViewMode('camera');
+    }, { actionId: 'camera-view' }));
     objectContextMenu.appendChild(contextMenuButton('Make active', () => {
       selectCamera({ id: record.id });
     }, { actionId: 'camera-active' }));
@@ -5882,6 +6035,19 @@ function showCameraContextMenu(event, camera, { worldView = false } = {}) {
   objectContextMenu.appendChild(contextMenuButton('Duplicate', () => {
     duplicateCameraRecord(record.id);
   }, { shortcut: 'Ctrl+D', actionId: 'camera-duplicate' }));
+  if (canMakeGroupSelection()) {
+    objectContextMenu.appendChild(contextMenuButton('Make group', () => groupSelectedObjects(), {
+      shortcut: 'Ctrl+G',
+      actionId: 'make-group',
+    }));
+  }
+  if (selectedObjectCount) {
+    objectContextMenu.appendChild(contextMenuButton(
+      selectedObjectCount > 1 ? `Delete ${selectedObjectCount} objects` : 'Delete object',
+      () => deleteSelectedObject(),
+      { shortcut: 'Del', danger: true, actionId: 'delete-selected-objects' },
+    ));
+  }
   if (cameraRecords().length > 1) {
     const sep = document.createElement('div');
     sep.className = 'menu-sep';
@@ -6009,6 +6175,18 @@ function showGroupContextMenu(event, group) {
     shortcut: 'Ctrl+Shift+G',
     actionId: 'ungroup',
   }));
+  const selectedObjectCount = state.objects.filter((object) => state.selectedIds.includes(object.id)).length;
+  if (selectedObjectCount) {
+    const sep = document.createElement('div');
+    sep.className = 'menu-sep';
+    sep.setAttribute('role', 'separator');
+    objectContextMenu.appendChild(sep);
+    objectContextMenu.appendChild(contextMenuButton(
+      selectedObjectCount > 1 ? `Delete ${selectedObjectCount} objects` : 'Delete object',
+      () => deleteSelectedObject(),
+      { shortcut: 'Del', danger: true, actionId: 'delete-selected-objects' },
+    ));
+  }
   objectContextMenu.hidden = false;
   const rect = objectContextMenu.getBoundingClientRect();
   const x = Math.max(8, Math.min(window.innerWidth - rect.width - 8, event.clientX));
@@ -11196,6 +11374,7 @@ function applyRenderMode(mode, { request = true } = {}) {
   if (state.renderMode === "rendered") ensureSelectedMaterial();
   scheduleMaterialResolutionSync();
   refreshGraphLightingContext();
+  if (state.rendererEffective === 'webgl2') scheduleGL2Prepare();
   if (request) requestRender(1);
   updateRendererStatus();
 }
@@ -11793,6 +11972,7 @@ function queueMaterialPreview(raster, { initial = false, active = false } = {}) 
   if (state.graphEditor) saveGraphForTarget(targetId);
   if (!active) {
     clearMaterialFromObject(target);
+    if (state.rendererEffective === 'webgl2') scheduleGL2Prepare();
     requestRender(1);
     return;
   }
@@ -11919,6 +12099,7 @@ function queueMaterialPreview(raster, { initial = false, active = false } = {}) 
     }
     state.waterRenderActive = displaced;
     if (state.waterRenderActive) startWaterFrameLoop();
+    if (state.rendererEffective === 'webgl2') scheduleGL2Prepare();
     scheduleMaterialResolutionSync();
     // Material ticks are 10 Hz. They must not enqueue a full-resolution frame
     // while the water loop is running at a reduced preview quality.
@@ -13184,18 +13365,28 @@ async function addDocument(path, options = {}) {
 }
 
 function deleteSelectedObject() {
-  if (cameraSelected()) return;
   const doomed = new Set(state.selectedIds);
   if (!doomed.size) return;
+  // A camera can sit inside an active range selection with objects. Deleting
+  // the selected objects must still work then, leaving the camera selected.
+  const keepCamera = Boolean(state.cameraInSelection || cameraSelected());
   const historyBefore = captureHistorySnapshot(true);
   // Resolve surviving attached children while the doomed parent still exists.
   pruneAttachmentsForTargets([...doomed].map((id) => ({ kind: 'object', id })));
   state.objects = state.objects.filter((entry) => !doomed.has(entry.id));
   pruneEmptyGroups();
-  state.selected = null;
   state.selectedIds = [];
   state.selectedGroups = [];
   clearSelectedParts();
+  if (keepCamera) {
+    state.cameraInSelection = true;
+    state.selected = { kind: 'camera', id: state.activeCameraId || state.camera?.id || 'camera' };
+    state.selectionAnchor = { kind: 'camera', id: state.selected.id };
+  } else {
+    state.cameraInSelection = false;
+    state.selected = null;
+    state.selectionAnchor = null;
+  }
   updateObjectList();
   updateSceneMeta();
   updateInspector();
@@ -15867,6 +16058,88 @@ function attachRowDropTarget(row, entry) {
   });
 }
 
+function cameraRowDropPosition(event, row, camera) {
+  const rect = row.getBoundingClientRect();
+  const after = event.clientY >= rect.top + rect.height / 2;
+  return {
+    cameraId: camera.id,
+    after,
+    depth: 0,
+    top: after ? rect.bottom + 1 : rect.top,
+  };
+}
+
+function cameraRootDropPosition() {
+  const rows = objectsEl.querySelectorAll('.object.camera');
+  const last = rows[rows.length - 1];
+  return {
+    append: true,
+    depth: 0,
+    top: last ? last.getBoundingClientRect().bottom + 1 : objectsEl.getBoundingClientRect().top + 6,
+  };
+}
+
+function attachCameraRowDropTarget(row, camera) {
+  row.addEventListener('dragover', (event) => {
+    if (listDragPayload?.kind !== 'camera' || listDragPayload.id === camera.id) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    row.classList.add('drop-target');
+    showDropIndicator(cameraRowDropPosition(event, row, camera));
+  });
+  row.addEventListener('dragleave', (event) => {
+    if (!row.contains(event.relatedTarget)) row.classList.remove('drop-target');
+  });
+  row.addEventListener('drop', (event) => {
+    if (listDragPayload?.kind !== 'camera') return;
+    event.preventDefault();
+    event.stopPropagation();
+    row.classList.remove('drop-target');
+    applyCameraListDrop(listDragPayload, listDropPosition || cameraRowDropPosition(event, row, camera));
+  });
+}
+
+function applyCameraListDrop(payload, position) {
+  if (!payload || payload.kind !== 'camera' || !position) {
+    clearDragState();
+    return;
+  }
+  const records = cameraRecords();
+  const from = records.findIndex((camera) => camera.id === payload.id);
+  if (from < 0) {
+    clearDragState();
+    return;
+  }
+  let target;
+  if (position.append) {
+    target = records.length;
+  } else {
+    const rowIndex = records.findIndex((camera) => camera.id === position.cameraId);
+    if (rowIndex < 0) {
+      clearDragState();
+      return;
+    }
+    target = rowIndex + (position.after ? 1 : 0);
+  }
+  if (from < target) target -= 1;
+  target = Math.max(0, Math.min(target, records.length - 1));
+  if (target === from) {
+    listDragPayload = null;
+    clearDragState();
+    return;
+  }
+  const historyBefore = captureHistorySnapshot();
+  const [moving] = records.splice(from, 1);
+  records.splice(target, 0, moving);
+  listDragPayload = null;
+  clearDragState();
+  updateObjectList();
+  pushHistory(historyBefore);
+  markProjectDirty();
+  requestRender(1);
+}
+
 function renumberEntries(entries) {
   entries.forEach((entry, index) => {
     entry.node.order = index;
@@ -15874,6 +16147,10 @@ function renumberEntries(entries) {
 }
 
 function applyListDropAt(payload, position) {
+  if (payload?.kind === 'camera') {
+    applyCameraListDrop(payload, position?.append ? { append: true } : null);
+    return;
+  }
   if (!payload || !position || !canDropListPayload(payload, position.parentId)) {
     clearDragState();
     return;
@@ -15990,6 +16267,21 @@ function updateObjectList() {
       if (voxelStudio?.active()) return;
       showCameraContextMenu(event, camera, { worldView: false });
     });
+    cameraRow.draggable = true;
+    cameraRow.addEventListener('dragstart', (event) => {
+      if (event.target.closest?.('.eye, .disclosure, input, textarea, select')) {
+        event.preventDefault();
+        return;
+      }
+      listDragPayload = { kind: 'camera', id: camera.id };
+      cameraRow.classList.add('dragging');
+      if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('text/plain', `camera:${camera.id}`);
+      }
+    });
+    cameraRow.addEventListener('dragend', clearDragState);
+    attachCameraRowDropTarget(cameraRow, camera);
     cameraRow.append(cameraSpacer, cameraHit);
     objectsEl.appendChild(cameraRow);
     listRows.push({ kind: 'camera', id: camera.id });
@@ -16319,7 +16611,7 @@ objectsEl.addEventListener('dragover', (event) => {
   event.preventDefault();
   objectsEl.classList.add('drop-target');
   if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-  showDropIndicator(rootDropPosition());
+  showDropIndicator(listDragPayload?.kind === 'camera' ? cameraRootDropPosition() : rootDropPosition());
 });
 objectsEl.addEventListener('dragleave', (event) => {
   if (event.target === objectsEl) objectsEl.classList.remove('drop-target');
@@ -16327,7 +16619,8 @@ objectsEl.addEventListener('dragleave', (event) => {
 objectsEl.addEventListener('drop', (event) => {
   if (event.target !== objectsEl) return;
   event.preventDefault();
-  applyListDropAt(listDragPayload, listDropPosition || rootDropPosition());
+  const fallback = listDragPayload?.kind === 'camera' ? cameraRootDropPosition() : rootDropPosition();
+  applyListDropAt(listDragPayload, listDropPosition || fallback);
 });
 
 function selectedMatrix() {
@@ -16578,6 +16871,8 @@ function updateInspector() {
   opacityInput.value = String(opacityPercent);
   priorityRow.hidden = camera || light;
   priorityInput.value = String(object ? (object.renderPriority || 0) : 0);
+  if (objectDisableLightingRow) objectDisableLightingRow.hidden = camera || light;
+  if (objectDisableLightingInput) objectDisableLightingInput.checked = Boolean(object?.disableLighting);
   if (lightRows) lightRows.hidden = !light;
   if (light) {
     const settings = objectLightSettings(object);
@@ -17156,6 +17451,23 @@ sizeUnitsToggle?.addEventListener('click', () => {
 });
 [fovInput, resWInput, resHInput].forEach((input) => input.addEventListener('change', applyInspector));
 priorityInput.addEventListener('change', applyInspector);
+objectDisableLightingInput?.addEventListener('change', () => {
+  const object = selectedObject();
+  if (!object || cameraSelected() || object.kind === 'light') {
+    updateInspector();
+    return;
+  }
+  const next = objectDisableLightingInput.checked === true;
+  if (Boolean(object.disableLighting) === next) return;
+  const historyBefore = captureHistorySnapshot();
+  object.disableLighting = next;
+  object.renderCacheMap?.clear();
+  state.graphContextSignature = null;
+  updateInspector();
+  pushHistory(historyBefore);
+  markProjectDirty();
+  requestRender(1);
+});
 cameraLensSelect.addEventListener('change', applyInspector);
 
 lensStrength.addEventListener('input', () => {
@@ -17891,6 +18203,13 @@ function compositeProblemRects(images, width, height, camera, options = {}) {
         const pb = entryViewPlane(b.root, camera);
         const dot = pa.nx * pb.nx + pa.ny * pb.ny + pa.nz * pb.nz;
         if (Math.abs(dot) >= 0.999) continue;
+        // Retained WebGL2 writes depth for opaque quads, so non-parallel
+        // opaque planes resolve per pixel in the depth buffer just like
+        // intersecting geometry. Only transparent pairs still need the CPU
+        // per-pixel compositor.
+        const opaqueA = Number(a.object?.opacity ?? 1) >= 0.999;
+        const opaqueB = Number(b.object?.opacity ?? 1) >= 0.999;
+        if (forRetained && opaqueA && opaqueB) continue;
       }
       const x0 = Math.max(0, Math.floor(Math.max(ra.minX, rb.minX)));
       const y0 = Math.max(0, Math.floor(Math.max(ra.minY, rb.minY)));
@@ -18240,7 +18559,7 @@ function renderLegacy(quality) {
       ? `|vox:${voxelVolumeDigest(entry.object.voxel)}|voutline:${entry.voxelOutline || 'off'}|vrender:${entry.voxelRenderKey || ''}`
       : '';
     const cacheKey = cacheable
-      ? `${state.renderMode}|${width}x${height}|${lensKey}|${camera.view.join(',')}|${entry.object.matrix.join(',')}|${entry.root.join(',')}|${entry.side || ''}|${entry.object.sideColorMode || 'exact'}|${entry.object.sideSolidColor || ''}|${entry.object.materialSideVersion || 0}|parts:${authoredKey}|partstyle:${partStyleKey}${materialKey}|light:${lightingKey}${voxelKey}`
+      ? `${state.renderMode}|${width}x${height}|${lensKey}|${camera.view.join(',')}|${entry.object.matrix.join(',')}|${entry.root.join(',')}|${entry.side || ''}|${entry.object.sideColorMode || 'exact'}|${entry.object.sideSolidColor || ''}|${entry.object.materialSideVersion || 0}|parts:${authoredKey}|partstyle:${partStyleKey}${materialKey}|light:${lightingKey}|unlit:${entry.object.disableLighting ? 1 : 0}${voxelKey}`
       : '';
     const cacheStore = cacheable
       ? (entry.object.renderCacheMap || (entry.object.renderCacheMap = new Map()))
@@ -18404,7 +18723,7 @@ function renderLegacy(quality) {
         width,
         height,
         background: null,
-        lighting,
+        lighting: entry.object.disableLighting ? null : lighting,
         voxelOutline: voxelOutlineOptionsForEntry(entry),
         voxelTextures: state.voxelTextureSet,
       }, entry);
@@ -18424,7 +18743,7 @@ function renderLegacy(quality) {
         width,
         height,
         background: null,
-        lighting,
+        lighting: entry.object.disableLighting ? null : lighting,
       });
       off = document.createElement('canvas');
       off.width = width;
@@ -18732,7 +19051,15 @@ function renderWebGL2Retained(quality) {
   const partAdaptive = Boolean(state.modal?.kind === 'part'
     || state.animationPreview
     || (state.playback?.active && !state.playback.paused));
-  const renderEntries = retainedRenderEntries(sorted, {
+  const lighting = state.renderMode === 'rendered' ? currentLightingFrame() : null;
+  const shadows = lighting?.enabled ? buildSceneShadowContext(sorted, camera) : null;
+  state.lastLightingDebug = {
+    style: state.renderMode,
+    enabled: Boolean(lighting?.enabled),
+    lights: lighting?.lights?.length || 0,
+    key: lightingCacheKey(lighting),
+  };
+  const renderEntries = attachShadowLightmaps(retainedRenderEntries(sorted, {
     camera,
     width,
     height,
@@ -18740,14 +19067,11 @@ function renderWebGL2Retained(quality) {
     includeSelection: true,
     includeModal: true,
     preview: state.modal?.kind === 'part',
-  });
-  const lighting = state.renderMode === 'rendered' ? currentLightingFrame() : null;
-  state.lastLightingDebug = {
-    style: state.renderMode,
-    enabled: Boolean(lighting?.enabled),
-    lights: lighting?.lights?.length || 0,
-    key: lightingCacheKey(lighting),
-  };
+  }), lighting, shadows);
+  if (retainedShadowUnsupported(renderEntries, lighting, shadows)) {
+    state.glReason = 'shadow';
+    return false;
+  }
   // Pack renderer supports fisheye by rasterizing the full pack chain into six
   // cube faces and compositing with the lens inverse in the backend.
   const shaderPack = shaderPackRequest();
@@ -18771,6 +19095,34 @@ function renderWebGL2Retained(quality) {
   const renderScale = premiumScaleAllowed
     ? Math.max(voxelScene ? 0.5 : 0.2, requestedScale)
     : 1;
+  // Camera output graphs run as a post-process inside the retained WebGL2
+  // backend itself (scene -> FBO texture -> graph shader -> canvas). Drawing a
+  // canvas-to-canvas overlay forced a full GPU readback each frame and cost
+  // ~700 ms per SwiftShader frame; the FBO pass costs no CPU readback.
+  const cameraEffectGraph = state.renderMode === 'rendered' && state.view.mode === 'camera'
+    ? activeCameraGraphDocument()
+    : null;
+  let cameraEffect = null;
+  if (cameraEffectGraph && cameraOutputModule) {
+    const graphKey = JSON.stringify(cameraEffectGraph);
+    if (!state.cameraGraphShaderCache || state.cameraGraphShaderCache.key !== graphKey) {
+      state.cameraGraphShaderCache = {
+        key: graphKey,
+        shader: cameraOutputModule.compileCameraGraphShader?.(cameraEffectGraph) || null,
+      };
+    }
+    if (state.cameraGraphShaderCache.shader && !worldHdriVisibleInViewport()) {
+      cameraEffect = {
+        shader: state.cameraGraphShaderCache.shader,
+        time: performance.now() / 1000,
+        preview: state.workbenchPanel === 'graph' && state.graphTargetKind === 'camera',
+        previewWidth: 160,
+        background: gradientBackgroundCanvas(canvas.width, canvas.height),
+      };
+    }
+  } else if (cameraEffectGraph && !cameraOutputModule) {
+    ensureCameraOutputModule().then(() => requestRender(1));
+  }
   const result = state.sceneGL2.render({
     entries: renderEntries,
     camera,
@@ -18783,6 +19135,7 @@ function renderWebGL2Retained(quality) {
     shaderPack,
     raytracing,
     renderScale,
+    cameraEffect,
   });
   state.lastShaderPackInfo = result.shaderPack || null;
   state.lastShaderPackError = result.shaderPackError || null;
@@ -18803,6 +19156,28 @@ function renderWebGL2Retained(quality) {
     return false;
   }
   state.glReason = null;
+  state.cameraGraphBackendApplied = result.cameraEffectApplied === true;
+  if (result.preview && cameraEffect?.preview) {
+    const previewImage = {
+      width: result.preview.width,
+      height: result.preview.height,
+      data: new Uint8ClampedArray(result.preview.data),
+    };
+    state.cameraGraphPreviewImage = previewImage;
+    const signature = [
+      state.renderMode,
+      state.editRevision || 0,
+      state.worldRevision || 0,
+      camera?.matrix?.map((value) => Number(value).toFixed(4)).join(',') || '',
+      camera?.lens || '',
+      Number(camera?.fov || 0).toFixed(3),
+      camera?.resolution?.join(',') || '',
+    ].join('|');
+    if (state.cameraGraphPreviewSignature !== signature) {
+      state.cameraGraphPreviewSignature = signature;
+      refreshGraphLightingContext();
+    }
+  }
   const renderedByObject = new Map(renderEntries.map((entry) => [entry.object.id, entry]));
   const images = sorted.map((entry) => {
     const rendered = renderedByObject.get(entry.object.id) || entry;
@@ -18890,6 +19265,10 @@ function adaptWebGPUScene() {
 
 function syncGraphPreviewContext() {
   if (!state.graphEditor || !state.graphTargetId) return;
+  // Graph previews are only visible while the Graph workbench is open. Camera
+  // graph previews are CPU-evaluated, so refreshing them on every camera move
+  // while the panel was closed turned a camera drag into seconds per frame.
+  if (state.workbenchPanel !== 'graph') return;
   let signature;
   if (state.graphTargetKind === 'camera') {
     const camera = cameraRecordById(state.graphTargetId);
@@ -18912,6 +19291,7 @@ function syncGraphPreviewContext() {
       state.worldRevision || 0,
       object.kind,
       object.matrix.map((value) => Number(value).toFixed(4)).join(','),
+      object.disableLighting ? 1 : 0,
     ].join('|');
   }
   if (state.graphContextSignature === signature) return;
@@ -18921,6 +19301,7 @@ function syncGraphPreviewContext() {
 
 function render(quality) {
   state.renderCount = (state.renderCount || 0) + 1;
+  state.cameraGraphBackendApplied = false;
   syncGraphPreviewContext();
   if (adaptWebGPUScene()) return;
   if (state.rendererEffective === 'webgpu') {
@@ -19113,10 +19494,15 @@ function composeCameraBaseCanvas(region, width, height, gpu) {
 
 function paintCameraEffect(region, camera, gpu, rendered) {
   if (!cameraEffectCanvas) return;
+  if (state.cameraGraphBackendApplied) {
+    cameraEffectCanvas.hidden = true;
+    return;
+  }
   const graph = rendered && state.view.mode === 'camera' ? activeCameraGraphDocument() : null;
   // Keep the graph editor's camera preview fed from the actual camera view
   // (unprocessed scene) whenever the camera graph target is open.
-  if (state.graphEditor && state.graphTargetKind === 'camera' && state.view.mode === 'camera') {
+  if (state.workbenchPanel === 'graph'
+    && state.graphEditor && state.graphTargetKind === 'camera' && state.view.mode === 'camera') {
     const pw = 160;
     const ph = Math.max(1, Math.round((pw * region.h) / Math.max(1, region.w)));
     const base = composeCameraBaseCanvas(region, pw, ph, gpu);
@@ -19562,7 +19948,13 @@ async function createGpuExportSession({ style = 'editor', width, height, camera 
       if (sorted.length > 1 && compositeProblemRects(sorted, width, height, frameCamera, { forRetained: true }).length) {
         return { ok: false, reason: 'intersect' };
       }
-      const entries = retainedRenderEntries(sorted, {
+      const exportLighting = renderMode === 'rendered'
+        ? currentLightingFrame({ rendered: true, dayNightTime })
+        : null;
+      const exportShadows = exportLighting?.enabled
+        ? buildSceneShadowContext(sorted, frameCamera)
+        : null;
+      const entries = attachShadowLightmaps(retainedRenderEntries(sorted, {
         camera: frameCamera,
         width,
         height,
@@ -19570,7 +19962,10 @@ async function createGpuExportSession({ style = 'editor', width, height, camera 
         includeSelection: false,
         includeModal: false,
         preview: false,
-      });
+      }), exportLighting, exportShadows);
+      if (retainedShadowUnsupported(entries, exportLighting, exportShadows)) {
+        return { ok: false, reason: 'shadow' };
+      }
       // Exports render the configured shader pack with the requested day/night
       // time, including fisheye cameras (the backend runs the pack per cube
       // face, matching the live viewport).
@@ -19585,9 +19980,7 @@ async function createGpuExportSession({ style = 'editor', width, height, camera 
         viewport: null,
         style: renderMode,
         clearColor: exportClearColorFor(background),
-        lighting: renderMode === 'rendered'
-          ? currentLightingFrame({ rendered: true, dayNightTime })
-          : null,
+        lighting: exportLighting,
         shaderPack,
         voxelTextures: state.voxelTextureSet,
       });
@@ -19713,7 +20106,7 @@ function renderExportCanvas({
         width: w,
         height: h,
         background: null,
-        lighting,
+        lighting: entry.object.disableLighting ? null : lighting,
         voxelOutline: voxelOutlineOptionsForEntry(entry),
         voxelTextures: state.voxelTextureSet,
       }, entry);
@@ -19728,7 +20121,7 @@ function renderExportCanvas({
         width: w,
         height: h,
         background: null,
-        lighting,
+        lighting: entry.object.disableLighting ? null : lighting,
       });
       off.getContext('2d').putImageData(new ImageData(result.data, w, h), 0, 0);
       entryDraws = 1;
@@ -23563,8 +23956,38 @@ function pointerToObjectUser(object, camera, clientX, clientY) {
   return point ? [point[0], point[1]] : null;
 }
 
-function partUserTransformForModal(modal, { dx, dy, snapping, event }) {
+function partUserTransformForModal(modal, { dx, dy, snapping, event, numericValue = null }) {
   const [cx, cy] = modal.pivotUser;
+  const hasNumeric = Number.isFinite(numericValue);
+  if (hasNumeric) {
+    if (modal.action === 'grab') {
+      const primaryTarget = modal.partTargets?.find((target) => target.objectId === modal.partTarget?.objectId
+        && target.part === modal.partTarget?.part) || modal.partTargets?.[modal.partTargets.length - 1];
+      if (!primaryTarget?.root) return null;
+      const worldDelta = modal.axis
+        ? axisVector(modal.axis).map((value) => value * numericValue)
+        : [numericValue, 0, 0];
+      const local = worldVectorToRootUser(primaryTarget.root, worldDelta);
+      return local ? M2.translate(local[0], local[1]) : null;
+    }
+    if (modal.action === 'rotate') {
+      if (modal.axis === 'x' || modal.axis === 'y') return M2.identity();
+      return M2.rotate(numericValue, cx, cy);
+    }
+    if (modal.action === 'scale') {
+      const factor = Math.max(0.02, numericValue);
+      let sx = factor;
+      let sy = factor;
+      if (modal.axis === 'x') sy = 1;
+      else if (modal.axis === 'y') sx = 1;
+      else if (modal.axis === 'z') { sx = 1; sy = 1; }
+      return M2.multiply(
+        M2.multiply(M2.translate(cx, cy), M2.scale(sx, sy)),
+        M2.translate(-cx, -cy),
+      );
+    }
+    return null;
+  }
   if (modal.action === 'grab') {
     const object = state.objects.find((entry) => entry.id === modal.partTarget.objectId);
     const current = pointerToObjectUser(object, state.lastCamera, event.clientX, event.clientY);
@@ -23743,6 +24166,7 @@ function beginPartModal(action, primaryObject, primaryPartKey, keyMode) {
     rotationAngle: 0,
     rotationLastRender: null,
     rotationLastAngle: null,
+    numericText: '',
     parentMatrix: primary.parentMatrix.slice(),
     startPartDelta: primary.startPartDelta.slice(),
     startAuthoredDelta: primary.startAuthoredDelta.slice(),
@@ -23942,10 +24366,74 @@ function startModal(action) {
     rotationAngle: 0,
     rotationLastRender: null,
     rotationLastAngle: null,
+    numericText: '',
     historyBefore: captureHistorySnapshot(),
   };
   canvas.classList.add('modal');
   updateModalHud();
+}
+
+function modalPointerEvent() {
+  return {
+    clientX: state.pointer.x,
+    clientY: state.pointer.y,
+    ctrlKey: false,
+    metaKey: false,
+  };
+}
+
+// Pressing G/R/S mid-transform swaps the active operation while keeping the
+// axis lock. The pointer baseline rebases so the object does not jump; the
+// new operation starts from the original modal start pose at zero offset.
+function switchModalAction(action) {
+  const modal = state.modal;
+  if (!modal || modal.action === action) return;
+  modal.action = action;
+  modal.numericText = '';
+  modal.rotationRaw = 0;
+  modal.rotationAngle = 0;
+  modal.rotationLastRender = null;
+  modal.rotationLastAngle = null;
+  modal.rotationPivotRender = null;
+  modal.startPointer = { x: state.pointer.x, y: state.pointer.y };
+  if (modal.kind === 'part' && action === 'grab' && modal.partTargets?.length) {
+    const primary = modal.partTargets.find((target) => target.objectId === modal.partTarget?.objectId
+      && target.part === modal.partTarget?.part) || modal.partTargets[modal.partTargets.length - 1];
+    const user = primary?.object && state.lastCamera
+      ? pointerToObjectUser(primary.object, state.lastCamera, state.pointer.x, state.pointer.y)
+      : null;
+    if (user) modal.startUser = user;
+  }
+  updateModal(modalPointerEvent());
+  updateModalHud();
+  requestRender(0.62);
+}
+
+function editModalNumeric(mode, key = '') {
+  const modal = state.modal;
+  if (!modal) return;
+  let text = modal.numericText || '';
+  if (mode === 'clear') {
+    text = '';
+  } else if (mode === 'backspace') {
+    if (!text) return;
+    text = text.slice(0, -1);
+  } else if (mode === 'minus') {
+    text = text.startsWith('-') ? text.slice(1) : `-${text}`;
+  } else if (mode === 'digit') {
+    if (text.replace('-', '').length >= 12) return;
+    text += key;
+  } else if (mode === 'decimal') {
+    if (text.includes('.')) return;
+    if (!text || text === '-') text += '0';
+    text += '.';
+  }
+  modal.numericText = text;
+  if (!text || Number.isFinite(Number(text))) {
+    updateModal(modalPointerEvent());
+  }
+  updateModalHud();
+  requestRender(0.62);
 }
 
 function pointerToCanvasPoint(clientX, clientY) {
@@ -24052,14 +24540,24 @@ function updateModal(event) {
   const dy = (event.clientY - modal.startPointer.y) * cssScale.y;
   const snapping = Boolean(event.ctrlKey || event.metaKey);
   modal.snapping = snapping;
+  const hasNumeric = Boolean(modal.numericText);
+  const numericValue = hasNumeric ? Number(modal.numericText) : null;
+  if (hasNumeric && !Number.isFinite(numericValue)) return;
   if (modal.action === 'rotate') {
-    updateModalRotation(modal, event, state.lastCamera, state.lastRegion, snapping);
+    if (hasNumeric) {
+      modal.rotationRaw = numericValue;
+      modal.rotationAngle = numericValue;
+    } else {
+      updateModalRotation(modal, event, state.lastCamera, state.lastRegion, snapping);
+    }
   }
   if (modal.kind === 'part') {
     const primaryTarget = modal.partTargets?.find((target) => target.objectId === modal.partTarget?.objectId
       && target.part === modal.partTarget?.part) || modal.partTargets?.[modal.partTargets.length - 1];
     if (!primaryTarget) return;
-    const userTransform = partUserTransformForModal(modal, { dx, dy, snapping, event });
+    const userTransform = partUserTransformForModal(modal, {
+      dx, dy, snapping, event, numericValue: hasNumeric ? numericValue : null,
+    });
     if (!userTransform) return;
     const allSameObject = modal.partTargets.every((target) => target.objectId === primaryTarget.objectId);
     for (const target of modal.partTargets) {
@@ -24124,6 +24622,7 @@ function updateModal(event) {
     snapping,
     fovMin: FOV_MIN,
     fovMax: FOV_MAX,
+    numericValue: hasNumeric ? numericValue : null,
   });
   if (!result) return;
   if (result.fov != null) {
@@ -24385,7 +24884,13 @@ function updateModalHud() {
     axisSpan.textContent = ` ${axis.toUpperCase()}`;
     modalHud.appendChild(axisSpan);
   }
-  if (state.modal.action === 'rotate' && Number.isFinite(state.modal.rotationAngle)) {
+  if (Number.isFinite(Number(state.modal.numericText)) && state.modal.numericText) {
+    const valueSpan = document.createElement('span');
+    valueSpan.className = 'modal-number';
+    valueSpan.style.color = '#c5c9d2';
+    valueSpan.textContent = ` ${state.modal.numericText}${state.modal.action === 'rotate' ? '°' : ''}`;
+    modalHud.appendChild(valueSpan);
+  } else if (state.modal.action === 'rotate' && Number.isFinite(state.modal.rotationAngle)) {
     const angleSpan = document.createElement('span');
     angleSpan.className = 'modal-angle';
     angleSpan.style.color = '#8b8d96';
@@ -24401,7 +24906,7 @@ function updateModalHud() {
     snap.textContent = `  Snap ${state.modal.action === 'rotate' ? `${step}°` : step}`;
     modalHud.appendChild(snap);
   }
-  hint.textContent = '  Enter confirm · Esc cancel · Ctrl snap';
+  hint.textContent = '  Enter confirm · Esc cancel · Ctrl snap · G/R/S switch · type a value';
   modalHud.appendChild(hint);
 }
 
@@ -26090,6 +26595,7 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
     renderPriority: Math.trunc(Number(entry.renderPriority) || 0),
     faceCamera: faceCameraFromDocument(entry.faceCamera),
     visible: entry.visible !== false,
+    disableLighting: entry.disableLighting === true,
     groupId: typeof entry.group === 'string' && entry.group ? entry.group : null,
     order: Number.isFinite(Number(entry.order)) ? Number(entry.order) : null,
     kind,
@@ -27914,7 +28420,13 @@ function startCameraDragLoop() {
     // budget because of canvas compositing or a WebGL readback even when the
     // render+paint timers are small. That was the remaining 30 fps case.
     const measured = (state.renderMs || 0) + (state.paintMs || 0);
-    const cost = Number.isFinite(interval) && interval < 200
+    // A 60 Hz display reports ~16.7 ms animation-frame intervals even when the
+    // frame costs 0.2 ms, so treating the raw interval as render cost made the
+    // drag loop step quality down on every retained drag. Only a genuinely
+    // missed frame (>20 ms) contributes the interval; otherwise adapt from the
+    // measured render + paint cost.
+    const missedFrame = Number.isFinite(interval) && interval > 20;
+    const cost = missedFrame && interval < 200
       ? Math.max(measured, interval)
       : measured;
     state.dragFrameEma = state.dragFrameEma
@@ -28393,11 +28905,37 @@ window.addEventListener('keydown', (event) => {
   }
   if (state.modal) {
     const modalKey = event.key.toLowerCase();
+    if (modalKey === 'g' || modalKey === 'r' || modalKey === 's') {
+      event.preventDefault();
+      switchModalAction(modalKey === 'g' ? 'grab' : modalKey === 'r' ? 'rotate' : 'scale');
+      return;
+    }
     if (modalKey === 'x' || modalKey === 'y' || modalKey === 'z') {
       event.preventDefault();
       state.modal.axis = state.modal.axis === modalKey ? null : modalKey;
+      updateModal(modalPointerEvent());
       updateModalHud();
       requestRender(0.62);
+      return;
+    }
+    if (/^[0-9]$/.test(event.key)) {
+      event.preventDefault();
+      editModalNumeric('digit', event.key);
+      return;
+    }
+    if (event.key === '.' || event.key === ',') {
+      event.preventDefault();
+      editModalNumeric('decimal');
+      return;
+    }
+    if (event.key === '-') {
+      event.preventDefault();
+      editModalNumeric('minus');
+      return;
+    }
+    if (event.key === 'Backspace') {
+      event.preventDefault();
+      editModalNumeric('backspace');
       return;
     }
     if (event.key === 'Enter') {
@@ -30010,6 +30548,21 @@ window.__scene3d = {
     pushHistory(historyBefore);
     requestRender(1);
   },
+  setDisableLighting(id, value) {
+    const object = state.objects.find((entry) => entry.id === id);
+    if (!object || object.kind === 'light') return false;
+    const next = Boolean(value);
+    if (Boolean(object.disableLighting) === next) return next;
+    const historyBefore = captureHistorySnapshot();
+    object.disableLighting = next;
+    object.renderCacheMap?.clear();
+    state.graphContextSignature = null;
+    if (state.selected?.kind === 'object' && state.selected.id === id) updateInspector();
+    pushHistory(historyBefore);
+    markProjectDirty();
+    requestRender(1);
+    return next;
+  },
   setCamera({ position, rotation, fov, resolution, lens, warp, cropAspect, aimFit } = {}) {
     cancelViewSnap();
     const current = decompose(state.camera.matrix);
@@ -30264,12 +30817,19 @@ window.__scene3d = {
       },
       cameraGraph: {
         active: Boolean(activeCameraGraphDocument()),
-        effectVisible: Boolean(cameraEffectCanvas && !cameraEffectCanvas.hidden),
+        effectVisible: Boolean((cameraEffectCanvas && !cameraEffectCanvas.hidden) || state.cameraGraphBackendApplied),
         previewCaptured: Boolean(state.cameraGraphPreviewImage),
+        previewActive: state.workbenchPanel === 'graph' && state.graphTargetKind === 'camera',
+        backendApplied: Boolean(state.cameraGraphBackendApplied),
         targetKind: state.graphTargetKind || 'material',
         targetId: state.graphTargetId || null,
       },
       lightingDebug: state.lastLightingDebug || null,
+      shadowLightmaps: {
+        cached: state.shadowLightmaps?.size || 0,
+        bakes: state.shadowLightmapBakes || 0,
+        totalMs: Math.round((state.shadowLightmapMs || 0) * 10) / 10,
+      },
       world: {
         settings: cloneWorldSettings(state.world),
         hdriLoaded: Boolean(state.worldEnvironment),
@@ -30375,6 +30935,7 @@ window.__scene3d = {
         groupId: object.groupId || null,
         order: object.order ?? null,
         faceCamera: { ...(object.faceCamera || {}) },
+        disableLighting: object.disableLighting === true,
         displayMatrix: objectDisplayMatrix(object, state.lastCamera),
         size: object.size,
         bounds: objectWorldBounds(object),
@@ -30467,7 +31028,11 @@ window.__scene3d = {
           entries: [...new Set((state.last.entries || []).map((entry) => entry.object.id))],
         }
         : null,
-      modal: state.modal ? { action: state.modal.action, axis: state.modal.axis } : null,
+      modal: state.modal ? {
+        action: state.modal.action,
+        axis: state.modal.axis,
+        numericText: state.modal.numericText || '',
+      } : null,
       voxelStudio: voxelStudio?.api() || { active: false },
     };
   },

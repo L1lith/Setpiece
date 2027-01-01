@@ -263,9 +263,11 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      encoded or passed to VideoFrame); Viewport gradient composites the GPU
      frame onto the cached 2D gradient canvas. Scenes with baked
      clip/mask/filter documents (`object.baked`), unsupported scene objects
-     (cubes without material, Rendered-style material graphs, water top
-     meshes), fisheye lenses, or overlapping non-parallel planes fall back to
-     `renderExportCanvas`; a failure during encoding restarts the whole
+     (cubes without material, non-flat material graphs, water top meshes),
+     fisheye lenses, transparent overlapping non-parallel planes or
+     parts/padded shadow receivers fall back to `renderExportCanvas`; opaque
+     intersecting planes and flat shape material graphs now export retained
+     WebGL2 (invariants 272-273). A failure during encoding restarts the whole
      animated export on CPU so output is never partial. Still export takes the
      same session (and encodes the blob before disposing the context, because
      losing the context clears the WebGL drawing buffer). `exportAnimatedScene`
@@ -284,3 +286,61 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      exports, still-vs-frame-0 MAE 0.0172, and Play export MAE 0.769 (1.1 %
      over 48) against the CPU editor Play frame. The CPU fallback remains the
      oracle for unsupported scenes; there is no WebAssembly build.
+
+
+278. **Camera drag quality follows render cost, not vsync wait.** The camera
+     drag loop previously computed `cost = max(renderMs + paintMs, rAF
+     interval)`, so a 60 Hz display's ~16.7 ms frame interval exceeded the
+     13.5 ms step-down threshold even when the retained WebGL2 backend took
+     0.2 ms. Every camera drag therefore walked quality down to 0.2 despite
+     holding 60 FPS. `missedFrame = interval > 20` now decides whether the
+     interval contributes to cost; otherwise the measured render + paint cost
+     drives the quality governor (drop above 18 ms to a 0.2 floor, above
+     13.5 ms toward 0.45, recover below 10 ms). Retained WebGL2 drags now stay
+     at full drag quality 1. Measured on the attached jail-cell project (not
+     committed; 128 px cached lightmaps): idle/full-quality ~0.1-0.2 ms,
+     6 draws, no fallback, 6 lightmaps baked once in 76.8 ms, and 120 orbit
+     drag frames at 16.7 ms animation intervals with `dragQuality` 1 and
+     `frameMs` 0.1-0.2 ms (previously fallback `material`/`intersect`, 115 ms
+     idle and drag p95 ~171 ms). `tools/camera-perf-check.mjs` (11 assertions)
+     asserts the synthetic jail-like scene: retained WebGL2 + material shape,
+     5 lightmaps baked once in ~77-82 ms, orbit drag median 16.6-16.7 ms / avg
+     16.0-16.3 ms / p95 16.8-17.7 ms / backend max 5.6-5.9 ms at quality 1,
+     release 0.2-0.3 ms, camera-view drag avg 16.0-19.6 ms, camera graph effect
+     drag (invariant 279), and light-softness change invalidating and rebaking
+     lightmaps.
+
+
+279. **Camera graph effects run as an in-backend FBO post-process, and hidden
+     graph previews skip camera-move refreshes.** The old viewport path copied
+     the retained WebGL canvas into a 2D compatibility canvas (`willReadFrequently`)
+     and uploaded it to a second WebGL context on every frame while a camera
+     graph was active; combined with camera graph previews being CPU-evaluated
+     and refreshed on every camera matrix change even when the Graph workbench
+     was closed, a SwiftShader camera-view drag measured ~700 ms (and 1.25 s
+     with preview capture) per frame. `scene-gl2`/`backend-webgl2` now accept a
+     `cameraEffect: { shader, time, preview, previewWidth }` descriptor: the
+     scene renders into an RGBA8+depth FBO, the camera graph fragment shader
+     samples that texture and writes the canvas with blending/depth off, and
+     only when `state.workbenchPanel === 'graph'` is a small 160 px preview read
+     back via `blitFramebuffer`+`readPixels` (flipped to top-down) to feed the
+     graph editor. When no HDRI sky is visible, the cached workspace-gradient
+     canvas is uploaded once as `u_camera_bg` and the effect shader composites
+     the scene over it before evaluating the graph, so viewport invert/grain
+     match the old full-frame overlay (HDRI-visible frames keep the overlay
+     fallback). `syncGraphPreviewContext` returns immediately when the Graph
+     workbench is closed, so camera moves do not CPU-evaluate hidden previews.
+     `compileCameraGraphShader` is cached per graph JSON in
+     `state.cameraGraphShaderCache`; transparent output RGB is zeroed so the
+     straight-alpha editor canvas does not composite a black plate, and
+     `result.cameraEffectApplied` drives `cameraGraphBackendApplied` (overlay
+     `#camera-effect-view` remains the fallback for CPU/WebGPU/fisheye or when a
+     shader pack takes the early path). Measured: `tools/camera-perf-check.mjs`
+     11 assertions reports `backendApplied: true`, `previewActive: false`,
+     retained WebGL2 with no fallback, and a camera-view drag with camera-invert
+     active at avg ~22-30 ms / median 15.5-19 ms / backend max 0.3 ms (was
+     ~700 ms/frame; background-composited frames sit toward the upper end);
+     camera-graph-check (29 assertions) still passes exports, preview capture,
+     templates and persistence. A viewport Invert capture matched
+     `255 - base` at orange/white/background sample pixels and kept the tiger
+     upright (no horizontal/vertical FBO flip).

@@ -7,7 +7,7 @@
 `Project > Save` writes a `scene.json` plus an `assets/` directory. The scene
 document contains the scene name, outliner groups, per-object visibility and
 group membership, the camera, objects, transforms, opacity, render priority,
-face-camera flags, primitive configuration and material graphs. Parsed SVG
+face-camera flags, per-object `disableLighting`, primitive configuration and material graphs. Parsed SVG
 docs, render trees, baked textures, material previews, render caches, selection
 and the undo stack are derived and rebuilt on load.
 

@@ -29,6 +29,11 @@ node tools/two-sided-lighting-check.mjs       # planar back-face normals: viewer
 node tools/shadow-check.mjs                   # direct-light planar/cube shadows: CPU oracle, softness, rendered export, cache invalidation
 node tools/camera-graph-check.mjs               # camera graphs: Camera image/output nodes, effects, templates, persistence
 node tools/multi-world-check.mjs                # multi-world setting, selector, independent worlds, payload persistence
+node tools/align-first-check.mjs                # First selected alignment anchor for align/edge align
+node tools/camera-outliner-check.mjs            # camera/group context menus, View action, camera row drag reorder
+node tools/object-lighting-check.mjs            # per-object Disable lighting (inspector/WebGL2/CPU/round-trip)
+node tools/transform-modal-check.mjs            # G/R/S hotkey switching with axis lock + numeric modal entry
+node tools/camera-perf-check.mjs                # retained WebGL2 camera drag budget, shadow lightmap reuse, camera graph effect
 node tools/plane-clipping-check.mjs           # parallel plane order and near-plane culling, retained/CPU
 node tools/color-picker-check.mjs              # shared color picker: HSV/HSL/RGB, eyedropper, every editor surface
 node tools/rotation-check.mjs                  # circular multi-turn R rotation across preview quality/overlays/camera view

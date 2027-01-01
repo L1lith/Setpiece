@@ -512,6 +512,7 @@ function normalizeObject(entry) {
     group: typeof entry.group === 'string' && entry.group ? entry.group : null,
     order: Number.isFinite(Number(entry.order)) ? Number(entry.order) : 0,
   };
+  if (entry.disableLighting === true) out.disableLighting = true;
   if (typeof entry.asset === 'string' && entry.asset) out.asset = entry.asset;
   if (kind === 'raster' && Array.isArray(entry.size)) out.size = entry.size.slice(0, 2).map(Number);
   if (kind === 'cube') {
@@ -1228,6 +1229,7 @@ export function objectToDocument(object) {
     group: object.groupId || null,
     order: Number.isFinite(object.order) ? object.order : 0,
   };
+  if (object.disableLighting === true) entry.disableLighting = true;
   if (object.asset) entry.asset = object.asset.id;
   if (kind === 'raster' && Array.isArray(object.size)) entry.size = object.size.slice(0, 2);
   if (kind === 'cube') {

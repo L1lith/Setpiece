@@ -84,6 +84,19 @@ step per toggle; `window.__scene3d.groupSelected()`, `ungroupSelected()`,
 `setVisible(id, flag)`, `setGroupVisible(id, flag)` and `groups()` expose the
 model for tests.
 
+Camera rows in the outliner carry their own selection-aware context menu and
+are draggable at the scene root. Right-clicking a non-active camera shows
+**View** (make it active and enter Camera view) and **Make active** (make it
+active without changing the current view mode); View disappears once that
+camera is active. When other objects/groups are selected, the camera menu also
+offers **Make group** (grouping the active object selection without clearing it)
+and **Delete N objects**; Delete N objects also appears on group rows and works
+with a camera inside the active selection, deleting only the selected objects
+and keeping the camera selected. Cameras are scene-root records rather than
+groupable artwork: dragging a camera row reorders the camera list (one undo
+step) and dropping onto a group is refused. Camera reorder order persists in
+`cameras[]`.
+
 The scene name is an editable field in the sidebar header, stored as `name` in
 `scene.json`, restored by project/bundle load, and used for image and bundle
 export filenames. Renaming does not rename an open folder, but it is the name a
@@ -121,12 +134,13 @@ camera graphs hide Material output and material-only surface inputs
 alpha at UV) and **Camera output** (Image + Alpha), and their Templates menu
 filters to camera effects (Film Grain, Color Grade, Invert). A camera graph is
 active only when Camera output's Image input is connected. Its effect is applied
-after the scene is rendered in the **Rendered camera viewport** (a WebGL2
-post-process shader on the camera region, with CPU evaluator fallback; adaptive
-resolution during drags) and to **camera still/animated exports**, while
-Editor-style exports and orbit exports ignore it. The graph preview samples the
-captured camera view (unprocessed scene), so camera effects preview in the graph
-panel too. Camera graph edits are saved on preview and before export/project
+in the **Rendered camera viewport** as an FBO post-process inside the retained
+WebGL2 backend (scene → texture → camera-graph shader → canvas, no canvas
+readback; CPU/WebGPU/fisheye fall back to the `#camera-effect-view` overlay and
+CPU evaluator) and to **camera still/animated exports**, while Editor-style
+exports and orbit exports ignore it. The graph preview samples the captured
+camera view (unprocessed scene, read back through a small scaled FBO only while
+the Graph workbench is open), so camera effects preview in the graph panel too. Camera graph edits are saved on preview and before export/project
 save; the graph editor itself remains a visual authoring tool (material and
 camera graphs are data in the scene document, not runtime shaders). The
 Timeline tab is a functional graph-over-time
@@ -321,10 +335,11 @@ operates on multiple selected objects:
   `state.selected`, so a range can contain the camera while a group/object is
   primary; the camera row stays highlighted and alignment units include it.
   The inspector edits the primary item and opens on a plain row click.
-- **Relative to** is `Selection`, `Last selected`, or `Origin`. Selection uses
-  the union of all selected world bounds; Last selected uses the primary
-  object's bounds and leaves that object fixed; Origin uses `0` for the chosen
-  edge/center.
+- **Relative to** is `Selection`, `First selected`, `Last selected`, or
+  `Origin`. Selection uses the union of all selected world bounds; First
+  selected uses the first ordered selection item as the fixed anchor; Last
+  selected uses the primary/last-selected object's bounds and leaves it fixed;
+  Origin uses `0` for the chosen edge/center.
 - **Align** has X, Y and Z rows of five buttons, matching Inkscape: max-to-min
   edge flush, start, center, end, and min-to-max edge flush. The outer two
   buttons put the moving objects' min/max edge against the anchor's max/min
@@ -772,7 +787,18 @@ not a depth or z-buffer:
   layer composition; it only decides the order in which whole objects are
   composited.
 
-`tools/shot.mjs --priority=<n>` sets it on the selected object for screenshots.
+## Disable lighting
+
+Every non-camera, non-light object has a **Disable lighting** checkbox in the
+inspector (`object.disableLighting`, default false, hidden for the camera and
+light objects). When on, the object renders with its editor colours: the
+retained WebGL2 renderer draws it through the unlit program even while the rest
+of the scene is lit, and the CPU compositor skips `shadeCanvasPlane` (and the
+material/voxel lighting inputs). The flag is a single undo step, persists in
+`scene.json` as `disableLighting: true`, survives project bundles/multi-world
+payloads, and is exposed through `setDisableLighting(id, flag)` and
+`measure().objects[].disableLighting`. Unlit objects still participate in
+depth/priority and cast planar shadows.
 
 ## Object size units
 
@@ -916,6 +942,24 @@ returns centre/radius, not a min/max box.
 `tools/shot.mjs --drop-image=<path[,path]>` synthesises a real file drop for
 screenshots and tests.
 
+## Modal transform switching and numeric entry
+
+While a `G` move, `R` rotate or `S` scale modal is active, pressing another
+`G`/`R`/`S` hotkey switches the active transform type and preserves the current
+X/Y/Z axis lock. The pointer baseline rebases so the object does not jump; the
+new operation starts from the modal's original start pose (switching out of a
+dragged grab resets the preview to that pose) and rotation tracking is reset.
+Typing digits, `.`/`,`, `-` or Backspace enters an exact numeric value (shown
+in the modal HUD): Grab treats the number as world units along the locked axis
+(or world X without an axis lock), Rotate as degrees, and Scale as a scale
+factor (uniform or along the locked axis; camera Scale divides FOV). Numeric
+input takes precedence over pointer movement until Backspace clears it; axis
+keys can still be toggled after typing (for example `G`, `-2.5`, `X` commits
+-2.5 on X). Enter confirms, Escape cancels, and part/camera/object modals all
+share the same `modalTransform` / part-local math. `tools/transform-modal-check.mjs`
+covers switching, axis preservation, numeric offsets/rotation/scale, camera
+moves and Escape.
+
 ## Modal snapping
 
 While a `G`/`R`/`S` modal transform is active, holding Ctrl (or Cmd) snaps
@@ -946,6 +990,35 @@ as its pivot because the eye cannot project into its own view.
 `tools/rotation-check.mjs` guards CPU-fallback, retained WebGL2, panel-crossing
 and camera-view orbits with real preview frames between steps; part and
 Z-locked object keyframes preserve complete turns.
+
+## Camera drag budget and retained shadow lightmaps
+
+For scenes the retained WebGL2 renderer can represent (flat SVG/raster/shape
+planes, cubes/extrusions with map materials, voxels, flat material-graph shape
+quads, and opaque non-parallel/intersecting planar quads), camera orbit, pan
+and scene-camera drags run entirely on the GPU with no per-frame CPU raster or
+shading. Opaque planar quads write depth so intersecting planes resolve in the
+shared depth buffer; transparent pairs and unsupported material/part receivers
+still fall back to the exact CPU compositor. Under lighting, shadow visibility
+is baked per receiver plane into a 128 px RGBA lightmap (up to four lights per
+texture, second texture for lights 5-8) using the same analytic soft-shadow
+oracle as the CPU path and cached across camera moves; receiver quads are
+tessellated adaptively (8-32 segments, roughly one step per 10 world units) so
+vertex-lit point/spot falloff matches per-pixel CPU shading. On the attached
+jail-cell project (not committed) the scene stays on retained WebGL2 with 6
+draws and no fallback: idle/full-quality frame ~0.1-0.2 ms, 6 shadow lightmaps
+baked once in ~77 ms, and a 120-frame orbit drag holds 16.7 ms animation frames
+with quality 1 throughout. The drag-quality governor treats the ~16.7 ms 60 Hz
+vsync interval as normal (only intervals >20 ms count as missed frames), so
+retained and light CPU previews no longer step down quality on every drag
+because of vsync latency. Camera graphs run inside the same retained backend FBO pass and composite the
+cached workspace background behind the scene (HDRI-visible frames keep the
+overlay fallback): on the synthetic check a camera-invert graph holds avg
+~22-30 ms / median 15.5-19 ms frames during a camera-view drag (backend max
+0.3 ms) instead of the earlier canvas-readback overlay (~700 ms/frame on
+SwiftShader). Hidden graph previews are not refreshed on camera moves. `tools/camera-perf-check.mjs` asserts the retained path,
+lightmap reuse, drag budget, camera-effect drag budget and softness
+invalidation on a synthetic jail-like scene.
 
 ## Undo / redo
 

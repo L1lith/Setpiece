@@ -2785,6 +2785,7 @@
       <span>Relative to</span>
       <select id="align-relative">
         <option value="selection">Selection</option>
+        <option value="first">First selected</option>
         <option value="last">Last selected</option>
         <option value="origin">Origin</option>
       </select>
@@ -3201,6 +3202,10 @@
       <input id="opacity-range" type="range" min="0" max="100" step="1" title="Object opacity">
       <input id="opacity-input" type="number" min="0" max="100" step="1" title="Object opacity percent">
     </div>
+    <label class="field-row light-row single" id="object-disable-lighting-row" hidden title="Render this object with its editor colours, ignoring scene lights and shadows">
+      <span>Disable lighting</span>
+      <input id="object-disable-lighting" type="checkbox">
+    </label>
     <div id="light-properties" hidden>
       <div class="field-row light-row single">
         <span>Light</span>

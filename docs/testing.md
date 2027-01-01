@@ -440,20 +440,23 @@ interpretable.
   light behind; 0 changed pixels), CPU compositor parity (248.0/55.7 vs
   239.4/55.7), and writes `out/two-sided-light-check/two-sided-light.png`.
 
-- Direct-light shadow checks: `node tools/shadow-check.mjs` (25 assertions)
+- Direct-light shadow checks: `node tools/shadow-check.mjs` (27 assertions)
   covers the shared oracle for point/directional/spot shadows, ambient survival,
   self-receiver skip, two-sided occluders, query-side cone misses, and analytic
   soft penumbra gradients (hard inside/outside 0.100/1.984, softness 0.8
-  inside/outside 1.001/1.120 and monotonic ramp; prepared default softness
-  0.35). A synthetic CPU-fallback rendered export covers point and light-object
-  spot/point shadows (shadow luma 58.0 vs lit 204.3, blocker 226.8; hiding
-  blocker 225.0; unlit equality 150.7) and live viewport cache invalidation
-  when hiding and restoring the blocker (58.0 -> 225.0 -> 58.0). Softness
-  controls are exercised end to end: inspector default 35%, slider 0 -> 100
-  mirrors the number field and writes `shadowSoftness` 1, hard edge 113.3/223.8
-  becomes gradient 169.4/176.3, and the world card Shadow % 35 -> 85 stores
-  0.85 and feeds prepared lighting. Screenshots:
-  `out/shadow-check/point-shadow.png`, `no-blocker.png`,
+  inside/outside 0.995/1.129 and monotonic ramp; prepared default softness
+  0.35; grazing side-plane corner stays rounded 1.713 vs 1.713). A synthetic
+  intersecting scene now remains on retained WebGL2 with baked shadow
+  lightmaps (no fallback/reason) and exports with `acceleration: "webgl2"`;
+  point and light-object spot/point shadows measure shadow luma 58.0 vs lit
+  207.7, blocker 226.4; hiding the blocker restores 224.6 and unlit equality is
+  150.7. Camera movement reuses the baked lightmaps (4 bakes, 77.4 ms one-time;
+  orbit leaves bake count unchanged). Live viewport hiding/restoring the blocker
+  gives 58.0 -> 224.7 -> 58.0. Softness controls are exercised end to end:
+  inspector default 35%, slider 0 -> 100 mirrors the number field and writes
+  `shadowSoftness` 1, hard edge 135.6/223.1 becomes gradient 168.2/176.0, and
+  the world card Shadow % 35 -> 85 stores 0.85 and feeds prepared lighting.
+  Screenshots: `out/shadow-check/point-shadow.png`, `no-blocker.png`,
   `spot-light-object.png`, `point-light-object.png`, `viewport-shadow.png`,
   `softness-inspector.png` and `softness-controls.png`.
 
@@ -483,6 +486,43 @@ interpretable.
   top-level fields, project bundle reload restoring worlds/selector/assets, and
   deleting the active world falling back to the remaining world. Screenshot:
   `out/multi-world-check/world-switcher.png`.
+
+- First-selected alignment checks: `node tools/align-first-check.mjs` (7
+  assertions) covers the `Relative to` menu order (`Selection`, `First
+  selected`, `Last selected`, `Origin`), aligning the rest of a two-plane
+  selection to the first-selected plane while leaving it fixed, undo, Last
+  selected still anchoring the primary/last plane, First selected anchor-edge
+  alignment, and swapped selection order.
+- Camera outliner checks: `node tools/camera-outliner-check.mjs` (14
+  assertions) covers View/Make group/selection-aware Delete 2 objects in the
+  camera context menu, grouping selected objects from the camera menu, group
+  menu Delete 2 objects, deleting objects while a camera is primary and keeping
+  the camera selected, View activating the camera and entering Camera view
+  (omitted once active), draggable camera rows, camera row drag reorder, and
+  undo of the reorder.
+- Disable-lighting checks: `node tools/object-lighting-check.mjs` (14
+  assertions) covers the object inspector toggle (hidden for camera), live
+  WebGL2 rendered export matching Editor colours when disabled ([120,148,184]
+  vs lit [195,240,255]), CPU fallback parity, scene.json persistence, one undo
+  step plus undo/redo, camera selection hiding the row, and project bundle
+  round-trip.
+- Transform modal checks: `node tools/transform-modal-check.mjs` (19
+  assertions) covers pure numeric modal transforms (Grab X 12.5, unconstrained
+  Grab -> world X, Rotate Z 90°, Scale X 2, camera FOV), G X 10 Enter live
+  preview/commit, G→R and G→S switching preserving axis locks with exact
+  rotation/scale, negative decimal entry with mid-entry axis lock, switching
+  mid-drag resetting the preview, Escape cancel, and camera G Y 15 Enter.
+- Camera performance checks: `node tools/camera-perf-check.mjs` (11 assertions)
+  builds a jail-like scene (intersecting planes, three lights, soft shadows,
+  toon-gradient material shape) and asserts retained WebGL2 with no fallback,
+  material surface retention, 5 shadow lightmaps baked once (~77-82 ms), orbit
+  drag reusing lightmaps at full drag quality 1 with median 16.6-16.7 ms / avg
+  16.0-16.3 ms / p95 16.8-17.7 ms / backend max 5.6-5.9 ms, full-quality release
+  0.2-0.3 ms, camera-view scene-camera drag at avg 16.0-19.6 ms reusing
+  lightmaps, a camera-invert graph running as an in-backend FBO post-process
+  with backendApplied true / previewActive false and camera-view drag avg
+  ~22-30 ms / median 15.5-19 ms / backend max 0.3 ms (including the composited
+  workspace background), and softness edits invalidating/rebaking lightmaps.
 
 - Plane clipping checks: `node tools/plane-clipping-check.mjs` (8 assertions)
   covers parallel-plane ordering and near-plane culling in both retained WebGL2

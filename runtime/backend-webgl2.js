@@ -101,6 +101,174 @@ const LIT_VERTEX_SOURCE = `#version 300 es
     v_uv = vec2(a_uv.x, u_flip_y == 1 ? 1.0 - a_uv.y : a_uv.y);
   }`;
 
+// Shadowed lit quad shader. Per-light unshadowed diffuse/specular is
+// evaluated at the vertices (the cheap path that measured 60 FPS on software
+// GL) and combined in the fragment shader with a receiver-space visibility
+// lightmap sampled once per pixel. The lightmap is baked on the CPU from the
+// same analytic soft-shadow oracle and cached across camera moves, so orbit
+// and pan cost two texture samples rather than a per-pixel ray/quad loop.
+const LIT_SHADOW_VERTEX_SOURCE = `#version 300 es
+  layout(location = 0) in vec2 a_position;
+  layout(location = 1) in vec2 a_uv;
+  uniform mat4 u_view;
+  uniform mat4 u_model;
+  uniform vec2 u_viewport;
+  uniform float u_focal;
+  uniform float u_ortho_scale;
+  uniform int u_ortho;
+  uniform float u_near;
+  uniform float u_far;
+  uniform int u_fisheye;
+  uniform float u_fisheye_warp;
+  uniform float u_fisheye_half_fov;
+  uniform float u_fisheye_far;
+  uniform int u_flip_y;
+  uniform vec3 u_camera_pos;
+  uniform float u_roughness;
+  uniform float u_metallic;
+  out vec2 v_uv;
+  out vec3 v_base;
+  out vec3 v_direct[8];
+  ${LIGHTING_UNIFORMS_GLSL}
+  ${LIGHTING_FUNCTIONS_GLSL}
+  void main() {
+    vec4 world = u_model * vec4(a_position, 0.0, 1.0);
+    vec4 view = u_view * world;
+    if (u_fisheye == 1) {
+      vec3 fv = view.xyz;
+      float fr = length(fv);
+      float theta = acos(clamp(fv.z / max(fr, 1e-6), -1.0, 1.0));
+      float phi = atan(fv.y, fv.x);
+      float A = clamp(u_fisheye_half_fov, 1e-4, 1.5707);
+      float mapR = 0.0;
+      if (u_fisheye_warp < 1e-6) {
+        if (fv.z <= u_near) {
+          gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+          mapR = -1.0;
+        } else {
+          mapR = tan(min(theta, 1.5707)) / tan(A);
+        }
+      } else if (u_fisheye_warp > 0.999999) {
+        mapR = theta / 3.14159265358979;
+      } else {
+        float rim = A + u_fisheye_warp * (3.14159265358979 - A);
+        float k = 1.0 / (1.0 - u_fisheye_warp);
+        float sc = tan(rim / k);
+        float pole = k * 3.14159265358979 * 0.5;
+        mapR = tan(min(theta, pole - 1e-5) / k) / sc;
+      }
+      if (mapR >= 0.0) {
+        float radius = min(u_viewport.x, u_viewport.y) * 0.5;
+        float rad = mapR * radius;
+        float cx = max(u_viewport.x * 0.5, 1e-6);
+        float cy = max(u_viewport.y * 0.5, 1e-6);
+        float fsNear = 0.05;
+        float fsFar = max(u_fisheye_far, fsNear + 1.0);
+        float clipZ = clamp((fr - fsNear) / (fsFar - fsNear), 0.0, 1.0) * 2.0 - 1.0;
+        gl_Position = vec4(rad * cos(phi) / cx, rad * sin(phi) / cy, clipZ, 1.0);
+      }
+    } else if (u_ortho == 1) {
+      float clipZ = (view.z - u_near) / max(u_far - u_near, 1e-6) * 2.0 - 1.0;
+      gl_Position = vec4(
+        view.x * 2.0 * u_ortho_scale / u_viewport.x,
+        view.y * 2.0 * u_ortho_scale / u_viewport.y,
+        clipZ, 1.0);
+    } else {
+      float clipZ = ((u_far + u_near) * view.z - 2.0 * u_far * u_near)
+        / max(u_far - u_near, 1e-6);
+      gl_Position = vec4(
+        view.x * 2.0 * u_focal / u_viewport.x,
+        view.y * 2.0 * u_focal / u_viewport.y,
+        clipZ,
+        view.z);
+    }
+    v_uv = vec2(a_uv.x, u_flip_y == 1 ? 1.0 - a_uv.y : a_uv.y);
+    if (u_lighting_enabled == 0) {
+      v_base = vec3(1.0);
+      for (int i = 0; i < 8; i++) v_direct[i] = vec3(0.0);
+      return;
+    }
+    vec3 worldNormal = normalize(mat3(u_model) * vec3(0.0, 0.0, 1.0));
+    vec3 V = normalize(u_camera_pos - world.xyz);
+    vec3 N = normalize(worldNormal);
+    if (dot(N, V) < 0.0) N = -N;
+    float rough = clamp(u_roughness, 0.0, 1.0);
+    float metal = clamp(u_metallic, 0.0, 1.0);
+    float metalScale = 1.0 - metal * 0.35;
+    v_base = (u_ambient + envIrradiance(N)) * metalScale * u_exposure;
+    for (int i = 0; i < 8; i++) {
+      if (i >= u_light_count) {
+        v_direct[i] = vec3(0.0);
+        continue;
+      }
+      vec4 params = u_light_params[i];
+      vec3 L;
+      float attenuation = 1.0;
+      if (params.x < 0.5) {
+        L = normalize(u_light_dir[i]);
+      } else {
+        vec3 delta = u_light_pos[i] - world.xyz;
+        float distance = length(delta);
+        if (distance < 1e-5) {
+          v_direct[i] = vec3(0.0);
+          continue;
+        }
+        L = delta / distance;
+        float ratio = distance / max(params.y, 1e-4);
+        attenuation = 1.0 / (1.0 + ratio * ratio);
+        if (params.x > 1.5) {
+          float cosAngle = -dot(L, normalize(u_light_dir[i]));
+          float cone = clamp((cosAngle - params.z) / max(params.w - params.z, 1e-5), 0.0, 1.0);
+          attenuation *= cone * cone;
+        }
+      }
+      float ndotl = max(dot(N, L), 0.0);
+      if (ndotl <= 0.0) {
+        v_direct[i] = vec3(0.0);
+        continue;
+      }
+      vec3 radiance = u_light_color[i] * attenuation;
+      vec3 H = normalize(L + V);
+      float ndoth = max(dot(N, H), 0.0);
+      float shininess = 4.0 + (1.0 - rough) * (1.0 - rough) * 180.0;
+      float spec = pow(ndoth, shininess) * (0.08 + (1.0 - rough) * 0.42) * ndotl * attenuation;
+      v_direct[i] = ((radiance * ndotl) * metalScale + u_light_color[i] * spec) * u_exposure;
+    }
+  }`;
+
+const FRAGMENT_LIT_SHADOW_SOURCE = `#version 300 es
+  precision highp float;
+  uniform sampler2D u_texture;
+  uniform sampler2D u_shadow_map0;
+  uniform sampler2D u_shadow_map1;
+  uniform int u_shadow_second;
+  uniform float u_opacity;
+  uniform float u_alpha_clip;
+  uniform vec3 u_emission;
+  in vec2 v_uv;
+  in vec3 v_base;
+  in vec3 v_direct[8];
+  out vec4 outColor;
+  vec3 outputEncode(vec3 c) {
+    return sqrt(clamp(c, 0.0, 1.0));
+  }
+  void main() {
+    vec4 color = texture(u_texture, v_uv);
+    if (color.a <= 0.0) discard;
+    if (color.a < u_alpha_clip) discard;
+    vec3 base = color.rgb * color.rgb;
+    vec3 emission = u_emission * u_emission;
+    vec4 visA = texture(u_shadow_map0, v_uv);
+    vec4 visB = vec4(0.0);
+    if (u_shadow_second == 1) visB = texture(u_shadow_map1, v_uv);
+    vec3 factor = v_base;
+    factor += v_direct[0] * visA.r + v_direct[1] * visA.g
+      + v_direct[2] * visA.b + v_direct[3] * visA.a;
+    factor += v_direct[4] * visB.r + v_direct[5] * visB.g
+      + v_direct[6] * visB.b + v_direct[7] * visB.a;
+    outColor = vec4(outputEncode(base * factor + emission), color.a * u_opacity);
+  }`;
+
 const VERTEX_SOURCE = `#version 300 es
   layout(location = 0) in vec2 a_position;
   layout(location = 1) in vec2 a_uv;
@@ -185,6 +353,7 @@ const FRAGMENT_SOURCE = `#version 300 es
   out vec4 outColor;
   void main() {
     vec4 color = texture(u_texture, v_uv);
+    if (color.a <= 0.0) discard;
     if (color.a < u_alpha_clip) discard;
     outColor = vec4(color.rgb, color.a * u_opacity);
   }`;
@@ -203,6 +372,7 @@ const FRAGMENT_LIT_SOURCE = `#version 300 es
   }
   void main() {
     vec4 color = texture(u_texture, v_uv);
+    if (color.a <= 0.0) discard;
     if (color.a < u_alpha_clip) discard;
     vec3 base = color.rgb * color.rgb;
     vec3 emission = u_emission * u_emission;
@@ -933,6 +1103,9 @@ export function createWebGL2Backend(canvas, options = {}) {
       roughness: gl.getUniformLocation(program, 'u_roughness'),
       metallic: gl.getUniformLocation(program, 'u_metallic'),
       emission: gl.getUniformLocation(program, 'u_emission'),
+      shadowMap0: gl.getUniformLocation(program, 'u_shadow_map0'),
+      shadowMap1: gl.getUniformLocation(program, 'u_shadow_map1'),
+      shadowSecond: gl.getUniformLocation(program, 'u_shadow_second'),
       voxelOutlineMode: gl.getUniformLocation(program, 'u_voxel_outline_mode'),
       voxelOutlineWidth: gl.getUniformLocation(program, 'u_voxel_outline_width'),
       voxelCellSize: gl.getUniformLocation(program, 'u_voxel_cell_size'),
@@ -967,6 +1140,8 @@ export function createWebGL2Backend(canvas, options = {}) {
   // software GL where project-check's many sequential pages accumulate).
   let litProgram = null;
   let litUniforms = null;
+  let shadowProgram = null;
+  let shadowUniforms = null;
   const meshLitPrograms = {};
   function ensureLightingPrograms() {
     if (litProgram) return;
@@ -978,6 +1153,16 @@ export function createWebGL2Backend(canvas, options = {}) {
       const meshLitProgram = linkProgram(MESH_LIT_VERTEX_SOURCE, meshFragmentSource(mode, true));
       meshLitPrograms[mode] = { program: meshLitProgram, uniforms: programUniforms(meshLitProgram) };
     }
+    gl.useProgram(program);
+  }
+  function ensureShadowProgram() {
+    if (shadowProgram) return;
+    shadowProgram = linkProgram(LIT_SHADOW_VERTEX_SOURCE, FRAGMENT_LIT_SHADOW_SOURCE);
+    shadowUniforms = programUniforms(shadowProgram);
+    gl.useProgram(shadowProgram);
+    gl.uniform1i(shadowUniforms.texture, 0);
+    gl.uniform1i(shadowUniforms.shadowMap0, 3);
+    gl.uniform1i(shadowUniforms.shadowMap1, 4);
     gl.useProgram(program);
   }
 
@@ -1000,6 +1185,65 @@ export function createWebGL2Backend(canvas, options = {}) {
   gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
   gl.bindVertexArray(null);
 
+  // Dense unit grid used by shadowed planar receivers. Vertex lighting on a
+  // four-corner floor quad interpolated dark corner values across a point
+  // light's falloff (CPU per-pixel shading was up to 60 levels brighter under
+  // the light). Subdividing the receiver keeps the cheap vertex-lit shader
+  // while giving point/spot falloff and specular enough samples to match.
+  const gridMeshes = new Map();
+  function ensureGridMesh(segments) {
+    const count = Math.max(2, Math.min(64, Math.round(segments)));
+    let record = gridMeshes.get(count);
+    if (record) return record;
+    const side = count + 1;
+    const vertices = new Float32Array(side * side * 4);
+    let offset = 0;
+    for (let y = 0; y < side; y++) {
+      for (let x = 0; x < side; x++) {
+        const u = x / count;
+        const v = y / count;
+        vertices[offset++] = u;
+        vertices[offset++] = v;
+        vertices[offset++] = u;
+        vertices[offset++] = 1 - v;
+      }
+    }
+    const indices = new Uint16Array(count * count * 6);
+    let index = 0;
+    for (let y = 0; y < count; y++) {
+      for (let x = 0; x < count; x++) {
+        const a = y * side + x;
+        const b = a + 1;
+        const c = a + side;
+        const d = c + 1;
+        indices[index++] = a;
+        indices[index++] = b;
+        indices[index++] = d;
+        indices[index++] = a;
+        indices[index++] = d;
+        indices[index++] = c;
+      }
+    }
+    const vertexBuffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vertexBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
+    const indexBuffer = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vertexBuffer);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
+    gl.bindVertexArray(null);
+    record = { vao, vertexBuffer, indexBuffer, count: indices.length };
+    gridMeshes.set(count, record);
+    return record;
+  }
+
   gl.useProgram(program);
   gl.uniform1i(uniforms.texture, 0);
   gl.enable(gl.BLEND);
@@ -1011,6 +1255,16 @@ export function createWebGL2Backend(canvas, options = {}) {
 
   const state = { drawCalls: 0, frameMs: 0, bakeMs: 0, raytracing: null };
   let previewTarget = null;
+  let cameraEffectProgram = null;
+  let cameraEffectSource = '';
+  let cameraEffectLocations = null;
+  let cameraEffectTarget = null;
+  let cameraEffectPreviewTarget = null;
+  let cameraEffectVao = null;
+  let cameraEffectBuffer = null;
+  let cameraEffectBgTexture = null;
+  let cameraEffectBgSource = null;
+  let cameraEffectBgSize = '';
   let blitProgramEntry = null;
   let fisheyeTarget = null;
   let fisheyeProgramEntry = null;
@@ -1462,7 +1716,136 @@ export function createWebGL2Backend(canvas, options = {}) {
     return null;
   }
 
-  function render({ objects, view, camera, width, height, viewport = null, flipY = false, clearColor = null, lighting = null, cameraPos = null, depthTest = false, shaderPack = null, voxelTextures = null, raytracing = null, renderScale = 1 }) {
+  function ensureCameraEffectVao() {
+    if (cameraEffectVao) return cameraEffectVao;
+    cameraEffectBuffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, cameraEffectBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    cameraEffectVao = gl.createVertexArray();
+    gl.bindVertexArray(cameraEffectVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, cameraEffectBuffer);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+    return cameraEffectVao;
+  }
+  function ensureCameraEffectProgram(source) {
+    if (cameraEffectProgram && cameraEffectSource === source) return true;
+    if (!source) return false;
+    // The editor canvas uses straight alpha; keep fully transparent output
+    // pixels at zero RGB so browser compositing never treats an inverted
+    // invisible background as opaque black. When a workspace background canvas
+    // is supplied, sample it behind the rendered scene so effects see the same
+    // full-frame image as the old 2D overlay path.
+    const bgHelper = `uniform sampler2D u_camera_bg;
+uniform int u_camera_bg_enabled;
+uniform vec2 u_camera_bg_size;
+vec4 cameraFrame(vec2 uv) {
+  vec4 src = texture(u_camera_image, uv);
+  if (u_camera_bg_enabled == 0) return src;
+  vec4 bg = texture(u_camera_bg, gl_FragCoord.xy / max(u_camera_bg_size, vec2(1.0)));
+  return vec4(src.rgb * src.a + bg.rgb * (1.0 - src.a), 1.0);
+}`;
+    const compiledSource = source
+      .replace(/texture\(u_camera_image,/g, 'cameraFrame(')
+      .replace('uniform float u_time;', `uniform float u_time;\n${bgHelper}`)
+      .replace(
+        'outColor = vec4(color, alpha);',
+        'outColor = alpha <= 0.0 ? vec4(0.0) : vec4(color, alpha);',
+      );
+    if (cameraEffectProgram) gl.deleteProgram(cameraEffectProgram);
+    cameraEffectProgram = null;
+    const vertex = gl.createShader(gl.VERTEX_SHADER);
+    gl.shaderSource(vertex, `#version 300 es
+      in vec2 a_position;
+      out vec2 v_uv;
+      void main() {
+        v_uv = a_position * 0.5 + 0.5;
+        gl_Position = vec4(a_position, 0.0, 1.0);
+      }`);
+    gl.compileShader(vertex);
+    const fragment = gl.createShader(gl.FRAGMENT_SHADER);
+    gl.shaderSource(fragment, compiledSource);
+    gl.compileShader(fragment);
+    const program = gl.createProgram();
+    gl.attachShader(program, vertex);
+    gl.attachShader(program, fragment);
+    gl.bindAttribLocation(program, 0, 'a_position');
+    gl.linkProgram(program);
+    gl.deleteShader(vertex);
+    gl.deleteShader(fragment);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      console.error('camera graph shader failed', gl.getProgramInfoLog(program));
+      gl.deleteProgram(program);
+      cameraEffectSource = '';
+      return false;
+    }
+    cameraEffectProgram = program;
+    cameraEffectSource = source;
+    cameraEffectLocations = {
+      cameraImage: gl.getUniformLocation(program, 'u_camera_image'),
+      time: gl.getUniformLocation(program, 'u_time'),
+      cameraBg: gl.getUniformLocation(program, 'u_camera_bg'),
+      cameraBgEnabled: gl.getUniformLocation(program, 'u_camera_bg_enabled'),
+      cameraBgSize: gl.getUniformLocation(program, 'u_camera_bg_size'),
+    };
+    gl.useProgram(program);
+    gl.uniform1i(cameraEffectLocations.cameraImage, 0);
+    if (cameraEffectLocations.cameraBg != null) gl.uniform1i(cameraEffectLocations.cameraBg, 5);
+    gl.useProgram(program);
+    return true;
+  }
+  function ensureCameraEffectTarget(renderWidth, renderHeight) {
+    if (cameraEffectTarget
+      && cameraEffectTarget.width === renderWidth
+      && cameraEffectTarget.height === renderHeight) return cameraEffectTarget;
+    if (cameraEffectTarget) {
+      gl.deleteFramebuffer(cameraEffectTarget.fbo);
+      gl.deleteRenderbuffer(cameraEffectTarget.depth);
+      gl.deleteTexture(cameraEffectTarget.texture);
+      cameraEffectTarget = null;
+    }
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, renderWidth, renderHeight, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const depth = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, renderWidth, renderHeight);
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    cameraEffectTarget = { fbo, texture, depth, width: renderWidth, height: renderHeight };
+    return cameraEffectTarget;
+  }
+  function ensureCameraEffectPreviewTarget(width, height) {
+    if (cameraEffectPreviewTarget
+      && cameraEffectPreviewTarget.width === width
+      && cameraEffectPreviewTarget.height === height) return cameraEffectPreviewTarget;
+    if (cameraEffectPreviewTarget) {
+      gl.deleteFramebuffer(cameraEffectPreviewTarget.fbo);
+      gl.deleteTexture(cameraEffectPreviewTarget.texture);
+      cameraEffectPreviewTarget = null;
+    }
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    cameraEffectPreviewTarget = { fbo, texture, width, height };
+    return cameraEffectPreviewTarget;
+  }
+
+  function render({ objects, view, camera, width, height, viewport = null, flipY = false, clearColor = null, lighting = null, cameraPos = null, depthTest = false, shaderPack = null, voxelTextures = null, raytracing = null, renderScale = 1, cameraEffect = null }) {
     const started = performance.now();
     if (shaderPack?.pack && camera.lens !== 'fisheye') {
       if (!shaderPackRenderer) shaderPackRenderer = createShaderPackRenderer(gl);
@@ -1505,6 +1888,9 @@ export function createWebGL2Backend(canvas, options = {}) {
     const usingRayPreview = !fisheye && Boolean(raytracing?.enabled) && requestedScale < 0.999;
     const renderWidth = usingRayPreview ? Math.max(1, Math.round(width * requestedScale)) : width;
     const renderHeight = usingRayPreview ? Math.max(1, Math.round(height * requestedScale)) : height;
+    const cameraEffectActive = Boolean(cameraEffect?.shader && !fisheye && !usingRayPreview
+      && ensureCameraEffectProgram(cameraEffect.shader));
+    let effectPreview = null;
     const focal = renderWidth / (2 * Math.tan((camera.fov * Math.PI) / 360));
     const orthoScale = renderHeight / Math.max(camera.orthoHeight, 1e-6);
     // Mutable per-pass values: the fisheye cubemap pass swaps in each face
@@ -1537,15 +1923,17 @@ export function createWebGL2Backend(canvas, options = {}) {
     if (useLit) ensureLightingPrograms();
     const resolvedCameraPos = cameraPos || camera.position || [0, 0, 0];
     let activeKind = null;
-    function useKind(kind) {
-      const key = `${useLit ? 'lit:' : ''}${kind}`;
+    function useKind(kind, lit = useLit, shadow = false) {
+      const litPass = Boolean(lit && useLit);
+      const shadowPass = litPass && shadow && !kind.startsWith('mesh-');
+      const key = `${litPass ? 'lit:' : ''}${shadowPass ? 'shadow:' : ''}${kind}`;
       if (activeKind === key) return;
       activeKind = key;
       const isMesh = kind.startsWith('mesh-');
-      const meshTable = useLit ? meshLitPrograms : meshPrograms;
+      const meshTable = litPass ? meshLitPrograms : meshPrograms;
       const meshEntry = isMesh ? meshTable[kind.slice(5)] : null;
-      const target = isMesh ? meshEntry.program : (useLit ? litProgram : program);
-      const targetUniforms = isMesh ? meshEntry.uniforms : (useLit ? litUniforms : uniforms);
+      const target = isMesh ? meshEntry.program : (shadowPass ? shadowProgram : (litPass ? litProgram : program));
+      const targetUniforms = isMesh ? meshEntry.uniforms : (shadowPass ? shadowUniforms : (litPass ? litUniforms : uniforms));
       gl.useProgram(target);
       gl.uniformMatrix4fv(targetUniforms.view, false, new Float32Array(currentView));
       gl.uniform2f(targetUniforms.viewport, currentRenderWidth, currentRenderHeight);
@@ -1563,6 +1951,9 @@ export function createWebGL2Backend(canvas, options = {}) {
       if (!isMesh) gl.uniform1i(targetUniforms.flipY, currentFlipY ? 1 : 0);
       if (targetUniforms.lightingEnabled != null) {
         gl.uniform1i(targetUniforms.lightingEnabled, preparedLighting.enabled);
+        if (targetUniforms.shadowSecond != null) {
+          gl.uniform1i(targetUniforms.shadowSecond, preparedLighting.lightCount > 4 ? 1 : 0);
+        }
         gl.uniform1i(targetUniforms.envEnabled, preparedLighting.envEnabled);
         gl.uniform1f(targetUniforms.exposure, preparedLighting.exposure);
         gl.uniform3fv(targetUniforms.ambient, preparedLighting.ambient);
@@ -1643,12 +2034,17 @@ export function createWebGL2Backend(canvas, options = {}) {
         } else {
           gl.disable(gl.CULL_FACE);
         }
-        useKind(`mesh-${preset}`);
+        // An object with Disable lighting on draws through the unlit program
+        // even while the rest of the scene is lit: same editor-style output,
+        // while still sharing this pass's depth buffer, priority groups and
+        // draw order.
+        const objectLit = useLit && object.lighting?.enabled !== false;
+        useKind(`mesh-${preset}`, objectLit);
         gl.enable(gl.DEPTH_TEST);
         // Voxel overlays (grass side fringe) are coplanar with their base
         // face and drawn immediately after it; LEQUAL lets the overlay pass.
         gl.depthFunc(object.voxel || depthTest ? gl.LEQUAL : gl.LESS);
-        const meshUniforms = (useLit ? meshLitPrograms : meshPrograms)[preset].uniforms;
+        const meshUniforms = (objectLit ? meshLitPrograms : meshPrograms)[preset].uniforms;
         // Without cross-object depth mode each band is depth-sorted against
         // itself only. In scene-editor depthTest mode objects in the same
         // priority group share the depth buffer (cleared per priority group).
@@ -1728,15 +2124,23 @@ export function createWebGL2Backend(canvas, options = {}) {
         }
       } else {
         gl.disable(gl.CULL_FACE);
-        useKind('textured');
-        const quadUniforms = useLit ? litUniforms : uniforms;
+        const objectLit = useLit && object.lighting?.enabled !== false;
+        const useShadow = objectLit && Boolean(object.shadowMap);
+        if (useShadow) ensureShadowProgram();
+        useKind('textured', objectLit, useShadow);
+        const quadUniforms = useShadow ? shadowUniforms : (objectLit ? litUniforms : uniforms);
         if (depthTest) {
           gl.enable(gl.DEPTH_TEST);
           gl.depthFunc(gl.LEQUAL);
-          gl.depthMask(false);
+          // Opaque quads write depth so non-parallel/intersecting planes (and
+          // quads crossing solid meshes) resolve per pixel in the shared depth
+          // buffer instead of forcing the whole scene onto the CPU compositor.
+          // Transparent quads and zero-alpha texels stay out of the depth pass.
+          gl.depthMask(object.depthWrite === true);
         }
         gl.enable(gl.BLEND);
-        gl.bindVertexArray(vao);
+        const grid = useShadow && Number(object.grid) > 1 ? ensureGridMesh(object.grid) : null;
+        gl.bindVertexArray(grid ? grid.vao : vao);
         gl.uniformMatrix4fv(quadUniforms.model, false, new Float32Array(object.model));
         if (quadUniforms.lightCount != null) gl.uniform1i(quadUniforms.lightCount, preparedLighting.lightCount);
         gl.uniform1f(quadUniforms.opacity, object.opacity);
@@ -1744,9 +2148,16 @@ export function createWebGL2Backend(canvas, options = {}) {
         if (quadUniforms.roughness != null) gl.uniform1f(quadUniforms.roughness, object.lighting?.roughness ?? 0.55);
         if (quadUniforms.metallic != null) gl.uniform1f(quadUniforms.metallic, object.lighting?.metallic ?? 0);
         if (quadUniforms.emission != null) gl.uniform3fv(quadUniforms.emission, object.lighting?.emission || [0, 0, 0]);
+        if (useShadow) {
+          gl.activeTexture(gl.TEXTURE3);
+          gl.bindTexture(gl.TEXTURE_2D, object.shadowMap);
+          gl.activeTexture(gl.TEXTURE4);
+          gl.bindTexture(gl.TEXTURE_2D, object.shadowMap2 || object.shadowMap);
+        }
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, object.resource.texture);
-        gl.drawArrays(gl.TRIANGLES, 0, 6);
+        if (grid) gl.drawElements(gl.TRIANGLES, grid.count, gl.UNSIGNED_SHORT, 0);
+        else gl.drawArrays(gl.TRIANGLES, 0, 6);
       }
         state.drawCalls += 1;
       }
@@ -1766,7 +2177,11 @@ export function createWebGL2Backend(canvas, options = {}) {
         }
       }
       state.frameMs = performance.now() - started;
-      return { drawCalls: state.drawCalls, frameMs: state.frameMs, raytracing: state.raytracing };
+      return {
+        drawCalls: state.drawCalls, frameMs: state.frameMs,
+        raytracing: state.raytracing, preview: effectPreview,
+        cameraEffect: cameraEffectActive,
+      };
     }
 
     if (fisheyeCube) {
@@ -1879,6 +2294,10 @@ export function createWebGL2Backend(canvas, options = {}) {
       const target = ensurePreviewTarget(renderWidth, renderHeight);
       gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
       gl.viewport(0, 0, renderWidth, renderHeight);
+    } else if (cameraEffectActive) {
+      const target = ensureCameraEffectTarget(renderWidth, renderHeight);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
+      gl.viewport(0, 0, renderWidth, renderHeight);
     } else {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       if (viewport) {
@@ -1897,6 +2316,82 @@ export function createWebGL2Backend(canvas, options = {}) {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     drawObjectsPass();
     gl.bindVertexArray(null);
+    if (cameraEffectActive && cameraEffectTarget) {
+      if (cameraEffect.preview) {
+        const pw = Math.max(1, Math.round(Number(cameraEffect.previewWidth) || 160));
+        const ph = Math.max(1, Math.round((pw * renderHeight) / Math.max(1, renderWidth)));
+        const preview = ensureCameraEffectPreviewTarget(pw, ph);
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, cameraEffectTarget.fbo);
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, preview.fbo);
+        gl.blitFramebuffer(0, 0, renderWidth, renderHeight, 0, 0, pw, ph, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, preview.fbo);
+        const flipped = new Uint8ClampedArray(pw * ph * 4);
+        const raw = new Uint8Array(pw * ph * 4);
+        gl.readPixels(0, 0, pw, ph, gl.RGBA, gl.UNSIGNED_BYTE, raw);
+        for (let y = 0; y < ph; y++) {
+          const src = (ph - 1 - y) * pw * 4;
+          flipped.set(raw.subarray(src, src + pw * 4), y * pw * 4);
+        }
+        effectPreview = { width: pw, height: ph, data: flipped };
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      const effectClear = Array.isArray(clearColor) && clearColor.length >= 4 ? clearColor : clear;
+      gl.clearColor(Number(effectClear[0]) || 0, Number(effectClear[1]) || 0, Number(effectClear[2]) || 0, Number(effectClear[3]) || 0);
+      gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+      gl.colorMask(true, true, true, true);
+      gl.depthMask(false);
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.BLEND);
+      gl.disable(gl.CULL_FACE);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      if (viewport) {
+        gl.viewport(viewport.x ?? 0, viewport.y ?? 0, viewport.width ?? viewport.w, viewport.height ?? viewport.h);
+      } else {
+        gl.viewport(0, 0, width, height);
+      }
+      gl.useProgram(cameraEffectProgram);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, cameraEffectTarget.texture);
+      if (cameraEffectLocations.cameraImage != null) gl.uniform1i(cameraEffectLocations.cameraImage, 0);
+      if (cameraEffectLocations.time != null) gl.uniform1f(cameraEffectLocations.time, Number(cameraEffect.time) || 0);
+      let bgReady = false;
+      const bgCanvas = cameraEffect.background || null;
+      if (bgCanvas) {
+        const sizeKey = `${bgCanvas.width}x${bgCanvas.height}`;
+        if (!cameraEffectBgTexture) {
+          cameraEffectBgTexture = gl.createTexture();
+          gl.bindTexture(gl.TEXTURE_2D, cameraEffectBgTexture);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+          cameraEffectBgSource = null;
+        }
+        if (cameraEffectBgSource !== bgCanvas || cameraEffectBgSize !== sizeKey) {
+          gl.bindTexture(gl.TEXTURE_2D, cameraEffectBgTexture);
+          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bgCanvas);
+          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+          cameraEffectBgSource = bgCanvas;
+          cameraEffectBgSize = sizeKey;
+        }
+        gl.activeTexture(gl.TEXTURE5);
+        gl.bindTexture(gl.TEXTURE_2D, cameraEffectBgTexture);
+        gl.activeTexture(gl.TEXTURE0);
+        bgReady = true;
+      }
+      if (cameraEffectLocations.cameraBgEnabled != null) {
+        gl.uniform1i(cameraEffectLocations.cameraBgEnabled, bgReady ? 1 : 0);
+      }
+      if (cameraEffectLocations.cameraBgSize != null) {
+        gl.uniform2f(cameraEffectLocations.cameraBgSize, gl.drawingBufferWidth, gl.drawingBufferHeight);
+      }
+      gl.bindVertexArray(ensureCameraEffectVao());
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.bindVertexArray(null);
+      gl.useProgram(program);
+      activeKind = null;
+    }
     if (usingRayPreview && previewTarget) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       const vp = viewport || { x: 0, y: 0, width, height };
@@ -1956,6 +2451,36 @@ export function createWebGL2Backend(canvas, options = {}) {
         gl.deleteRenderbuffer(previewTarget.depth);
         gl.deleteTexture(previewTarget.texture);
         previewTarget = null;
+      }
+      if (cameraEffectTarget) {
+        gl.deleteFramebuffer(cameraEffectTarget.fbo);
+        gl.deleteRenderbuffer(cameraEffectTarget.depth);
+        gl.deleteTexture(cameraEffectTarget.texture);
+        cameraEffectTarget = null;
+      }
+      if (cameraEffectPreviewTarget) {
+        gl.deleteFramebuffer(cameraEffectPreviewTarget.fbo);
+        gl.deleteTexture(cameraEffectPreviewTarget.texture);
+        cameraEffectPreviewTarget = null;
+      }
+      if (cameraEffectProgram) {
+        gl.deleteProgram(cameraEffectProgram);
+        cameraEffectProgram = null;
+        cameraEffectSource = '';
+      }
+      if (cameraEffectVao) {
+        gl.deleteVertexArray(cameraEffectVao);
+        cameraEffectVao = null;
+      }
+      if (cameraEffectBuffer) {
+        gl.deleteBuffer(cameraEffectBuffer);
+        cameraEffectBuffer = null;
+      }
+      if (cameraEffectBgTexture) {
+        gl.deleteTexture(cameraEffectBgTexture);
+        cameraEffectBgTexture = null;
+        cameraEffectBgSource = null;
+        cameraEffectBgSize = '';
       }
       if (blitProgramEntry) {
         gl.deleteProgram(blitProgramEntry.program);

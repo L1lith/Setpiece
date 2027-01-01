@@ -144,14 +144,18 @@ WebGL2 vertex/fragment shaders, the material graph compiler and export:
   occlude it. The ray origin steps toward the light by a length-scaled bias.
   The legacy raster cache key includes the shadow quad signature and each
   light's `shadowSoftness`, so moving/hiding an occluder or dragging the
-  Softness control invalidates cached receiver canvases. The attached jail-cell
-  scene (not committed) uses intersecting planes, which always take the CPU
-  fallback, so its bed casts a soft gradient shadow on the floor in
-  camera/orbit Rendered views and CPU exports; setting both lights to 0% makes
-  the edge hard again. Volumetric voxel shadows remain the separate ray-tracing
-  pass; planar shadow casters use the full document rectangle rather than an
-  SVG alpha mask; the retained WebGL2 vertex-lit shader and runtime backend
-  still have no shadow map.
+  Softness control invalidates cached receiver canvases and retained shadow
+  lightmaps. Retained WebGL2 flat planar receivers now bake the same analytic
+  visibility into a cached 128 px receiver lightmap (up to 4 lights per RGBA
+  map, a second map for 5-8 lights) and sample it per fragment, while per-light
+  diffuse/specular remains vertex-evaluated on an adaptively tessellated
+  receiver quad (8-32 segments). This keeps the attached jail-cell scene (not
+  committed) on retained WebGL2 with its soft bed shadow on the floor; setting
+  both lights to 0% makes the edge hard again. Volumetric voxel shadows remain
+  the separate ray-tracing pass; planar shadow casters use the full document
+  rectangle rather than an SVG alpha mask; mesh/voxel/extrusion-side receivers,
+  parts/padded scenes, transparent intersecting planes and the runtime still
+  lack a retained planar shadow path.
 - Lighting math uses a gamma-2 approximation (`c*c` decode, `sqrt` encode)
   consistently in CPU and GPU. Exact sRGB `pow` per channel measured 26 FPS on
   SwiftShader; sqrt/c*c keeps lit retained frames at 59-60 FPS and makes CPU
@@ -165,11 +169,17 @@ WebGL2 vertex/fragment shaders, the material graph compiler and export:
   toward the camera when it points away (two-sided artwork), meshes use vertex
   normals with the same viewer-facing flip (voxel/extrusion/map-material paths
   all work).
-- Scenes with graph materials or other CPU-only effects keep the legacy
+- Non-displaced flat graph materials on shape objects now stay on retained
+  WebGL2 as a single unlit material-texture quad (the graph preview already
+  bakes its lighting; the CPU path skips shading for graph objects too), and
+  opaque non-parallel planar quads resolve in the retained depth buffer instead
+  of forcing the CPU fallback. Displaced surfaces, cube/SVG graph materials,
+  transparent intersecting planes and other CPU-only effects keep the legacy
   compositor; `shadeCanvasPlane` ray-casts each visible pixel onto the entry
-  plane and applies the same CPU oracle, and the CPU material mesh rasterizer
-  shades in its pixel loop. CPU vs retained lit rendering measured 2.23 % of
-  pixels changed, mean 7.76 levels on the logo probe.
+  plane and applies the same CPU oracle. CPU vs retained lit rendering measured
+  2.23 % of pixels changed, mean 7.76 levels on the logo probe; the retained
+  lightmap path matched the CPU shadow oracle at the sampled lit/shadow/blocker
+  pixels (207.7/58.0/226.4).
 - WebGPU retained has no lit shader; when lighting is enabled an Auto/WebGPU
   editor session falls back to the lit retained WebGL2 path. CPU mode, the
   scene editor, image export, `runtime/runtime.js` and the Lili renderer plugin

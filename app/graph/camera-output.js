@@ -8,6 +8,10 @@
 import { renderCameraGraphData } from './evaluate.js';
 import { compileCameraShader, createCameraGraphRenderer } from './compile-glsl.js';
 
+export function compileCameraGraphShader(graphDoc) {
+  return compileCameraShader(graphDoc);
+}
+
 export function createCameraOutputRenderer(canvasOverride = null) {
   const renderer = createCameraGraphRenderer(canvasOverride);
   if (!renderer) return null;

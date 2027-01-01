@@ -223,13 +223,15 @@ of the active mouse tool. It offers:
   shape planes, never for voxels/SVGs whose bounding box covers empty pixels,
   so right-clicking empty space inside a large voxel's bounds still offers Add
   object only.
-- **Cameras are right-clickable too.** Camera rows show Make active (when not
-  active), Rename, Duplicate and Delete (when more than one camera), plus the
-  world-view Add object submenu when opened from a visible camera icon. Camera
-  icons in the viewport use the same hit test as double-click selection and
-  open the camera menu instead of an object/empty-space menu. Rename uses the
-  inline row editor, Duplicate selects the copy and Delete refuses the sole
-  camera; each command is one undo step.
+- **Cameras are right-clickable too.** Non-active camera rows show View (enter
+  Camera view with that camera) and Make active, plus Rename, Duplicate, Make
+  group when the object selection can be grouped, Delete N objects for the
+  active object selection, and Delete camera (when more than one camera); the
+  world-view camera icon menu also includes Add object. Camera icons in the
+  viewport use the same hit test as double-click selection and open the camera
+  menu instead of an object/empty-space menu. Camera rows are draggable to
+  reorder cameras; Rename uses the inline row editor, Duplicate selects the
+  copy, Delete refuses the sole camera, and each command is one undo step.
 
 ### Voxel data, auto-grow and rendering
 

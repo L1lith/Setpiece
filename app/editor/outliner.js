@@ -22,6 +22,9 @@ export function groupIsDescendantOf(state, groupId, ancestorId) {
 export function canDropListPayload(state, payload, targetGroupId) {
   if (!payload) return false;
   if (targetGroupId && !groupById(state, targetGroupId)) return false;
+  // Cameras are scene-root records, not groupable objects; dragging a camera
+  // only reorders the camera rows at the top of the outliner.
+  if (payload.kind === 'camera') return !targetGroupId;
   if (payload.kind === 'group') {
     if (payload.id === targetGroupId) return false;
     if (targetGroupId && groupIsDescendantOf(state, targetGroupId, payload.id)) return false;

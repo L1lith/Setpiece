@@ -10,9 +10,10 @@
 // surface point sweep a cone whose angular radius scales up to
 // MAX_SHADOW_SOFTNESS_ANGLE degrees. Instead of noisy multi-sampling, each
 // occluder quad is intersected analytically with the light cone at the center
-// ray's hit plane; the fraction of the cone's disk inside the quad's two edge
-// slabs gives a smooth, deterministic penumbra (full umbra deep inside, full
-// light outside the tangent cone, and contact-hardening with distance).
+// ray's hit plane; the fraction of the perpendicular cone disk (radius
+// t * tan(alpha)) inside the quad's two edge slabs gives a smooth,
+// deterministic penumbra (full umbra deep inside, full light outside the
+// tangent cone, and contact-hardening with distance).
 //
 // The retained WebGL2 vertex-lit path has no shadow map yet (see invariant
 // 181); the CPU/legacy compositor and CPU exports use this module.
@@ -169,11 +170,13 @@ export function lightVisibility({ shadows, worldPos, light, receiverId = null })
       if (occluder.alphaTest && !occluder.alphaTest(u, v)) continue;
       return 0;
     }
-    // Cone cross-section radius at the occluder plane, stretched when the
-    // occluder is tilted relative to the light ray (grazing planes get a
-    // wider penumbra, matching their longer ray thickness).
-    const incidence = Math.abs(denominator) / (occluder.normalLength || 1);
-    const radius = (t * softAngleTan) / Math.max(0.2, incidence);
+    // Perpendicular light-disk radius where the center ray meets the occluder
+    // plane. Deliberately do NOT stretch this by 1 / |dot(n, L)|: a nearly
+    // edge-on planar side (such as the vertical bed-side rectangle) has a tiny
+    // incidence and the stretched radius smeared its penumbra past the bed
+    // corner into a pointed spike on the floor. The isotropic radius keeps
+    // contact hardening and produces rounded soft corners instead.
+    const radius = t * softAngleTan;
     const dU0 = u * occluder.lenU;
     const dU1 = (1 - u) * occluder.lenU;
     const dV0 = v * occluder.lenV;

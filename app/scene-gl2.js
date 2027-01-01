@@ -59,6 +59,37 @@ function matrixTo2x3(matrix) {
   return [matrix[0], matrix[1], matrix[4], matrix[5], matrix[12], matrix[13]];
 }
 
+// A non-displaced material graph on a flat shape renders as a single baked
+// texture quad. The graph preview already includes the material's lighting, so
+// the retained quad itself is drawn unlit; this is what the CPU path does with
+// materialScene as well. Displaced surfaces, cubes and SVG-graph tint paths
+// still need the CPU compositor.
+function flatMaterialRaster(object, style) {
+  if (style !== 'rendered' || object?.kind !== 'shape') return null;
+  if (object.materialHeightExpression || object.materialOffsetExpression) return null;
+  const raster = object.materialRaster;
+  if (!object.materialScene || !raster) return null;
+  if (!(raster.data?.length || raster.canvas)) return null;
+  const width = raster.width || raster.canvas?.width || 0;
+  const height = raster.height || raster.canvas?.height || 0;
+  if (!(width > 0) || !(height > 0)) return null;
+  return raster;
+}
+
+function flatMaterialPixels(raster) {
+  if (!raster) return null;
+  const width = Math.max(1, Math.round(raster.width || raster.canvas?.width || 0));
+  const height = Math.max(1, Math.round(raster.height || raster.canvas?.height || 0));
+  if (raster.data?.length) return { width, height, data: raster.data };
+  if (!raster.canvas) return null;
+  const scratch = document.createElement('canvas');
+  scratch.width = width;
+  scratch.height = height;
+  const context = scratch.getContext('2d', { willReadFrequently: true });
+  context.drawImage(raster.canvas, 0, 0, width, height);
+  return { width, height, data: context.getImageData(0, 0, width, height).data };
+}
+
 function unsupportedReason(object, style) {
   if (object?.kind === 'light') return null;
   if (object?.kind === 'voxel') return object.voxel ? null : 'voxel-empty';
@@ -69,12 +100,15 @@ function unsupportedReason(object, style) {
   if (object.kind === 'cube' && !object.materialId) return 'cube';
   if (object.faces && object.kind !== 'extrusion' && !object.materialId) return 'cube';
   if (style === 'rendered' && (
+    object.materialHeightExpression
+    || object.materialOffsetExpression
+  )) return 'material';
+  if (style === 'rendered' && (
     object.materialScene
     || object.materialFlatScene
     || object.materialRaster
     || object.materialSideScene
-    || object.materialHeightExpression
-  )) return 'material';
+  ) && !flatMaterialRaster(object, style)) return 'material';
   if (object.kind === 'raster' && typeof object.imageDecoder !== 'function') return 'raster-decoder';
   return null;
 }
@@ -88,7 +122,11 @@ export function unsupportedSceneObjectsGL2(objects, style = 'editor') {
 }
 
 function objectLighting(object) {
+  // Graph-material previews already contain their lighting, matching the CPU
+  // materialScene path, so they must not be lit a second time.
+  const graphMaterial = Boolean(object?.materialScene || object?.materialFlatScene);
   return {
+    enabled: object?.disableLighting !== true && !graphMaterial,
     emission: Array.isArray(object?.materialEmission) ? object.materialEmission : [0, 0, 0],
     roughness: Number.isFinite(object?.materialRoughness) ? object.materialRoughness : 0.55,
     metallic: Number.isFinite(object?.materialMetallic) ? object.materialMetallic : 0,
@@ -274,6 +312,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
   const meshes = new Map();
   const boxMeshes = new Map();
   const voxelMeshes = new Map();
+  const shadowMaps = new Map();
   const raytraceVolumeCache = new Map();
   let lastRaytracing = null;
   let prepareCount = 0;
@@ -325,8 +364,52 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     return Math.min(preferred, sideBound, pixelBound);
   }
 
+  function updateFlatMaterialTexture(prepared, object, force = false) {
+    if (!prepared?.flatMaterial) return;
+    const raster = object?.materialRaster;
+    if (!raster) return;
+    const width = Math.max(1, Math.round(raster.width || raster.canvas?.width || 0));
+    const height = Math.max(1, Math.round(raster.height || raster.canvas?.height || 0));
+    if (!(width > 0) || !(height > 0)) return;
+    const version = object.materialTextureVersion || 0;
+    if (!force && prepared.materialVersion === version
+      && prepared.materialRasterRef === raster
+      && prepared.resource?.texWidth === width
+      && prepared.resource?.texHeight === height) return;
+    const pixels = flatMaterialPixels(raster);
+    if (!pixels) return;
+    backend.updateTexture(prepared.resource, {
+      width, height, texWidth: width, texHeight: height, data: pixels.data,
+    });
+    prepared.resource.texWidth = width;
+    prepared.resource.texHeight = height;
+    prepared.resource.image = pixels;
+    prepared.texWidth = width;
+    prepared.texHeight = height;
+    prepared.baseTexWidth = width;
+    prepared.baseTexHeight = height;
+    prepared.materialVersion = version;
+    prepared.materialRasterRef = raster;
+  }
+
   async function prepareObject(object, style = 'editor', options = {}) {
-    if (resources.has(object.id)) return resources.get(object.id);
+    const graphRaster = flatMaterialRaster(object, style);
+    const existing = resources.get(object.id);
+    if (existing) {
+      if (graphRaster) {
+        if (existing.flatMaterial) {
+          updateFlatMaterialTexture(existing, object);
+          return existing;
+        }
+        backend.deleteTexture(existing.resource);
+        resources.delete(object.id);
+      } else if (existing.flatMaterial) {
+        backend.deleteTexture(existing.resource);
+        resources.delete(object.id);
+      } else {
+        return existing;
+      }
+    }
     const reason = unsupportedReason(object, style);
     if (reason) {
       reasons.set(object.id, reason);
@@ -335,6 +418,37 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     if (pending.has(object.id)) return pending.get(object.id);
     const work = (async () => {
       const doc = object.doc;
+      if (graphRaster) {
+        const [width, height] = userSpaceOf(doc);
+        const pixels = flatMaterialPixels(graphRaster);
+        if (!pixels) {
+          reasons.set(object.id, 'material-texture');
+          return null;
+        }
+        const texWidth = pixels.width;
+        const texHeight = pixels.height;
+        const rawTexture = backend.uploadImage({ width: texWidth, height: texHeight, data: pixels.data });
+        if (!rawTexture) {
+          reasons.set(object.id, 'material-texture');
+          return null;
+        }
+        const resource = {
+          width, height, texWidth, texHeight, texture: rawTexture,
+          image: pixels, mode: 'material-raster', bakeMs: 0, reasons: [],
+        };
+        const prepared = {
+          resource, doc, decodeImage: null, padding: ZERO_PADDING,
+          flat: null, renderFlat: null, renderScale: 1, width, height, scale: 1,
+          texWidth, texHeight, baseTexWidth: texWidth, baseTexHeight: texHeight,
+          partSignature: null, flatMaterial: true, style,
+          materialVersion: object.materialTextureVersion || 0,
+          materialRasterRef: graphRaster,
+        };
+        resources.set(object.id, prepared);
+        reasons.delete(object.id);
+        prepareCount += 1;
+        return prepared;
+      }
       const [width, height] = userSpaceOf(doc);
       const longest = Math.max(doc.width, doc.height, 1);
       const scale = Math.min(
@@ -1188,6 +1302,39 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     return record;
   }
 
+  function ensureShadowMapTextures(lightmap) {
+    const key = `${lightmap.receiverId || ''}`;
+    let record = shadowMaps.get(key);
+    if (!record) {
+      record = {};
+      shadowMaps.set(key, record);
+    }
+    const update = (slot, bytes) => {
+      if (!bytes) return null;
+      let current = record[slot];
+      if (!current) {
+        const texture = backend.uploadImage({ width: lightmap.width, height: lightmap.height, data: bytes });
+        if (!texture) return null;
+        current = record[slot] = {
+          texture, width: lightmap.width, height: lightmap.height, key: lightmap.key,
+        };
+      } else if (current.key !== lightmap.key || current.width !== lightmap.width || current.height !== lightmap.height) {
+        backend.updateTexture(current, {
+          width: lightmap.width, height: lightmap.height,
+          texWidth: lightmap.width, texHeight: lightmap.height, data: bytes,
+        });
+        current.width = lightmap.width;
+        current.height = lightmap.height;
+        current.key = lightmap.key;
+      }
+      return current.texture;
+    };
+    return {
+      mapA: update('mapA', lightmap.data),
+      mapB: update('mapB', lightmap.data2 || null),
+    };
+  }
+
   function buildObjects(entries, style, context = {}) {
     const objects = [];
     const wantRaytrace = Boolean(context.raytracing);
@@ -1312,6 +1459,12 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       }
       const prepared = resources.get(entry.object.id);
       if (!prepared) return { ok: false, reason: reasons.get(entry.object.id) || 'pending' };
+      // Editor/Rendered toggles or a graph appearing/disappearing can briefly
+      // leave the old surface cached until the async prepare pass replaces it.
+      if (prepared.flatMaterial && style !== 'rendered') return { ok: false, reason: 'pending' };
+      if (!prepared.flatMaterial && style === 'rendered' && flatMaterialRaster(entry.object, style)) {
+        return { ok: false, reason: 'pending' };
+      }
       if (activePlan?.items?.length) {
         const baseOpacity = clamp(Number(entry.displayOpacity ?? entry.object.opacity ?? 1), 0, 1);
         const displayParts = entry.displayParts && typeof entry.displayParts === 'object'
@@ -1344,6 +1497,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
             model,
             opacity,
             resource: item.resource,
+            depthWrite: opacity >= 0.999,
             lighting: objectLighting(entry.object),
             priority: Number(entry.priority) || 0,
             entry,
@@ -1353,6 +1507,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       }
       const padding = normalizePadding(prepared.padding);
       const size = entry.object.size || [100, 100];
+      if (prepared.flatMaterial) updateFlatMaterialTexture(prepared, entry.object);
       // The baked texture carries margin for part geometry that animates
       // outside the viewBox; expand the quad by that same margin and shift it
       // so the original document rect stays in the same world position.
@@ -1360,11 +1515,17 @@ export function createSceneGL2Renderer(canvas, options = {}) {
         M4.multiply(entry.root, M4.translate(-padding.left, -padding.top, 0)),
         M4.scale(size[0] + padding.left + padding.right, size[1] + padding.top + padding.bottom, 1),
       );
+      const opacity = clamp(Number(entry.displayOpacity ?? entry.object.opacity ?? 1), 0, 1);
+      const shadowTextures = entry.shadowLightmap ? ensureShadowMapTextures(entry.shadowLightmap) : null;
       objects.push({
         objectId: entry.object.id,
         model,
-        opacity: clamp(Number(entry.displayOpacity ?? entry.object.opacity ?? 1), 0, 1),
+        opacity,
         resource: prepared.resource,
+        depthWrite: opacity >= 0.999,
+        shadowMap: shadowTextures?.mapA || null,
+        shadowMap2: shadowTextures?.mapB || null,
+        grid: shadowTextures?.mapA ? (entry.shadowLightmap?.grid || 32) : 0,
         lighting: objectLighting(entry.object),
         priority: Number(entry.priority) || 0,
         entry,
@@ -1373,7 +1534,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     return { ok: true, objects };
   }
 
-  function render({ entries, camera, width, height, viewport = null, style = 'editor', clearColor = null, lighting = null, voxelTextures = null, shaderPack = null, raytracing = null, renderScale = 1 }) {
+  function render({ entries, camera, width, height, viewport = null, style = 'editor', clearColor = null, lighting = null, voxelTextures = null, shaderPack = null, raytracing = null, renderScale = 1, cameraEffect = null }) {
     if (camera.nearClip === false && camera.type !== 'fisheye') {
       return { ok: false, reason: 'fisheye' };
     }
@@ -1419,6 +1580,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       voxelTextures,
       raytracing,
       renderScale,
+      cameraEffect,
     });
     lastRaytracing = result.raytracing || null;
     lastBackendMs = Number(result.frameMs) || 0;
@@ -1434,6 +1596,8 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       shaderPack: result.shaderPack || backendInfo?.shaderPack || null,
       shaderPackError: backendInfo?.shaderPackError || null,
       raytracing: result.raytracing || lastRaytracing,
+      preview: result.preview || null,
+      cameraEffectApplied: result.cameraEffect === true,
     };
   }
 
@@ -1527,6 +1691,11 @@ export function createSceneGL2Renderer(canvas, options = {}) {
       for (const resource of disposeVoxelResources(record)) backend.deleteMesh(resource);
     }
     voxelMeshes.clear();
+    for (const record of shadowMaps.values()) {
+      if (record.mapA) backend.deleteTexture(record.mapA);
+      if (record.mapB) backend.deleteTexture(record.mapB);
+    }
+    shadowMaps.clear();
     backend.dispose?.();
   }
 

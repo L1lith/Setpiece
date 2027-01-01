@@ -275,7 +275,8 @@ export function historySnapshotKey(snapshot) {
         object.sideSolidColor || '',
         object.renderPriority || 0, object.opacity ?? 1,
         face.x ? 1 : 0, face.y ? 1 : 0, face.z ? 1 : 0, face.mode || 'active',
-        object.visible === false ? 0 : 1, object.groupId || '', object.order ?? 0,
+        object.visible === false ? 0 : 1, object.disableLighting ? 1 : 0,
+        object.groupId || '', object.order ?? 0,
         object.materialId || '', object.level || '',
         object.kind === 'voxel'
           ? `${object.boundaryMode || 'inside'}|${object.boundaryWallsFirst === true ? 1 : 0}|${object.autoGrow === false ? 0 : 1}|${(object.minDimensions || [1, 1, 1]).join(',')}|${(object.boundsAnchors || ['center', 'center', 'center']).join(',')}|${object.infiniteWalls === false ? 0 : 1}|${minecraftRulesKey(object.minecraftRules)}|${object.terrain ? JSON.stringify(object.terrain) : ''}|${object.voxel ? voxelVolumeDigest(object.voxel) : ''}`

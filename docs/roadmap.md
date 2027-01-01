@@ -599,10 +599,12 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
 25. World lighting is diffuse SH + direct lights: the CPU/legacy compositor
     and CPU exports now cast analytic two-sided direct-light shadows from flat
     artwork planes and cube/extrusion faces, with per-light shadow softness
-    controls (0-100% / `shadowSoftness`, invariant 268-269). Still unsupported:
-    area lights, prefiltered specular environment map/reflection probe, light
-    cookies, SVG alpha-masked planar shadow casters, and shadow maps on the
-    retained WebGL2 vertex-lit/runtime paths. The eight-light cap covers world
+    controls (0-100% / `shadowSoftness`, invariant 268-269), and retained
+    WebGL2 flat planes receive the same shadows via cached 128 px receiver
+    lightmaps (invariant 273). Still unsupported: area lights, prefiltered
+    specular environment map/reflection probe, light cookies, SVG alpha-masked
+    planar shadow casters, and planar shadows on retained mesh/voxel/extrusion
+    side receivers and the runtime path. The eight-light cap covers world
     lights plus material emitters. HDRI sky
     drawing is a cached equirectangular crop/panned bitmap rather than a
     per-pixel lens-correct skybox, so extreme pitch and fisheye views are
@@ -611,11 +613,13 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
     NONE/RLE/ZIPS/ZIP only (no tiled, deep, multipart, PIZ, PXR24, B44 or DWA
     codecs), and ZIP decoding depends on standard `DecompressionStream`.
 26. Retained WebGL2 supports plain SVG/raster/plane/cube faces, voxel meshes,
-    procedurally mapped cubes and extrusion bands under lighting. Objects with
-    material graphs (materialScene/materialRaster/materialFlatScene, displaced
-    surfaces) still use the legacy CPU compositor in Rendered mode, where
-    `shadeCanvasPlane` shades flat pixels and graph shaders bake lighting into
-    the material texture; there is no retained lit graph-material path yet.
+    procedurally mapped cubes, extrusion bands and non-displaced flat
+    material-graph shape quads under lighting, plus opaque intersecting planar
+    quads with depth writes and cached shadow lightmaps. Displaced graph
+    materials, cube/SVG graph materials, transparent non-parallel plane pairs
+    and parts/padded shadow receivers still use the legacy CPU compositor in
+    Rendered mode. Material graphs on meshes/cubes still need a retained
+    lit graph-material path.
 27. Composite definitions are per-graph documents (serialized and snapshotted),
     not a cross-project global library. Grouping refuses existing composite
     wrappers and Material output nodes rather than silently creating nested
@@ -670,9 +674,11 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
     emitted timelineEvent/trigger events). Timeline event playback in the editor
     is scrub-only; firing happens in editor Play, runtime, Lili and exports.
 
-33. Camera graph limits: camera graphs run as a screen-space post-process in the
-    Rendered camera viewport and camera still/animated exports (GPU shader with
-    CPU evaluator fallback). They are not yet applied by the standalone
+33. Camera graph limits: camera graphs run as an in-backend FBO post-process in
+    the retained WebGL2 Rendered camera viewport (overlay fallback for
+    CPU/WebGPU/fisheye/HDRI-visible) and as a post-process on camera
+    still/animated exports (GPU shader with CPU evaluator fallback); hidden
+    graph previews do not refresh on camera moves. They are not yet applied by the standalone
     `runtime/runtime.js`, Lili renderer or editor Play simulation, and material
     graphs remain authoring/editor-export data. Camera graph nodes are restricted
     to screen-space inputs (Camera image, UV, Time, procedural/color nodes);
@@ -689,3 +695,16 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
     undo stack rather than storing undoable cross-world history; the selector
     supports add/switch/delete, with `renameWorld` available through the API
     but no inline rename control yet.
+
+
+35. Camera drag performance on the attached jail-cell project (not committed):
+    previously the flat material-graph plane and intersecting walls forced the
+    whole scene onto the CPU compositor (~115 ms idle frame, drag p95 ~171 ms);
+    it now stays on retained WebGL2 with 6 draws, 6 cached 128 px shadow
+    lightmaps baked once in ~77 ms, and 16.7 ms orbit frames at full quality.
+    `tools/camera-perf-check.mjs` guards the synthetic equivalent. Remaining
+    limits: light position/direction/softness or object transforms with planar
+    shadows rebake lightmaps (~80 ms for a jail-scale scene) during the edit;
+    mesh/voxel receivers have no planar shadow lightmaps; flat material graphs
+    are supported only for shape objects; a retained lit path for water/part
+    shadow receivers remains future work.

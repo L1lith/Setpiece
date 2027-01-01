@@ -155,6 +155,28 @@ const patchLuma = (image, cx, cy, radius = 2) => {
   }, null, {});
   check(Math.abs((defaultsPrepared.lights[0]?.shadowSoftness ?? -1) - 0.35) < 1e-9,
     `prepared lights default to 35% shadow softness (${defaultsPrepared.lights[0]?.shadowSoftness})`);
+
+  // A grazing vertical planar side (the jail-cell bed side) must not inflate
+  // its penumbra by 1/cos(incidence) and smear a pointed shadow past its
+  // corner: this floor point is outside both the side's z edge and ray cone.
+  const sideOnly = buildShadowContext([{
+    id: 'side',
+    corners: [[-25, 0, -60], [-25, 0, 0], [-25, 16, 0], [-25, 16, -60]],
+  }]);
+  const sideLighting = prepareLighting({
+    lighting: {
+      enabled: true, ambientIntensity: 0.1,
+      lights: [{
+        kind: 'point', color: '#ffffff', intensity: 2, range: 1000,
+        position: [0, 60, -30], shadowSoftness: 0.35,
+      }],
+    },
+  }, null, {});
+  const cornerPoint = { normal: [0, 1, 0], viewDir: [0, 1, 0], worldPos: [-29, 0, 8], lighting: sideLighting };
+  const cornerLit = evaluateLightingFactor(cornerPoint)[0];
+  const cornerSide = evaluateLightingFactor({ ...cornerPoint, shadows: sideOnly, receiverId: 'floor' })[0];
+  check(Math.abs(cornerLit - cornerSide) < 0.02,
+    `grazing side-plane penumbra stays rounded instead of spiking past its corner (${cornerLit.toFixed(3)} vs ${cornerSide.toFixed(3)})`);
 }
 
 // --- Rendered export and live viewport checks ------------------------------
@@ -209,8 +231,25 @@ try {
       fallback: measured.render?.fallback,
     };
   });
-  check(setup.worldLights === 1 && setup.fallback === 'intersect',
-    `synthetic scene has one world point light and uses the CPU fallback (${setup.fallback})`);
+  check(setup.worldLights === 1 && setup.fallback === null,
+    `synthetic intersecting scene stays on retained WebGL2 with shadow lightmaps (${setup.fallback})`);
+
+  const shadowCacheBefore = await page.evaluate(() => {
+    const ed = window.__scene3d;
+    const before = ed.measure().shadowLightmaps;
+    ed.setView(18, 42, 1.04);
+    return before;
+  });
+  await wait(220);
+  const shadowCacheAfter = await page.evaluate(() => {
+    const ed = window.__scene3d;
+    const after = ed.measure().shadowLightmaps;
+    ed.setView(0, 36, 1.15);
+    return after;
+  });
+  await wait(220);
+  check(shadowCacheBefore.bakes > 0 && shadowCacheAfter.bakes === shadowCacheBefore.bakes,
+    `camera orbit reuses baked shadow lightmaps (${shadowCacheBefore.bakes} -> ${shadowCacheAfter.bakes}, ${shadowCacheBefore.totalMs} ms one-time bake)`);
 
   const renderExport = async () => {
     const result = await page.evaluate(async () => {
@@ -232,8 +271,8 @@ try {
   const pointExport = await renderExport();
   const pointShadow = patchLuma(pointExport.image, ...SHADOW);
   const pointLit = patchLuma(pointExport.image, ...LIT);
-  check(pointExport.acceleration === 'cpu',
-    `synthetic intersecting scene exports through the CPU compositor (${pointExport.acceleration})`);
+  check(pointExport.acceleration === 'webgl2',
+    `synthetic intersecting scene exports through retained WebGL2 (${pointExport.acceleration})`);
   const pointBlocker = patchLuma(pointExport.image, ...BLOCKER_TOP);
   check(pointShadow < pointLit - 80 && pointShadow > 10 && pointBlocker > pointLit,
     `world point light casts a visible shadow with ambient fill (shadow ${pointShadow.toFixed(1)}, lit ${pointLit.toFixed(1)}, blocker ${pointBlocker.toFixed(1)})`);

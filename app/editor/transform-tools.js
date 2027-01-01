@@ -129,20 +129,36 @@ export function modalTransform({
   snapping = false,
   fovMin = 5,
   fovMax = 170,
+  numericValue = null,
 }) {
   if (!modal || !camera || !region) return null;
+  // Typed numeric values use the exact same axis lock and pivot as pointer
+  // moves, but interpret the number directly: world offset for Grab (world X
+  // when no axis is locked), degrees for Rotate and scale factor for Scale.
+  const hasNumeric = Number.isFinite(numericValue);
   if (modal.action === 'grab') {
-    let delta = grabDelta(camera, modal.grabPivot || modal.pivot, modal.axis, dx, dy, region);
-    if (snapping) delta = delta.map((value) => snapToStep(value, SNAP_STEP.grab));
+    let delta;
+    if (hasNumeric) {
+      const axis = modal.axis ? axisVector(modal.axis) : [1, 0, 0];
+      delta = [axis[0] * numericValue, axis[1] * numericValue, axis[2] * numericValue];
+    } else {
+      delta = grabDelta(camera, modal.grabPivot || modal.pivot, modal.axis, dx, dy, region);
+      if (snapping) delta = delta.map((value) => snapToStep(value, SNAP_STEP.grab));
+    }
     return { groupTransform: M4.translate(delta[0], delta[1], delta[2]), fov: null };
   }
   if (modal.action === 'rotate') {
     const axis = modal.axis ? axisVector(modal.axis) : cameraBasis(camera).forward;
-    // Tracked rotation accumulates pointer orbits around the pivot (unwrapped
-    // across +/-180 and across complete turns); fall back to the legacy linear
-    // drag only when no tracked angle exists.
-    let angle = Number.isFinite(modal.rotationAngle) ? modal.rotationAngle : -dx * 0.5;
-    if (snapping && !Number.isFinite(modal.rotationAngle)) angle = snapToStep(angle, SNAP_STEP.rotate);
+    let angle;
+    if (hasNumeric) {
+      angle = numericValue;
+    } else {
+      // Tracked rotation accumulates pointer orbits around the pivot (unwrapped
+      // across +/-180 and across complete turns); fall back to the legacy linear
+      // drag only when no tracked angle exists.
+      angle = Number.isFinite(modal.rotationAngle) ? modal.rotationAngle : -dx * 0.5;
+      if (snapping && !Number.isFinite(modal.rotationAngle)) angle = snapToStep(angle, SNAP_STEP.rotate);
+    }
     const groupTransform = M4.multiply(
       M4.multiply(
         M4.translate(modal.pivot[0], modal.pivot[1], modal.pivot[2]),
@@ -154,12 +170,14 @@ export function modalTransform({
   }
   if (modal.action === 'scale') {
     if (modal.kind === 'camera') {
-      let factor = Math.max(0.1, 1 + (dx - dy) * 0.007);
-      if (snapping) factor = Math.max(SNAP_STEP.scale, snapToStep(factor, SNAP_STEP.scale));
+      let factor = hasNumeric ? numericValue : 1 + (dx - dy) * 0.007;
+      factor = Math.max(0.1, factor);
+      if (!hasNumeric && snapping) factor = Math.max(SNAP_STEP.scale, snapToStep(factor, SNAP_STEP.scale));
       return { groupTransform: null, fov: clamp(modal.startFov / factor, fovMin, fovMax) };
     }
-    let factor = Math.max(0.02, 1 + (dx - dy) * 0.007);
-    if (snapping) factor = Math.max(SNAP_STEP.scale, snapToStep(factor, SNAP_STEP.scale));
+    let factor = hasNumeric ? numericValue : 1 + (dx - dy) * 0.007;
+    factor = Math.max(0.02, factor);
+    if (!hasNumeric && snapping) factor = Math.max(SNAP_STEP.scale, snapToStep(factor, SNAP_STEP.scale));
     const scaleMatrix = modal.axis === 'x'
       ? M4.scale(factor, 1, 1)
       : modal.axis === 'y'

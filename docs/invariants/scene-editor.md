@@ -1329,11 +1329,13 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      in graph UV orientation and evaluates Camera output without lighting;
      `compile-glsl.js` compiles the same graph to a WebGL2 post-process shader
      (`u_camera_image`, `u_time`) with a full-screen renderer. Scene3d saves the
-     camera graph on preview and before exports, applies the effect over the
-     camera region in Rendered camera view with adaptive preview resolution
-     (`#camera-effect-view`, CPU fallback draws back to the viewport), and
-     applies it to camera still and animated exports after both GPU-session and
-     CPU compositor paths; Editor-style and orbit exports ignore it. Templates
+     camera graph on preview and before exports. In the Rendered camera view the
+     retained WebGL2 backend renders the scene into an FBO texture and runs the
+     camera-graph shader to the canvas (no CPU readback; invariant 279), while
+     CPU/WebGPU/fisheye paths keep the `#camera-effect-view` overlay with CPU
+     fallback; camera still and animated exports apply the effect after both
+     GPU-session and CPU compositor paths, and Editor-style and orbit exports
+     ignore it. Templates
      add Film Grain, Color Grade and Invert. Measured: `tools/camera-graph-check.mjs`
      (29 assertions) verifies Camera output initial node, UV sampling exactness,
      Invert exact RGB/alpha (max export error 1), Film Grain mean diff 7.25 on
@@ -1379,3 +1381,69 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      Limitation: only the active world is rendered/played/exported; runtime/
      Lili ignore alternate worlds, world operations are not undoable, and
      cross-world interactions are future work.
+
+
+274. **Alignment offers a First selected relative anchor mirroring Last
+     selected.** `#align-relative` order is Selection, First selected, Last
+     selected, Origin. `firstSelectionEntry()` returns the first ordered
+     `selectionEntries()` part/object item (camera last when present);
+     `alignSelected` sets target bounds to that unit and excludes it from the
+     moving set when `relative === 'first'`, while `alignSelectedToAnchor` uses
+     First selected as its anchor and Last selected keeps the primary/last
+     item. `tools/align-first-check.mjs` (7 assertions) covers menu order,
+     first-anchored align leaving the first-selected object fixed, undo, Last
+     selected parity, first-selected anchor-edge alignment, and swapped
+     selection order.
+
+275. **Camera and group outliner menus are selection-aware, camera rows carry
+     View, and cameras reorder by drag.** Right-clicking a non-active camera
+     adds **View** (`camera-view`, selects/activates the camera and enters
+     Camera view) alongside **Make active**; View is omitted when that camera is
+     already active. The camera context menu shows **Make group** when
+     `canMakeGroupSelection()` and **Delete N objects** whenever selected object
+     ids exist (action `delete-selected-objects`, label uses object count).
+     Group menus also show Delete N objects for their active selection.
+     `deleteSelectedObject()` no longer early-returns when a camera is primary:
+     it deletes the selected objects, prunes empty groups and leaves the camera
+     selected/active. Camera rows are `draggable` with `{ kind: 'camera' }`
+     payloads; camera-only drop targets reorder `state.cameras` (one undo step,
+     root drop appends, camera rows refuse group drops via
+     `canDropListPayload`) and persistence follows `cameras[]` order.
+     `tools/camera-outliner-check.mjs` (14 assertions) covers menu actions,
+     camera-menu Make group, camera/group delete, deleting with camera primary,
+     View activation/omission, drag reorder and undo.
+
+276. **Every non-camera, non-light object can disable scene lighting.**
+     Inspector row `#object-disable-lighting-row` (checkbox
+     `#object-disable-lighting`, hidden for camera and light) writes
+     `object.disableLighting` as one undo step (history digest includes it);
+     `setDisableLighting(id, flag)` exposes the same transition. Retained
+     WebGL2 draws it with the unlit program even in a lit scene; the CPU
+     compositor skips `shadeCanvasPlane`, voxel/material CPU receives null
+     lighting, graph preview lighting is disabled, and object cache keys include
+     the flag. `scene-schema` normalizes/round-trips `disableLighting: true`
+     only when set (legacy docs omit it), multi-world payloads preserve it, and
+     `measure().objects[].disableLighting` reports it. Unlit objects still
+     participate in depth/priority and cast planar shadows. Measured:
+     `tools/object-lighting-check.mjs` (14 assertions) matches Editor colours
+     `[120,148,184]` vs lit `[195,240,255]` in both WebGL2 and CPU exports, one
+     undo step, camera row hidden, undo/redo, and project bundle reload.
+
+277. **Modal transforms switch G/R/S mid-session, preserve the axis lock, and
+     accept typed numeric values.** Pressing G/R/S while a modal is active calls
+     `switchModalAction`, which changes `modal.action`, clears numeric input,
+     resets rotation tracking, rebases the pointer baseline (and part
+     `startUser` for grab), and re-applies at zero offset so the object does not
+     jump. The active axis is untouched. Digit, decimal (`.`/`,`), minus and
+     Backspace keys edit `modal.numericText` and update the live transform via a
+     synthetic pointer event; pointer motion is ignored while numeric text is
+     present (clearing it resumes pointer control), and toggling axis keys
+     after typing re-evaluates the typed value. `modalTransform` interprets
+     numeric Grab as world units along the locked axis or world X, Rotate as
+     degrees about the locked/camera-forward axis, Scale as a scale factor
+     (camera FOV divided by it); part modals use the same values in
+     `partUserTransformForModal`. HUD shows the typed value and
+     `measure().modal.numericText`. `tools/transform-modal-check.mjs` (19
+     assertions) covers pure math, G X 10 Enter, G→R→90° exact matrix,
+     G→S→2 exact Y scale, negative decimal with axis locked mid-entry, switching
+     mid-drag resetting the preview, Escape cancel and camera G Y 15.
