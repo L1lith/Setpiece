@@ -416,7 +416,7 @@ interpretable.
   % > 48 and alpha error. Current worst: donut SSIM 0.9971, MAE 0.0834, and all
   error is edge coverage. GPU bake time is reported beside CPU time.
 
-- World/graph checks: `node tools/world-check.mjs` (131 assertions) pins HDR
+- World/graph checks: `node tools/world-check.mjs` (133 assertions) pins HDR
   flat/RLE parsing, OpenEXR NONE/RLE/ZIPS/ZIP decoding and PIZ rejection, SH
   normalisation, world schema defaults/round-trip, separate HDRI lighting
   intensity/background opacity (0% hidden sky still lighting, 50% blend, 200%
@@ -427,9 +427,18 @@ interpretable.
   Rendered), light direction response, unlit restore (0 px), automatic HDRI vs
   node-controlled HDRI, CPU/retained lighting parity, continuous-render FPS
   (60/60/60), Rendered viewport export with the sky, HDRI project asset
-  round-trip, composite edit/group/new/snapshot flows, object-emitter lighting,
-  and runtime lit-vs-unlit frames. It writes `out/world-check/report.json` and
-  screenshots.
+  round-trip, composite edit/group/new/snapshot flows, object-emitter lighting
+  (emitter on the viewer's side under two-sided normals), and runtime
+  lit-vs-unlit frames. It writes `out/world-check/report.json` and screenshots.
+
+- Two-sided lighting checks: `node tools/two-sided-lighting-check.mjs` (12
+  assertions) covers the shared CPU oracle's viewer-facing normal flip
+  (identical factor 1.248 from either side, 0.0000 for a light behind the
+  visible face, ambient-only 0.200), a real scene light object on the viewer
+  side vs behind a shape plane, 180° plane rotation invariance in retained
+  WebGL2 export (239.4 both orientations with light in front; 55.7 both with
+  light behind; 0 changed pixels), CPU compositor parity (248.0/55.7 vs
+  239.4/55.7), and writes `out/two-sided-light-check/two-sided-light.png`.
 
 - Light object checks: `node tools/light-object-check.mjs` (53 assertions)
   covers light normalization/clamping, camera-style aim and directional

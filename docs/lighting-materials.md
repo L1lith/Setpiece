@@ -115,6 +115,13 @@ WebGL2 vertex/fragment shaders, the material graph compiler and export:
   lighting factor is **not** clamped before multiplying the albedo, so a bright
   HDRI or key light raises a dark surface instead of washing it to white;
   exposure is applied at the end.
+- Lighting is **two-sided on planar artwork**: `lightingFactor` flips the normal
+  when `dot(N, V) < 0`, so a wall/floor/bed plane presents the face toward the
+  viewer regardless of its local +Z orientation. A plane viewed from behind is
+  therefore lit by lights on the viewer's side (and ignores lights behind it)
+  rather than the old behavior where back faces were ambient-only or lit
+  through the sheet; front-facing closed surfaces have `dot(N, V) > 0` and are
+  unchanged.
 - Lighting math uses a gamma-2 approximation (`c*c` decode, `sqrt` encode)
   consistently in CPU and GPU. Exact sRGB `pow` per channel measured 26 FPS on
   SwiftShader; sqrt/c*c keeps lit retained frames at 59-60 FPS and makes CPU
@@ -124,8 +131,10 @@ WebGL2 vertex/fragment shaders, the material graph compiler and export:
   meshes evaluate `lightingFactor` in the **vertex shader** (tiny vertex counts)
   and perform only `sqrt(texture^2 * v_light + emission^2)` in the fragment
   shader. Per-fragment lighting was 29 FPS on SwiftShader for the 1280x800 logo;
-  vertex lighting measured 60 FPS. Quads use the model's +Z normal, meshes use
-  vertex normals (voxel/extrusion/map-material paths all work).
+  vertex lighting measured 60 FPS. Quads use the model's +Z normal flipped
+  toward the camera when it points away (two-sided artwork), meshes use vertex
+  normals with the same viewer-facing flip (voxel/extrusion/map-material paths
+  all work).
 - Scenes with graph materials or other CPU-only effects keep the legacy
   compositor; `shadeCanvasPlane` ray-casts each visible pixel onto the entry
   plane and applies the same CPU oracle, and the CPU material mesh rasterizer

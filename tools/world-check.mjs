@@ -1172,7 +1172,10 @@ try {
     document.getElementById('world-open').click();
     const plane = ed.addPlane();
     const planeId = plane?.id || ed.measure().objects.find((object) => object.kind === 'shape')?.id;
-    ed.setTransform(planeId, { position: [160, 90, 160] });
+    // Two-sided lighting shades the face toward the viewer: the orbit camera is
+    // on -Z, so the emitter must sit on -Z too or it only lights the logo's
+    // hidden back face.
+    ed.setTransform(planeId, { position: [160, 90, -160] });
     ed.select(planeId);
     document.getElementById('workbench-graph').click();
     await new Promise((resolve) => setTimeout(resolve, 800));

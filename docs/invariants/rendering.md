@@ -456,3 +456,25 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      persistence through scene.json and project bundles, Point Light/Point
      Light 2 numbering, API auto-renames and custom-name preservation; the
      editor + Light screenshot remains `out/light-object-check/light-editor.png`.
+
+263. **Planar artwork lighting is two-sided and shades the face toward the
+     viewer.** `evaluateLightingFactor` (CPU oracle) and the shared
+     `lightingFactor` GLSL (retained WebGL2 textured quads, mesh shaders,
+     material graph compiler, runtime/Lili) negate the normal when
+     `dot(N, V) < 0`. SVG/raster/shape planes have no back-face culling, so a
+     wall/floor/bed rotated to present its back to the camera must be lit by
+     lights on the camera's side and must ignore lights behind it; the old
+     fixed local +Z normal shaded back faces ambient-only (walls gray, bed top
+     dark) while back-lit planes such as the bed side popped bright from light
+     through the sheet — the attached jail-cell project (not committed) showed
+     exactly this. Front-facing closed meshes already have `dot(N, V) > 0`, so
+     closed cubes/voxels/extrusions are unaffected. `app/graph-editor.bundle.js`
+     was rebuilt with `npm run build:graph` so the graph preview shares the same
+     rule. `world-check` (133 assertions) moved its material-emitter fixture to
+     the viewer side (`[160, 90, -160]`), where the emitter now lights the
+     logo's visible face (38,018 px changed); `two-sided-lighting-check` (12
+     assertions) measures pure factors 1.248/1.248 front-vs-back, 0.0000 for a
+     light behind the visible face, ambient 0.200, retained WebGL2 luminance
+     239.4 vs 55.7 with 0 changed pixels across a 180° plane rotation, and CPU
+     compositor parity 248.0/55.7 vs 239.4/55.7; screenshot
+     `out/two-sided-light-check/two-sided-light.png`.

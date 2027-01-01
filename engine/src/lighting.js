@@ -276,8 +276,17 @@ export function evaluateLightingFactor({
   lighting,
 }) {
   if (!lighting?.enabled) return [1, 1, 1];
-  const n = normalize3(normal, [0, 0, 1]);
+  const rawN = normalize3(normal, [0, 0, 1]);
   const v = normalize3(viewDir, [0, 0, 1]);
+  // Artwork planes are two-sided (SVG/raster/shape have no back-face culling
+  // and a plane rotated to face the camera can present either side). Shade the
+  // side the viewer actually sees: without this, a planar object with local +Z
+  // pointing away from the camera was lit as if facing away (only ambient or
+  // lit through the sheet from behind), so walls/bed tops went dark while
+  // back-lit planes popped bright. Front-facing closed surfaces already have
+  // dot(N, V) > 0, so this is a no-op for them.
+  const facing = rawN[0] * v[0] + rawN[1] * v[1] + rawN[2] * v[2];
+  const n = facing < 0 ? [-rawN[0], -rawN[1], -rawN[2]] : rawN;
   const rough = clamp(Number(roughness) || 0, 0, 1);
   const metal = clamp(Number(metallic) || 0, 0, 1);
   const env = evaluateEnvironmentIrradiance(lighting, n);
@@ -404,6 +413,8 @@ vec3 lightingFactor(vec3 worldPos, vec3 normal, vec3 viewDir, float roughness, f
   if (u_lighting_enabled == 0) return vec3(1.0);
   vec3 N = normalize(normal);
   vec3 V = normalize(viewDir);
+  // Two-sided artwork: shade the face toward the viewer.
+  if (dot(N, V) < 0.0) N = -N;
   float rough = clamp(roughness, 0.0, 1.0);
   float metal = clamp(metallic, 0.0, 1.0);
   vec3 light = u_ambient + envIrradiance(N);
