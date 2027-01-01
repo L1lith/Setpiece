@@ -13238,6 +13238,48 @@ function viewportCameraSpec() {
   return state.camera;
 }
 
+/**
+ * Reference depth for camera-view navigation and world-per-pixel scale.
+ * The old camera-view worldPerPixel measured the camera's own eye in view
+ * space (z = 0 -> clamped to 1), so Shift-drag pan moved ~0.09 world units for
+ * a 100 px drag. Use the forward depth to the scene bounds centre (when the
+ * camera is looking at content), else the orbit target when it is meaningfully
+ * in front, else the scene radius. This keeps pan speed proportional to what
+ * is actually on screen without depending on the orbit target staying near
+ * the viewed camera.
+ */
+function cameraReferenceDepth(matrix = state.camera.matrix) {
+  if (!Array.isArray(matrix) || matrix.length < 16) {
+    return Math.max(Number(state.sceneRadius) || 100, 20);
+  }
+  const forward = normalize3([matrix[8], matrix[9], matrix[10]], [0, 0, 1]);
+  const eye = [matrix[12] || 0, matrix[13] || 0, matrix[14] || 0];
+  const bounds = sceneBounds();
+  const sceneScale = Math.max(Number(bounds.radius) || 0, Number(state.sceneRadius) || 0, 1);
+  const depthOf = (point) => (
+    (point[0] - eye[0]) * forward[0]
+    + (point[1] - eye[1]) * forward[1]
+    + (point[2] - eye[2]) * forward[2]
+  );
+  const centerDepth = depthOf(bounds.center);
+  if (centerDepth > sceneScale * 0.25) return centerDepth;
+  const target = Array.isArray(state.view.target) ? state.view.target : bounds.center;
+  const targetDepth = depthOf(target);
+  if (targetDepth > sceneScale * 0.25) return targetDepth;
+  return sceneScale * 1.5;
+}
+
+function cameraViewWorldPerPixel(matrix = state.camera.matrix, spec = state.camera) {
+  const region = state.view.mode === 'camera'
+    ? cameraRegion()
+    : { w: Math.max(1, canvas.width), h: Math.max(1, canvas.height) };
+  if (spec.lens === 'orthographic') {
+    return (Number(spec.orthoHeight) || 360) / Math.max(1, region.h);
+  }
+  const fov = Number(spec.fov) || 48;
+  return (2 * Math.tan(rad(fov) / 2) * cameraReferenceDepth(matrix)) / Math.max(1, region.w);
+}
+
 function buildCameraObjectCamera(width, height, specOverride = null) {
   const spec = specOverride || state.camera;
   const view = M4.invert(spec.matrix);
@@ -13256,9 +13298,7 @@ function buildCameraObjectCamera(width, height, specOverride = null) {
   const position = positionOf(spec.matrix);
   built.eye = position;
   built.fisheyeFar = Math.max(512, (Number(state.sceneRadius) || 100) * 4);
-  built.worldPerPixel = spec.lens === 'orthographic'
-    ? 1 / Math.max((canvas.height / Math.max(spec.orthoHeight, 1e-6)), 1e-9)
-    : (2 * Math.tan(rad(spec.fov) / 2) * Math.max(1, viewZOf(built, position))) / canvas.width;
+  built.worldPerPixel = cameraViewWorldPerPixel(spec.matrix, spec);
   return built;
 }
 
@@ -26070,52 +26110,41 @@ function refreshCameraAfterDrag() {
   requestRender(state.dragQuality);
 }
 
-function orbitSceneCamera(dx, dy) {
+/**
+ * Rotate the viewed camera object in place around its own origin (camera
+ * view mouse drag). The Orbit view camera still orbits around its target; only
+ * the scene camera's orientation changes here, keeping its position fixed.
+ * Sensitivity and direction match Orbit view drag (right turns right, down
+ * pitches down), pitch is clamped to ±89 degrees and roll is preserved.
+ */
+function rotateSceneCameraInPlace(dx, dy) {
   const matrix = state.camera.matrix;
-  const eye = positionOf(matrix);
-  let pivot = state.view.target.slice();
-  let offset = [eye[0] - pivot[0], eye[1] - pivot[1], eye[2] - pivot[2]];
-  let radius = Math.hypot(...offset);
-  if (!(radius > 1e-6)) {
-    const center = sceneBounds().center;
-    pivot = center.slice();
-    offset = [eye[0] - pivot[0], eye[1] - pivot[1], eye[2] - pivot[2]];
-    radius = Math.hypot(...offset) || Math.max(state.sceneRadius, 1);
-  }
-  let yaw = Math.atan2(offset[0], -offset[2]);
-  let pitch = Math.asin(clamp(offset[1] / radius, -1, 1));
-  yaw -= rad(dx * 0.24);
-  pitch = clamp(pitch + rad(dy * 0.22), rad(-89), rad(89));
-  const nextEye = [
-    pivot[0] + radius * Math.sin(yaw) * Math.cos(pitch),
-    pivot[1] + radius * Math.sin(pitch),
-    pivot[2] - radius * Math.cos(yaw) * Math.cos(pitch),
+  const pose = M4.decompose(matrix);
+  const rotation = [
+    clamp(pose.rotation[0] + dy * 0.22, -89, 89),
+    pose.rotation[1] + dx * 0.24,
+    pose.rotation[2],
   ];
-  const up = Math.abs(Math.sin(pitch)) > 0.999
-    ? [matrix[4], matrix[5], matrix[6]]
-    : [0, 1, 0];
-  const look = M4.invert(M4.lookAt(nextEye, pivot, up));
-  if (!look) return;
-  state.camera.matrix = look;
+  state.camera.matrix = M4.composeMatrix(pose.position, rotation, [1, 1, 1]);
   refreshCameraAfterDrag();
 }
 
+/**
+ * Pan the viewed camera object in its own view plane. Orbit view's target is
+ * left untouched so Camera-view navigation does not move the Orbit camera.
+ */
 function panSceneCamera(dx, dy) {
-  const camera = state.lastCamera;
-  if (!camera) return;
-  const basis = cameraBasis(camera);
-  const wpp = camera.worldPerPixel;
+  const matrix = state.camera.matrix;
+  const right = normalize3([matrix[0], matrix[1], matrix[2]], [1, 0, 0]);
+  const up = normalize3([matrix[4], matrix[5], matrix[6]], [0, 1, 0]);
+  const wpp = cameraViewWorldPerPixel(matrix, state.camera);
   const scale = canvasCssScale();
-  const move = [0, 0, 0];
-  for (let i = 0; i < 3; i++) {
-    move[i] = -basis.right[i] * dx * scale.x * wpp + basis.up[i] * dy * scale.y * wpp;
-  }
-  state.camera.matrix = M4.multiply(M4.translate(move[0], move[1], move[2]), state.camera.matrix);
-  state.view.target = [
-    state.view.target[0] + move[0],
-    state.view.target[1] + move[1],
-    state.view.target[2] + move[2],
+  const move = [
+    -right[0] * dx * scale.x * wpp + up[0] * dy * scale.y * wpp,
+    -right[1] * dx * scale.x * wpp + up[1] * dy * scale.y * wpp,
+    -right[2] * dx * scale.x * wpp + up[2] * dy * scale.y * wpp,
   ];
+  state.camera.matrix = M4.multiply(M4.translate(move[0], move[1], move[2]), matrix);
   refreshCameraAfterDrag();
 }
 
@@ -26612,7 +26641,7 @@ canvas.addEventListener('pointermove', (event) => {
   }
   if (state.view.mode === 'camera') {
     if (state.panning) panSceneCamera(dx, dy);
-    else orbitSceneCamera(dx, dy);
+    else rotateSceneCameraInPlace(dx, dy);
     return;
   }
   if (state.orbit) {

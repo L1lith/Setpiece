@@ -553,6 +553,19 @@ Editor behaviour:
   `renameCamera(id, name)`, `updateCamera(id, patch)`; `select('camera')` and
   `select(cameraId)` select/activate a camera. `measure().cameras` reports the
   active id and cloned records.
+- Camera-view navigation: left-drag rotates the camera object in place around
+  its own origin (eye position fixed, right turns right, down pitches down,
+  ±89° pitch clamp, roll preserved, 0.24°/px yaw and 0.22°/px pitch matching
+  Orbit view sensitivity). Shift-drag or middle-drag pans in the camera's own
+  view plane, with world-per-pixel derived from the forward depth to the scene
+  bounds centre (fallback: orbit target when meaningfully in front, else scene
+  radius) and the full camera-view region width/height, so panning tracks
+  content at any resolution/quality. Camera-view pan and rotate edit only the
+  scene camera and leave the Orbit view's target/yaw/pitch/zoom untouched.
+  Orbit view drag still orbits around its target and Shift-drag pans that
+  target exactly as before; axis-gizmo clicks in Camera view still choose an
+  axis view by orbiting around the scene centre. Wheel in Camera view remains
+  a dolly, Shift-wheel translates along the view axis.
 
 ### Camera animation clips
 

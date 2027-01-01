@@ -64,15 +64,19 @@ interpretable.
 - Export checks: PNG alpha at a corner, JPEG MIME/extension, WebP MIME,
   arbitrary odd sizes, both camera sources, and 4K dimensions. `export-file`
   writes the decoded data URL so the result can be inspected directly.
-- Camera checks (`node tools/camera-check.mjs`, 197 assertions): the camera
+- Camera checks (`node tools/camera-check.mjs`, 199 assertions): the camera
   settings popover follows the active Orbit/Camera view while the inspector FOV
   field edits the scene camera; opening the popover hides the duplicate
   inspector rows; 5 and 170 are representable; a FOV change repaints the
   viewport artwork (not just the selection overlay);
   camera-view wheel dollies without changing FOV, grows the artwork and records
-  one undo step; dragging in camera view orbits the scene camera, Shift-drag
-  pans it without rotating it, and Shift-wheel moves it forward without changing
-  FOV; in Orbit view Shift-wheel moves the target while leaving zoom alone;
+  one undo step; dragging in camera view rotates the scene camera on its origin
+  (zero position drift, yaw/pitch match the drag, Orbit target unchanged),
+  Shift-drag pans it at content scale in the camera plane without rotating it
+  or moving the Orbit target, and Shift-wheel moves it forward without changing
+  FOV; Orbit view drag/shift-drag still orbit/pan its own target without moving
+  the scene camera, and Orbit view Shift-wheel moves the target while leaving
+  zoom alone;
   fisheye switches hide FOV and show strength; margin 0/20 fit all AABB
   corners with the limiting axis on the margin and the bounds centred; blank
   distance leaves the Fit matrix alone; explicit distance is honoured; 16:9

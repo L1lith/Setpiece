@@ -954,18 +954,34 @@ async function main() {
     });
     const matrixOf = (state) => state.camera.matrix.slice();
 
-    let before = matrixOf(await measure(page));
+    const initial = await measure(page);
+    let before = matrixOf(initial);
+    const viewTargetBefore = initial.view.target.slice();
     await page.mouse.move(center.x, center.y);
     await page.mouse.down();
     await page.mouse.move(center.x + 90, center.y + 35, { steps: 6 });
     await page.mouse.up();
     await settle(page, 150);
     let state = await measure(page);
-    check('dragging inside camera view orbits the scene camera',
-      state.camera.matrix.some((value, index) => Math.abs(value - before[index]) > 1e-4),
-      JSON.stringify({ before, after: state.camera.matrix }));
+    const beforePose = M4.decompose(before);
+    const afterPose = M4.decompose(state.camera.matrix);
+    const rotateDrift = Math.hypot(
+      state.camera.matrix[12] - before[12],
+      state.camera.matrix[13] - before[13],
+      state.camera.matrix[14] - before[14],
+    );
+    check('dragging inside camera view rotates the scene camera on its origin',
+      rotateDrift < 1e-4
+      && state.camera.matrix.some((value, index) => (index < 12 || index > 14)
+        && Math.abs(value - before[index]) > 1e-4)
+      && Math.abs(afterPose.rotation[0] - beforePose.rotation[0] - 35 * 0.22) < 0.15
+      && Math.abs(afterPose.rotation[1] - beforePose.rotation[1] - 90 * 0.24) < 0.15
+      && Math.abs(afterPose.rotation[2] - beforePose.rotation[2]) < 1e-6
+      && state.view.target.every((value, index) => Math.abs(value - viewTargetBefore[index]) < 1e-6),
+      JSON.stringify({ before, after: state.camera.matrix, rotateDrift, beforePose, afterPose }));
 
     const beforePan = matrixOf(state);
+    const viewTargetBeforePan = state.view.target.slice();
     await page.keyboard.down('Shift');
     await page.mouse.move(center.x, center.y);
     await page.mouse.down();
@@ -976,10 +992,22 @@ async function main() {
     state = await measure(page);
     const beforePanRotation = beforePan.slice(0, 11).filter((_, index) => index % 4 !== 3);
     const afterPanRotation = state.camera.matrix.slice(0, 11).filter((_, index) => index % 4 !== 3);
-    check('shift-drag inside camera view pans the scene camera',
-      [12, 13, 14].some((index) => Math.abs(state.camera.matrix[index] - beforePan[index]) > 1e-3)
-      && afterPanRotation.every((value, index) => Math.abs(value - beforePanRotation[index]) < 1e-6),
-      JSON.stringify({ before: beforePan, after: state.camera.matrix }));
+    const panVector = [
+      state.camera.matrix[12] - beforePan[12],
+      state.camera.matrix[13] - beforePan[13],
+      state.camera.matrix[14] - beforePan[14],
+    ];
+    const panDistance = Math.hypot(...panVector);
+    const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const panRight = dot3(panVector, beforePan.slice(0, 3));
+    const panUp = dot3(panVector, beforePan.slice(4, 7));
+    const panForward = dot3(panVector, beforePan.slice(8, 11));
+    check('shift-drag inside camera view pans the scene camera at content scale',
+      panDistance > 10 && panDistance < 400
+      && panRight < -1 && panUp < -0.5 && Math.abs(panForward) < 1e-4
+      && afterPanRotation.every((value, index) => Math.abs(value - beforePanRotation[index]) < 1e-6)
+      && state.view.target.every((value, index) => Math.abs(value - viewTargetBeforePan[index]) < 1e-6),
+      JSON.stringify({ before: beforePan, after: state.camera.matrix, panDistance, panRight, panUp, panForward }));
 
     const beforeWheel = state.camera.matrix.slice();
     const beforeWheelFov = state.camera.fov;
@@ -1002,6 +1030,43 @@ async function main() {
 
     await page.evaluate(() => window.__scene3d.setViewMode('orbit'));
     await settle(page, 100);
+    const beforeOrbitDrag = await measure(page);
+    await page.mouse.move(center.x, center.y);
+    await page.mouse.down();
+    await page.mouse.move(center.x + 60, center.y + 20, { steps: 5 });
+    await page.mouse.up();
+    await settle(page, 160);
+    state = await measure(page);
+    const angleDelta = (a, b) => {
+      let delta = a - b;
+      while (delta > 180) delta -= 360;
+      while (delta < -180) delta += 360;
+      return delta;
+    };
+    check('Orbit view drag still orbits around its target and leaves the scene camera untouched',
+      state.camera.matrix.every((value, index) => Math.abs(value - beforeOrbitDrag.camera.matrix[index]) < 1e-9)
+      && state.view.target.every((value, index) => Math.abs(value - beforeOrbitDrag.view.target[index]) < 1e-6)
+      && Math.abs(angleDelta(state.view.yaw, beforeOrbitDrag.view.yaw) + 60 * 0.24) < 0.15
+      && Math.abs(state.view.pitch - beforeOrbitDrag.view.pitch - 20 * 0.22) < 0.15,
+      JSON.stringify({ before: beforeOrbitDrag.view, after: state.view }));
+    const orbitTargetBeforeDragPan = state.view.target.slice();
+    await page.keyboard.down('Shift');
+    await page.mouse.move(center.x, center.y);
+    await page.mouse.down();
+    await page.mouse.move(center.x + 30, center.y - 15, { steps: 4 });
+    await page.mouse.up();
+    await page.keyboard.up('Shift');
+    await settle(page, 160);
+    state = await measure(page);
+    check('Orbit view shift-drag pans its target and leaves the scene camera untouched',
+      state.camera.matrix.every((value, index) => Math.abs(value - beforeOrbitDrag.camera.matrix[index]) < 1e-9)
+      && Math.hypot(
+        state.view.target[0] - orbitTargetBeforeDragPan[0],
+        state.view.target[1] - orbitTargetBeforeDragPan[1],
+        state.view.target[2] - orbitTargetBeforeDragPan[2],
+      ) > 1
+      && Math.abs(state.view.zoom - beforeOrbitDrag.view.zoom) < 1e-9,
+      JSON.stringify({ before: orbitTargetBeforeDragPan, after: state.view.target }));
     const beforeOrbitWheel = await measure(page);
     await page.keyboard.down('Shift');
     await page.mouse.move(center.x, center.y);

@@ -360,3 +360,25 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      opaque artwork patch in Editor vs unlit Rendered (0 px difference) while
      asserting the full frame differs (18,860 px, the removed overlays) and
      all `overlayDebug` flags are false.
+
+260. **Camera-view navigation rotates the viewed camera on its origin and pans
+     at content scale without touching Orbit view.** Left-drag in Camera view
+     calls `rotateSceneCameraInPlace`, which decomposes the scene camera matrix
+     and adds drag deltas to Euler yaw (`+dx*0.24°`, right turns right) and
+     pitch (`+dy*0.22°`, down looks down, clamped ±89°) while keeping the eye
+     position and roll fixed. The old `orbitSceneCamera` pivoted around
+     `state.view.target`, so a 100×40 px drag moved the camera eye ~397 world
+     units on an arbitrary pivot; the new path measures **0** position drift
+     and exact pitch/yaw deltas in `camera-check`. Camera-view Shift/middle-drag
+     (`panSceneCamera`) translates along the camera's own right/up basis.
+     `buildCameraObjectCamera.worldPerPixel` and `cameraViewWorldPerPixel` now
+     derive scale from `cameraReferenceDepth` (forward depth to the scene
+     bounds centre, else the orbit target when genuinely in front, else scene
+     radius) divided by the full camera-view region width/height, replacing the
+     old `viewZOf(built, eye)` value clamped to 1 that moved a 100 px pan only
+     0.09 units (now ~80 units on the probe view; ~22 units for the 45×20 px
+     check drag). Camera-view pan/rotate edit only the scene camera and leave
+     `state.view.target`/yaw/pitch/zoom untouched. Orbit view drag and
+     Shift-drag still orbit/pan around the Orbit target with the scene camera
+     untouched (guarded by `camera-check`, 199 assertions), and axis-gizmo
+     clicks in Camera view still use the discrete scene-centre orbit unchanged.
