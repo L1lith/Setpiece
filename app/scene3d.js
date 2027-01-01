@@ -12618,6 +12618,34 @@ function snapSideAxis(object, normal) {
   };
 }
 
+const LIGHT_AUTO_NAME_PATTERN = /^(?:Point Light|Spot Light|Sun Light|Directional Light)(?: \d+)?$/;
+
+function lightTypeDefaultName(type) {
+  if (type === 'point') return 'Point Light';
+  if (type === 'directional') return 'Sun Light';
+  return 'Spot Light';
+}
+
+// Auto names follow the light type; a custom name via outliner rename or
+// updateLight({ name }) sets lightAutoName=false so type changes leave it
+// alone. Documents saved before the flag existed fall back to the default
+// naming pattern so their auto-named lights still rename on type changes.
+function lightUsesAutoName(object) {
+  if (!object || object.kind !== 'light') return false;
+  if (object.lightAutoName === true) return true;
+  if (object.lightAutoName === false) return false;
+  return LIGHT_AUTO_NAME_PATTERN.test(String(object.name || '').trim());
+}
+
+function syncLightAutoName(object, previousType) {
+  if (!object || object.kind !== 'light') return false;
+  const nextType = object.light?.type || 'spot';
+  if (nextType === previousType || !lightUsesAutoName(object)) return false;
+  object.name = uniqueNameWithin(lightTypeDefaultName(nextType), object.id);
+  object.lightAutoName = true;
+  return true;
+}
+
 function lightObjectInfo(object) {
   if (!object || object.kind !== 'light') return null;
   const matrix = objectDisplayMatrix(object);
@@ -12698,9 +12726,12 @@ function addLightObject(options = {}) {
     ...(options.penumbra != null ? { penumbra: options.penumbra } : {}),
     ...(options.enabled != null ? { enabled: options.enabled } : {}),
   });
+  const customName = typeof options.name === 'string' && options.name.trim()
+    ? options.name.trim()
+    : null;
   const object = {
     id: `object${++state.objectSeq}`,
-    name: uniqueName(options.name || (light.type === 'point' ? 'Point Light' : light.type === 'directional' ? 'Sun Light' : 'Spot Light')),
+    name: uniqueName(customName || lightTypeDefaultName(light.type)),
     path: 'primitive/light',
     kind: 'light',
     kindLabel: 'LIGHT',
@@ -12710,6 +12741,7 @@ function addLightObject(options = {}) {
     size: [14, 14, 14],
     matrix,
     light,
+    lightAutoName: !customName,
     renderPriority: 0,
     opacity: 1,
     faceCamera: { x: false, y: false, z: false, mode: 'active' },
@@ -12737,8 +12769,10 @@ function updateLightObject(id, patch = {}, { history = true } = {}) {
   const object = state.objects.find((entry) => entry.id === id && entry.kind === 'light');
   if (!object) return null;
   const historyBefore = history ? captureHistorySnapshot() : null;
+  const previousType = object.light?.type || 'spot';
   if (typeof patch.name === 'string' && patch.name.trim()) {
     object.name = uniqueNameWithin(patch.name.trim(), object.id);
+    object.lightAutoName = false;
   }
   const lightPatch = {};
   for (const key of ['type', 'color', 'intensity', 'range', 'coneAngle', 'penumbra', 'enabled']) {
@@ -12746,6 +12780,7 @@ function updateLightObject(id, patch = {}, { history = true } = {}) {
   }
   if (Object.keys(lightPatch).length) {
     object.light = normalizeLightObjectLight({ ...object.light, ...lightPatch }, object.light);
+    if (lightPatch.type !== undefined) syncLightAutoName(object, previousType);
   }
   if (Array.isArray(patch.matrix) && patch.matrix.length === 16) {
     object.matrix = patch.matrix.map(Number);
@@ -12851,7 +12886,9 @@ function applyLightPatch(patch = {}, { commit = false } = {}) {
     if (patch[key] !== undefined) lightPatch[key] = patch[key];
   }
   if (Object.keys(lightPatch).length) {
+    const previousType = object.light?.type || 'spot';
     object.light = normalizeLightObjectLight({ ...object.light, ...lightPatch }, object.light);
+    if (lightPatch.type !== undefined) syncLightAutoName(object, previousType);
   }
   if (patch.visible !== undefined) object.visible = patch.visible !== false;
   if (keyEditing) applyTimelinePreview();
@@ -15233,6 +15270,7 @@ function renameObject(id, name) {
   const historyBefore = captureHistorySnapshot();
   object.name = next;
   object.name = uniqueNameWithin(next, object.id);
+  if (object.kind === 'light') object.lightAutoName = false;
   updateObjectList();
   updateInspector();
   pushHistory(historyBefore);
@@ -25048,6 +25086,7 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
     base.light = normalizeLightObjectLight(entry.light || entry);
     base.size = [14, 14, 14];
     base.kindLabel = 'LIGHT';
+    if (typeof entry.lightAutoName === 'boolean') base.lightAutoName = entry.lightAutoName;
   }
 
   let asset = null;

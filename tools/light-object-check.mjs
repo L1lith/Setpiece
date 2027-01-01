@@ -150,6 +150,38 @@ check(migrated.objects[0].kind === 'light' && nearVec(migrated.objects[0].matrix
   && roundtrip.light.color === '#ff8800' && roundtrip.light.intensity === 3
   && roundtrip.light.range === 800 && roundtrip.light.coneAngle === 40 && roundtrip.light.penumbra === 0.3,
   'light objects normalize, serialize and round-trip through scene.json');
+const autoNameDoc = migrateSceneDocument({
+  format: 'setpiece.scene', version: 2,
+  objects: [{
+    id: 'spot1', name: 'Spot Light', kind: 'light', lightAutoName: true, matrix: aimMatrix,
+    light: { type: 'spot' },
+  }],
+});
+const autoNameRoundtrip = migrateSceneDocument({
+  format: 'setpiece.scene', version: 2,
+  objects: [objectToDocument({ ...autoNameDoc.objects[0], groupId: null })],
+}).objects[0];
+const customNameDoc = migrateSceneDocument({
+  format: 'setpiece.scene', version: 2,
+  objects: [{
+    id: 'spot2', name: 'Spot Light', kind: 'light', lightAutoName: false, matrix: aimMatrix,
+    light: { type: 'spot' },
+  }],
+});
+const customNameRoundtrip = migrateSceneDocument({
+  format: 'setpiece.scene', version: 2,
+  objects: [objectToDocument({ ...customNameDoc.objects[0], groupId: null })],
+}).objects[0];
+const legacyNameDoc = migrateSceneDocument({
+  format: 'setpiece.scene', version: 2,
+  objects: [{ id: 'spot3', name: 'Spot Light', kind: 'light', matrix: aimMatrix, light: { type: 'spot' } }],
+});
+check(autoNameDoc.objects[0].lightAutoName === true && autoNameRoundtrip.lightAutoName === true
+  && customNameDoc.objects[0].lightAutoName === false && customNameRoundtrip.lightAutoName === false
+  && legacyNameDoc.objects[0].lightAutoName === undefined,
+`lightAutoName (auto vs custom) survives scene.json round-trips while legacy lights omit it (${JSON.stringify({
+  auto: autoNameRoundtrip.lightAutoName, custom: customNameRoundtrip.lightAutoName, legacy: legacyNameDoc.objects[0].lightAutoName,
+})})`);
 
 // --- Browser checks --------------------------------------------------------
 const server = await startWorkspaceServer();
@@ -234,6 +266,8 @@ try {
   })})`);
   check(added.rows.length === 1 && added.rows[0].includes('Spot Light') && added.rows[0].includes('LIGHT'),
     `light appears in the outliner with a LIGHT badge (${JSON.stringify(added.rows)})`);
+  check(added.light.name === 'Spot Light',
+    `new light gets the default Spot Light name (${added.light.name})`);
   const timelineProps = await page.evaluate(() => ({
     values: [...document.querySelectorAll('#timeline-property option')].map((option) => option.value),
     labels: [...document.querySelectorAll('#timeline-property option')].map((option) => option.textContent.trim()),
@@ -297,6 +331,8 @@ try {
   check(pointInfo.type === 'point' && pointFrame.lights[0]?.kind === 'point'
     && pointRows.range === false && pointRows.cone === true && pointRows.debug?.type === 'point',
   `Point type hides the spot cone while keeping range and updates lighting (${JSON.stringify(pointInfo)})`);
+  check(pointInfo.name === 'Point Light',
+    `changing a Spot light to Point renames it Point Light (${pointInfo.name})`);
 
   await setInput('#light-kind', 'directional');
   const directionalInfo = await lightInfo();
@@ -310,6 +346,8 @@ try {
     && nearVec(directionalFrame.lights[0].direction, directionalInfo.direction.map((v) => -v), 1e-3)
     && directionalHidden.range && directionalHidden.cone,
   `Directional type aims along the light rotation and hides range/cone (${JSON.stringify(directionalFrame.lights[0])})`);
+  check(directionalInfo.name === 'Sun Light',
+    `changing to Directional renames the auto-named light Sun Light (${directionalInfo.name})`);
 
   await setInput('#light-kind', 'spot');
   await setInput('#light-color-hex', '#ff8000');
@@ -324,6 +362,8 @@ try {
   check(tuned.color === '#ff8000' && near(tuned.intensity, 4) && near(tuned.range, 800)
     && near(tuned.coneAngle, 50) && near(tuned.penumbra, 0.25),
   `inspector edits color, brightness, range, cone and penumbra (${JSON.stringify(tuned)})`);
+  check(tuned.name === 'Spot Light',
+    `changing back to Spot restores the Spot Light name (${tuned.name})`);
   check(nearVec(tunedLight.color, expectedTunedColor, 1e-3)
     && near(tunedLight.range, 800)
     && near(tunedLight.cosOuter, Math.cos((50 * Math.PI) / 180), 1e-5)
@@ -357,12 +397,36 @@ try {
   check(nearVec(moved.position, [-20, 140, -100], 1e-4),
     `inspector Position fields place the light (${JSON.stringify(moved.position)})`);
 
+  // A custom name overrides automatic type naming in both directions.
+  await page.evaluate((id) => window.__scene3d.renameObject(id, 'Key Lamp'), lightId);
+  await wait(180);
+  await setInput('#light-kind', 'point');
+  const customPoint = await lightInfo();
+  await setInput('#light-kind', 'spot');
+  const customSpot = await lightInfo();
+  check(customPoint.name === 'Key Lamp' && customPoint.type === 'point'
+    && customSpot.name === 'Key Lamp' && customSpot.type === 'spot',
+  `custom name overrides automatic type renaming (${JSON.stringify({
+    point: customPoint.name, spot: customSpot.name,
+  })})`);
+
   // API add/update/remove and target aiming.
   const second = await page.evaluate(() => {
     const ed = window.__scene3d;
     return ed.addLight({ type: 'point', color: '#00ff00', intensity: 3, position: [10, 150, 20] });
   });
   const twoLights = await page.evaluate(() => window.__scene3d.lightObjects().length);
+  check(second.name === 'Point Light',
+    `addLight({ type: 'point' }) defaults its name to Point Light (${second.name})`);
+  const thirdPointName = await page.evaluate(() => {
+    const ed = window.__scene3d;
+    const third = ed.addLight({ type: 'point' });
+    const name = third.name;
+    ed.removeLight(third.id);
+    return name;
+  });
+  check(thirdPointName === 'Point Light 2',
+    `a second default-named point light is numbered Point Light 2 (${thirdPointName})`);
   const updatedSecond = await page.evaluate((id) => {
     const ed = window.__scene3d;
     const next = ed.updateLight(id, { color: '#0000ff', intensity: 5, position: [30, 160, 40], target: [0, 0, 0] });
@@ -376,6 +440,24 @@ try {
     && nearVec(updatedSecond.next.direction, aimDelta.map((value) => value / aimLength), 1e-3)
     && updatedSecond.frame.lights.some((light) => light.kind === 'point' && nearVec(light.color, [0, 0, 5], 1e-3)),
   `API addLight/updateLight positions and aims lights and updates the lighting frame (${JSON.stringify(updatedSecond.next)})`);
+  const apiNames = await page.evaluate((id) => {
+    const ed = window.__scene3d;
+    const autoDirectional = ed.updateLight(id, { type: 'directional' });
+    const autoPoint = ed.updateLight(id, { type: 'point' });
+    const customRename = ed.updateLight(id, { name: 'Fill Lamp' });
+    const customRetype = ed.updateLight(id, { type: 'spot' });
+    return {
+      autoDirectional: autoDirectional.name,
+      autoPoint: autoPoint.name,
+      customRename: customRename.name,
+      customRetype: customRetype.name,
+      type: customRetype.type,
+    };
+  }, second.id);
+  check(apiNames.autoDirectional === 'Sun Light' && apiNames.autoPoint === 'Point Light'
+    && apiNames.customRename === 'Fill Lamp' && apiNames.customRetype === 'Fill Lamp'
+    && apiNames.type === 'spot',
+  `updateLight renames auto-named lights by type and keeps API custom names (${JSON.stringify(apiNames)})`);
   const removedSecond = await page.evaluate((id) => {
     const ed = window.__scene3d;
     return { removed: ed.removeLight(id), left: ed.lightObjects().length };
@@ -587,15 +669,23 @@ try {
     const clip = (doc.animations || []).find((entry) => entry.id === doc.animations?.[doc.animations.length - 1]?.id);
     const savedTracks = (clip?.tracks || []).filter((track) => track.target === id)
       .map((track) => ({ property: track.property, keys: track.keys.length }));
+    const loadedBeforeRetype = ed.lightObjects()[0] || null;
+    const loadedAfterRetype = loadedBeforeRetype
+      ? ed.updateLight(loadedBeforeRetype.id, { type: 'point' })
+      : null;
     return {
-      saved: saved ? { kind: saved.kind, light: saved.light, matrix: saved.matrix } : null,
+      saved: saved
+        ? { kind: saved.kind, name: saved.name, lightAutoName: saved.lightAutoName, light: saved.light, matrix: saved.matrix }
+        : null,
       savedTracks,
       animations: doc.animations?.length || 0,
-      loaded: ed.lightObjects()[0] || null,
+      loaded: loadedBeforeRetype,
+      loadedAfterRetype,
       errors: document.body.textContent.includes('failed to load'),
     };
   }, lightId);
   check(persisted.saved?.kind === 'light' && persisted.saved.light?.type === 'spot'
+    && persisted.saved.name === 'Key Lamp' && persisted.saved.lightAutoName === false
     && persisted.saved.light.color === '#0000ff' && near(persisted.saved.light.intensity, 6)
     && persisted.savedTracks.length === 4
     && ['color', 'intensity', 'position'].every((property) => (
@@ -603,9 +693,13 @@ try {
     ))
     && persisted.savedTracks.find((track) => track.property === 'rotation')?.keys === 1
     && persisted.loaded?.id === lightId && persisted.loaded?.color === '#0000ff'
+    && persisted.loaded?.name === 'Key Lamp'
+    && persisted.loadedAfterRetype?.name === 'Key Lamp'
+    && persisted.loadedAfterRetype?.type === 'point'
     && near(persisted.loaded?.intensity, 6),
-  `light objects and color/brightness/position tracks survive a project bundle round-trip (${JSON.stringify({
+  `light objects, custom-name flag and color/brightness/position tracks survive a project bundle round-trip (${JSON.stringify({
     saved: persisted.saved, tracks: persisted.savedTracks, loaded: persisted.loaded,
+    loadedAfterRetypeName: persisted.loadedAfterRetype?.name,
   })})`);
 
   check(errors.length === 0, `no page or console errors (${JSON.stringify(errors)})`);

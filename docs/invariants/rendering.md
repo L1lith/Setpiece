@@ -430,10 +430,29 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      writes keys at the playhead. Animated clip export now samples every track
      target, not just the first, so light tracks export with the scene, and
      `addLight`/`updateLight`/`removeLight`/`lightObjects`/`lightingFrame` are
-     exposed on `window.__scene3d`. `tools/light-object-check.mjs` (44
+     exposed on `window.__scene3d`. `tools/light-object-check.mjs` (53
      assertions) covers normalization, aim/direction, colour/brightness
-     interpolation, schema and bundle round-trips, placement/UI/picking,
-     rendered red-vs-off/blue pixel changes, timeline UI keys and preview
-     sampling, inspector key writing, animated png-sequence export and
-     persistence; screenshots are `out/light-object-check/light-editor.png`,
-     `light-timeline.png`, `light-rendered-red.png` and `light-rendered-dark.png`.
+     interpolation, automatic light naming and custom-name overrides, schema
+     and bundle round-trips, placement/UI/picking, rendered red-vs-off/blue
+     pixel changes, timeline UI keys and preview sampling, inspector key
+     writing, animated png-sequence export and persistence; screenshots are
+     `out/light-object-check/light-editor.png`, `light-timeline.png`,
+     `light-rendered-red.png` and `light-rendered-dark.png`.
+
+262. **Scene light objects auto-name by type unless the user gives a custom
+     name.** `addLightObject` names new lights from their type
+     (`Point Light` / `Spot Light` / `Sun Light` for directional) with
+     `uniqueName` numbering (`Point Light 2`, ...). Lights track
+     `lightAutoName` on the object (persisted by `scene-schema.js` and
+     `objectFromDocument`): inspector Type changes through `applyLightPatch`,
+     `updateLight({ type })` and API calls run `syncLightAutoName`, which
+     rewrites the name to the new type's default with `uniqueNameWithin` while
+     auto-naming remains active. `renameObject` (outliner rename) or
+     `updateLight({ name })` sets `lightAutoName = false`, so later type
+     changes leave the custom name untouched (even a custom name that looks
+     like a default). Legacy documents without the flag infer auto-naming from
+     the default name pattern. `light-object-check` (53 assertions) pins Spot
+     Light → Point Light → Sun Light → Spot Light renaming, custom rename
+     persistence through scene.json and project bundles, Point Light/Point
+     Light 2 numbering, API auto-renames and custom-name preservation; the
+     editor + Light screenshot remains `out/light-object-check/light-editor.png`.

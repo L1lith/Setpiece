@@ -431,17 +431,20 @@ interpretable.
   and runtime lit-vs-unlit frames. It writes `out/world-check/report.json` and
   screenshots.
 
-- Light object checks: `node tools/light-object-check.mjs` (44 assertions)
+- Light object checks: `node tools/light-object-check.mjs` (53 assertions)
   covers light normalization/clamping, camera-style aim and directional
   conventions, colour/brightness interpolation, `prepareLighting` integration,
   scene schema and project-bundle round-trips, the **+ Light** button and
-  inspector controls (type/color/brightness/range/cone/penumbra/enabled), light
-  gizmo overlay and viewport picking, rendered pixel changes for red vs off vs
-  blue lights, timeline UI keys for Color/Brightness/Position, preview sampling
-  into the lighting frame, inspector key writing (color/brightness/position/
-  rotation) at the playhead, animated png-sequence export of a live light clip,
-  and project reload persistence. Screenshots: `out/light-object-check/
-  light-editor.png`, `light-timeline.png`, `light-rendered-red.png` and
+  inspector controls (type/color/brightness/range/cone/penumbra/enabled),
+  automatic type-based naming (Spot Light / Point Light / Sun Light, numbering,
+  custom-name override via renameObject/updateLight and `lightAutoName`
+  persistence), light gizmo overlay and viewport picking, rendered pixel
+  changes for red vs off vs blue lights, timeline UI keys for
+  Color/Brightness/Position, preview sampling into the lighting frame,
+  inspector key writing (color/brightness/position/rotation) at the playhead,
+  animated png-sequence export of a live light clip, and project reload
+  persistence. Screenshots: `out/light-object-check/light-editor.png`,
+  `light-timeline.png`, `light-rendered-red.png` and
   `light-rendered-dark.png`.
 
 - Size unit checks: `node tools/size-units-check.mjs` (29 assertions) covers

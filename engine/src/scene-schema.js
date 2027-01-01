@@ -542,6 +542,7 @@ function normalizeObject(entry) {
   }
   if (kind === 'light') {
     out.light = normalizeLightObjectLight(entry.light || entry);
+    if (typeof entry.lightAutoName === 'boolean') out.lightAutoName = entry.lightAutoName;
   }
   if (kind === 'voxel') {
     if (entry.voxel && typeof entry.voxel === 'object') out.voxel = normalizeVoxelVolume(entry.voxel);
@@ -1167,6 +1168,7 @@ export function objectToDocument(object) {
   }
   if (kind === 'light') {
     entry.light = normalizeLightObjectLight(object.light || object);
+    if (typeof object.lightAutoName === 'boolean') entry.lightAutoName = object.lightAutoName;
   }
   if (kind === 'voxel') {
     if (object.voxel) entry.voxel = clone(object.voxel);

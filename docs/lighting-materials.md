@@ -70,6 +70,15 @@ colour/brightness/pose tracks render in exported PNG sequences/video. Scripted
 API: `addLight(options)`, `updateLight(id, patch)`, `removeLight(id)`,
 `lightObjects()` and `lightingFrame()` on `window.__scene3d`.
 
+New lights receive an automatic type name: **Point Light**, **Spot Light** or
+**Sun Light** (Directional), numbered uniquely when another light already uses
+that name (`Point Light 2`). Changing Type through the inspector or
+`updateLight(id, { type })` renames auto-named lights to the matching default.
+Renaming a light from the outliner or passing `updateLight(id, { name })`
+marks it custom (`lightAutoName: false`), and later type changes leave that
+custom name completely untouched; the flag persists in `scene.json`, while
+older documents infer auto-naming from the default name pattern.
+
 ### HDRI sky
 
 `engine/src/hdr.js` decodes Radiance RGBE and common scanline OpenEXR files
