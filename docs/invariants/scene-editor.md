@@ -1215,10 +1215,12 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      writes part scale 2, and with object scale 2 reports 72; extrusion star
      depth 70 -> entry 140 writes bounds Z 140; timeline preview at scale 1.5
      displays 600 and editing world X 800 writes key `[2,1,1]` at 0.5s; clean
-     cube 160×110×80 switches to 1.6×1.1×0.8 with unchanged bounds. The
-     `#size-units` selector (`Size`/`Scale` row label, step/tooltip updates) is
-     hidden for cameras and lights, persisted in `localStorage`
-     `setpiece.sizeUnits`, cloned into pinned object cards (unit changes and
+     cube 160×110×80 switches to 1.6×1.1×0.8 with unchanged bounds. The compact
+     `#size-units-toggle` icon button in the `#scale-row` label cell (ruler icon
+     = world units, pressed resize-arrow icon = relative scale; `Size`/`Scale`
+     row label and input steps/tooltips switch with it) saves a whole row, is
+     hidden with the Size row for cameras and lights, persisted in `localStorage`
+     `setpiece.sizeUnits`, cloned into pinned object cards (toggle clicks and
      pinned edits convert both), and exposed as `sizeUnits()/setSizeUnits()`.
      `tools/size-units-check.mjs` (29 assertions) guards all of the above plus
      undo and unit-preference reset; screenshots are

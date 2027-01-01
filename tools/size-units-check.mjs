@@ -42,18 +42,32 @@ const readInspector = (page) => page.evaluate(() => {
   const measured = ed.measure();
   const selected = measured.selected?.kind === 'object' ? measured.selected.id : null;
   const object = selected ? measured.objects.find((entry) => entry.id === selected) : null;
-  const pinned = [...document.querySelectorAll('.inspector.pinned')].map((card) => ({
-    select: card.querySelector('[data-pinned-id="size-units"]')?.value ?? null,
-    label: card.querySelector('[data-pinned-label="size"]')?.textContent ?? null,
-    values: ['scale-x', 'scale-y', 'scale-z']
-      .map((axis) => card.querySelector(`[data-pinned-id="${axis}"]`)?.value ?? null),
-  }));
+  const pinned = [...document.querySelectorAll('.inspector.pinned')].map((card) => {
+    const toggle = card.querySelector('[data-pinned-action="size-units-toggle"]');
+    return {
+      pressed: toggle?.getAttribute('aria-pressed') ?? null,
+      toggleLabel: toggle?.getAttribute('aria-label') ?? null,
+      label: card.querySelector('[data-pinned-label="size"]')?.textContent ?? null,
+      values: ['scale-x', 'scale-y', 'scale-z']
+        .map((axis) => card.querySelector(`[data-pinned-id="${axis}"]`)?.value ?? null),
+    };
+  });
+  const toggle = document.getElementById('size-units-toggle');
   return {
     units: ed.sizeUnits(),
-    select: document.getElementById('size-units').value,
+    toggle: {
+      pressed: toggle?.getAttribute('aria-pressed') ?? null,
+      label: toggle?.getAttribute('aria-label') ?? null,
+      title: toggle?.title ?? null,
+    },
+    iconVisible: toggle
+      ? getComputedStyle(toggle.querySelector('.icon-world')).display !== 'none'
+        ? 'world'
+        : (getComputedStyle(toggle.querySelector('.icon-scale')).display !== 'none' ? 'scale' : 'none')
+      : null,
+    unitsRow: Boolean(document.getElementById('size-units-row')),
     label: document.getElementById('size-row-label').textContent,
     rowHidden: document.getElementById('scale-row').hidden,
-    unitsHidden: document.getElementById('size-units-row').hidden,
     values: ['scale-x', 'scale-y', 'scale-z'].map((id) => document.getElementById(id).value),
     steps: ['scale-x', 'scale-y', 'scale-z'].map((id) => document.getElementById(id).step),
     titles: ['scale-x', 'scale-y', 'scale-z'].map((id) => document.getElementById(id).title),
@@ -96,11 +110,13 @@ try {
   const initial = await readInspector(page);
   const floorSize = initial.object?.size || [400, 20, 400];
   const floorScale = initial.object ? decompose(initial.object.matrix).scale : [1, 1, 1];
-  check(initial.units === 'world' && initial.select === 'world'
-    && initial.label === 'Size' && initial.rowHidden === false && initial.unitsHidden === false
+  check(initial.units === 'world' && initial.unitsRow === false
+    && initial.toggle.pressed === 'false' && initial.toggle.label === 'Size units: World units'
+    && initial.iconVisible === 'world'
+    && initial.label === 'Size' && initial.rowHidden === false
     && !initial.inspectorHidden,
-  `Size defaults to World units with the units selector visible (${JSON.stringify({
-    units: initial.units, select: initial.select, label: initial.label,
+  `Size defaults to World units with a compact toggle icon beside the Size label (${JSON.stringify({
+    units: initial.units, toggle: initial.toggle, icon: initial.iconVisible, unitsRow: initial.unitsRow,
   })})`);
   check(nearVec(initial.values.map(Number), floorSize.map((value, index) => value * floorScale[index]), 0.02)
     && initial.titles.every((title) => title.includes('world units')),
@@ -134,14 +150,18 @@ try {
 
   // --- Relative scale mode ------------------------------------------------
   const beforeToggle = await readInspector(page);
-  await page.select('#size-units', 'scale');
+  await page.click('#size-units-toggle');
   await wait(220);
   const scaleMode = await readInspector(page);
-  check(scaleMode.units === 'scale' && scaleMode.select === 'scale' && scaleMode.label === 'Scale'
+  check(scaleMode.units === 'scale' && scaleMode.toggle.pressed === 'true'
+    && scaleMode.toggle.label === 'Size units: Relative scale'
+    && scaleMode.toggle.title.includes('click for world units')
+    && scaleMode.iconVisible === 'scale'
+    && scaleMode.label === 'Scale'
     && scaleMode.values.map(Number).every((value, index) => near(value, decompose(beforeToggle.object.matrix).scale[index], 0.01))
     && scaleMode.object.matrix.every((value, index) => near(value, beforeToggle.object.matrix[index], 1e-6)),
-  `switching to Relative scale shows matrix multipliers without resizing the object (${JSON.stringify({
-    values: scaleMode.values, matrix: scaleMode.object.matrix,
+  `clicking the toggle icon switches to Relative scale with its scale icon and matrix multipliers without resizing (${JSON.stringify({
+    values: scaleMode.values, matrix: scaleMode.object.matrix, toggle: scaleMode.toggle, icon: scaleMode.iconVisible,
   })})`);
   check(scaleMode.steps.every((step) => step === '0.01')
     && scaleMode.titles.every((title) => title.includes('relative scale')),
@@ -160,10 +180,11 @@ try {
   })})`);
 
   // Switching back to world units converts both edited axes.
-  await page.select('#size-units', 'world');
+  await page.click('#size-units-toggle');
   await wait(220);
   const worldAgain = await readInspector(page);
   check(worldAgain.label === 'Size' && worldAgain.units === 'world'
+    && worldAgain.toggle.pressed === 'false' && worldAgain.iconVisible === 'world'
     && near(Number(worldAgain.values[0]), 600, 0.02)
     && near(Number(worldAgain.values[1]), floorSize[1] * 2.5, 0.02)
     && near(Number(worldAgain.values[2]), floorSize[2] * scaleMode.values[2] / 1, 0.02)
@@ -304,9 +325,9 @@ try {
   await page.evaluate(() => window.__scene3d.select('camera'));
   await wait(180);
   const cameraRows = await readInspector(page);
-  check(cameraRows.rowHidden && cameraRows.unitsHidden,
-    `the Size row and Units selector are hidden for the camera (${JSON.stringify({
-      row: cameraRows.rowHidden, units: cameraRows.unitsHidden,
+  check(cameraRows.rowHidden,
+    `the Size row and its units toggle are hidden for the camera (${JSON.stringify({
+      row: cameraRows.rowHidden,
     })})`);
   await page.evaluate(() => {
     const ed = window.__scene3d;
@@ -316,9 +337,9 @@ try {
   });
   await wait(220);
   const lightRows = await readInspector(page);
-  check(lightRows.object?.kind === 'light' && lightRows.rowHidden && lightRows.unitsHidden,
-    `the Size row and Units selector are hidden for light objects (${JSON.stringify({
-      kind: lightRows.object?.kind, row: lightRows.rowHidden, units: lightRows.unitsHidden,
+  check(lightRows.object?.kind === 'light' && lightRows.rowHidden,
+    `the Size row and its units toggle are hidden for light objects (${JSON.stringify({
+      kind: lightRows.object?.kind, row: lightRows.rowHidden,
     })})`);
   await page.evaluate(() => {
     const ed = window.__scene3d;
@@ -369,17 +390,20 @@ try {
   await wait(200);
   const pinnedBefore = await readInspector(page);
   check(pinnedBefore.pinned.length === 1
-    && pinnedBefore.pinned[0].select === 'world'
+    && pinnedBefore.pinned[0].pressed === 'false'
+    && pinnedBefore.pinned[0].toggleLabel === 'Size units: World units'
     && pinnedBefore.pinned[0].label === 'Size'
     && nearVec(pinnedBefore.pinned[0].values.map(Number), [400, 20, 400], 0.05),
   `pinned object card clones the Size controls in World units (${JSON.stringify(pinnedBefore.pinned)})`);
-  await page.select('.inspector.pinned [data-pinned-id="size-units"]', 'scale');
+  await page.click('.inspector.pinned [data-pinned-action="size-units-toggle"]');
   await wait(220);
   const pinnedScale = await readInspector(page);
   check(pinnedScale.units === 'scale'
-    && pinnedScale.pinned[0].select === 'scale' && pinnedScale.pinned[0].label === 'Scale'
+    && pinnedScale.pinned[0].pressed === 'true'
+    && pinnedScale.pinned[0].toggleLabel === 'Size units: Relative scale'
+    && pinnedScale.pinned[0].label === 'Scale'
     && nearVec(pinnedScale.pinned[0].values.map(Number), [1, 1, 1], 0.01),
-  `changing units on a pinned card converts its fields (${JSON.stringify({
+  `clicking a pinned card's toggle icon converts its fields to relative scale (${JSON.stringify({
     pinned: pinnedScale.pinned,
   })})`);
   await setInput(page, '.inspector.pinned [data-pinned-id="scale-y"]', '3');
@@ -390,12 +414,13 @@ try {
   });
   check(pinnedEdited.matrix && near(decompose(pinnedEdited.matrix).scale[1], 3, 1e-3),
     `pinned Relative scale edits resize the object (${JSON.stringify(decompose(pinnedEdited.matrix).scale)})`);
-  await page.select('#size-units', 'world');
+  await page.click('.inspector.pinned [data-pinned-action="size-units-toggle"]');
   await wait(220);
   const pinnedWorld = await readInspector(page);
-  check(pinnedWorld.pinned[0].select === 'world'
+  check(pinnedWorld.pinned[0].pressed === 'false'
+    && pinnedWorld.pinned[0].label === 'Size'
     && nearVec(pinnedWorld.pinned[0].values.map(Number), [400, 60, 400], 0.05),
-  `switching the active inspector back to World units updates the pinned card values (${JSON.stringify(pinnedWorld.pinned[0])})`);
+  `clicking the pinned toggle back to World units converts its values (${JSON.stringify(pinnedWorld.pinned[0])})`);
   await page.click('.inspector.pinned .inspector-close');
   await wait(180);
 
@@ -415,29 +440,31 @@ try {
   });
   await wait(250);
   const cleanWorld = await readInspector(page);
-  check(cleanWorld.units === 'world'
+  check(cleanWorld.units === 'world' && cleanWorld.toggle.pressed === 'false'
+    && cleanWorld.iconVisible === 'world'
     && nearVec(cleanWorld.values.map(Number), [160, 110, 80], 0.05)
     && nearVec(cleanWorld.object.bounds.size, [160, 110, 80], 0.5),
-  `clean cube shows absolute world dimensions 160×110×80 by default (${JSON.stringify({
-    values: cleanWorld.values, bounds: cleanWorld.object.bounds,
+  `clean cube shows absolute world dimensions 160×110×80 with the world icon by default (${JSON.stringify({
+    values: cleanWorld.values, bounds: cleanWorld.object.bounds, icon: cleanWorld.iconVisible,
   })})`);
   await page.screenshot({ path: join(OUT, 'size-world.png'), timeout: 30_000 });
-  await page.select('#size-units', 'scale');
+  await page.click('#size-units-toggle');
   await wait(220);
   const cleanScale = await readInspector(page);
-  check(cleanScale.units === 'scale'
+  check(cleanScale.units === 'scale' && cleanScale.toggle.pressed === 'true'
+    && cleanScale.iconVisible === 'scale'
     && nearVec(cleanScale.values.map(Number), [1.6, 1.1, 0.8], 0.01)
     && nearVec(cleanScale.object.bounds.size, [160, 110, 80], 0.5),
-  `clean cube Relative scale shows 1.6×1.1×0.8 with unchanged world bounds (${JSON.stringify({
-    values: cleanScale.values, bounds: cleanScale.object.bounds,
+  `clean cube Relative scale shows 1.6×1.1×0.8 with the scale icon and unchanged world bounds (${JSON.stringify({
+    values: cleanScale.values, bounds: cleanScale.object.bounds, icon: cleanScale.iconVisible,
   })})`);
   await page.screenshot({ path: join(OUT, 'size-relative.png'), timeout: 30_000 });
   await page.evaluate(() => window.__scene3d.setSizeUnits('world'));
   await wait(120);
   const reset = await readInspector(page);
-  check(reset.units === 'world'
+  check(reset.units === 'world' && reset.toggle.pressed === 'false' && reset.iconVisible === 'world'
     && await page.evaluate(() => localStorage.getItem('setpiece.sizeUnits')) === 'world',
-  'setSizeUnits(\'world\') restores the default world-unit mode');
+  'setSizeUnits(\'world\') restores the default world-unit mode and icon');
 } catch (error) {
   errors.push(String(error?.stack || error));
 } finally {

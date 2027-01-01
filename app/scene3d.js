@@ -406,8 +406,7 @@ const posInputs = ['pos-x', 'pos-y', 'pos-z'].map((id) => document.getElementByI
 const rotInputs = ['rot-x', 'rot-y', 'rot-z'].map((id) => document.getElementById(id));
 const scaleInputs = ['scale-x', 'scale-y', 'scale-z'].map((id) => document.getElementById(id));
 const sizeRowLabel = document.getElementById('size-row-label');
-const sizeUnitsRow = document.getElementById('size-units-row');
-const sizeUnitsSelect = document.getElementById('size-units');
+const sizeUnitsToggle = document.getElementById('size-units-toggle');
 const SIZE_UNITS_PREF_KEY = 'setpiece.sizeUnits';
 const opacityRow = document.getElementById('opacity-row');
 const opacityRange = document.getElementById('opacity-range');
@@ -14587,10 +14586,6 @@ function bindPinnedControls(card, subject) {
     const input = event.target.closest('input, select');
     if (!input) return;
     const pinnedId = input.dataset.pinnedId;
-    if (pinnedId === 'size-units') {
-      setSizeUnits(input.value);
-      return;
-    }
     if (pinnedId === 'opacity-range' || pinnedId === 'opacity-input') updateOpacity(input);
     else if (pinnedId && /^(pos|rot|scale)-[xyz]$/.test(pinnedId)) updateTransform();
     else if (pinnedId === 'render-priority') {
@@ -14598,6 +14593,11 @@ function bindPinnedControls(card, subject) {
       requestRender(1);
     } else if (input.dataset.propertyId) updateProperty(input);
   };
+  card.querySelector('[data-pinned-action="size-units-toggle"]')?.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setSizeUnits(state.sizeUnits === 'world' ? 'scale' : 'world');
+  });
   card.addEventListener('input', handle);
   card.addEventListener('change', handle);
 }
@@ -16050,13 +16050,23 @@ mapMaterialRotationInput?.addEventListener('change', () => {
   writeMapMaterialNumber('rotation', mapMaterialRotationInput.value, -360, 360);
 });
 
+function syncSizeUnitsToggle(button, units = state.sizeUnits) {
+  if (!button) return;
+  const world = units === 'world';
+  button.setAttribute('aria-pressed', String(!world));
+  button.setAttribute('aria-label', world ? 'Size units: World units' : 'Size units: Relative scale');
+  button.title = world
+    ? 'Size units: World units (click for relative scale)'
+    : 'Size units: Relative scale (click for world units)';
+}
+
 function setSizeUnits(units) {
   const next = units === 'scale' ? 'scale' : 'world';
   state.sizeUnits = next;
   try { localStorage.setItem(SIZE_UNITS_PREF_KEY, next); } catch {}
   const label = next === 'world' ? 'Size' : 'Scale';
   if (sizeRowLabel) sizeRowLabel.textContent = label;
-  if (sizeUnitsSelect) sizeUnitsSelect.value = next;
+  syncSizeUnitsToggle(sizeUnitsToggle, next);
   if (scaleRow) {
     scaleRow.title = next === 'world'
       ? 'Object dimensions in world units'
@@ -16064,8 +16074,10 @@ function setSizeUnits(units) {
   }
   if (inspectorStack) {
     for (const card of inspectorStack.querySelectorAll('.inspector.pinned[data-subject-kind="object"]')) {
-      const select = card.querySelector('[data-pinned-id="size-units"]');
-      if (select) select.value = next;
+      syncSizeUnitsToggle(
+        card.querySelector('[data-pinned-action="size-units-toggle"]'),
+        next,
+      );
       const pinnedLabel = card.querySelector('[data-pinned-label="size"]');
       if (pinnedLabel) pinnedLabel.textContent = label;
       const object = state.objects.find((entry) => entry.id === card.dataset.subjectId);
@@ -16137,9 +16149,8 @@ function updateInspector() {
   }
   const light = Boolean(object && object.kind === 'light');
   scaleRow.hidden = camera || light;
-  if (sizeUnitsRow) sizeUnitsRow.hidden = camera || light;
   if (sizeRowLabel) sizeRowLabel.textContent = state.sizeUnits === 'world' ? 'Size' : 'Scale';
-  if (sizeUnitsSelect) sizeUnitsSelect.value = state.sizeUnits;
+  syncSizeUnitsToggle(sizeUnitsToggle);
   if (scaleRow) {
     scaleRow.title = state.sizeUnits === 'world'
       ? 'Object dimensions in world units'
@@ -16729,7 +16740,9 @@ opacityInput.addEventListener('change', () => applyObjectOpacity(opacityInput.va
 for (const input of [...posInputs, ...rotInputs, ...scaleInputs]) {
   input.addEventListener('change', applyInspector);
 }
-sizeUnitsSelect?.addEventListener('change', () => setSizeUnits(sizeUnitsSelect.value));
+sizeUnitsToggle?.addEventListener('click', () => {
+  setSizeUnits(state.sizeUnits === 'world' ? 'scale' : 'world');
+});
 [fovInput, resWInput, resHInput].forEach((input) => input.addEventListener('change', applyInspector));
 priorityInput.addEventListener('change', applyInspector);
 cameraLensSelect.addEventListener('change', applyInspector);

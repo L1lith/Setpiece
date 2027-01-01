@@ -747,9 +747,9 @@ not a depth or z-buffer:
 The inspector's transform size row shows absolute **world units** by default:
 the three inputs are the object's native dimensions multiplied by its matrix
 scale, so a 400 × 20 × 400 cube reports Size 400 / 20 / 400 rather than
-Scale 1 / 1 / 1. The **Units** selector directly below switches between
-`World units` and `Relative scale`; both edit the same underlying matrix scale
-and record one undo step per change.
+Scale 1 / 1 / 1. A compact icon button beside the `Size` label toggles between
+absolute world units (ruler icon) and relative scale (pressed resize-arrow icon);
+both edit the same underlying matrix scale and record one undo step per change.
 
 - World units: cube and voxel objects use `object.size` [width, height, depth];
   extrusions use [width, height, `object.depth`]; planar SVG, raster and shape
@@ -761,13 +761,15 @@ and record one undo step per change.
   0.01 steps. Switching units never resizes the object; values convert in both
   directions (`400` world ↔ `1` scale for a 400-unit native cube).
 - The row label follows the mode (`Size` or `Scale`), input steps/tooltips
-  switch between world dimensions and relative factors, and the Units selector
-  is hidden for the camera and light objects alongside the Size row.
+  switch between world dimensions and relative factors, and the icon toggle is
+  hidden along with the Size row for the camera and light objects. The toggle's
+  tooltip/aria-label name the current mode and next action
+  (`#size-units-toggle`, `aria-pressed` true in relative scale).
 - The units choice is a UI preference stored in `localStorage`
   (`setpiece.sizeUnits`); it defaults to `world` when unset.
-- Pinned object inspector cards clone the Units selector and their size fields.
-  Changing units on either inspector converts the pinned card's fields; editing
-  a pinned world/scale value writes the same matrix scale.
+- Pinned object inspector cards clone the size row and its toggle icon.
+  Clicking either toggle converts the pinned card's fields; editing a pinned
+  world/scale value writes the same matrix scale.
 - Timeline previews show the sampled object scale converted to the active
   units; editing Size while previewing writes the relative scale key at the
   playhead (scale tracks remain multipliers, matching existing animation data).
