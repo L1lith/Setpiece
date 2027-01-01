@@ -284,6 +284,19 @@ import {
   linearChannelToSrgb,
   shadeSurface,
 } from '../engine/src/lighting.js';
+import {
+  LIGHT_OBJECT_TYPES,
+  defaultLightObjectLight,
+  normalizeLightObjectLight,
+  resolveLightObjectSettings,
+  lightObjectSpec,
+  lightAimMatrix,
+  sceneLightSpecs,
+  lightObjectForward,
+  hexColorChannels,
+  rgbChannelsToHex,
+  normalizeHexColor as normalizeLightHexColor,
+} from '../engine/src/light-objects.js';
 
 
 // Headless screenshot/export runs must render on demand, never animate.
@@ -457,6 +470,19 @@ const worldDayCycleSeconds = document.getElementById('world-day-cycle-seconds');
 const worldDayAutoCycle = document.getElementById('world-day-auto-cycle');
 const worldDayFreeze = document.getElementById('world-day-freeze');
 const addCameraButton = document.getElementById('add-camera');
+const addLightButton = document.getElementById('add-light');
+const lightRows = document.getElementById('light-properties');
+const lightKindSelect = document.getElementById('light-kind');
+const lightEnabledInput = document.getElementById('light-enabled');
+const lightColorInput = document.getElementById('light-color');
+const lightColorHexInput = document.getElementById('light-color-hex');
+const lightIntensityRange = document.getElementById('light-intensity-range');
+const lightIntensityInput = document.getElementById('light-intensity');
+const lightRangeRow = document.getElementById('light-range-row');
+const lightRangeInput = document.getElementById('light-range');
+const lightConeRow = document.getElementById('light-cone-row');
+const lightConeInput = document.getElementById('light-cone');
+const lightPenumbraInput = document.getElementById('light-penumbra');
 const cameraAnimationControls = document.getElementById('camera-animation-controls');
 const cameraClipSelect = document.getElementById('camera-clip-select');
 const cameraClipNew = document.getElementById('camera-clip-new');
@@ -548,6 +574,7 @@ const timelinePartSelect = document.getElementById('timeline-part');
 const timelinePropertySelect = document.getElementById('timeline-property');
 const timelineValueInputs = ['timeline-value-x', 'timeline-value-y', 'timeline-value-z']
   .map((id) => document.getElementById(id));
+const timelineValueColor = document.getElementById('timeline-value-color');
 const timelineEasingSelect = document.getElementById('timeline-easing');
 const timelineEasingBezier = document.getElementById('timeline-easing-bezier');
 const timelineEasingSteps = document.getElementById('timeline-easing-steps');
@@ -2455,10 +2482,30 @@ function schedulePremiumQualitySample(startedAt, usedScale) {
   });
 }
 
+function sceneLightTracksFor(object) {
+  const entry = displayAnimationEntry(object);
+  return entry?.tracks || entry?.animation?.tracks || null;
+}
+
+function objectLightSettings(object) {
+  return resolveLightObjectSettings(object, sceneLightTracksFor(object));
+}
+
+function collectSceneLightSpecs({ excludeObjectId = null } = {}) {
+  return sceneLightSpecs(state.objects, {
+    visible: (object) => object.id !== excludeObjectId && objectVisible(object),
+    matrixFor: (object) => objectDisplayMatrix(object),
+    tracksFor: sceneLightTracksFor,
+  });
+}
+
 function worldRaytracingRequest() {
   if (!worldRaytracingActive()) return null;
   const raytracing = state.world?.raytracing || {};
-  const lights = Array.isArray(state.world?.lighting?.lights) ? state.world.lighting.lights : [];
+  const lights = [
+    ...(Array.isArray(state.world?.lighting?.lights) ? state.world.lighting.lights : []),
+    ...collectSceneLightSpecs(),
+  ];
   let direction = [0.45, 0.82, 0.36];
   for (const light of lights) {
     if (light?.enabled === false) continue;
@@ -2622,14 +2669,20 @@ function currentLightingFrame({
       ...collectMaterialEmitters(excludeObjectId),
       ...collectVoxelEmitters(excludeObjectId),
     ],
-    // A shader pack computes its own day/night sun. When the pack is bypassed
-    // (fisheye camera, exports, fallbacks) the standard lit path still gets the
-    // same sun/moon and sky fill so shading follows the day/night cycle
-    // instead of ambient-only flat colours. Exports pass the frame's day/night
-    // time explicitly so animated exports advance the cycle deterministically.
-    extraLights: state.world?.shaderPack?.enabled
-      ? dayNightSunLightSpecs(state.world, dayNightTime)
-      : [],
+    // Light objects are animated world lights: their display matrix carries
+    // timeline/Play/export pose tracks and their light settings carry sampled
+    // colour/brightness tracks. A shader pack computes its own day/night sun;
+    // when the pack is bypassed (fisheye camera, exports, fallbacks) the
+    // standard lit path still gets the same sun/moon and sky fill so shading
+    // follows the day/night cycle instead of ambient-only flat colours.
+    // Exports pass the frame's day/night time explicitly so animated exports
+    // advance the cycle deterministically.
+    extraLights: [
+      ...collectSceneLightSpecs({ excludeObjectId }),
+      ...(state.world?.shaderPack?.enabled
+        ? dayNightSunLightSpecs(state.world, dayNightTime)
+        : []),
+    ],
   });
   if (!rendered || !state.world?.lighting?.enabled) {
     return { ...prepared, enabled: false };
@@ -3238,6 +3291,7 @@ function restoreHistorySnapshot(snapshot) {
     partOpacity: object.partOpacity
       ? JSON.parse(JSON.stringify(object.partOpacity))
       : undefined,
+    light: object.light ? { ...object.light } : undefined,
     faceCamera: { ...(object.faceCamera || { x: false, y: false, z: false, mode: 'active' }) },
   }));
   const snapshotCameras = Array.isArray(snapshot.cameras) && snapshot.cameras.length
@@ -4436,6 +4490,7 @@ function objectDisplayMatrix(object, camera = null, baseOverride = null) {
     const attached = objectEffectiveAttachmentMatrix(object);
     if (attached) baseMatrix = attached;
   }
+  if (object.kind === 'light') return baseMatrix;
   const face = object.faceCamera;
   const tracking = trackingView(face, camera);
   if (!tracking) return baseMatrix;
@@ -4481,11 +4536,21 @@ function objectDisplayMatrix(object, camera = null, baseOverride = null) {
 }
 
 function objectRoot(object, camera = null) {
-  if (object.kind === 'voxel') return objectDisplayMatrix(object, camera);
+  if (object.kind === 'voxel' || object.kind === 'light') return objectDisplayMatrix(object, camera);
   return M4.multiply(objectDisplayMatrix(object, camera), artworkPlacement(object.doc));
 }
 
 function objectCorners(object, camera = null) {
+  if (object.kind === 'light') {
+    const root = objectDisplayMatrix(object, camera);
+    const r = 7;
+    return [
+      [-r, -r, -r], [r, -r, -r],
+      [r, r, -r], [-r, r, -r],
+      [-r, -r, r], [r, -r, r],
+      [r, r, r], [-r, r, r],
+    ].map(([x, y, z]) => M4.transformPoint(root, x, y, z));
+  }
   if (object.kind === 'cube' || object.kind === 'extrusion' || object.kind === 'voxel') {
     const root = objectDisplayMatrix(object, camera);
     const w = Number(object.size?.[0]) || 100;
@@ -5401,6 +5466,7 @@ function copySelectionToClipboard() {
       partOpacity: object.partOpacity
         ? JSON.parse(JSON.stringify(object.partOpacity))
         : undefined,
+      light: object.light ? { ...object.light } : undefined,
       faceCamera: { ...(object.faceCamera || {}) },
     }));
   return objectClipboard.length;
@@ -5427,6 +5493,7 @@ function pasteClipboardObjects() {
       partOpacity: source.partOpacity
         ? JSON.parse(JSON.stringify(source.partOpacity))
         : undefined,
+      light: source.light ? { ...source.light } : undefined,
       faceCamera: { ...(source.faceCamera || {}) },
       // A copy joins the same group, at the end of it.
       order: nextOrder(source.groupId || null),
@@ -5472,6 +5539,7 @@ function duplicateSelectedObjects() {
       partOpacity: source.partOpacity
         ? JSON.parse(JSON.stringify(source.partOpacity))
         : undefined,
+      light: source.light ? { ...source.light } : undefined,
       faceCamera: { ...(source.faceCamera || {}) },
       order: nextOrder(source.groupId || null),
       renderCacheMap: null,
@@ -7291,7 +7359,44 @@ function cameraTimelineMode() {
 }
 
 const TIMELINE_OBJECT_PROPERTIES = ['position', 'rotation', 'scale', 'opacity', 'visible'];
+const TIMELINE_LIGHT_PROPERTIES = ['position', 'rotation', 'color', 'intensity'];
 const TIMELINE_CAMERA_PROPERTIES = ['position', 'rotation', 'target', 'fov', 'warp', 'orthoHeight'];
+const TIMELINE_PROPERTY_LABELS = {
+  position: 'Position',
+  rotation: 'Rotation',
+  scale: 'Scale',
+  opacity: 'Opacity',
+  visible: 'Visible',
+  target: 'Target',
+  fov: 'FOV',
+  warp: 'Warp',
+  orthoHeight: 'Ortho height',
+  color: 'Color',
+  intensity: 'Brightness',
+};
+
+function timelinePropertiesForSelection() {
+  if (cameraTimelineMode()) return TIMELINE_CAMERA_PROPERTIES;
+  const object = selectedObject();
+  return object?.kind === 'light' ? TIMELINE_LIGHT_PROPERTIES : TIMELINE_OBJECT_PROPERTIES;
+}
+
+function timelinePropertyLabel(property) {
+  return TIMELINE_PROPERTY_LABELS[property]
+    || (String(property || '').charAt(0).toUpperCase() + String(property || '').slice(1));
+}
+
+function authoredObjectTimelineValue(object, property) {
+  if (property === 'color') {
+    return normalizeLightHexColor(object?.light?.color, '#ffffff');
+  }
+  if (property === 'intensity') {
+    return object?.kind === 'light'
+      ? Math.max(0, Number(object.light?.intensity) || 0)
+      : 0;
+  }
+  return [0, 0, 0];
+}
 
 function selectedTimelineClip() {
   if (cameraTimelineMode()) return selectedCameraAnimationClip();
@@ -7325,17 +7430,36 @@ function refreshCameraTimelineInputs() {
   setTimelineValueInputs(property, authoredCameraTimelineValue(property));
 }
 
+function syncTimelineValueInputMode(property) {
+  const colorMode = property === 'color';
+  if (timelineValueColor) timelineValueColor.hidden = !colorMode;
+  timelineValueInputs.forEach((input) => {
+    if (input) input.hidden = colorMode;
+  });
+}
+
 function timelineValueFromInputs(property) {
+  if (property === 'color') return normalizeLightHexColor(timelineValueColor?.value, '#ffffff');
   const values = timelineValueInputs.map((input) => Number(input?.value) || 0);
   if (property === 'opacity') return Math.max(0, Math.min(1, values[0]));
   if (property === 'visible') return values[0] >= 0.5;
   if (property === 'warp') return Math.max(0, Math.min(1, values[0]));
+  if (property === 'intensity') return Math.max(0, values[0]);
   if (property === 'fov' || property === 'orthoHeight') return values[0];
   return values.slice(0, 3);
 }
 
 function setTimelineValueInputs(property, value) {
+  syncTimelineValueInputMode(property);
   if (!timelineValueInputs.length) return;
+  if (property === 'color') {
+    const color = normalizeLightHexColor(value, '#ffffff');
+    if (timelineValueColor) timelineValueColor.value = color;
+    if (timelineValueInputs[0]) timelineValueInputs[0].value = String(hexColorChannels(color)[0]);
+    if (timelineValueInputs[1]) timelineValueInputs[1].value = String(hexColorChannels(color)[1]);
+    if (timelineValueInputs[2]) timelineValueInputs[2].value = String(hexColorChannels(color)[2]);
+    return;
+  }
   if (Array.isArray(value)) {
     timelineValueInputs.forEach((input, index) => {
       if (input) input.value = String(Number(value[index]) || 0);
@@ -7413,7 +7537,8 @@ function timelineRepresentativeTime(clip) {
 }
 
 function timelineChannelsFor(property) {
-  return property === 'position' || property === 'rotation' || property === 'scale' || property === 'target' ? 3 : 1;
+  return property === 'position' || property === 'rotation' || property === 'scale'
+    || property === 'target' || property === 'color' ? 3 : 1;
 }
 
 function ensureTimelineTrack(clip, targetId, part, property) {
@@ -8752,17 +8877,19 @@ function syncTimelineUI() {
     }
   }
   if (timelinePropertySelect) {
-    const properties = cameraMode ? TIMELINE_CAMERA_PROPERTIES : TIMELINE_OBJECT_PROPERTIES;
+    const properties = timelinePropertiesForSelection();
     const previous = timelinePropertySelect.value || 'position';
     const existing = [...timelinePropertySelect.options].map((option) => option.value);
-    if (existing.join('|') !== properties.join('|')) {
+    const propertyKey = properties.join('|');
+    if (existing.join('|') !== propertyKey || timelinePropertySelect.dataset.properties !== propertyKey) {
       timelinePropertySelect.replaceChildren();
       for (const property of properties) {
         const option = document.createElement('option');
         option.value = property;
-        option.textContent = property.charAt(0).toUpperCase() + property.slice(1);
+        option.textContent = timelinePropertyLabel(property);
         timelinePropertySelect.appendChild(option);
       }
+      timelinePropertySelect.dataset.properties = propertyKey;
     }
     timelinePropertySelect.value = properties.includes(previous) ? previous : 'position';
     timelinePropertySelect.disabled = cameraMode ? false : !clip;
@@ -8793,6 +8920,14 @@ function syncTimelineUI() {
   } else if (cameraMode && timelinePropertySelect) {
     setTimelineValueInputs(timelinePropertySelect.value || 'position',
       authoredCameraTimelineValue(timelinePropertySelect.value || 'position'));
+  } else if (timelinePropertySelect) {
+    const property = timelinePropertySelect.value || 'position';
+    const object = selectedObject();
+    if (object?.kind === 'light') {
+      setTimelineValueInputs(property, authoredObjectTimelineValue(object, property));
+    } else {
+      syncTimelineValueInputMode(property);
+    }
   }
   syncTimelineEasingUI(selection);
   if (state.timelineStateName) {
@@ -9161,6 +9296,7 @@ function timelineChannelCount(track) {
 }
 
 function timelineChannelValue(track, value, channel) {
+  if (track.property === 'color') return hexColorChannels(value)[channel] || 0;
   if (timelineChannelCount(track) === 3) {
     return Array.isArray(value) ? Number(value[channel]) || 0 : 0;
   }
@@ -9178,6 +9314,9 @@ function timelineTrackDomain(track) {
   }
   if (track.property === 'opacity' || track.property === 'visible') {
     return { min: 0, max: 1, channels: 1 };
+  }
+  if (track.property === 'color') {
+    return { min: 0, max: 255, channels: 3 };
   }
   let min = values.length ? Math.min(...values) : 0;
   let max = values.length ? Math.max(...values) : 1;
@@ -9846,7 +9985,12 @@ function onTimelineGraphPointerMove(event) {
     if (track.property === 'opacity') value = Math.max(0, Math.min(1, value));
     else if (track.property === 'visible') value = value >= 0.5;
     else if (track.property === 'scale') value = Math.max(0.001, value);
-    if (drag.channels === 3) {
+    else if (track.property === 'intensity') value = Math.max(0, value);
+    if (track.property === 'color' && drag.channels === 3) {
+      const channels = hexColorChannels(drag.startValue);
+      channels[drag.channel] = Math.max(0, Math.min(255, Math.round(Number(value) || 0)));
+      key.value = rgbChannelsToHex(channels);
+    } else if (drag.channels === 3) {
       const values = Array.isArray(drag.startValue) ? drag.startValue.slice() : [0, 0, 0];
       values[drag.channel] = Number(value) || 0;
       key.value = values;
@@ -10011,9 +10155,15 @@ timelinePropertySelect?.addEventListener('change', () => {
     if (timelineDeleteKeyButton) timelineDeleteKeyButton.disabled = true;
     scheduleTimelineGraph();
   }
-  if (cameraTimelineMode() && timelinePropertySelect) {
-    setTimelineValueInputs(timelinePropertySelect.value || 'position',
-      authoredCameraTimelineValue(timelinePropertySelect.value || 'position'));
+  if (timelinePropertySelect) {
+    const property = timelinePropertySelect.value || 'position';
+    if (cameraTimelineMode()) {
+      setTimelineValueInputs(property, authoredCameraTimelineValue(property));
+    } else {
+      const object = selectedObject();
+      if (object?.kind === 'light') setTimelineValueInputs(property, authoredObjectTimelineValue(object, property));
+      else syncTimelineValueInputMode(property);
+    }
   }
 });
 timelinePartSelect?.addEventListener('change', () => {
@@ -10064,6 +10214,31 @@ timelineValueInputs.forEach((input) => {
     }
   });
 });
+if (timelineValueColor) {
+  timelineValueColor.addEventListener('focus', () => {
+    ensureTimelineEditable();
+    pauseTimelinePreview();
+    timelineValueEditBefore = captureHistorySnapshot();
+  });
+  const applyColorValue = () => {
+    const selection = selectedTimelineKey();
+    if (!selection || selection.track.property !== 'color') return;
+    if ((timelinePropertySelect?.value || '') !== 'color') return;
+    if (selection.track.part) syncPartTrackPivot(selection.track);
+    selection.key.value = timelineValueFromInputs('color');
+    markProjectDirty();
+    applyTimelinePreview();
+    scheduleTimelineGraph();
+  };
+  timelineValueColor.addEventListener('input', applyColorValue);
+  timelineValueColor.addEventListener('change', () => {
+    applyColorValue();
+    if (timelineValueEditBefore) {
+      pushHistory(timelineValueEditBefore);
+      timelineValueEditBefore = null;
+    }
+  });
+}
 if (timelineGraphCanvas) {
   timelineGraphCanvas.addEventListener('pointerdown', onTimelineGraphPointerDown);
   timelineGraphCanvas.addEventListener('pointermove', onTimelineGraphPointerMove);
@@ -12359,6 +12534,257 @@ function snapSideAxis(object, normal) {
     worldPerLocal: length,
     world: column.map((value) => (value / length) * outward),
   };
+}
+
+function lightObjectInfo(object) {
+  if (!object || object.kind !== 'light') return null;
+  const matrix = objectDisplayMatrix(object);
+  const pose = decompose(matrix);
+  const settings = objectLightSettings(object);
+  return {
+    id: object.id,
+    name: object.name,
+    visible: object.visible !== false,
+    type: settings.type,
+    color: settings.color,
+    intensity: settings.intensity,
+    range: settings.range,
+    coneAngle: settings.coneAngle,
+    penumbra: settings.penumbra,
+    enabled: settings.enabled,
+    position: pose.position,
+    rotation: pose.rotation,
+    direction: lightObjectForward(matrix),
+    matrix: matrix.slice(),
+    authored: object.light ? { ...object.light } : null,
+  };
+}
+
+function defaultLightPlacement() {
+  const renderables = state.objects.filter((object) => object.kind !== 'light' && objectVisible(object));
+  if (!renderables.length) {
+    return { position: [180, 200, 180], target: [0, 40, 0] };
+  }
+  const bounds = objectsWorldBounds(renderables);
+  const center = bounds.center.slice();
+  const radius = Math.max(...bounds.size) * 0.5 || 100;
+  let eye = null;
+  if (state.lastCamera?.view) {
+    const inverse = M4.invert(state.lastCamera.view);
+    if (inverse) eye = positionOf(inverse);
+  }
+  const direction = eye
+    ? normalize3([eye[0] - center[0], eye[1] - center[1], eye[2] - center[2]], [0.55, 0.65, 0.55])
+    : [0.55, 0.65, 0.55];
+  // Place the light between the camera and the scene centre (not behind the
+  // camera) so its gizmo starts in view and the cone aims at the content.
+  const eyeDistance = eye ? Math.hypot(eye[0] - center[0], eye[1] - center[1], eye[2] - center[2]) : radius * 2.6;
+  const distance = Math.max(radius * 0.75, Math.min(radius * 2.1, eyeDistance * 0.58));
+  return {
+    position: [
+      center[0] + direction[0] * distance,
+      center[1] + direction[1] * distance + radius * 0.16,
+      center[2] + direction[2] * distance,
+    ],
+    target: center,
+  };
+}
+
+function addLightObject(options = {}) {
+  const historyBefore = captureHistorySnapshot(true);
+  const placement = defaultLightPlacement();
+  const position = Array.isArray(options.position) && options.position.length >= 3
+    ? options.position.slice(0, 3).map(Number)
+    : placement.position;
+  const target = Array.isArray(options.target) && options.target.length >= 3
+    ? options.target.slice(0, 3).map(Number)
+    : placement.target;
+  let matrix;
+  if (Array.isArray(options.matrix) && options.matrix.length === 16) {
+    matrix = options.matrix.map(Number);
+  } else if (Array.isArray(options.rotation) && options.rotation.length >= 3) {
+    matrix = M4.composeMatrix(position, options.rotation.slice(0, 3).map(Number), [1, 1, 1]);
+  } else {
+    matrix = lightAimMatrix(position, target);
+  }
+  const light = normalizeLightObjectLight({
+    ...defaultLightObjectLight(options.type || 'spot'),
+    ...(options.color != null ? { color: options.color } : {}),
+    ...(options.intensity != null ? { intensity: options.intensity } : {}),
+    ...(options.range != null ? { range: options.range } : {}),
+    ...(options.coneAngle != null ? { coneAngle: options.coneAngle } : {}),
+    ...(options.penumbra != null ? { penumbra: options.penumbra } : {}),
+    ...(options.enabled != null ? { enabled: options.enabled } : {}),
+  });
+  const object = {
+    id: `object${++state.objectSeq}`,
+    name: uniqueName(options.name || (light.type === 'point' ? 'Point Light' : light.type === 'directional' ? 'Sun Light' : 'Spot Light')),
+    path: 'primitive/light',
+    kind: 'light',
+    kindLabel: 'LIGHT',
+    doc: null,
+    scene: null,
+    renderScene: null,
+    size: [14, 14, 14],
+    matrix,
+    light,
+    renderPriority: 0,
+    opacity: 1,
+    faceCamera: { x: false, y: false, z: false, mode: 'active' },
+    visible: true,
+    groupId: null,
+    order: nextOrder(null),
+  };
+  const hadRenderables = state.objects.some((entry) => entry.kind !== 'light' && objectVisible(entry));
+  // Lighting is opt-in for old documents. Placing a light implies Rendered mode
+  // should show it, so enabling the master switch is part of the same undo step.
+  if (state.world?.lighting && !state.world.lighting.enabled) {
+    state.world.lighting.enabled = true;
+    syncWorldUI();
+    invalidateWorldCaches();
+  }
+  insertNewObject(object, { historyBefore, fit: false, select: true });
+  if (!hadRenderables) fitScene();
+  markProjectDirty();
+  syncTimelineUI();
+  requestRender(1);
+  return object;
+}
+
+function updateLightObject(id, patch = {}, { history = true } = {}) {
+  const object = state.objects.find((entry) => entry.id === id && entry.kind === 'light');
+  if (!object) return null;
+  const historyBefore = history ? captureHistorySnapshot() : null;
+  if (typeof patch.name === 'string' && patch.name.trim()) {
+    object.name = uniqueNameWithin(patch.name.trim(), object.id);
+  }
+  const lightPatch = {};
+  for (const key of ['type', 'color', 'intensity', 'range', 'coneAngle', 'penumbra', 'enabled']) {
+    if (patch[key] !== undefined) lightPatch[key] = patch[key];
+  }
+  if (Object.keys(lightPatch).length) {
+    object.light = normalizeLightObjectLight({ ...object.light, ...lightPatch }, object.light);
+  }
+  if (Array.isArray(patch.matrix) && patch.matrix.length === 16) {
+    object.matrix = patch.matrix.map(Number);
+  } else if (Array.isArray(patch.position) || Array.isArray(patch.rotation) || Array.isArray(patch.target)) {
+    const current = decompose(object.matrix);
+    const position = Array.isArray(patch.position) && patch.position.length >= 3
+      ? patch.position.slice(0, 3).map(Number)
+      : current.position;
+    let rotation = current.rotation;
+    if (Array.isArray(patch.rotation) && patch.rotation.length >= 3) {
+      rotation = patch.rotation.slice(0, 3).map(Number);
+    } else if (Array.isArray(patch.target) && patch.target.length >= 3) {
+      rotation = decompose(lightAimMatrix(position, patch.target.slice(0, 3).map(Number))).rotation;
+    }
+    object.matrix = M4.composeMatrix(position, rotation, [1, 1, 1]);
+  }
+  if (patch.visible != null) object.visible = patch.visible !== false;
+  if (patch.opacity != null && Number.isFinite(Number(patch.opacity))) {
+    object.opacity = clamp(Number(patch.opacity), 0, 1);
+  }
+  updateObjectList();
+  updateInspector();
+  syncTimelineUI();
+  if (historyBefore) pushHistory(historyBefore);
+  markProjectDirty();
+  requestRender(1);
+  return lightObjectInfo(object);
+}
+
+function removeLightObject(id) {
+  const index = state.objects.findIndex((entry) => entry.id === id && entry.kind === 'light');
+  if (index < 0) return false;
+  const historyBefore = captureHistorySnapshot();
+  const [removed] = state.objects.splice(index, 1);
+  pruneAttachmentsForTargets([{ kind: 'object', id }]);
+  state.selectedIds = state.selectedIds.filter((selectedId) => selectedId !== id);
+  if (state.selected?.kind === 'object' && state.selected.id === id) {
+    const last = state.selectedIds[state.selectedIds.length - 1];
+    state.selected = last ? { kind: 'object', id: last } : null;
+  }
+  state.selectedParts = (state.selectedParts || []).filter((entry) => entry.objectId !== id);
+  state.selectedPart = state.selectedParts[state.selectedParts.length - 1] || null;
+  updateObjectList();
+  updateSceneMeta();
+  updateInspector();
+  syncTimelineUI();
+  pushHistory(historyBefore);
+  markProjectDirty();
+  requestRender(1);
+  return Boolean(removed);
+}
+
+let lightEditHistory = null;
+
+function syncLightControls(object) {
+  const light = Boolean(object && object.kind === 'light');
+  if (lightRows) lightRows.hidden = !light;
+  if (!light) return;
+  const settings = objectLightSettings(object);
+  if (lightKindSelect) lightKindSelect.value = settings.type;
+  if (lightEnabledInput) lightEnabledInput.checked = settings.enabled;
+  if (lightColorInput) lightColorInput.value = settings.color;
+  if (lightColorHexInput) lightColorHexInput.value = settings.color;
+  if (lightIntensityRange) lightIntensityRange.value = String(settings.intensity);
+  if (lightIntensityInput) lightIntensityInput.value = String(Number(settings.intensity.toFixed(2)));
+  if (lightRangeRow) lightRangeRow.hidden = settings.type === 'directional';
+  if (lightRangeInput) lightRangeInput.value = String(Math.round(settings.range));
+  if (lightConeRow) lightConeRow.hidden = settings.type !== 'spot';
+  if (lightConeInput) lightConeInput.value = String(Math.round(settings.coneAngle));
+  if (lightPenumbraInput) lightPenumbraInput.value = String(Number(settings.penumbra.toFixed(2)));
+}
+
+/**
+ * Edit the selected light's settings. While a timeline key is previewed, color
+ * and brightness edits write that property's key at the playhead; shape fields
+ * (type/range/cone/penumbra/enabled) stay authored settings.
+ */
+function applyLightPatch(patch = {}, { commit = false } = {}) {
+  const object = selectedObject();
+  if (!object || object.kind !== 'light') return;
+  if (!lightEditHistory) lightEditHistory = captureHistorySnapshot();
+  const preview = previewEntry(object);
+  const keyEditing = Boolean(timelineEditingActive() && preview && selectedTimelineClip());
+  const clip = keyEditing ? selectedTimelineClip() : null;
+  const lightPatch = {};
+  if (patch.color !== undefined) {
+    const color = normalizeLightHexColor(patch.color, '');
+    if (keyEditing && color) {
+      setTimelineKeyValue(clip, object.id, null, 'color', state.timelineTime, color);
+    } else if (color) {
+      lightPatch.color = color;
+    }
+  }
+  if (patch.intensity !== undefined) {
+    const intensity = Math.max(0, Number(patch.intensity) || 0);
+    if (keyEditing) {
+      setTimelineKeyValue(clip, object.id, null, 'intensity', state.timelineTime, intensity);
+    } else {
+      lightPatch.intensity = intensity;
+    }
+  }
+  for (const key of ['type', 'range', 'coneAngle', 'penumbra', 'enabled']) {
+    if (patch[key] !== undefined) lightPatch[key] = patch[key];
+  }
+  if (Object.keys(lightPatch).length) {
+    object.light = normalizeLightObjectLight({ ...object.light, ...lightPatch }, object.light);
+  }
+  if (patch.visible !== undefined) object.visible = patch.visible !== false;
+  if (keyEditing) applyTimelinePreview();
+  else requestRender(1);
+  updateObjectList();
+  syncLightControls(object);
+  markProjectDirty();
+  if (commit) {
+    if (lightEditHistory) {
+      pushHistory(lightEditHistory);
+      lightEditHistory = null;
+    }
+    updateInspector();
+    if (keyEditing) syncTimelineUI();
+  }
 }
 
 function addCubePrimitive() {
@@ -15177,6 +15603,11 @@ function updateObjectList() {
     hit.className = 'row-hit';
     const swatch = document.createElement('span');
     swatch.className = 'swatch';
+    if (object.kind === 'light') {
+      const lightSettings = objectLightSettings(object);
+      swatch.style.background = lightSettings.color;
+      swatch.style.boxShadow = `0 0 6px ${lightRgba(lightSettings.color, 0.7)}`;
+    }
     const name = document.createElement('span');
     name.className = 'key';
     name.textContent = object.name;
@@ -15537,8 +15968,9 @@ function updateInspector() {
   posInputs.forEach((input, index) => { input.value = roundText(parts.position[index]); });
   rotInputs.forEach((input, index) => { input.value = roundText(parts.rotation[index]); });
   scaleInputs.forEach((input, index) => { input.value = roundText(parts.scale[index]); });
-  scaleRow.hidden = camera;
-  opacityRow.hidden = camera;
+  const light = Boolean(object && object.kind === 'light');
+  scaleRow.hidden = camera || light;
+  opacityRow.hidden = camera || light;
   let opacityValue = object ? objectRenderOpacity(object) : 1;
   if (object && selectedPart) {
     opacityValue = authoredPartOpacity(object)[selectedPart] ?? 1;
@@ -15551,8 +15983,23 @@ function updateInspector() {
   const opacityPercent = Math.round(clamp(Number(opacityValue), 0, 1) * 100);
   opacityRange.value = String(opacityPercent);
   opacityInput.value = String(opacityPercent);
-  priorityRow.hidden = camera;
+  priorityRow.hidden = camera || light;
   priorityInput.value = String(object ? (object.renderPriority || 0) : 0);
+  if (lightRows) lightRows.hidden = !light;
+  if (light) {
+    const settings = objectLightSettings(object);
+    if (lightKindSelect) lightKindSelect.value = settings.type;
+    if (lightEnabledInput) lightEnabledInput.checked = settings.enabled;
+    if (lightColorInput) lightColorInput.value = settings.color;
+    if (lightColorHexInput) lightColorHexInput.value = settings.color;
+    if (lightIntensityRange) lightIntensityRange.value = String(settings.intensity);
+    if (lightIntensityInput) lightIntensityInput.value = String(Number(settings.intensity.toFixed(2)));
+    if (lightRangeRow) lightRangeRow.hidden = settings.type === 'directional';
+    if (lightRangeInput) lightRangeInput.value = String(Math.round(settings.range));
+    if (lightConeRow) lightConeRow.hidden = settings.type !== 'spot';
+    if (lightConeInput) lightConeInput.value = String(Math.round(settings.coneAngle));
+    if (lightPenumbraInput) lightPenumbraInput.value = String(Number(settings.penumbra.toFixed(2)));
+  }
   if (voxelEditRow) voxelEditRow.hidden = !object || object.kind !== 'voxel';
   if (voxelOutlineRow) voxelOutlineRow.hidden = !object || object.kind !== 'voxel';
   syncVoxelOutlineControls();
@@ -15567,8 +16014,8 @@ function updateInspector() {
     sideSolidColorInput.value = normalizeHexColour(object.sideSolidColor) || EXTRUSION_SIDE_FILL;
   }
   syncMapMaterialUI(object, camera);
-  faceCameraRow.hidden = camera;
-  faceCameraModeRow.hidden = camera;
+  faceCameraRow.hidden = camera || light;
+  faceCameraModeRow.hidden = camera || light;
   const face = (object && object.faceCamera) || {};
   faceAxisButtons.forEach((button) => {
     button.setAttribute('aria-pressed', String(Boolean(face[button.dataset.axis])));
@@ -16390,6 +16837,7 @@ function sceneEntriesForCamera(camera, { outlines = true } = {}) {
   return state.objects
     .filter(objectVisible)
     .filter((object) => !studioId || object.id === studioId)
+    .filter((object) => object.kind !== 'light')
     .flatMap((object) => {
       if (object.kind === 'svg' && object.doc) {
         // The retained part-layer plan draws each part quad directly and never
@@ -18061,6 +18509,7 @@ function paint() {
   if (!rendered) {
     if (!playing) drawCollisionOverlays(camera, region);
     drawCameraObjects(camera, region);
+    drawLightObjects(camera, region);
     drawSelection(camera, region);
   }
   drawKeyframeOverlay(camera, region);
@@ -18082,6 +18531,7 @@ function paint() {
     selectionOutlines: !rendered,
     outlinesXray: state.xrayOutlines !== false,
     cameraObjects: !rendered,
+    lightObjects: !rendered,
     collisionOverlays: !rendered && !playing,
     animationPaths: Boolean(state.keyframeOverlayDebug),
   };
@@ -18354,7 +18804,7 @@ async function createGpuExportSession({ style = 'editor', width, height, camera 
     for (const object of visible) {
       // Cube material meshes and voxels use the mesh path and need no
       // prepared document texture.
-      if (object.kind === 'voxel') continue;
+      if (object.kind === 'voxel' || object.kind === 'light') continue;
       if (object.kind === 'cube' && object.materialId) continue;
       object.animationPadding = animationPaddingFor(object);
       const prepared = await renderer.prepareObject(object, renderMode, { padding: object.animationPadding });
@@ -18704,16 +19154,22 @@ async function exportAnimatedScene(options) {
     const sampleFrame = (time) => {
       if (motion.mode === 'clip') {
         const sample = sampleClip(motion.clip, time);
-        const tracks = sample.objects.get(clipObject.id) || null;
-        const parts = objectPartPlaces(sample, clipObject.id, (part) => partPivotForTrack(clipObject, part));
-        const matrix = applyObjectTracks(clipObject.matrix, tracks);
-        const opacity = animationOpacity(tracks, clipObject.opacity ?? 1);
-        const visible = animationVisible(clipObject.visible !== false);
-        const partStates = objectPartStates(sample, clipObject.id);
-        state.exportOverride = {
-          exclusive: false,
-          entries: new Map([[clipObject.id, { matrix, parts, partStates, opacity, visible }]]),
-        };
+        const entries = new Map();
+        const targetIds = new Set((motion.clip.tracks || [])
+          .map((track) => track.target)
+          .filter(Boolean));
+        for (const targetId of targetIds) {
+          const target = state.objects.find((object) => object.id === targetId);
+          if (!target) continue;
+          const tracks = sample.objects.get(targetId) || null;
+          const parts = objectPartPlaces(sample, targetId, (part) => partPivotForTrack(target, part));
+          const matrix = applyObjectTracks(target.matrix, tracks);
+          const opacity = animationOpacity(tracks, target.opacity ?? 1);
+          const visible = animationVisible(tracks, target.visible !== false);
+          const partStates = objectPartStates(sample, targetId);
+          entries.set(targetId, { matrix, parts, partStates, opacity, visible, tracks });
+        }
+        state.exportOverride = { exclusive: false, entries };
         return null;
       }
       if (motion.mode === 'camera' || motion.mode === 'daynight') {
@@ -18734,6 +19190,7 @@ async function exportAnimatedScene(options) {
           partStates: entity.animation?.partStates || null,
           opacity: entity.opacity,
           visible: entity.visible !== false,
+          tracks: entity.animation?.tracks || null,
           animation: entity.animation || null,
         });
       }
@@ -20467,6 +20924,7 @@ function worldPointOccluded(point, camera, entries) {
 function drawPageOutlines(camera, region) {
   const occlusionEntries = state.xrayOutlines === false ? sceneEntriesForCamera(camera) : null;
   for (const object of visibleObjects()) {
+    if (object.kind === 'light') continue;
     if (occlusionEntries && outlineOccluded(object, camera, occlusionEntries)) continue;
     const corners = objectCorners(object, camera)
       .map((point) => projectWorld(point, M4.identity(), camera))
@@ -20663,6 +21121,173 @@ function cameraAtClientPoint(clientX, clientY) {
     if (distance >= hitRadius) continue;
     if (!best || distance < best.distance || (distance === best.distance && record.id === state.activeCameraId)) {
       best = { record, distance };
+    }
+  }
+  return best?.record || null;
+}
+
+function lightRgba(value, alpha = 1) {
+  const [r, g, b] = hexColorChannels(value);
+  return `rgba(${r},${g},${b},${Math.max(0, Math.min(1, alpha))})`;
+}
+
+/**
+ * Editor-only light gizmos: a sun/bulb icon at the light position, a camera-like
+ * forward arrow (local +Z) for directional/spot lights and a cone for spots.
+ * Scene lighting itself comes from collectSceneLightSpecs().
+ */
+function drawLightObjects(camera, region) {
+  const selectedId = state.selected?.kind === 'object' ? state.selected.id : null;
+  const selectedSet = new Set(state.selectedIds || []);
+  const ordered = state.objects
+    .filter((object) => object.kind === 'light' && objectVisible(object))
+    .sort((a, b) => Number(a.id === selectedId) - Number(b.id === selectedId));
+  const debug = [];
+  for (const object of ordered) {
+    const matrix = objectDisplayMatrix(object, camera);
+    const settings = objectLightSettings(object);
+    const position = positionOf(matrix);
+    const forward = lightObjectForward(matrix);
+    const projected = projectWorld(position, M4.identity(), camera);
+    const screen = projected ? toScreen(projected, region, camera) : null;
+    const selected = selectedSet.has(object.id) || selectedId === object.id;
+    const entry = {
+      id: object.id,
+      name: object.name,
+      type: settings.type,
+      color: settings.color,
+      intensity: settings.intensity,
+      visible: settings.enabled,
+      position: position.slice(),
+      direction: forward.slice(),
+      screen: screen && Number.isFinite(screen[0]) && Number.isFinite(screen[1])
+        ? [Math.round(screen[0] * 10) / 10, Math.round(screen[1] * 10) / 10]
+        : null,
+      selected,
+    };
+    debug.push(entry);
+    if (!entry.screen) continue;
+    const [sx, sy] = entry.screen;
+    const dim = settings.enabled ? 1 : 0.35;
+    const length = Math.max(24, Math.min(130, (state.sceneRadius || 100) * 0.24)) * (selected ? 1.12 : 1);
+    ctx2d.save();
+    ctx2d.lineCap = 'round';
+    if (settings.type === 'spot' && settings.enabled && settings.intensity > 0) {
+      const half = length * Math.tan((settings.coneAngle * Math.PI) / 180) * 0.65;
+      const right = normalize3([matrix[0], matrix[1], matrix[2]], [1, 0, 0]);
+      const up = normalize3([matrix[4], matrix[5], matrix[6]], [0, 1, 0]);
+      const ring = [];
+      for (let index = 0; index < 12; index += 1) {
+        const angle = (index / 12) * Math.PI * 2;
+        const world = [
+          position[0] + forward[0] * length + right[0] * Math.cos(angle) * half + up[0] * Math.sin(angle) * half,
+          position[1] + forward[1] * length + right[1] * Math.cos(angle) * half + up[1] * Math.sin(angle) * half,
+          position[2] + forward[2] * length + right[2] * Math.cos(angle) * half + up[2] * Math.sin(angle) * half,
+        ];
+        const point = projectWorld(world, M4.identity(), camera);
+        if (point) ring.push(toScreen(point, region, camera));
+      }
+      if (ring.length >= 3) {
+        ctx2d.beginPath();
+        ctx2d.moveTo(sx, sy);
+        for (const point of ring) ctx2d.lineTo(point[0], point[1]);
+        ctx2d.closePath();
+        ctx2d.fillStyle = lightRgba(settings.color, 0.06 * Math.min(2.5, settings.intensity));
+        ctx2d.fill();
+        ctx2d.strokeStyle = lightRgba(settings.color, selected ? 0.55 : 0.26);
+        ctx2d.lineWidth = selected ? 1.25 : 1;
+        ctx2d.stroke();
+      }
+    }
+    if (settings.type !== 'point') {
+      const tipWorld = [
+        position[0] + forward[0] * length,
+        position[1] + forward[1] * length,
+        position[2] + forward[2] * length,
+      ];
+      const tip = projectWorld(tipWorld, M4.identity(), camera);
+      if (tip) {
+        const tx = toScreen(tip, region, camera)[0];
+        const ty = toScreen(tip, region, camera)[1];
+        const dx = tx - sx;
+        const dy = ty - sy;
+        const span = Math.hypot(dx, dy) || 1;
+        const ux = dx / span;
+        const uy = dy / span;
+        ctx2d.strokeStyle = lightRgba(settings.color, selected ? 0.95 : 0.62);
+        ctx2d.lineWidth = selected ? 1.8 : 1.25;
+        ctx2d.beginPath();
+        ctx2d.moveTo(sx, sy);
+        ctx2d.lineTo(tx, ty);
+        ctx2d.stroke();
+        const head = Math.max(5, Math.min(9, span * 0.16));
+        ctx2d.beginPath();
+        ctx2d.moveTo(tx, ty);
+        ctx2d.lineTo(tx - ux * head - uy * head * 0.55, ty - uy * head + ux * head * 0.55);
+        ctx2d.lineTo(tx - ux * head + uy * head * 0.55, ty - uy * head - ux * head * 0.55);
+        ctx2d.closePath();
+        ctx2d.fillStyle = lightRgba(settings.color, selected ? 0.95 : 0.62);
+        ctx2d.fill();
+      }
+    }
+    const radius = selected ? 8 : 6.5;
+    if (settings.type === 'point') {
+      ctx2d.strokeStyle = lightRgba(settings.color, (selected ? 0.9 : 0.55) * dim);
+      ctx2d.lineWidth = 1;
+      for (let index = 0; index < 8; index += 1) {
+        const angle = (index / 8) * Math.PI * 2;
+        ctx2d.beginPath();
+        ctx2d.moveTo(sx + Math.cos(angle) * (radius + 2), sy + Math.sin(angle) * (radius + 2));
+        ctx2d.lineTo(sx + Math.cos(angle) * (radius + 6), sy + Math.sin(angle) * (radius + 6));
+        ctx2d.stroke();
+      }
+    }
+    ctx2d.beginPath();
+    ctx2d.arc(sx, sy, radius, 0, Math.PI * 2);
+    ctx2d.fillStyle = lightRgba(settings.color, 0.3 * dim);
+    ctx2d.fill();
+    ctx2d.lineWidth = selected ? 2.1 : 1.4;
+    ctx2d.strokeStyle = selected ? '#ffffff' : lightRgba(settings.color, 0.96 * dim);
+    ctx2d.stroke();
+    ctx2d.beginPath();
+    ctx2d.arc(sx, sy, radius * 0.34, 0, Math.PI * 2);
+    ctx2d.fillStyle = lightRgba(settings.color, 0.96 * dim);
+    ctx2d.fill();
+    if (selected) {
+      ctx2d.strokeStyle = '#5b8cff';
+      ctx2d.lineWidth = 1.4;
+      ctx2d.beginPath();
+      ctx2d.arc(sx, sy, radius + 5, 0, Math.PI * 2);
+      ctx2d.stroke();
+      ctx2d.fillStyle = 'rgba(210,220,255,0.94)';
+      ctx2d.font = '10px ui-sans-serif, system-ui, sans-serif';
+      ctx2d.fillText(object.name || 'Light', sx + radius + 8, sy - radius - 4);
+    }
+    ctx2d.restore();
+  }
+  state.lightDebug = debug;
+}
+
+function lightAtClientPoint(clientX, clientY) {
+  if (!state.lastCamera || !state.lastRegion) return null;
+  const rect = canvas.getBoundingClientRect();
+  const scale = canvasCssScale();
+  const cssX = (clientX - rect.left) * scale.x;
+  const cssY = (clientY - rect.top) * scale.y;
+  const camera = state.lastCamera;
+  const region = state.lastRegion;
+  const hitRadius = 16 * Math.max(scale.x, scale.y);
+  let best = null;
+  for (const object of state.objects) {
+    if (object.kind !== 'light' || !objectVisible(object)) continue;
+    const matrix = objectDisplayMatrix(object, camera);
+    const point = projectWorld(positionOf(matrix), M4.identity(), camera);
+    if (!point) continue;
+    const screen = toScreen(point, region, camera);
+    const distance = Math.hypot(screen[0] - cssX, screen[1] - cssY);
+    if (distance >= hitRadius) continue;
+    if (!best || distance < best.distance || (distance === best.distance && object.id === state.selected?.id)) {
+      best = { record: object, distance };
     }
   }
   return best?.record || null;
@@ -21210,6 +21835,7 @@ function drawKeyframeOverlay(camera, region) {
 function drawSelection(camera, region) {
   const occlusionEntries = state.xrayOutlines === false ? sceneEntriesForCamera(camera) : null;
   const objects = selectedObjects().filter(objectVisible)
+    .filter((object) => object.kind !== 'light')
     .filter((object) => !outlineOccluded(object, camera, occlusionEntries));
   const primary = selectedObject();
   const partEntries = partSelectionEntries();
@@ -21321,6 +21947,7 @@ function niceStep(raw) {
 function pickByBounds(camera, renderX, renderY) {
   let best = null;
   for (const object of visibleObjects()) {
+    if (object.kind === 'light') continue;
     if (object.kind === 'voxel' && object.voxel) {
       const ray = camera.rayFromScreen(renderX, renderY);
       const inverseView = M4.invert(camera.view);
@@ -21781,6 +22408,11 @@ async function pickAt(event) {
     selectCamera({ additive, id: cameraHit.id });
     return;
   }
+  const lightHit = lightAtClientPoint(event.clientX, event.clientY);
+  if (lightHit) {
+    selectObject(lightHit.id, { additive });
+    return;
+  }
 
   const renderX = ((cssX - region.x) * state.last.width) / region.w;
   const renderY = ((cssY - region.y) * state.last.height) / region.h;
@@ -21901,6 +22533,8 @@ async function objectIdAtClientPoint(clientX, clientY) {
   }
   const camera = state.lastCamera;
   if (cameraAtClientPoint(clientX, clientY)) return null;
+  const lightHit = lightAtClientPoint(clientX, clientY);
+  if (lightHit) return lightHit.id;
   const renderX = ((cssX - region.x) * state.last.width) / region.w;
   const renderY = ((cssY - region.y) * state.last.height) / region.h;
   if (!state.pickThroughTransparent) {
@@ -24209,6 +24843,11 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
     if (terrain) base.terrain = terrain;
   }
   if (kind === 'voxel' && entry.voxel) base.voxel = entry.voxel;
+  if (kind === 'light') {
+    base.light = normalizeLightObjectLight(entry.light || entry);
+    base.size = [14, 14, 14];
+    base.kindLabel = 'LIGHT';
+  }
 
   let asset = null;
   if (entry.asset) {
@@ -24364,6 +25003,11 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
     base.size = Array.isArray(entry.size) ? entry.size.slice(0, 3) : volumeSize(entry.voxel);
     base.path = 'primitive/voxel';
     base.kindLabel = 'VOXEL';
+  } else if (kind === 'light') {
+    base.doc = null;
+    base.scene = null;
+    base.renderScene = null;
+    base.path = 'primitive/light';
   } else {
     throw new Error(`unknown object kind: ${kind}`);
   }
@@ -26069,6 +26713,11 @@ canvas.addEventListener('contextmenu', (event) => {
     showCameraContextMenu(syntheticEvent, cameraHit, { worldView: true });
     return;
   }
+  const lightHit = lightAtClientPoint(clientX, clientY);
+  if (lightHit) {
+    showObjectContextMenu(syntheticEvent, lightHit, { worldView: true });
+    return;
+  }
   objectIdAtClientPoint(clientX, clientY).then((objectId) => {
     const object = objectId ? state.objects.find((entry) => entry.id === objectId) || null : null;
     showObjectContextMenu(syntheticEvent, object, { worldView: true });
@@ -27364,6 +28013,37 @@ window.__scene3d = {
       })),
     };
   },
+  addLight(options = {}) {
+    const object = addLightObject(options);
+    return lightObjectInfo(object);
+  },
+  updateLight(id, patch = {}) {
+    return updateLightObject(id, patch);
+  },
+  removeLight(id) {
+    return removeLightObject(id);
+  },
+  lightObjects() {
+    return state.objects.filter((object) => object.kind === 'light').map(lightObjectInfo);
+  },
+  lightingFrame() {
+    const frame = currentLightingFrame({ rendered: true });
+    return {
+      enabled: Boolean(frame?.enabled),
+      exposure: Number(frame?.exposure ?? 1),
+      ambient: Array.isArray(frame?.ambient) ? frame.ambient.slice() : null,
+      lights: (frame?.lights || []).map((light) => ({
+        kind: light.kind,
+        source: light.source,
+        color: light.color.slice(),
+        position: light.position.slice(),
+        direction: light.direction.slice(),
+        range: light.range,
+        cosOuter: light.cosOuter,
+        cosInner: light.cosInner,
+      })),
+    };
+  },
   addCamera(options = {}) {
     const historyBefore = captureHistorySnapshot();
     const record = addCameraRecord({ ...options, activate: true });
@@ -28244,6 +28924,7 @@ window.__scene3d = {
         ? state.attachments.map((entry) => JSON.parse(JSON.stringify(entry)))
         : [],
       cameraDebug: state.cameraDebug || [],
+      lightDebug: state.lightDebug || [],
       cameraFitInfo: state.cameraFitInfo,
       renderCount: state.renderCount || 0,
       continuousRender: state.continuousRender,
@@ -28385,6 +29066,59 @@ addCameraButton?.addEventListener('click', () => {
   pushHistory(historyBefore);
   markProjectDirty();
   requestRender(1);
+});
+addLightButton?.addEventListener('click', () => {
+  addLightObject({ type: 'spot' });
+});
+lightKindSelect?.addEventListener('change', () => {
+  applyLightPatch({ type: lightKindSelect.value }, { commit: true });
+});
+lightColorInput?.addEventListener('input', () => {
+  if (lightColorHexInput) lightColorHexInput.value = lightColorInput.value;
+  applyLightPatch({ color: lightColorInput.value });
+});
+lightColorInput?.addEventListener('change', () => {
+  applyLightPatch({ color: lightColorInput.value }, { commit: true });
+});
+lightColorHexInput?.addEventListener('input', () => {
+  const color = normalizeLightHexColor(lightColorHexInput.value, '');
+  if (!color) return;
+  if (lightColorInput) lightColorInput.value = color;
+  applyLightPatch({ color });
+});
+lightColorHexInput?.addEventListener('change', () => {
+  const color = normalizeLightHexColor(lightColorHexInput.value, '');
+  if (!color) {
+    syncLightControls(selectedObject());
+    return;
+  }
+  lightColorHexInput.value = color;
+  if (lightColorInput) lightColorInput.value = color;
+  applyLightPatch({ color }, { commit: true });
+});
+lightIntensityRange?.addEventListener('input', () => {
+  if (lightIntensityInput) lightIntensityInput.value = lightIntensityRange.value;
+  applyLightPatch({ intensity: Number(lightIntensityRange.value) });
+});
+lightIntensityRange?.addEventListener('change', () => {
+  applyLightPatch({ intensity: Number(lightIntensityRange.value) }, { commit: true });
+});
+lightIntensityInput?.addEventListener('change', () => {
+  const intensity = Math.max(0, Number(lightIntensityInput.value) || 0);
+  if (lightIntensityRange) lightIntensityRange.value = String(intensity);
+  applyLightPatch({ intensity }, { commit: true });
+});
+lightRangeInput?.addEventListener('change', () => {
+  applyLightPatch({ range: Number(lightRangeInput.value) }, { commit: true });
+});
+lightConeInput?.addEventListener('change', () => {
+  applyLightPatch({ coneAngle: Number(lightConeInput.value) }, { commit: true });
+});
+lightPenumbraInput?.addEventListener('change', () => {
+  applyLightPatch({ penumbra: Number(lightPenumbraInput.value) }, { commit: true });
+});
+lightEnabledInput?.addEventListener('change', () => {
+  applyLightPatch({ enabled: lightEnabledInput.checked }, { commit: true });
 });
 cameraClipSelect?.addEventListener('change', () => {
   const id = cameraClipSelect.value || null;

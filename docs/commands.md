@@ -23,6 +23,7 @@ node tools/camera-shot-check.mjs                # reveal camera shots, preview, 
 node tools/timeline-event-check.mjs             # timeline events, loop firing, stacked instant lane
 node tools/clip-check.mjs                      # crossing planes must flip per pixel
 node tools/depth-check.mjs                     # priority-0 depth occlusion, floor/railing/player
+node tools/light-object-check.mjs              # light objects: placement, direction, color/brightness animation, export
 node tools/pick-check.mjs                      # rendered-pixel picking, groups, scene names
 node tools/extrude-check.mjs                   # vector/face extrusion, history, project round-trip
 node tools/project-check.mjs                   # scene save/load/bundle/HTTP round-trip

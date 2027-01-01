@@ -403,6 +403,21 @@ Objects with any AABB corner behind the near plane, or requiring more than the
 not the viewport, and records one undo step. `window.__scene3d.fitCameraToSelection({
 aim, distance, margin })` exposes the same operation.
 
+### Light objects
+
+The scene header's **+ Light** button adds a selected Spot light object aimed at
+the scene from between the camera and the scene centre. Lights are regular
+outliner objects (`LIGHT`) with an inspector for Type (Point/Spot/Directional),
+Color, Brightness, Range, Cone/penumbra and Enabled; their Rotation follows the
+camera's local +Z convention, so Rotation inputs and the R modal turn the beam.
+The editor overlay draws a bulb marker, arrow and spot cone, and viewport
+clicking selects the light. Timeline clips targeting a light expose Position,
+Rotation, Color and Brightness tracks (hex colour interpolation and a colour
+picker in the timeline panel); inspector edits during preview write keys at the
+playhead. `window.__scene3d.addLight/updateLight/removeLight/lightObjects/
+lightingFrame` provide scripted setup. See `docs/lighting-materials.md` for the
+rendering and animation pipeline details.
+
 ### Attachments and third-person follow camera
 
 `attachments` is an optional scene-document section. An attachment has one child

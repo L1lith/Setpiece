@@ -403,3 +403,37 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      FPS to ~4 FPS on this SwiftShader host, while hardware renders stay at
      full resolution because the first fast frames never enter adaptation.
      `--` pack archive and scratch files remain under ignored `out/`.
+
+259. **Scene light objects are placeable, camera-style lights with animated
+     colour, position and brightness.** A light is a regular scene object
+     (`kind: 'light'`) stored in `doc.objects` with settings normalized by
+     `engine/src/light-objects.js` (`type`: point/spot/directional, `color`,
+     `intensity` brightness, `range`, `coneAngle`, `penumbra`, `enabled`).
+     Its matrix places it and its local +Z axis (the camera object's forward)
+     is the direction it shines; `lightAimMatrix` aims a new light at the scene
+     centre from a point between the camera and the scene bounds, and Rotation /
+     G-R / `lightAimMatrix` keep direction controls camera-like. Spot and
+     directional light objects feed `prepareLighting` through `extraLights` in
+     the editor (`collectSceneLightSpecs`), static `runtime/runtime.js` and
+     `integrations/lilis/renderer.js`; directional specs flip forward into the
+     shared surface-to-light convention. The editor **+ Light** button places a
+     selected Spot light and enables world Lighting when it was off; the
+     inspector edits Type, Color (swatch + hex), Brightness, Range, Cone
+     length/penumbra and Enabled while hiding irrelevant scale/opacity/priority/
+     face-camera rows. Editor-only overlay gizmos draw a bulb/sun marker, a
+     directional arrow and a spot cone, and clicking the gizmo selects the
+     light; the outliner shows LIGHT with a light-coloured swatch. Timeline
+     properties for lights are Position, Rotation, Color and Brightness (hex
+     colours interpolate channel-wise in `lerpValue`, 3-channel graph curves,
+     colour picker in the timeline side panel); editing colour/brightness/
+     position/rotation in the inspector while a timeline key is previewed
+     writes keys at the playhead. Animated clip export now samples every track
+     target, not just the first, so light tracks export with the scene, and
+     `addLight`/`updateLight`/`removeLight`/`lightObjects`/`lightingFrame` are
+     exposed on `window.__scene3d`. `tools/light-object-check.mjs` (44
+     assertions) covers normalization, aim/direction, colour/brightness
+     interpolation, schema and bundle round-trips, placement/UI/picking,
+     rendered red-vs-off/blue pixel changes, timeline UI keys and preview
+     sampling, inspector key writing, animated png-sequence export and
+     persistence; screenshots are `out/light-object-check/light-editor.png`,
+     `light-timeline.png`, `light-rendered-red.png` and `light-rendered-dark.png`.

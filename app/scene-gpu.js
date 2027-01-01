@@ -30,6 +30,7 @@ function objectKey(object, style) {
 }
 
 function unsupportedReason(object, style) {
+  if (object?.kind === 'light') return null;
   if (!object?.doc) return 'no-document';
   if (object.kind === 'cube' || object.faces) return 'cube';
   if (style === 'rendered' && (

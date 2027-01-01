@@ -218,6 +218,7 @@ export function captureHistorySnapshot(state, includeView = false) {
       partOpacity: object.partOpacity
         ? JSON.parse(JSON.stringify(object.partOpacity))
         : undefined,
+      light: object.light ? { ...object.light } : undefined,
       faceCamera: { ...(object.faceCamera || { x: false, y: false, z: false, mode: 'active' }) },
     })),
     camera: cloneCameraState(state),
@@ -271,6 +272,7 @@ export function historySnapshotKey(snapshot) {
         object.kind === 'voxel'
           ? `${object.boundaryMode || 'inside'}|${object.boundaryWallsFirst === true ? 1 : 0}|${object.autoGrow === false ? 0 : 1}|${(object.minDimensions || [1, 1, 1]).join(',')}|${(object.boundsAnchors || ['center', 'center', 'center']).join(',')}|${object.infiniteWalls === false ? 0 : 1}|${minecraftRulesKey(object.minecraftRules)}|${object.terrain ? JSON.stringify(object.terrain) : ''}|${object.voxel ? voxelVolumeDigest(object.voxel) : ''}`
           : null,
+        object.kind === 'light' ? JSON.stringify(object.light || null) : null,
         object.partTransforms
           ? Object.entries(object.partTransforms)
             .sort(([a], [b]) => a.localeCompare(b))

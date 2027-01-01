@@ -23,6 +23,7 @@ import {
 } from '../engine/src/hdr.js';
 import { defaultWorldSection, normalizeOptionalSections } from '../engine/src/scene-schema.js';
 import { prepareLighting } from '../engine/src/lighting.js';
+import { sceneLightSpecs } from '../engine/src/light-objects.js';
 import { createWebGPUBackend } from '../backends/webgpu/backend.js';
 
 const canvas = document.getElementById('stage');
@@ -174,6 +175,7 @@ async function createSceneResources(doc, baseUrl, backend) {
 
   for (const entry of doc.objects || []) {
     if (!objectVisible(entry, objectChains)) continue;
+    if (entry.kind === 'light') continue;
     if (entry.kind === 'cube') {
       skipped += 1;
       continue;
@@ -355,8 +357,12 @@ function render() {
   const started = performance.now();
   resizeIfNeeded();
   const view = viewMatrix();
+  const chains = groupChains(scene?.groups || []);
+  const extraLights = sceneLightSpecs(scene?.objects || [], {
+    visible: (entry) => objectVisible(entry, chains),
+  });
   const lighting = world?.lighting?.enabled
-    ? prepareLighting(world, worldEnvironment, { envSH: worldEnvSH })
+    ? prepareLighting(world, worldEnvironment, { envSH: worldEnvSH, extraLights })
     : null;
   const rendered = backend.render({
     objects: orderedObjects(view),

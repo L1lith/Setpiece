@@ -60,6 +60,7 @@ function matrixTo2x3(matrix) {
 }
 
 function unsupportedReason(object, style) {
+  if (object?.kind === 'light') return null;
   if (object?.kind === 'voxel') return object.voxel ? null : 'voxel-empty';
   if (!object?.doc) return 'no-document';
   // An ordinary cube is six independent plane entries with no band mesh. A cube

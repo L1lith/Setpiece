@@ -7,6 +7,7 @@
 // in that part's parent space, exactly like parts.js.
 import * as M4 from './mat4.js';
 import { evaluateEasing, normalizeEasing } from './easing.js';
+import { interpolateHexColor } from './light-objects.js';
 
 export { evaluateEasing as easeValue, normalizeEasing };
 
@@ -24,6 +25,10 @@ function lerpValue(a, b, t, easing = 'linear') {
       out[key] = lerpValue(a[key], b[key], t, easing);
     }
     return out;
+  }
+  if (typeof a === 'string' && typeof b === 'string'
+    && /^#[0-9a-f]{6}$/i.test(a) && /^#[0-9a-f]{6}$/i.test(b)) {
+    return interpolateHexColor(a, b, evaluateEasing(easing, t));
   }
   if (typeof a === 'boolean' || typeof b === 'boolean') return t < 0.5 ? a : b;
   if (typeof a === 'number' && typeof b === 'number') {
@@ -103,6 +108,8 @@ function neutralTrackValue(property, peer) {
       return 1;
     case 'visible':
       return true;
+    case 'color':
+      return '#ffffff';
     case 'transform':
       return { position: [0, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] };
     default:

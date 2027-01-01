@@ -35,6 +35,7 @@ engine/src/            shared core, plain ESM, zero dependencies
   frame.js             browser-safe per-frame loop (parts -> compile -> raster)
   hdr.js               Radiance HDR + OpenEXR decode, equirect sampling, SH, sky raster
   lighting.js          shared lighting oracle + GLSL; lights, HDRI SH, emitters
+  light-objects.js     light object settings, camera-style aim/direction, light specs
   pick.js              screen -> part picking and projected selection bounds
   compile.js           render tree -> flat display list
   raster/cpu.js        reference rasterizer (AET scanline, analytic coverage)

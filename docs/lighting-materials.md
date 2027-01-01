@@ -34,6 +34,42 @@ the scene document (`world` in `scene.json`, normalized by
   `addWorldLight()`, `updateWorldLight()`, `removeWorldLight()` and
   `updateHdriSettings()` for checks and scripted setup.
 
+### Light objects
+
+The **+ Light** button places a first-class scene light object (`kind: 'light'`
+in `doc.objects`). Three types are supported: **Point** (omni, position only),
+**Spot** (position + direction + cone/penumbra) and **Directional** (direction
+only). Its matrix places the light and its local **+Z** axis points where it
+shines, exactly like a camera object's forward; new lights are aimed at the
+scene centre with `lightAimMatrix`, and Rotation, G/R modal transforms or
+`window.__scene3d.updateLight(id, { position, rotation, target })` control the
+direction. The inspector edits Type, Color (swatch + hex), Brightness
+(`intensity`), Range for point/spot, Cone angle/penumbra for spot and Enabled;
+Scale/Opacity/Priority/Face-camera rows are hidden for lights. Placing a light
+turns the Lighting master switch on so Rendered mode immediately shows it.
+
+Editor-only overlay gizmos draw a light-coloured bulb/sun marker, a directional
+arrow and a spot cone, and clicking the gizmo selects the light (also available
+from the outliner as a `LIGHT` row with a matching swatch). Light objects are
+excluded from visible scene entries and picking bounds; they are rendered as
+lighting only. `engine/src/light-objects.js` normalizes the settings and builds
+`prepareLighting` world-light specs (directional specs flip local +Z into the
+surface-to-light convention). The editor (`collectSceneLightSpecs`),
+`runtime/runtime.js` and `integrations/lilis/renderer.js` all pass these specs
+as `extraLights`, so editor Rendered mode, image/video export, the static
+runtime and Lili playback share the same colour, brightness and direction.
+
+Light timeline tracks animate **Position**, **Rotation**, **Color** and
+**Brightness** in ordinary object clips (`target` = light id). Hex colours
+interpolate channel-wise (`#ff0000` → `#0000ff` gives `#800080` at the midpoint)
+and the timeline graph shows their RGB channels; the side panel swaps the value
+fields for a colour picker when Color is selected. Editing Color/Brightness (or
+Position/Rotation) in the inspector while a timeline key is previewed writes a
+key at the playhead. Animated clip exports sample every track target, so light
+colour/brightness/pose tracks render in exported PNG sequences/video. Scripted
+API: `addLight(options)`, `updateLight(id, patch)`, `removeLight(id)`,
+`lightObjects()` and `lightingFrame()` on `window.__scene3d`.
+
 ### HDRI sky
 
 `engine/src/hdr.js` decodes Radiance RGBE and common scanline OpenEXR files

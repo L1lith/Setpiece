@@ -1073,6 +1073,10 @@
   .inspector-controls button[aria-pressed="true"] { background: #2a3346; border-color: #3d4f75; color: #fff; }
   .inspector-controls svg { display: block; width: 13px; height: 13px; }
   .field-row { display: grid; grid-template-columns: 48px 1fr 1fr 1fr; gap: 4px; align-items: center; margin: 0 0 6px; }
+  .field-row.light-row { grid-template-columns: 66px 1fr 1fr; }
+  .field-row.light-row.single { grid-template-columns: 66px 1fr; }
+  .field-row.light-row input[type="color"] { padding: 1px; height: 25px; cursor: pointer; }
+  .field-row.light-row input[type="checkbox"] { justify-self: start; accent-color: var(--accent); width: 15px; height: 15px; }
   .material-property-row { display: grid; grid-template-columns: 1fr 78px; gap: 6px; align-items: center; margin: 0 0 6px; }
   .material-property-row > span { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .material-property-row input {
@@ -1989,6 +1993,7 @@
   }
   #timeline-easing-preview { width: 100%; height: 54px; display: block; background: #111317; border: 1px solid var(--line); border-radius: 6px; }
   .timeline-value input { width: 0; flex: 1 1 0; }
+  .timeline-value input[type="color"] { width: 100%; flex: 1 1 auto; height: 25px; padding: 1px; cursor: pointer; }
   .timeline-time { color: var(--faint); font-size: 10px; font-variant-numeric: tabular-nums; }
   .timeline-states {
     border-top: 1px solid var(--line);
@@ -2482,6 +2487,7 @@
     <span class="scene-head-actions">
       <span id="object-count"></span>
       <button id="add-camera" class="mini" type="button" title="Add a scene camera">+ Camera</button>
+      <button id="add-light" class="mini" type="button" title="Add a light object (Spot by default; change type, color and brightness in the inspector)">+ Light</button>
       <button id="group-selected" class="mini" type="button" title="Group selected objects (Ctrl/Cmd+G)">Group</button>
       <button id="ungroup-selected" class="mini" type="button" title="Ungroup selected objects (Ctrl/Cmd+Shift+G)">Ungroup</button>
     </span>
@@ -2903,6 +2909,39 @@
       <input id="opacity-range" type="range" min="0" max="100" step="1" title="Object opacity">
       <input id="opacity-input" type="number" min="0" max="100" step="1" title="Object opacity percent">
     </div>
+    <div id="light-properties" hidden>
+      <div class="field-row light-row single">
+        <span>Light</span>
+        <select id="light-kind" title="Point shines in all directions; Spot and Directional point along Rotation (+Z like the camera)">
+          <option value="point">Point</option>
+          <option value="spot" selected>Spot</option>
+          <option value="directional">Directional</option>
+        </select>
+      </div>
+      <div class="field-row light-row">
+        <span>Color</span>
+        <input id="light-color" type="color" value="#ffffff" title="Light color">
+        <input id="light-color-hex" type="text" value="#ffffff" maxlength="7" spellcheck="false" title="Light color hex">
+      </div>
+      <div class="field-row slider-row light-row">
+        <span>Brightness</span>
+        <input id="light-intensity-range" type="range" min="0" max="10" step="0.05" value="2" title="Light brightness / intensity">
+        <input id="light-intensity" type="number" min="0" step="0.05" value="2" title="Light brightness / intensity">
+      </div>
+      <div class="field-row light-row single" id="light-range-row">
+        <span>Range</span>
+        <input id="light-range" type="number" min="1" step="10" value="600" title="Distance where point/spot falloff halves">
+      </div>
+      <div class="field-row light-row" id="light-cone-row">
+        <span>Cone</span>
+        <input id="light-cone" type="number" min="1" max="89" step="1" value="35" title="Spot cone angle in degrees">
+        <input id="light-penumbra" type="number" min="0" max="1" step="0.05" value="0.45" title="Penumbra softness 0-1">
+      </div>
+      <label class="field-row light-row single" title="Include this light in rendered lighting">
+        <span>Enabled</span>
+        <input id="light-enabled" type="checkbox" checked>
+      </label>
+    </div>
     <div id="material-properties"></div>
     <div class="field-row" id="map-material-row" hidden>
       <span>Map material</span>
@@ -3206,6 +3245,7 @@
               <input id="timeline-value-x" type="number" step="1" value="0" title="X / value">
               <input id="timeline-value-y" type="number" step="1" value="0" title="Y">
               <input id="timeline-value-z" type="number" step="1" value="0" title="Z">
+              <input id="timeline-value-color" type="color" value="#ffffff" title="Color value" hidden>
             </div>
             <label class="timeline-field"><span>Easing</span><select id="timeline-easing" title="Timing function for the selected key's outgoing segment"></select></label>
             <div class="timeline-easing-params" id="timeline-easing-bezier" hidden>

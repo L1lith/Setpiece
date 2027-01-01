@@ -19,6 +19,7 @@ import { storeVoxelShape } from './voxel-shapes.js';
 import { MAX_EDIT_DIMENSION } from './voxel.js';
 import { normalizeVoxelPaletteValue, normalizeVoxelBlockTypes, normalizeVoxelPacks } from './voxel-blocks.js';
 import { normalizeVoxelMinecraftRules } from './voxel-minecraft.js';
+import { normalizeLightObjectLight } from './light-objects.js';
 import { normalizeTerrainMetadata } from './voxel-terrain.js';
 
 export const SCENE_FORMAT = 'setpiece.scene';
@@ -538,6 +539,9 @@ function normalizeObject(entry) {
         : Array.isArray(entry.size) ? entry.size.slice(0, 2).map(Number) : [100, 100],
       fill: normalizeHexColor(entry.plane?.fill) || '#7894b8',
     };
+  }
+  if (kind === 'light') {
+    out.light = normalizeLightObjectLight(entry.light || entry);
   }
   if (kind === 'voxel') {
     if (entry.voxel && typeof entry.voxel === 'object') out.voxel = normalizeVoxelVolume(entry.voxel);
@@ -1160,6 +1164,9 @@ export function objectToDocument(object) {
       size: Array.isArray(object.size) ? object.size.slice(0, 2) : [100, 100],
       fill: object.planeFill || '#7894b8',
     };
+  }
+  if (kind === 'light') {
+    entry.light = normalizeLightObjectLight(object.light || object);
   }
   if (kind === 'voxel') {
     if (object.voxel) entry.voxel = clone(object.voxel);

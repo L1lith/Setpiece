@@ -25,6 +25,7 @@ import {
   environmentIrradianceSH,
 } from '../../engine/src/hdr.js';
 import { prepareLighting } from '../../engine/src/lighting.js';
+import { lightObjectSpec } from '../../engine/src/light-objects.js';
 import { buildBoxMesh } from '../../engine/src/material.js';
 import { voxelMesh } from '../../engine/src/voxel.js';
 import {
@@ -168,6 +169,7 @@ export function createSetpiecePlugin(entities, options = {}) {
   let mounted = false;
   let ready = false;
   const records = new Map();
+  const sceneLightsById = new Map();
   const materials = new Map();
   const machines = new Map();
   const materialOverrides = new Map();
@@ -197,6 +199,7 @@ export function createSetpiecePlugin(entities, options = {}) {
 
   const prepareObject = async (object) => {
     const id = object.id;
+    if (object.kind === 'light') return;
     if (object.kind === 'shape') {
       const [w, h] = object.plane?.size || object.size || [100, 100];
       const resource = await backend.prepareSolid({
@@ -416,6 +419,10 @@ export function createSetpiecePlugin(entities, options = {}) {
     for (const machine of scene.stateMachines || []) {
       if (!machine.objectId) continue;
       machines.set(machine.objectId, createStateMachine(machine, { clips }));
+    }
+    sceneLightsById.clear();
+    for (const object of scene.objects || []) {
+      if (object.kind === 'light') sceneLightsById.set(object.id, object);
     }
     await Promise.all((scene.objects || []).map((object) => prepareObject(object).catch((error) => {
       stats.errors.push(`${object.id}: ${error.message || error}`);
@@ -799,8 +806,28 @@ export function createSetpiecePlugin(entities, options = {}) {
     const cameraPos = inverseView
       ? [inverseView[12], inverseView[13], inverseView[14]]
       : [0, 0, 0];
+    const lightSpecs = [];
+    for (const entity of flattenEntities(entities)) {
+      if (entity?.visible === false) continue;
+      const objectId = entity.setpieceId || entity.sourceId || entity.id;
+      const lightObject = sceneLightsById.get(objectId);
+      if (!lightObject) continue;
+      const baseMatrix = M4.composeMatrix(
+        entityPosition(entity),
+        entityRotation(entity),
+        entityScale(entity),
+      );
+      const animation = sampleFor(objectId);
+      const tracks = animation?.sample?.objects?.get(objectId) || null;
+      const attached = attachmentResult.active.find((entry) => (
+        entry.childKey === attachmentKey('object', objectId)
+      ));
+      const matrix = attached ? attached.matrix : applyObjectTracks(baseMatrix, tracks);
+      const spec = lightObjectSpec(lightObject, matrix, tracks);
+      if (spec) lightSpecs.push(spec);
+    }
     const lighting = world?.lighting?.enabled
-      ? prepareLighting(world, worldEnvironment, { envSH: worldEnvSH })
+      ? prepareLighting(world, worldEnvironment, { envSH: worldEnvSH, extraLights: lightSpecs })
       : null;
     const result = backend.render({
       objects,
