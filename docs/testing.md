@@ -440,6 +440,16 @@ interpretable.
   light behind; 0 changed pixels), CPU compositor parity (248.0/55.7 vs
   239.4/55.7), and writes `out/two-sided-light-check/two-sided-light.png`.
 
+- Direct-light shadow checks: `node tools/shadow-check.mjs` (16 assertions)
+  covers the shared oracle for point/directional/spot shadows, ambient survival,
+  self-receiver skip, two-sided occluders, and query-side cone misses; a
+  synthetic CPU-fallback rendered export with point and light-object spot/point
+  shadows (shadow luma 58.0 vs lit 215.4, blocker 226.8; hiding blocker 225.0;
+  unlit equality 150.7); and live viewport cache invalidation when hiding and
+  restoring the blocker (58.0 -> 225.0 -> 58.0). Screenshots:
+  `out/shadow-check/point-shadow.png`, `no-blocker.png`,
+  `spot-light-object.png`, `point-light-object.png` and `viewport-shadow.png`.
+
 - Plane clipping checks: `node tools/plane-clipping-check.mjs` (8 assertions)
   covers parallel-plane ordering and near-plane culling in both retained WebGL2
   and CPU paths. Two horizontal 100×100 planes with the upper plane offset in +X

@@ -596,9 +596,13 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
     is not installed. WebM has no audio track yet.
 
 
-25. World lighting is diffuse SH + direct lights only: no shadows, area lights,
-    prefiltered specular environment map/reflection probe, or light cookies.
-    The eight-light cap covers world lights plus material emitters. HDRI sky
+25. World lighting is diffuse SH + direct lights: the CPU/legacy compositor
+    and CPU exports now cast analytic two-sided direct-light shadows from flat
+    artwork planes and cube/extrusion faces (invariant 268). Still unsupported:
+    area lights, prefiltered specular environment map/reflection probe, light
+    cookies, SVG alpha-masked planar shadow casters, and shadow maps on the
+    retained WebGL2 vertex-lit/runtime paths. The eight-light cap covers world
+    lights plus material emitters. HDRI sky
     drawing is a cached equirectangular crop/panned bitmap rather than a
     per-pixel lens-correct skybox, so extreme pitch and fisheye views are
     approximate. All lit math uses gamma-2 approximation for software-GPU

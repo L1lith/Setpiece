@@ -298,6 +298,7 @@ import {
   normalizeHexColor as normalizeLightHexColor,
 } from '../engine/src/light-objects.js';
 import { installColorPickers } from './color-picker.js';
+import { buildShadowContext, shadowQuadCorners } from '../engine/src/shadows.js';
 
 // Replace every native color dialog with the shared bespoke picker while
 // keeping the original color inputs hidden as the value/event bridge.
@@ -2795,13 +2796,61 @@ function objectUsesGraphLighting(object) {
     || object?.materialRaster || hasMaterialDisplacement(object));
 }
 
+function shadowEntryId(entry) {
+  if (!entry?.object) return '';
+  return entry.side ? `${entry.object.id}|${entry.side}` : String(entry.object.id);
+}
+
+/**
+ * Build world-space shadow casters for the current visible scene entries.
+ *
+ * Flat SVG/raster/shape artwork planes contribute their oriented document
+ * rectangle. Cubes and extrusions contribute every face of `object.faces`
+ * (including edges hidden from the camera, which still block light). Volumetric
+ * voxel meshes and material meshes are not planar casters and are skipped here;
+ * voxels have their own ray-tracing shadow pass.
+ */
+function buildSceneShadowContext(entries, camera) {
+  const quads = [];
+  const seenObjects = new Set();
+  for (const entry of entries || []) {
+    const object = entry?.object;
+    if (!object || object.kind === 'light') continue;
+    if (seenObjects.has(object.id)) continue;
+    seenObjects.add(object.id);
+    if ((object.kind === 'cube' || object.kind === 'extrusion') && object.faces) {
+      const base = objectDisplayMatrix(object, camera);
+      for (const [side, face] of Object.entries(object.faces)) {
+        if (!face?.matrix || !face.doc) continue;
+        const root = M4.multiply(M4.multiply(base, face.matrix), artworkPlacement(face.doc));
+        const [width, height] = userSpaceOf(face.doc);
+        if (!(width > 0) || !(height > 0)) continue;
+        quads.push({
+          id: `${object.id}|${side}`,
+          corners: shadowQuadCorners(root, width, height),
+        });
+      }
+      continue;
+    }
+    if (entry.voxelMesh || entry.meshMaterial || entry.side === 'sides') continue;
+    if (object.kind !== 'svg' && object.kind !== 'raster' && object.kind !== 'shape') continue;
+    const [width, height] = entry.localSize || [100, 100];
+    if (!entry.root || !(width > 0) || !(height > 0)) continue;
+    quads.push({
+      id: shadowEntryId(entry),
+      corners: shadowQuadCorners(entry.root, width, height),
+    });
+  }
+  return buildShadowContext(quads);
+}
+
 /**
  * CPU lighting oracle for the legacy compositor: shade one flat-plane entry
  * canvas by intersecting each visible pixel ray with the entry plane. The
  * retained WebGL2 path does the same equation in its fragment shaders; this
  * keeps CPU mode and export fallbacks visually consistent.
  */
-function shadeCanvasPlane(canvas, entry, camera, lighting, bounds = null) {
+function shadeCanvasPlane(canvas, entry, camera, lighting, bounds = null, shadows = null) {
   if (!lighting?.enabled || !canvas || !camera) return;
   if (!entry?.root || objectUsesGraphLighting(entry.object)) return;
   if (entry.side === 'sides' || entry.voxelMesh || entry.meshMaterial) return;
@@ -2861,6 +2910,8 @@ function shadeCanvasPlane(canvas, entry, camera, lighting, bounds = null) {
         metallic: 0,
         emission: entry.object.materialEmission || [0, 0, 0],
         lighting,
+        shadows,
+        receiverId: shadowEntryId(entry),
       });
       data[index] = Math.round(linearChannelToSrgb(shaded[0]) * 255);
       data[index + 1] = Math.round(linearChannelToSrgb(shaded[1]) * 255);
@@ -17377,6 +17428,9 @@ function sceneEntriesForCamera(camera, { outlines = true } = {}) {
             depth: camera.nearClip === false ? Math.abs(viewZ) : viewZ,
             priority: Number(object.renderPriority) || 0,
             root: cubeFaceRoot(object, face, camera),
+            localSize: face.doc
+              ? userSpaceOf(face.doc)
+              : (Array.isArray(face.size) ? face.size.slice(0, 2) : null),
           };
           if (object.kind === 'extrusion' && side.startsWith('side')) {
             // Keep the face record intact: drawExtrusionSides reads its
@@ -17434,6 +17488,11 @@ function sceneEntriesForCamera(camera, { outlines = true } = {}) {
         depth: camera.nearClip === false ? Math.abs(viewZ) : viewZ,
         priority: Number(object.renderPriority) || 0,
         root: objectRoot(object, camera),
+        localSize: object.doc
+          ? userSpaceOf(object.doc)
+          : (Array.isArray(object.size)
+            ? [Number(object.size[0]) || 100, Number(object.size[1]) || 100]
+            : [100, 100]),
       }];
     });
   // Cull by the object's actual world bounds, not just its centre depth: a
@@ -18002,11 +18061,13 @@ function renderLegacy(quality) {
   if (glCanvas) glCanvas.hidden = true;
   const { region, width, height, camera } = frameContext(quality);
   const lighting = state.renderMode === 'rendered' ? currentLightingFrame() : null;
-  const lightingKey = lightingCacheKey(lighting);
   // A baked clip/mask/filter plane is a fixed-resolution texture. Raise it
   // only on full-quality frames, so dragging stays responsive.
   if (quality >= 0.99) syncBakedResolutions(MAX_VIEW_TEXTURE_SIDE, { camera });
   const sorted = sceneEntriesForCamera(camera);
+  const shadows = lighting?.enabled ? buildSceneShadowContext(sorted, camera) : null;
+  const shadowKey = shadows?.enabled ? `|sh:${shadows.key}` : '';
+  const lightingKey = `${lightingCacheKey(lighting)}${shadowKey}`;
 
   const images = [];
   let compileMs = 0;
@@ -18288,6 +18349,7 @@ function renderLegacy(quality) {
         shadeCanvasPlane(
           off, entry, camera, lighting,
           entryCropRect(entry, camera, width, height),
+          shadows,
         );
       }
       if (entry.sideFaces?.length) {
@@ -19346,11 +19408,13 @@ function renderExportCanvas({
   const lighting = renderMode === 'rendered'
     ? currentLightingFrame({ rendered: true, dayNightTime })
     : null;
+  const entries = sceneEntriesForCamera(camera, { outlines: false });
+  const shadows = lighting?.enabled ? buildSceneShadowContext(entries, camera) : null;
 
   const images = [];
   let compileMs = 0;
   let rasterMs = 0;
-  for (const entry of sceneEntriesForCamera(camera, { outlines: false })) {
+  for (const entry of entries) {
     // The export compositor must choose the same scene the viewport compositor
     // chooses (render()), or a graph-driven material exports differently from
     // what the editor shows. In particular a water material has a
@@ -19441,7 +19505,7 @@ function renderExportCanvas({
       }
     }
     if (lighting?.enabled) {
-      shadeCanvasPlane(off, entry, camera, lighting);
+      shadeCanvasPlane(off, entry, camera, lighting, null, shadows);
     }
     if (entry.sideFaces?.length) {
       const exportContext = off.getContext('2d');

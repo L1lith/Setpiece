@@ -1,0 +1,350 @@
+#!/usr/bin/env node
+// Direct-light shadow checks for the CPU/legacy lighting oracle and exports.
+//
+// World lighting used to have no occlusion term, so point/spot/directional
+// lights lit surfaces through blockers. `engine/src/shadows.js` adds two-sided
+// ray/quad shadow visibility shared by `evaluateLightingFactor`; the legacy
+// compositor and CPU exports build casters from flat artwork quads and cube /
+// extrusion faces (the jail-cell artwork uses intersecting planes, which always
+// take the CPU fallback in the scene editor).
+
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { evaluateLightingFactor, prepareLighting } from '../engine/src/lighting.js';
+import { buildShadowContext } from '../engine/src/shadows.js';
+import { decodePNG } from '../engine/src/png-decode.js';
+import { startWorkspaceServer, launchWebGLBrowser } from './gpu-harness.mjs';
+
+const OUT = 'out/shadow-check';
+mkdirSync(OUT, { recursive: true });
+const failures = [];
+const errors = [];
+let checks = 0;
+const check = (condition, message) => {
+  checks += 1;
+  if (!condition) failures.push(message);
+  else console.log(`  ok   ${message}`);
+};
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const luma = (image, x, y) => {
+  const index = (y * image.width + x) * 4;
+  return (image.data[index] + image.data[index + 1] + image.data[index + 2]) / 3;
+};
+const patchLuma = (image, cx, cy, radius = 2) => {
+  let total = 0;
+  let count = 0;
+  for (let y = cy - radius; y <= cy + radius; y++) {
+    for (let x = cx - radius; x <= cx + radius; x++) {
+      if (x < 0 || y < 0 || x >= image.width || y >= image.height) continue;
+      total += luma(image, x, y);
+      count += 1;
+    }
+  }
+  return count ? total / count : 0;
+};
+
+// --- Shared shadow math (runs without a browser) ---------------------------
+{
+  const blocker = {
+    id: 'blocker',
+    corners: [
+      [-60, 90, -60],
+      [60, 90, -60],
+      [60, 90, 60],
+      [-60, 90, 60],
+    ],
+  };
+  const shadows = buildShadowContext([blocker]);
+  const baseWorld = {
+    lighting: {
+      enabled: true,
+      exposure: 1,
+      ambient: [0.1, 0.1, 0.1],
+      envSH: null,
+      lights: [{
+        kind: 'point', type: 1, color: [2, 2, 2],
+        position: [0, 220, 0], direction: [0, 0, 1],
+        range: 1000, cosOuter: -1, cosInner: -1,
+      }],
+    },
+  };
+  const surface = {
+    normal: [0, 1, 0], viewDir: [0, 1, 0], worldPos: [0, 0, 0], lighting: baseWorld.lighting,
+  };
+  const unshadowed = evaluateLightingFactor(surface);
+  const shadowed = evaluateLightingFactor({ ...surface, shadows, receiverId: 'floor' });
+  check(unshadowed[0] > 1 && Math.abs(shadowed[0] - 0.1) < 1e-6,
+    `point light is blocked under the blocker while ambient survives (${unshadowed[0].toFixed(3)} -> ${shadowed[0].toFixed(3)})`);
+  const outside = evaluateLightingFactor({ ...surface, worldPos: [150, 0, 0], shadows, receiverId: 'floor' });
+  check(outside[0] > 0.4, `surface outside the shadow footprint stays lit (${outside[0].toFixed(3)})`);
+  const self = evaluateLightingFactor({
+    ...surface, shadows: buildShadowContext([{ id: 'floor', corners: blocker.corners }]), receiverId: 'floor',
+  });
+  check(self[0] > 1, `a receiver skips its own shadow quad and never self-shadows (${self[0].toFixed(3)})`);
+
+  const directional = prepareLighting({
+    lighting: {
+      enabled: true, ambientIntensity: 0.1,
+      lights: [{ kind: 'directional', direction: [0, 0.894427, 0.447214], intensity: 2 }],
+    },
+  }, null, {});
+  const dirLit = evaluateLightingFactor({ ...surface, lighting: directional });
+  const dirShadow = evaluateLightingFactor({
+    ...surface, worldPos: [0, 0, -45], lighting: directional, shadows, receiverId: 'floor',
+  });
+  const dirClear = evaluateLightingFactor({
+    ...surface, worldPos: [0, 0, 45], lighting: directional, shadows, receiverId: 'floor',
+  });
+  check(dirLit[0] > 1 && dirShadow[0] < 0.2 && dirClear[0] > 1,
+    `directional shadow lands at the projected offset (lit ${dirLit[0].toFixed(3)}, shadow ${dirShadow[0].toFixed(3)}, clear ${dirClear[0].toFixed(3)})`);
+
+  const spot = prepareLighting({
+    lighting: {
+      enabled: true, ambientIntensity: 0.1,
+      lights: [{
+        kind: 'spot', color: '#ffffff', intensity: 2, range: 1000,
+        position: [0, 220, 0], direction: [0, -1, 0], coneAngle: 50, penumbra: 0.15,
+      }],
+    },
+  }, null, {});
+  const spotShadow = evaluateLightingFactor({ ...surface, lighting: spot, shadows, receiverId: 'floor' });
+  const spotLit = evaluateLightingFactor({ ...surface, worldPos: [150, 0, 0], lighting: spot, shadows, receiverId: 'floor' });
+  const spotConeMiss = evaluateLightingFactor({ ...surface, worldPos: [300, 0, 0], lighting: spot, shadows, receiverId: 'floor' });
+  check(spotShadow[0] < 0.2 && spotLit[0] > 1 && spotConeMiss[0] < 0.2,
+    `spot light obeys its cone and blocker shadow (shadow ${spotShadow[0].toFixed(3)}, lit ${spotLit[0].toFixed(3)}, cone miss ${spotConeMiss[0].toFixed(3)})`);
+
+  const flipped = buildShadowContext([{
+    id: 'blocker',
+    corners: [blocker.corners[3], blocker.corners[2], blocker.corners[1], blocker.corners[0]],
+  }]);
+  const flippedShadow = evaluateLightingFactor({ ...surface, shadows: flipped, receiverId: 'floor' });
+  check(flippedShadow[0] < 0.2, `planar shadow casters block light from either face (${flippedShadow[0].toFixed(3)})`);
+}
+
+// --- Rendered export and live viewport checks ------------------------------
+const server = await startWorkspaceServer();
+const browser = await launchWebGLBrowser();
+try {
+  const page = await browser.newPage();
+  await page.setViewport({ width: 1280, height: 800 });
+  page.on('dialog', (dialog) => dialog.accept());
+  page.on('pageerror', (error) => errors.push(String(error?.stack || error)));
+  page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
+  await page.evaluateOnNewDocument(() => {
+    Object.defineProperty(navigator, 'webdriver', { get: () => false });
+    window.__SETPIECE_HEADLESS__ = true;
+  });
+  await page.goto(`${server.url}/app/scene.html`, { waitUntil: 'load', timeout: 30_000 });
+  await page.waitForFunction('window.__scene3d && window.__scene3d.measure().objects.length > 0', { timeout: 30_000 });
+  await wait(350);
+
+  const setup = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    for (const object of ed.measure().objects) ed.remove(object.id);
+    for (const light of ed.worldState().settings.lighting.lights) ed.removeWorldLight(light.id);
+    ed.setRendererMode('webgl2');
+    ed.setWorldLighting(true);
+    ed.setRenderMode('rendered');
+    ed.updateWorldLighting?.({ exposure: 1, ambientColor: '#ffffff', ambientIntensity: 0.12 });
+    const point = ed.addWorldLight('point', {
+      name: 'Probe point', position: [0, 220, 0], intensity: 2.4, range: 1000, color: '#ffffff',
+    });
+    const floor = ed.addPlane();
+    ed.setTransform(floor.id, { position: [0, 0, 0], rotation: [90, 0, 0], scale: [6, 6, 1] });
+    const blocker = ed.addPlane();
+    ed.setTransform(blocker.id, { position: [0, 90, 0], rotation: [90, 0, 0], scale: [1.2, 1.2, 1] });
+    // Nonparallel walls intersect the floor, forcing the CPU compositor/export.
+    const wall = ed.addPlane();
+    ed.setTransform(wall.id, { position: [0, 100, 180], rotation: [0, 0, 0], scale: [3, 2, 1] });
+    const wall2 = ed.addPlane();
+    ed.setTransform(wall2.id, { position: [180, 100, 0], rotation: [0, 90, 0], scale: [3, 2, 1] });
+    ed.setViewMode('orbit');
+    ed.setTarget(0, 35, 0);
+    ed.setView(0, 36, 1.15);
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    const measured = ed.measure();
+    return {
+      floorId: floor.id,
+      blockerId: blocker.id,
+      wallIds: [wall.id, wall2.id],
+      worldLights: ed.worldState().settings.lighting.lights.length,
+      pointLightId: point?.id || null,
+      view: measured.view,
+      fallback: measured.render?.fallback,
+    };
+  });
+  check(setup.worldLights === 1 && setup.fallback === 'intersect',
+    `synthetic scene has one world point light and uses the CPU fallback (${setup.fallback})`);
+
+  const renderExport = async () => {
+    const result = await page.evaluate(async () => {
+      const shot = await window.__scene3d.exportImage({
+        source: 'orbit', style: 'rendered', width: 480, height: 360,
+        format: 'png', background: 'black',
+      });
+      return { acceleration: shot.acceleration, dataUrl: shot.dataUrl };
+    });
+    return {
+      acceleration: result.acceleration,
+      image: decodePNG(Buffer.from(result.dataUrl.split(',')[1], 'base64')),
+      dataUrl: result.dataUrl,
+    };
+  };
+  const SHADOW = [240, 190];
+  const LIT = [200, 190];
+  const BLOCKER_TOP = [240, 165];
+  const pointExport = await renderExport();
+  const pointShadow = patchLuma(pointExport.image, ...SHADOW);
+  const pointLit = patchLuma(pointExport.image, ...LIT);
+  check(pointExport.acceleration === 'cpu',
+    `synthetic intersecting scene exports through the CPU compositor (${pointExport.acceleration})`);
+  const pointBlocker = patchLuma(pointExport.image, ...BLOCKER_TOP);
+  check(pointShadow < pointLit - 80 && pointShadow > 10 && pointBlocker > pointLit,
+    `world point light casts a visible shadow with ambient fill (shadow ${pointShadow.toFixed(1)}, lit ${pointLit.toFixed(1)}, blocker ${pointBlocker.toFixed(1)})`);
+  await import('node:fs').then(({ writeFileSync }) =>
+    writeFileSync(join(OUT, 'point-shadow.png'), Buffer.from(pointExport.dataUrl.split(',')[1], 'base64')));
+
+  // Hiding the blocker must restore the floor at the shadow sample; this also
+  // exercises the scene shadow quad bookkeeping.
+  const hidden = await page.evaluate(async (blockerId) => {
+    window.__scene3d.setVisible(blockerId, false);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const shot = await window.__scene3d.exportImage({
+      source: 'orbit', style: 'rendered', width: 480, height: 360,
+      format: 'png', background: 'black',
+    });
+    return shot.dataUrl;
+  }, setup.blockerId);
+  const hiddenImage = decodePNG(Buffer.from(hidden.split(',')[1], 'base64'));
+  const hiddenShadow = patchLuma(hiddenImage, ...SHADOW);
+  check(hiddenShadow > pointShadow + 80 && Math.abs(hiddenShadow - pointLit) < 25,
+    `hiding the blocker removes the shadow (${pointShadow.toFixed(1)} -> ${hiddenShadow.toFixed(1)}, lit ${pointLit.toFixed(1)})`);
+  await import('node:fs').then(({ writeFileSync }) =>
+    writeFileSync(join(OUT, 'no-blocker.png'), Buffer.from(hidden.split(',')[1], 'base64')));
+  await page.evaluate(async (blockerId) => {
+    window.__scene3d.setVisible(blockerId, true);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }, setup.blockerId);
+
+  // Light objects (the jail-cell scene uses spot + point light objects) cast
+  // the same shadow as the world-light path.
+  const lightObjectExport = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    for (const light of ed.worldState().settings.lighting.lights) ed.removeWorldLight(light.id);
+    ed.setWorldLighting(false);
+    const spot = ed.addLight({
+      type: 'spot', color: '#ffffff', intensity: 2.4, range: 1000,
+      coneAngle: 45, penumbra: 0.25, position: [0, 220, 0], target: [0, 0, 0], enabled: true,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const spotShot = await ed.exportImage({
+      source: 'orbit', style: 'rendered', width: 480, height: 360,
+      format: 'png', background: 'black',
+    });
+    ed.updateLight(spot.id, { type: 'point' });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const pointShot = await ed.exportImage({
+      source: 'orbit', style: 'rendered', width: 480, height: 360,
+      format: 'png', background: 'black',
+    });
+    return {
+      lightingEnabled: ed.worldState().settings.lighting.enabled,
+      lights: ed.lightObjects().map((light) => light.type),
+      spot: { acceleration: spotShot.acceleration, dataUrl: spotShot.dataUrl },
+      point: { acceleration: pointShot.acceleration, dataUrl: pointShot.dataUrl },
+    };
+  });
+  const spotImage = decodePNG(Buffer.from(lightObjectExport.spot.dataUrl.split(',')[1], 'base64'));
+  const pointObjImage = decodePNG(Buffer.from(lightObjectExport.point.dataUrl.split(',')[1], 'base64'));
+  const spotShadow = patchLuma(spotImage, ...SHADOW);
+  const spotLit = patchLuma(spotImage, ...LIT);
+  const pointObjShadow = patchLuma(pointObjImage, ...SHADOW);
+  const pointObjLit = patchLuma(pointObjImage, ...LIT);
+  check(lightObjectExport.lightingEnabled && lightObjectExport.lights[0] === 'point',
+    `light object point/spot types drive rendered lighting (${JSON.stringify(lightObjectExport.lights)})`);
+  check(spotShadow < spotLit - 60 && pointObjShadow < pointObjLit - 60,
+    `spot and point light objects cast visible shadows (spot ${spotShadow.toFixed(1)}/${spotLit.toFixed(1)}, point ${pointObjShadow.toFixed(1)}/${pointObjLit.toFixed(1)})`);
+  await import('node:fs').then(({ writeFileSync }) => {
+    writeFileSync(join(OUT, 'spot-light-object.png'), Buffer.from(lightObjectExport.spot.dataUrl.split(',')[1], 'base64'));
+    writeFileSync(join(OUT, 'point-light-object.png'), Buffer.from(lightObjectExport.point.dataUrl.split(',')[1], 'base64'));
+  });
+
+  // Unlit rendered mode ignores lights and shadows entirely.
+  const unlit = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    ed.setWorldLighting(false);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const shot = await ed.exportImage({
+      source: 'orbit', style: 'rendered', width: 480, height: 360,
+      format: 'png', background: 'black',
+    });
+    ed.setWorldLighting(true);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    return shot.dataUrl;
+  });
+  const unlitImage = decodePNG(Buffer.from(unlit.split(',')[1], 'base64'));
+  const unlitShadow = patchLuma(unlitImage, ...SHADOW);
+  const unlitLit = patchLuma(unlitImage, ...LIT);
+  check(Math.abs(unlitShadow - unlitLit) < 3,
+    `disabling lighting removes the shadow and returns flat artwork (${unlitShadow.toFixed(1)} vs ${unlitLit.toFixed(1)})`);
+
+  // Live viewport cache invalidation: moving the blocker must change the floor
+  // shadow on screen even though the floor's own transform and camera are
+  // unchanged (the shadow signature is part of the legacy raster cache key).
+  await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    ed.setViewMode('orbit');
+    ed.setTarget(0, 35, 0);
+    ed.setView(0, 36, 1.15);
+    await new Promise((resolve) => setTimeout(resolve, 600));
+  });
+  const viewportSample = async (worldPoint) => {
+    const projected = await page.evaluate(async ([x, y, z]) => {
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 450))));
+      const ed = window.__scene3d;
+      const measured = ed.measure();
+      const point = ed.project(x, y, z);
+      const rect = document.getElementById('view').getBoundingClientRect();
+      if (!point) return null;
+      return [
+        Math.round(rect.left + point[0] * (rect.width / measured.render.width)),
+        Math.round(rect.top + point[1] * (rect.height / measured.render.height)),
+      ];
+    }, worldPoint);
+    if (!projected) return null;
+    // Full-page captures are stable on SwiftShader; CDP clip captures can land
+    // on the previous (pre-render) surface for the first screenshot after a
+    // resize.
+    const image = decodePNG(await page.screenshot({ encoding: 'binary' }));
+    return patchLuma(image, projected[0], projected[1], 1);
+  };
+  const viewportShadowBefore = await viewportSample([0, 0, 0]);
+  const viewportBlockerBefore = await viewportSample([0, 90, 0]);
+  await page.evaluate(async (blockerId) => {
+    window.__scene3d.setVisible(blockerId, false);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }, setup.blockerId);
+  const viewportShadowHidden = await viewportSample([0, 0, 0]);
+  await page.evaluate(async (blockerId) => {
+    window.__scene3d.setVisible(blockerId, true);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }, setup.blockerId);
+  const viewportShadowRestored = await viewportSample([0, 0, 0]);
+  await page.screenshot({ path: join(OUT, 'viewport-shadow.png'), timeout: 30_000 });
+  check(viewportShadowBefore != null && viewportBlockerBefore != null
+    && viewportShadowBefore < viewportBlockerBefore - 60,
+  `live viewport shows the floor shadow under the blocker (floor ${viewportShadowBefore?.toFixed(1)} vs blocker ${viewportBlockerBefore?.toFixed(1)})`);
+  check(viewportShadowHidden != null && viewportShadowHidden > viewportShadowBefore + 60,
+    `live viewport drops the shadow when the blocker is hidden (${viewportShadowBefore?.toFixed(1)} -> ${viewportShadowHidden?.toFixed(1)})`);
+  check(viewportShadowRestored != null && viewportShadowRestored < viewportShadowHidden - 60,
+    `live viewport restores the cached floor shadow when the blocker returns (${viewportShadowHidden?.toFixed(1)} -> ${viewportShadowRestored?.toFixed(1)})`);
+} catch (error) {
+  errors.push(String(error?.stack || error));
+} finally {
+  await browser.close();
+  await server.close();
+}
+
+const ok = failures.length === 0 && errors.length === 0;
+console.log(JSON.stringify({ ok, checks, failures, errors, outputs: OUT }, null, 2));
+process.exit(ok ? 0 : 1);

@@ -122,6 +122,25 @@ WebGL2 vertex/fragment shaders, the material graph compiler and export:
   rather than the old behavior where back faces were ambient-only or lit
   through the sheet; front-facing closed surfaces have `dot(N, V) > 0` and are
   unchanged.
+- **Direct-light shadows** are evaluated in `engine/src/shadows.js` and
+  applied by the CPU lighting oracle (`shadeSurface`/`evaluateLightingFactor`
+  take optional `shadows` and `receiverId`). The legacy compositor and CPU
+  exports build world-space occluder quads from flat SVG/raster/shape document
+  rectangles and from every face of cube/extrusion `object.faces` (including
+  faces culled from the camera, which still block light). Each contributing
+  light runs a two-sided ray/parallelogram test; a blocked light contributes no
+  diffuse or specular, while ambient and HDRI environment light remain. A
+  receiver skips its own quad id so a plane never self-shadows, but other faces
+  of a closed cube/extrusion still occlude it. The ray origin steps toward the
+  light by a length-scaled bias. The legacy raster cache key includes the
+  shadow quad signature, so moving/hiding an occluder invalidates cached
+  receiver canvases. The attached jail-cell scene (not committed) uses
+  intersecting planes, which always take the CPU fallback, so its bed casts a
+  visible shadow on the floor in camera/orbit Rendered views and CPU exports.
+  Volumetric voxel shadows remain the separate ray-tracing pass; planar shadow
+  casters use the full document rectangle rather than an SVG alpha mask; the
+  retained WebGL2 vertex-lit shader and runtime backend still have no shadow
+  map.
 - Lighting math uses a gamma-2 approximation (`c*c` decode, `sqrt` encode)
   consistently in CPU and GPU. Exact sRGB `pow` per channel measured 26 FPS on
   SwiftShader; sqrt/c*c keeps lit retained frames at 59-60 FPS and makes CPU

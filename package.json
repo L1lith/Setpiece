@@ -47,6 +47,7 @@
     "check:lights": "node tools/light-object-check.mjs",
     "check:size-units": "node tools/size-units-check.mjs",
     "check:two-sided-lighting": "node tools/two-sided-lighting-check.mjs",
+    "check:shadows": "node tools/shadow-check.mjs",
     "check:plane-clipping": "node tools/plane-clipping-check.mjs",
     "check:color-picker": "node tools/color-picker-check.mjs",
     "check:rotation": "node tools/rotation-check.mjs",

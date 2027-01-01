@@ -505,3 +505,38 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      floor whose centre is ~93 units behind the camera renders 24,768 red px in
      the lower patch; screenshots `out/plane-clipping-check/parallel-planes.png`
      and `near-plane-floor.png`.
+
+268. **Direct-light shadows are analytic, two-sided, and cached with the
+     scene occluder signature on the CPU/legacy path.** World lighting used to
+     have no occlusion term, so blockers lit straight through. `engine/src/shadows.js`
+     normalizes world-space parallelogram occluders (`buildShadowContext`) and
+     tests each light ray (`lightVisibility`): point/spot rays end at the light,
+     directional rays continue to infinity, the origin steps toward the light
+     with a length-scaled bias and a receiver skips its own occluder id. The
+     quad test accepts hits from either face (matching two-sided planar art),
+     and a blocked light is omitted from diffuse + specular while ambient and
+     environment SH remain. `evaluateLightingFactor`/`shadeSurface` accept
+     optional `shadows`/`receiverId`; existing callers default to no shadows.
+     `scene3d.js` builds casters from each visible planar entry's `localSize`
+     document rectangle and from all `object.faces` of cubes/extrusions (side
+     walls included, even camera-culled faces), skips voxels/material meshes,
+     and includes the shadow signature in the legacy raster cache key. The
+     legacy viewport and CPU export pass the context to `shadeCanvasPlane`.
+     The attached jail-cell project (not committed) has intersecting planes,
+     so it always uses the CPU fallback; its bed casts a visible dark shadow
+     strip on the floor in camera/orbit Rendered views and exports. Measured:
+     `tools/shadow-check.mjs` (16 assertions) runs unit oracle checks (point
+     factor 2.481 lit -> 0.100 ambient shadow; directional offset shadow 0.100
+     vs clear 2.071; spot shadow 0.100, lit 1.729, cone miss 0.100; flipped quad 0.100; self
+     receiver 2.481) and a 480x360 synthetic CPU export (point shadow luma 58.0
+     vs lit 215.4 vs blocker 226.8; hiding the blocker 58.0 -> 225.0; light
+     object spot/point shadows 58.0 vs 215.4; unlit equal 150.7; raster 14.1 ms /
+     composite 2.5 ms) plus live viewport cache invalidation (floor 58.0 vs
+     blocker 226.9, hidden 225.0, restored 58.0). The 952x714 jail-cell CPU
+     probe measured 548.8 ms with shadows vs 552.0 ms before (SwiftShader CPU
+     compositor dominates; no measurable added frame cost). Screenshots:
+     `out/shadow-check/point-shadow.png`, `no-blocker.png`,
+     `spot-light-object.png`, `point-light-object.png`, `viewport-shadow.png`.
+     Limitations: retained WebGL2 vertex-lit/runtime have no shadow map,
+     planar occluders use the full document rectangle (no SVG alpha mask), and
+     voxels keep their own ray-tracing shadow pass.

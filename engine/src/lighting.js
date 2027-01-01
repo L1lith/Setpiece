@@ -6,8 +6,11 @@
 // deterministic: ambient + spherical-harmonic HDRI irradiance + up to eight
 // directional/point/spot lights (including material-emitter point lights),
 // Lambert diffuse and a Blinn-Phong highlight driven by roughness/metallic.
+// The CPU oracle accepts optional direct-light shadow visibility from
+// `shadows.js`; the retained GLSL lighting block stays vertex-lit/unshadowed.
 
 import { evaluateIrradianceSH } from './hdr.js';
+import { lightVisibility } from './shadows.js';
 
 export const MAX_LIGHTS = 8;
 export const DEFAULT_LIGHT_DIRECTION = [0.45, 0.82, 0.36];
@@ -274,6 +277,8 @@ export function evaluateLightingFactor({
   roughness = 0.6,
   metallic = 0,
   lighting,
+  shadows = null,
+  receiverId = null,
 }) {
   if (!lighting?.enabled) return [1, 1, 1];
   const rawN = normalize3(normal, [0, 0, 1]);
@@ -316,15 +321,20 @@ export function evaluateLightingFactor({
         attenuation *= cone * cone;
       }
     }
+    if (attenuation <= 0) continue;
     const ndotl = Math.max(0, n[0] * L[0] + n[1] * L[1] + n[2] * L[2]);
     if (ndotl <= 0) continue;
-    light[0] += entry.color[0] * attenuation * ndotl;
-    light[1] += entry.color[1] * attenuation * ndotl;
-    light[2] += entry.color[2] * attenuation * ndotl;
+    const visibility = shadows
+      ? lightVisibility({ shadows, worldPos, light: entry, receiverId })
+      : 1;
+    if (visibility <= 0) continue;
+    light[0] += entry.color[0] * attenuation * ndotl * visibility;
+    light[1] += entry.color[1] * attenuation * ndotl * visibility;
+    light[2] += entry.color[2] * attenuation * ndotl * visibility;
     const h = normalize3([L[0] + v[0], L[1] + v[1], L[2] + v[2]], [0, 0, 1]);
     const ndoth = Math.max(0, n[0] * h[0] + n[1] * h[1] + n[2] * h[2]);
     const shininess = 4 + (1 - rough) * (1 - rough) * 180;
-    const spec = Math.pow(ndoth, shininess) * (0.08 + (1 - rough) * 0.42) * ndotl * attenuation;
+    const spec = Math.pow(ndoth, shininess) * (0.08 + (1 - rough) * 0.42) * ndotl * attenuation * visibility;
     specular[0] += entry.color[0] * spec;
     specular[1] += entry.color[1] * spec;
     specular[2] += entry.color[2] * spec;
@@ -349,10 +359,14 @@ export function shadeSurface({
   metallic = 0,
   emission = [0, 0, 0],
   lighting,
+  shadows = null,
+  receiverId = null,
 }) {
   const base = baseColor || [0, 0, 0];
   if (!lighting?.enabled) return base.slice(0, 3);
-  const factor = evaluateLightingFactor({ normal, worldPos, viewDir, roughness, metallic, lighting });
+  const factor = evaluateLightingFactor({
+    normal, worldPos, viewDir, roughness, metallic, lighting, shadows, receiverId,
+  });
   const exposure = Math.max(0, Number(lighting.exposure) || 1);
   return [0, 1, 2].map((channel) => clamp(
     base[channel] * factor[channel] + (emission?.[channel] || 0) * exposure,
