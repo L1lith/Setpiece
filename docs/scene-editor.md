@@ -67,10 +67,17 @@ top level. Group-into-own-descendant drops are refused. Groups nest: a group
 stores `parentId`, grouping a subset of an existing group creates a child
 group, and ungrouping promotes selected objects one level up. Visibility is
 inherited through the ancestor
-chain. Grouping acts on the current `selectedIds`; Ctrl/Cmd+G groups and
-Ctrl/Cmd+Shift+G ungroups. Clicking a group row selects every visible
+chain. Grouping acts on the current `selectedIds` plus explicitly selected group
+rows (`state.selectedGroups`); Ctrl/Cmd+G groups and Ctrl/Cmd+Shift+G ungroups.
+Clicking a group row selects every visible
 descendant, so G/R/S and alignment work on the whole group without a separate
-transform model. Hidden objects and hidden group children stay in the list but
+transform model. Right-clicking a selected object or group row while two or
+more objects/groups are selected shows **Make group**; selecting group rows and
+choosing it wraps those groups as units under a new parent without flattening
+their members. Right-clicking any group row always shows **Ungroup**,
+regardless of the current selection, and promotes that group's direct objects
+and child groups one level while removing the group. Hidden objects and hidden
+group children stay in the list but
 are excluded from rendering, page/selection outlines, framing and picking.
 Group and per-item visibility are scene data, survive save/load and are one undo
 step per toggle; `window.__scene3d.groupSelected()`, `ungroupSelected()`,
@@ -899,6 +906,22 @@ the previous snapped frame, so releasing and re-holding Ctrl does not drift.
 It works with or without an axis lock; with an axis lock only the projected
 amount along that axis is non-zero. The modal HUD shows the active snap step.
 `tools/shot.mjs --modal-ctrl` holds Ctrl during its synthetic drag.
+
+### Circular rotation
+
+While an `R` modal is active, pointer motion circling the projected pivot
+accumulates the unwrapped signed angular delta, so repeated turns continue past
++/-180° and beyond complete rotations instead of reversing when horizontal
+movement changes direction; straight radial drags keep the legacy horizontal
+drag. The pivot is the object origin (or selection bounds centre for multiple
+objects) and tracked coordinates are canvas CSS pixels, independent of the
+adaptive preview render buffer: a 0.35-quality legacy/CPU preview frame scales
+its camera and buffer mid-drag and used to rescale every later sample. Camera
+rotation while looking through that camera uses the forward-axis screen centre
+as its pivot because the eye cannot project into its own view.
+`tools/rotation-check.mjs` guards CPU-fallback, retained WebGL2, panel-crossing
+and camera-view orbits with real preview frames between steps; part and
+Z-locked object keyframes preserve complete turns.
 
 ## Undo / redo
 

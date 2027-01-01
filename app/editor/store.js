@@ -43,6 +43,7 @@ export function createEditorState({ initialProjectMode = () => 'folder', cameraM
     editRevision: 0,
     selected: null, // { kind: 'object', id } | { kind: 'camera' } | null
     selectedIds: [], // object ids; state.selected is the last/primary object
+    selectedGroups: [], // group ids explicitly selected by outliner group rows
     cameraInSelection: false,
     selectionAnchor: null, // { kind:'camera'|'object'|'group', id?/groupId? } for shift-range
     listRows: [],
@@ -235,6 +236,7 @@ export function captureHistorySnapshot(state, includeView = false) {
     cameraInSelection: state.cameraInSelection,
     selected: state.selected ? { ...state.selected } : null,
     selectedIds: [...state.selectedIds],
+    selectedGroups: [...(state.selectedGroups || [])],
     selectedPart: state.selectedPart ? { ...state.selectedPart } : null,
     selectedParts: (state.selectedParts || []).map((entry) => ({ ...entry })),
     objectSeq: state.objectSeq,

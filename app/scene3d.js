@@ -3357,6 +3357,7 @@ function restoreHistorySnapshot(snapshot) {
   const selectedIds = (snapshot.selectedIds || (selected?.kind === 'object' ? [selected.id] : []))
     .filter((id) => state.objects.some((object) => object.id === id));
   state.selectedIds = selectedIds;
+  state.selectedGroups = Array.isArray(snapshot.selectedGroups) ? [...snapshot.selectedGroups] : [];
   if (selected?.kind === 'camera') {
     state.selected = { kind: 'camera', id: selected.id || state.activeCameraId };
   } else if (selected && selected.kind === 'object' && selectedIds.includes(selected.id)) {
@@ -3366,6 +3367,7 @@ function restoreHistorySnapshot(snapshot) {
   } else {
     state.selected = null;
   }
+  pruneSelectedGroups();
   state.selectedParts = [];
   const snapshotParts = Array.isArray(snapshot.selectedParts)
     ? snapshot.selectedParts
@@ -5595,6 +5597,7 @@ function pasteClipboardObjects() {
     });
   });
   state.selectedIds = pastedIds;
+  state.selectedGroups = [];
   state.selected = pastedIds[pastedIds.length - 1] || null;
   clearSelectedParts();
   updateObjectList();
@@ -5638,6 +5641,7 @@ function duplicateSelectedObjects() {
     });
   });
   state.selectedIds = copiedIds;
+  state.selectedGroups = [];
   state.selected = copiedIds.length ? { kind: 'object', id: copiedIds[copiedIds.length - 1] } : null;
   clearSelectedParts();
   markProjectDirty();
@@ -5853,6 +5857,12 @@ function showObjectContextMenu(event, object, { worldView = false } = {}) {
       shortcut: 'Ctrl+D',
       actionId: 'duplicate',
     }));
+    if (canMakeGroupSelection()) {
+      objectContextMenu.appendChild(contextMenuButton('Make group', () => groupSelectedObjects(), {
+        shortcut: 'Ctrl+G',
+        actionId: 'make-group',
+      }));
+    }
     objectContextMenu.appendChild(contextMenuButton(object.visible === false ? 'Show' : 'Hide', () => {
       setObjectVisible(object.id, object.visible === false);
     }, { actionId: 'visibility' }));
@@ -5883,6 +5893,44 @@ function showObjectContextMenu(event, object, { worldView = false } = {}) {
     if (child.classList.contains('has-submenu')) continue;
     child.addEventListener('pointerenter', () => { for (const close of submenuClosers) close(); });
   }
+  const rect = objectContextMenu.getBoundingClientRect();
+  const x = Math.max(8, Math.min(window.innerWidth - rect.width - 8, event.clientX));
+  const y = Math.max(8, Math.min(window.innerHeight - rect.height - 8, event.clientY));
+  objectContextMenu.style.left = `${x}px`;
+  objectContextMenu.style.top = `${y}px`;
+  requestAnimationFrame(() => objectContextMenu.querySelector('button')?.focus({ preventScroll: true }));
+}
+
+function showGroupContextMenu(event, group) {
+  if (!group || !objectContextMenu) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const explicit = (state.selectedGroups || []).includes(group.id);
+  const fullySelected = isGroupFullySelected(group.id);
+  if (!explicit && !fullySelected) {
+    const ids = listEntryIds({ kind: 'group', groupId: group.id });
+    if (ids.length) {
+      selectSingleListEntry({ kind: 'group', groupId: group.id });
+      state.selectionAnchor = { kind: 'group', groupId: group.id };
+    }
+  }
+  objectContextMenu.replaceChildren();
+  const groupSelected = (state.selectedGroups || []).includes(group.id)
+    || isGroupFullySelected(group.id);
+  objectContextMenu.appendChild(contextMenuButton('Rename', () => {
+    requestAnimationFrame(() => beginRowRename('group', group.id));
+  }, { shortcut: 'Double-click', actionId: 'group-rename' }));
+  if (groupSelected && canMakeGroupSelection()) {
+    objectContextMenu.appendChild(contextMenuButton('Make group', () => groupSelectedObjects(), {
+      shortcut: 'Ctrl+G',
+      actionId: 'make-group',
+    }));
+  }
+  objectContextMenu.appendChild(contextMenuButton('Ungroup', () => ungroupGroup(group.id), {
+    shortcut: 'Ctrl+Shift+G',
+    actionId: 'ungroup',
+  }));
+  objectContextMenu.hidden = false;
   const rect = objectContextMenu.getBoundingClientRect();
   const x = Math.max(8, Math.min(window.innerWidth - rect.width - 8, event.clientX));
   const y = Math.max(8, Math.min(window.innerHeight - rect.height - 8, event.clientY));
@@ -6686,6 +6734,7 @@ function initVoxelStudio() {
         view: JSON.parse(JSON.stringify(state.view)),
         selected: state.selected ? { ...state.selected } : null,
         selectedIds: state.selectedIds.slice(),
+        selectedGroups: (state.selectedGroups || []).slice(),
         selectedParts: (state.selectedParts || []).map((entry) => ({ ...entry })),
         selectedPart: state.selectedPart ? { ...state.selectedPart } : null,
         inspectorDismissed: Boolean(state.inspectorDismissed),
@@ -6694,6 +6743,7 @@ function initVoxelStudio() {
       loadBuiltinVoxelPacks().catch((error) => console.warn(error));
       state.selected = { kind: 'object', id: objectId };
       state.selectedIds = [objectId];
+      state.selectedGroups = [];
       clearSelectedParts();
       document.body.classList.add('voxel-studio-active');
       frameVoxelStudioObject(object);
@@ -6719,6 +6769,7 @@ function initVoxelStudio() {
         state.view = { ...restore.view, target: restore.view.target.slice() };
         state.selected = restore.selected;
         state.selectedIds = restore.selectedIds;
+        state.selectedGroups = restore.selectedGroups || [];
         state.selectedParts = restore.selectedParts;
         state.selectedPart = restore.selectedPart;
         state.inspectorDismissed = Boolean(restore.inspectorDismissed);
@@ -13051,6 +13102,7 @@ function deleteSelectedObject() {
   pruneEmptyGroups();
   state.selected = null;
   state.selectedIds = [];
+  state.selectedGroups = [];
   clearSelectedParts();
   updateObjectList();
   updateSceneMeta();
@@ -15036,6 +15088,7 @@ function finishListSelection(entries, primary) {
   clearSelectedParts();
   const ids = entries.flatMap(listEntryIds);
   state.selectedIds = [...new Set(ids)];
+  state.selectedGroups = selectedGroupIdsFromEntries(entries);
   state.cameraInSelection = entries.some((entry) => entry.kind === 'camera');
   const cameraEntry = primary?.kind === 'camera'
     ? primary
@@ -15086,10 +15139,13 @@ function toggleListEntry(entry) {
   }
   const ids = listEntryIds(entry);
   if (!ids.length) return;
+  const groupEntry = entry.kind === 'group' ? entry.groupId : null;
   if (ids.every((id) => state.selectedIds.includes(id))) {
     state.selectedIds = state.selectedIds.filter((id) => !ids.includes(id));
+    if (groupEntry) state.selectedGroups = (state.selectedGroups || []).filter((id) => id !== groupEntry);
   } else {
     state.selectedIds = [...state.selectedIds, ...ids.filter((id) => !state.selectedIds.includes(id))];
+    if (groupEntry) state.selectedGroups = [...new Set([...(state.selectedGroups || []), groupEntry])];
   }
   const last = state.selectedIds[state.selectedIds.length - 1];
   state.selected = last ? { kind: 'object', id: last } : null;
@@ -15147,6 +15203,65 @@ function uniqueGroupName(base = 'Group') {
 
 const pruneEmptyGroups = () => outlinerPruneEmptyGroups(state);
 
+function topmostGroupIds(ids) {
+  const set = new Set(ids);
+  return [...set].filter((groupId) => {
+    let parent = groupById(groupId)?.parentId || null;
+    const seen = new Set();
+    while (parent && !seen.has(parent)) {
+      if (set.has(parent)) return false;
+      seen.add(parent);
+      parent = groupById(parent)?.parentId || null;
+    }
+    return true;
+  });
+}
+
+function selectedGroupIdsFromEntries(entries) {
+  const groupRows = entries.filter((entry) => entry.kind === 'group'
+    && groupById(entry.groupId)
+    && listEntryIds(entry).length > 0);
+  return topmostGroupIds(groupRows.map((entry) => entry.groupId));
+}
+
+function isGroupFullySelected(groupId) {
+  const ids = listEntryIds({ kind: 'group', groupId });
+  return ids.length > 0 && ids.every((id) => state.selectedIds.includes(id));
+}
+
+/**
+ * Explicitly selected group rows, validated against the current selection.
+ * Selecting a group row also selects its visible descendants, so a group stops
+ * being selected as soon as any descendant leaves the selection.
+ */
+function selectedGroupEntries() {
+  const explicit = [...new Set(state.selectedGroups || [])].filter((groupId) => (
+    groupById(groupId) && isGroupFullySelected(groupId)
+  ));
+  return topmostGroupIds(explicit);
+}
+
+/** Selected top-level units: group rows count once, loose objects count once. */
+function selectedSelectionUnits() {
+  const groups = selectedGroupEntries();
+  const covered = new Set();
+  for (const groupId of groups) {
+    for (const id of listEntryIds({ kind: 'group', groupId })) covered.add(id);
+  }
+  const validIds = new Set(state.objects.map((object) => object.id));
+  const looseIds = state.selectedIds.filter((id) => !covered.has(id) && validIds.has(id));
+  return { groups, looseIds, count: groups.length + looseIds.length };
+}
+
+function canMakeGroupSelection() {
+  return selectedSelectionUnits().count >= 2;
+}
+
+function pruneSelectedGroups() {
+  state.selectedGroups = selectedGroupEntries();
+  return state.selectedGroups;
+}
+
 function commonGroupAncestor(objects) {
   if (!objects.length) return null;
   const chains = objects.map((object) => groupChain(object).map((group) => group.id).reverse());
@@ -15161,42 +15276,118 @@ function commonGroupAncestor(objects) {
 }
 
 function groupSelectedObjects() {
+  const units = selectedSelectionUnits();
+  const wrapperGroups = units.groups;
   const objects = selectedObjects();
   if (!objects.length) return;
+  if (wrapperGroups.length && units.count < 2) return;
+  const looseObjects = units.looseIds
+    .map((id) => state.objects.find((object) => object.id === id))
+    .filter(Boolean);
+  if (!objects.length && !wrapperGroups.length) return;
   const historyBefore = captureHistorySnapshot();
   const parentId = commonGroupAncestor(objects);
-  const selectedOrders = objects
-    .map((object) => object.order)
-    .filter((order) => Number.isFinite(order));
+  const selectedOrders = wrapperGroups.length
+    ? [
+      ...wrapperGroups.map((id) => groupById(id)?.order),
+      ...looseObjects.map((object) => object.order),
+    ]
+    : objects.map((object) => object.order);
   const group = {
     id: `group${++state.groupSeq}`,
     name: uniqueGroupName(),
     visible: true,
     collapsed: false,
     parentId,
-    order: selectedOrders.length ? Math.min(...selectedOrders) : nextOrder(parentId),
+    order: selectedOrders.filter(Number.isFinite).length
+      ? Math.min(...selectedOrders.filter(Number.isFinite))
+      : nextOrder(parentId),
   };
   state.groups.push(group);
-  objects.forEach((object, index) => {
-    object.groupId = group.id;
-    object.order = index;
-  });
+  if (wrapperGroups.length) {
+    // Grouping selected group rows wraps those groups as units instead of
+    // flattening their descendants into the new group.
+    wrapperGroups.forEach((id, index) => {
+      const child = groupById(id);
+      if (!child) return;
+      child.parentId = group.id;
+      child.order = index;
+    });
+    looseObjects.forEach((object, index) => {
+      object.groupId = group.id;
+      object.order = wrapperGroups.length + index;
+    });
+  } else {
+    objects.forEach((object, index) => {
+      object.groupId = group.id;
+      object.order = index;
+    });
+  }
   pruneEmptyGroups();
+  state.selectedGroups = [group.id];
   updateObjectList();
   updateInspector();
   pushHistory(historyBefore);
   requestRender(1);
 }
 
-function ungroupSelectedObjects() {
-  const grouped = selectedObjects().filter((object) => object.groupId);
-  if (!grouped.length) return;
-  const historyBefore = captureHistorySnapshot();
-  for (const object of grouped) {
-    const group = groupById(object.groupId);
-    object.groupId = group?.parentId || null;
+function ungroupGroupData(groupId) {
+  const group = groupById(groupId);
+  if (!group) return false;
+  const parentId = group.parentId || null;
+  for (const object of state.objects) {
+    if (object.groupId === groupId) object.groupId = parentId;
   }
+  for (const child of state.groups) {
+    if (child.parentId === groupId) child.parentId = parentId;
+  }
+  state.groups = state.groups.filter((entry) => entry.id !== groupId);
+  state.selectedGroups = (state.selectedGroups || []).filter((id) => id !== groupId);
   pruneEmptyGroups();
+  return true;
+}
+
+/** Ungroup one specific group regardless of what is currently selected. */
+function ungroupGroup(groupId) {
+  const group = groupById(groupId);
+  if (!group) return false;
+  const historyBefore = captureHistorySnapshot();
+  const changed = ungroupGroupData(groupId);
+  if (!changed) return false;
+  updateObjectList();
+  updateInspector();
+  pushHistory(historyBefore);
+  requestRender(1);
+  return true;
+}
+
+function ungroupSelectedObjects() {
+  const selectedGroups = selectedGroupEntries();
+  const selected = selectedObjects();
+  const grouped = selected.filter((object) => object.groupId);
+  if (!selectedGroups.length && !grouped.length) return;
+  const historyBefore = captureHistorySnapshot();
+  if (selectedGroups.length) {
+    const covered = new Set();
+    for (const groupId of selectedGroups) {
+      for (const object of groupMembers(groupId, { onlyVisible: true })) covered.add(object.id);
+      ungroupGroupData(groupId);
+    }
+    // Loose selected objects outside the selected group rows still promote one
+    // level, matching the toolbar Ungroup action.
+    for (const object of selected) {
+      if (covered.has(object.id) || !object.groupId) continue;
+      const group = groupById(object.groupId);
+      object.groupId = group?.parentId || null;
+    }
+    pruneEmptyGroups();
+  } else {
+    for (const object of grouped) {
+      const group = groupById(object.groupId);
+      object.groupId = group?.parentId || null;
+    }
+    pruneEmptyGroups();
+  }
   updateObjectList();
   updateInspector();
   pushHistory(historyBefore);
@@ -15292,8 +15483,11 @@ function uniqueNameWithin(name, selfId) {
 }
 
 function updateGroupButtons() {
-  groupSelectedButton.disabled = state.selectedIds.length === 0;
-  ungroupSelectedButton.disabled = !selectedObjects().some((object) => object.groupId);
+  const units = selectedSelectionUnits();
+  groupSelectedButton.disabled = state.selectedIds.length === 0
+    || (selectedGroupEntries().length > 0 && units.count < 2);
+  ungroupSelectedButton.disabled = selectedGroupEntries().length === 0
+    && !selectedObjects().some((object) => object.groupId);
 }
 
 const nodeParentId = (kind, node) => outlinerNodeParentId(kind, node);
@@ -15581,6 +15775,7 @@ function applyListDrop(payload, targetGroupId = null) {
 function updateObjectList() {
   state.cameraFitInfo = null;
   ensureNodeOrders();
+  pruneSelectedGroups();
   objectsEl.innerHTML = '';
   dropIndicatorEl = null;
   const cameras = cameraRecords();
@@ -15879,6 +16074,10 @@ function updateObjectList() {
     });
     row.addEventListener('dragend', clearDragState);
     attachRowDropTarget(row, { kind: 'group', node: group });
+    row.addEventListener('contextmenu', (event) => {
+      if (voxelStudio?.active()) return;
+      showGroupContextMenu(event, group);
+    });
     row.setAttribute('aria-current', String(selectionContainsAll(ids)));
     row.classList.toggle('eye-off', group.visible === false);
     const eye = makeEyeButton(group.visible !== false, group.name, (visible) => setGroupVisible(group.id, visible));
@@ -23404,16 +23603,31 @@ function startModal(action) {
   updateModalHud();
 }
 
-function pointerToRenderPoint(clientX, clientY, camera, region) {
+function pointerToCanvasPoint(clientX, clientY) {
   const rect = canvas.getBoundingClientRect();
-  const scale = canvasCssScale();
-  const cssX = (clientX - rect.left) * scale.x;
-  const cssY = (clientY - rect.top) * scale.y;
-  const width = state.last?.width || region.w;
-  const height = state.last?.height || region.h;
+  return [clientX - rect.left, clientY - rect.top];
+}
+
+/**
+ * Map a camera-projected render-buffer point into canvas CSS pixels.
+ *
+ * Modal drags request low-resolution preview frames (`requestRender(0.35)`
+ * scales the legacy/CPU render buffer and its camera), while the retained GPU
+ * path keeps full resolution. Rotation tracking must not hold pixel deltas or a
+ * pivot in a buffer that changes mid-drag, or the first preview frame rescales
+ * every subsequent pointer sample and the orbit collapses into a few degrees.
+ */
+function renderPointToCanvasPoint(projected, region) {
+  const rect = canvas.getBoundingClientRect();
+  const backingWidth = Math.max(1, canvas.width);
+  const backingHeight = Math.max(1, canvas.height);
+  const renderWidth = Math.max(1, state.last?.width || region.w);
+  const renderHeight = Math.max(1, state.last?.height || region.h);
+  const backingX = region.x + (projected[0] * region.w) / renderWidth;
+  const backingY = region.y + (projected[1] * region.h) / renderHeight;
   return [
-    ((cssX - region.x) * width) / Math.max(1, region.w),
-    ((cssY - region.y) * height) / Math.max(1, region.h),
+    (backingX * rect.width) / backingWidth,
+    (backingY * rect.height) / backingHeight,
   ];
 }
 
@@ -23425,18 +23639,29 @@ function pointerToRenderPoint(clientX, clientY, camera, region) {
  * Straight radial drags keep the legacy horizontal-dx rotation behaviour.
  */
 function updateModalRotation(modal, event, camera, region, snapping) {
-  const start = pointerToRenderPoint(modal.startPointer.x, modal.startPointer.y, camera, region);
+  const start = pointerToCanvasPoint(modal.startPointer.x, modal.startPointer.y);
   if (!modal.rotationLastRender) {
     modal.rotationLastRender = start;
-    const projected = projectWorld(modal.pivot, M4.identity(), camera);
-    modal.rotationPivotRender = projected ? [projected[0], projected[1]] : null;
+    let projected = projectWorld(modal.pivot, M4.identity(), camera);
+    if (!projected && modal.kind === 'camera') {
+      // A camera cannot project its own eye (view z = 0). In camera view the
+      // rotation axis runs through the screen centre, so project a point just
+      // ahead of the eye along the forward axis instead.
+      const forward = cameraBasis(camera).forward;
+      projected = projectWorld([
+        modal.pivot[0] + forward[0] * 100,
+        modal.pivot[1] + forward[1] * 100,
+        modal.pivot[2] + forward[2] * 100,
+      ], M4.identity(), camera);
+    }
+    modal.rotationPivotRender = projected ? renderPointToCanvasPoint(projected, region) : null;
     if (modal.rotationPivotRender) {
       const dx0 = start[0] - modal.rotationPivotRender[0];
       const dy0 = start[1] - modal.rotationPivotRender[1];
       modal.rotationLastAngle = Math.hypot(dx0, dy0) > 6 ? Math.atan2(dy0, dx0) : null;
     }
   }
-  const current = pointerToRenderPoint(event.clientX, event.clientY, camera, region);
+  const current = pointerToCanvasPoint(event.clientX, event.clientY);
   const previous = modal.rotationLastRender;
   const stepDx = current[0] - previous[0];
   let increment = -0.5 * stepDx;
@@ -25615,6 +25840,7 @@ state.dayNightAnchor = null;
   ensureNodeOrders();
   state.selected = null;
   state.selectedIds = [];
+  state.selectedGroups = [];
   clearSelectedParts();
   state.vectorExpanded.clear();
   state.vectorPartCollapsed.clear();
@@ -26081,6 +26307,7 @@ function newProject() {
   state.cameraInSelection = false;
   state.selected = null;
   state.selectedIds = [];
+  state.selectedGroups = [];
   clearSelectedParts();
   state.vectorExpanded.clear();
   state.vectorPartCollapsed.clear();
@@ -29057,6 +29284,7 @@ window.__scene3d = {
       overlayDebug: state.overlayDebug || null,
       selected: state.selected,
       selectedIds: [...state.selectedIds],
+      selectedGroups: [...(state.selectedGroups || [])],
       selectedPart: state.selectedPart && selectedPartKey() ? { ...state.selectedPart } : null,
       selectedParts: partSelectionEntries().map((entry) => ({ ...entry })),
       graphTargetId: state.graphTargetId,

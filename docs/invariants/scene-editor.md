@@ -1265,3 +1265,51 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      (`#dd3cdd`); screenshots `out/color-picker-check/light-hsv.png`,
      `light-hsl.png`, `light-rgb.png`, `world-panel.png`, `side-picker.png`,
      `timeline-picker.png`, `voxel-picker.png` and `graph-picker.png`.
+
+266. **Circular modal rotation tracks canvas CSS coordinates, never preview
+     render-buffer pixels.** Invariant 173 tracks pointer orbits around the
+     projected pivot, but `updateModalRotation` converted pointer samples and
+     the pivot into `state.last.width/height` pixels. That was stable only on
+     the retained WebGL2 path (which calls `frameContext(1)`). On a CPU-fallback
+     scene (e.g. a cube), `requestRender(0.35)` in `updateModal` scales the
+     legacy frame buffer and camera to 0.35 mid-drag: the first preview frame
+     left the stored pivot and previous point at full-resolution coordinates
+     while later pointer samples were scaled, causing a one-time jump (~150°)
+     and then a nearly frozen orbit. `pointerToCanvasPoint` now returns canvas
+     CSS coordinates and `renderPointToCanvasPoint` maps the current camera
+     projection through `state.last.width/height` into the same CSS space, so
+     adaptive quality changes cannot rescale the tracking state. Camera
+     rotation while viewing through that camera projects the forward axis point
+     100 units ahead when the eye itself cannot project (view z = 0), giving the
+     screen centre as pivot. `tools/rotation-check.mjs` (8 assertions) waits for
+     real preview frames every 30 ms during a CPU-fallback cube orbit: angles
+     advance `-90..-720` in 90° steps, step5/25 and step10/30 matrix diffs are
+     0.00000, the 450° matrix differs from identity by 0.982, 18 panel-crossing
+     moves are forwarded, retained WebGL2 logo rotation stays `-360°`, and
+     camera-view camera rotation reaches `-360°`; screenshot
+     `out/rotation-check/camera-view-rotation.png`. Existing demo-check circles
+     moved synchronously without waiting for a frame, which is why the
+     regression was not caught there.
+
+267. **Outliner object/group context menus expose Make group and Ungroup.**
+     `state.selectedGroups` records group rows explicitly selected by the
+     outliner (initialized in `editor/store.js`, captured/restored by history,
+     cleared by object/camera/exact selection, and pruned whenever descendants
+     leave `selectedIds`). `finishListSelection` derives topmost group rows from
+     range selections; `toggleListEntry` adds/removes Ctrl-selected group rows.
+     `selectedSelectionUnits` counts each validated selected group once plus
+     loose selected objects not covered by those groups. Right-clicking a
+     selected object row or group row shows **Make group** (`make-group`) when
+     at least two units are selected; `groupSelectedObjects` wraps selected group
+     rows as nested children of a new group instead of flattening their members,
+     keeps loose objects' memberships relative to selected groups, and selects
+     the new group; the pure-object path keeps its previous grouping semantics.
+     Right-clicking any group row always shows **Ungroup** (`ungroup`),
+     independent of the current selection; `ungroupGroupData` promotes direct
+     objects and child groups one level to the group's parent and removes the
+     group in one history step, and the toolbar Ungroup uses the same data path
+     when groups are selected. `tools/group-menu-check.mjs` (14 assertions)
+     covers absence on single selection, object/group Make group, sibling group
+     wrapping, group + loose object nesting, nested one-level Ungroup, unrelated
+     selection Ungroup, and undo; screenshots
+     `out/group-menu-check/object-make-group.png` and `group-menu.png`.

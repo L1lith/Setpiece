@@ -49,6 +49,8 @@
     "check:two-sided-lighting": "node tools/two-sided-lighting-check.mjs",
     "check:plane-clipping": "node tools/plane-clipping-check.mjs",
     "check:color-picker": "node tools/color-picker-check.mjs",
+    "check:rotation": "node tools/rotation-check.mjs",
+    "check:group-menu": "node tools/group-menu-check.mjs",
     "check:voxel-edit": "node tools/voxel-edit-check.mjs",
     "check:voxel-minecraft": "node tools/voxel-minecraft-check.mjs",
     "check:voxel-blocks": "node tools/voxel-blocks-check.mjs",

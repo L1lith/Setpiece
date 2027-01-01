@@ -472,6 +472,26 @@ interpretable.
   `world-panel.png`, `side-picker.png`, `timeline-picker.png`,
   `voxel-picker.png` and `graph-picker.png`.
 
+- Circular rotation checks: `node tools/rotation-check.mjs` (8 assertions)
+  waits for real 0.35-quality legacy/CPU preview frames between every pointer
+  step on a CPU-fallback cube, proving the orbit angles still advance
+  `-90, -180, -270, -360, -450, -540, -630, -720`, matrices match across turns
+  (`step5/25` and `step10/30` diff 0.00000), the 450° matrix differs from
+  identity by 0.982, and 18 pointer moves are forwarded while crossing the
+  inspector. It also checks retained WebGL2 logo rotation (`-360°`), camera-view
+  camera rotation around the forward-axis screen centre (`-360°`), and writes
+  `out/rotation-check/camera-view-rotation.png`.
+
+- Outliner group context-menu checks: `node tools/group-menu-check.mjs` (14
+  assertions) covers single-object menus omitting Make group, two selected
+  objects offering Make group and creating one group (undo restores the prior
+  groups), Ctrl-selected group rows tracked in `selectedGroups`, wrapping two
+  selected group rows as nested groups without flattening members, right-clicking
+  a group while another object is selected still offering Ungroup, one-step undo
+  of Ungroup, group + loose object Make group nesting only the group and adding
+  the loose object, and nested-group Ungroup promoting direct children one level.
+  Screenshots: `out/group-menu-check/object-make-group.png` and `group-menu.png`.
+
 - Light object checks: `node tools/light-object-check.mjs` (53 assertions)
   covers light normalization/clamping, camera-style aim and directional
   conventions, colour/brightness interpolation, `prepareLighting` integration,

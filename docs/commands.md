@@ -28,6 +28,8 @@ node tools/size-units-check.mjs                # object Size: world units defaul
 node tools/two-sided-lighting-check.mjs       # planar back-face normals: viewer-facing flip, CPU/WebGL2 parity, light behind
 node tools/plane-clipping-check.mjs           # parallel plane order and near-plane culling, retained/CPU
 node tools/color-picker-check.mjs              # shared color picker: HSV/HSL/RGB, eyedropper, every editor surface
+node tools/rotation-check.mjs                  # circular multi-turn R rotation across preview quality/overlays/camera view
+node tools/group-menu-check.mjs                # outliner Make group / Ungroup context actions and nested groups
 node tools/pick-check.mjs                      # rendered-pixel picking, groups, scene names
 node tools/extrude-check.mjs                   # vector/face extrusion, history, project round-trip
 node tools/project-check.mjs                   # scene save/load/bundle/HTTP round-trip

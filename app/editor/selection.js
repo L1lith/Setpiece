@@ -18,6 +18,7 @@ export function selectObjectInState(state, id, { additive = false, pinned = fals
   if (!additive) {
     state.cameraInSelection = false;
     state.selectedIds = [id];
+    state.selectedGroups = [];
     state.selected = { kind: 'object', id };
     return true;
   }
@@ -52,7 +53,10 @@ export function selectCameraInState(state, { additive = false, pinned = false, i
   state.inspectorDismissed = Boolean(pinned);
   state.selectionAnchor = { kind: 'camera', id: state.activeCameraId };
   state.cameraInSelection = true;
-  if (!additive) state.selectedIds = [];
+  if (!additive) {
+    state.selectedIds = [];
+    state.selectedGroups = [];
+  }
   state.selected = { kind: 'camera', id: state.activeCameraId };
   return true;
 }
@@ -60,6 +64,7 @@ export function selectCameraInState(state, { additive = false, pinned = false, i
 export function clearSelectionInState(state) {
   state.selected = null;
   state.selectedIds = [];
+  state.selectedGroups = [];
   state.cameraInSelection = false;
   state.selectionAnchor = null;
   return true;
@@ -84,6 +89,7 @@ export function selectObjectSetInState(state, ids, {
     ];
   } else {
     state.selectedIds = [...new Set(valid)];
+    state.selectedGroups = [];
   }
   const last = primary && state.selectedIds.includes(primary)
     ? primary
@@ -95,6 +101,7 @@ export function selectObjectSetInState(state, ids, {
 export function selectObjectIdsExact(state, ids, camera = false) {
   const valid = ids.filter((id) => state.objects.some((object) => object.id === id));
   state.selectedIds = valid;
+  state.selectedGroups = [];
   state.cameraInSelection = Boolean(camera);
   state.selected = camera
     ? { kind: 'camera' }
