@@ -45,6 +45,7 @@
     "check:timeline-events": "node tools/timeline-event-check.mjs",
     "check:depth": "node tools/depth-check.mjs",
     "check:lights": "node tools/light-object-check.mjs",
+    "check:size-units": "node tools/size-units-check.mjs",
     "check:voxel-edit": "node tools/voxel-edit-check.mjs",
     "check:voxel-minecraft": "node tools/voxel-minecraft-check.mjs",
     "check:voxel-blocks": "node tools/voxel-blocks-check.mjs",

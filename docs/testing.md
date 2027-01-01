@@ -444,6 +444,15 @@ interpretable.
   light-editor.png`, `light-timeline.png`, `light-rendered-red.png` and
   `light-rendered-dark.png`.
 
+- Size unit checks: `node tools/size-units-check.mjs` (29 assertions) covers
+  the inspector Size row defaulting to absolute world units, cube/shape/
+  extrusion/SVG-part native dimensions, world↔relative conversion, world bounds
+  changes, undo, hidden rows for camera/light, the `#size-units` preference,
+  timeline scale preview display and playhead key writing, pinned inspector
+  card unit conversion, and the clean-cube World (160×110×80) vs Relative
+  (1.6×1.1×0.8) screenshots `out/size-units-check/size-world.png`,
+  `size-relative.png` and `size-part.png`.
+
 - Hardware performance: `node tools/gpu-parity.mjs --hardware` runs the same
   parity scenes through a hardware-first browser. It reports the WebGL renderer
   and WebGPU adapter and exits with a clear message when the host exposes only

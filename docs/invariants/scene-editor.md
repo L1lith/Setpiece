@@ -1195,3 +1195,32 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      (playables through Play) with no failed requests or page errors; screenshots
      are `out/demos-check/demos.png`, `demos-source.png`, `demos-mobile.png` and
      `demos-mobile-source.png`.
+
+261. **Object Size inputs default to absolute world units, with a Relative scale
+     toggle.** `objectNativeDimensions` maps each object kind to its world
+     dimensions at scale 1: cubes/voxels use `object.size` [w,h,d], extrusions
+     use [size[0], size[1], `object.depth`], planar SVG/raster/shape objects use
+     their native width × height with a 1-unit Z base, and selected SVG parts
+     use `partUserBoundsAt(object, part, {})` multiplied by the object matrix's
+     decomposed scale. The inspector `#scale-row` now displays
+     `native * matrixScale` when `state.sizeUnits === 'world'` (default) and the
+     raw matrix scale when `'scale'`; `sizeDisplayFromScale` /
+     `sizeScaleFromDisplay` convert both ways with a 0.001 minimum. Editing a
+     world value writes `scale = world / native` and composes with the existing
+     object/part/attachment/timeline-key paths rather than mutating native
+     geometry, so rendered bounds change by exactly the entered dimension.
+     Checked numbers: slice cube floor-main 400×20×400 -> world X 600 writes
+     scale 1.5 and bounds [600,20,400]; relative Y 2.5 -> bounds [600,50,400];
+     world Z 300; planar return-door 10×56; SVG part legs 18×10 -> world X 36
+     writes part scale 2, and with object scale 2 reports 72; extrusion star
+     depth 70 -> entry 140 writes bounds Z 140; timeline preview at scale 1.5
+     displays 600 and editing world X 800 writes key `[2,1,1]` at 0.5s; clean
+     cube 160×110×80 switches to 1.6×1.1×0.8 with unchanged bounds. The
+     `#size-units` selector (`Size`/`Scale` row label, step/tooltip updates) is
+     hidden for cameras and lights, persisted in `localStorage`
+     `setpiece.sizeUnits`, cloned into pinned object cards (unit changes and
+     pinned edits convert both), and exposed as `sizeUnits()/setSizeUnits()`.
+     `tools/size-units-check.mjs` (29 assertions) guards all of the above plus
+     undo and unit-preference reset; screenshots are
+     `out/size-units-check/size-world.png`, `size-relative.png` and
+     `size-part.png`.

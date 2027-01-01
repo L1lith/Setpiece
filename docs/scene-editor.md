@@ -742,6 +742,42 @@ not a depth or z-buffer:
 
 `tools/shot.mjs --priority=<n>` sets it on the selected object for screenshots.
 
+## Object size units
+
+The inspector's transform size row shows absolute **world units** by default:
+the three inputs are the object's native dimensions multiplied by its matrix
+scale, so a 400 × 20 × 400 cube reports Size 400 / 20 / 400 rather than
+Scale 1 / 1 / 1. The **Units** selector directly below switches between
+`World units` and `Relative scale`; both edit the same underlying matrix scale
+and record one undo step per change.
+
+- World units: cube and voxel objects use `object.size` [width, height, depth];
+  extrusions use [width, height, `object.depth`]; planar SVG, raster and shape
+  objects use their native width × height with a 1-unit base Z; selected SVG
+  parts use their rest bounds multiplied by the object matrix scale. Editing a
+  world value converts to `scale = world / native` (clamped to 0.001), so
+  rendered world bounds change by exactly the entered dimension.
+- Relative scale: shows the matrix scale multipliers (the old behavior) with
+  0.01 steps. Switching units never resizes the object; values convert in both
+  directions (`400` world ↔ `1` scale for a 400-unit native cube).
+- The row label follows the mode (`Size` or `Scale`), input steps/tooltips
+  switch between world dimensions and relative factors, and the Units selector
+  is hidden for the camera and light objects alongside the Size row.
+- The units choice is a UI preference stored in `localStorage`
+  (`setpiece.sizeUnits`); it defaults to `world` when unset.
+- Pinned object inspector cards clone the Units selector and their size fields.
+  Changing units on either inspector converts the pinned card's fields; editing
+  a pinned world/scale value writes the same matrix scale.
+- Timeline previews show the sampled object scale converted to the active
+  units; editing Size while previewing writes the relative scale key at the
+  playhead (scale tracks remain multipliers, matching existing animation data).
+- API: `window.__scene3d.sizeUnits()` returns `'world' | 'scale'`;
+  `setSizeUnits('world' | 'scale')` switches the mode and updates the UI.
+- `tools/size-units-check.mjs` (29 assertions) covers defaults, cube/shape/
+  extrusion/part conversions, world bounds, undo, timeline preview key edits,
+  pinned cards, unit persistence and hidden rows; screenshots are
+  `out/size-units-check/size-world.png`, `size-relative.png` and `size-part.png`.
+
 ## Face camera
 
 Every scene object has a **Face camera** block in the inspector: independent X,

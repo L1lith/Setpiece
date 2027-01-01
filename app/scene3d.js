@@ -405,6 +405,10 @@ const cameraLensSelect = document.getElementById('camera-lens');
 const posInputs = ['pos-x', 'pos-y', 'pos-z'].map((id) => document.getElementById(id));
 const rotInputs = ['rot-x', 'rot-y', 'rot-z'].map((id) => document.getElementById(id));
 const scaleInputs = ['scale-x', 'scale-y', 'scale-z'].map((id) => document.getElementById(id));
+const sizeRowLabel = document.getElementById('size-row-label');
+const sizeUnitsRow = document.getElementById('size-units-row');
+const sizeUnitsSelect = document.getElementById('size-units');
+const SIZE_UNITS_PREF_KEY = 'setpiece.sizeUnits';
 const opacityRow = document.getElementById('opacity-row');
 const opacityRange = document.getElementById('opacity-range');
 const opacityInput = document.getElementById('opacity-input');
@@ -725,8 +729,11 @@ state.voxelAnimationTimeMs = 0;
 state.voxelAnimationAnchor = 0;
 state.voxelAnimationTimer = null;
 state.voxelCameraMode = 'orbit';
+state.sizeUnits = 'world';
 try {
   if (localStorage.getItem('setpiece.voxelCameraMode') === 'flight') state.voxelCameraMode = 'flight';
+  const storedSizeUnits = localStorage.getItem(SIZE_UNITS_PREF_KEY);
+  if (storedSizeUnits === 'world' || storedSizeUnits === 'scale') state.sizeUnits = storedSizeUnits;
 } catch { /* storage may be unavailable */ }
 state.flightKeys = new Set();
 state.flightLoop = 0;
@@ -4538,6 +4545,82 @@ function objectDisplayMatrix(object, camera = null, baseOverride = null) {
 function objectRoot(object, camera = null) {
   if (object.kind === 'voxel' || object.kind === 'light') return objectDisplayMatrix(object, camera);
   return M4.multiply(objectDisplayMatrix(object, camera), artworkPlacement(object.doc));
+}
+
+const SIZE_AXIS_NAMES = ['X', 'Y', 'Z'];
+
+// Native object dimensions in world units at scale 1. The matrix scale is a
+// multiplier on this size, so world-mode Size fields divide the entered world
+// dimension by the native extent instead of exposing relative scale factors.
+function objectNativeDimensions(object) {
+  const size = Array.isArray(object?.size) ? object.size : [];
+  const x = Math.abs(Number(size[0])) || 100;
+  const y = Math.abs(Number(size[1])) || 100;
+  if (object?.kind === 'cube' || object?.kind === 'voxel') {
+    return [x, y, Math.abs(Number(size[2])) || 100];
+  }
+  if (object?.kind === 'extrusion') {
+    return [x, y, Math.abs(Number(object.depth)) || 1];
+  }
+  if (object?.kind === 'light') return [14, 14, 14];
+  // Planar SVG/raster/shape objects have no geometry depth; a one-unit base
+  // keeps the Z entry meaningful as a depth multiplier without inventing size.
+  return [x, y, 1];
+}
+
+function objectSizeNativeDimensions(object, selectedPart = null, objectScale = null) {
+  if (selectedPart) {
+    const bounds = partUserBoundsAt(object, selectedPart, {});
+    const sx = Math.abs(Number(objectScale?.[0]) || 1) || 1;
+    const sy = Math.abs(Number(objectScale?.[1]) || 1) || 1;
+    if (bounds) {
+      return [
+        Math.max(1e-3, bounds[2] - bounds[0]) * sx,
+        Math.max(1e-3, bounds[3] - bounds[1]) * sy,
+        1,
+      ];
+    }
+  }
+  return objectNativeDimensions(object);
+}
+
+function sizeDisplayFromScale(object, selectedPart, objectScale, scale) {
+  const factors = Array.isArray(scale) ? scale : [1, 1, 1];
+  if (state.sizeUnits !== 'world') {
+    return [0, 1, 2].map((index) => Math.abs(Number(factors[index]) || 0));
+  }
+  const native = objectSizeNativeDimensions(object, selectedPart, objectScale);
+  return [0, 1, 2].map((index) => (
+    (Math.abs(Number(native[index])) || 1) * Math.abs(Number(factors[index]) || 0)
+  ));
+}
+
+function sizeScaleFromDisplay(object, selectedPart, objectScale, values) {
+  const inputs = [0, 1, 2].map((index) => Math.abs(Number(values[index]) || 0));
+  if (state.sizeUnits !== 'world') {
+    return inputs.map((value) => Math.max(0.001, value));
+  }
+  const native = objectSizeNativeDimensions(object, selectedPart, objectScale);
+  return inputs.map((value, index) => (
+    Math.max(0.001, value / (Math.abs(Number(native[index])) || 1))
+  ));
+}
+
+function updateSizeInputs(inputs, object, selectedPart, objectScale, scale) {
+  const native = objectSizeNativeDimensions(object, selectedPart, objectScale);
+  const display = sizeDisplayFromScale(object, selectedPart, objectScale, scale);
+  inputs.forEach((input, index) => {
+    if (!input) return;
+    input.value = roundText(display[index]);
+    const axis = SIZE_AXIS_NAMES[index];
+    if (state.sizeUnits === 'world') {
+      input.step = (Math.abs(Number(native[index])) || 0) >= 10 ? '1' : '0.1';
+      input.title = `${axis} size in world units`;
+    } else {
+      input.step = '0.01';
+      input.title = `${axis} relative scale factor`;
+    }
+  });
 }
 
 function objectCorners(object, camera = null) {
@@ -14460,12 +14543,17 @@ function bindPinnedControls(card, subject) {
   };
   const updateTransform = () => {
     const current = decompose(object.matrix);
+    const currentDisplay = sizeDisplayFromScale(object, null, null, current.scale);
+    const displayValues = ['scale-x', 'scale-y', 'scale-z'].map((key, index) => {
+      const input = card.querySelector(`[data-pinned-id="${key}"]`);
+      const raw = input && input.value.trim() !== '' ? Number(input.value) : NaN;
+      return Math.abs(Number.isFinite(raw) ? raw : currentDisplay[index]);
+    });
+    const scale = sizeScaleFromDisplay(object, null, null, displayValues);
     object.matrix = composeMatrix(
       [valueOf('pos-x'), valueOf('pos-y'), valueOf('pos-z')],
       [valueOf('rot-x'), valueOf('rot-y'), valueOf('rot-z')],
-      [valueOf('scale-x', current.scale[0]) || 0.001,
-        valueOf('scale-y', current.scale[1]) || 0.001,
-        valueOf('scale-z', current.scale[2]) || 0.001],
+      scale,
     );
     markProjectDirty();
     requestRender(1);
@@ -14496,9 +14584,13 @@ function bindPinnedControls(card, subject) {
     }
   };
   const handle = (event) => {
-    const input = event.target.closest('input');
+    const input = event.target.closest('input, select');
     if (!input) return;
     const pinnedId = input.dataset.pinnedId;
+    if (pinnedId === 'size-units') {
+      setSizeUnits(input.value);
+      return;
+    }
     if (pinnedId === 'opacity-range' || pinnedId === 'opacity-input') updateOpacity(input);
     else if (pinnedId && /^(pos|rot|scale)-[xyz]$/.test(pinnedId)) updateTransform();
     else if (pinnedId === 'render-priority') {
@@ -14524,6 +14616,7 @@ function pinInspector() {
   card.classList.add('pinned');
   card.querySelectorAll('[id]').forEach((node) => {
     if (node.matches('input, select, .hint')) node.dataset.pinnedId = node.id;
+    if (node.id === 'size-row-label') node.dataset.pinnedLabel = 'size';
     if (node.matches('button')) node.dataset.pinnedAction = node.id;
     if (node.id === 'camera-fit-controls') node.dataset.pinnedPanel = 'fit';
     node.removeAttribute('id');
@@ -15957,6 +16050,35 @@ mapMaterialRotationInput?.addEventListener('change', () => {
   writeMapMaterialNumber('rotation', mapMaterialRotationInput.value, -360, 360);
 });
 
+function setSizeUnits(units) {
+  const next = units === 'scale' ? 'scale' : 'world';
+  state.sizeUnits = next;
+  try { localStorage.setItem(SIZE_UNITS_PREF_KEY, next); } catch {}
+  const label = next === 'world' ? 'Size' : 'Scale';
+  if (sizeRowLabel) sizeRowLabel.textContent = label;
+  if (sizeUnitsSelect) sizeUnitsSelect.value = next;
+  if (scaleRow) {
+    scaleRow.title = next === 'world'
+      ? 'Object dimensions in world units'
+      : 'Object size relative to its native dimensions';
+  }
+  if (inspectorStack) {
+    for (const card of inspectorStack.querySelectorAll('.inspector.pinned[data-subject-kind="object"]')) {
+      const select = card.querySelector('[data-pinned-id="size-units"]');
+      if (select) select.value = next;
+      const pinnedLabel = card.querySelector('[data-pinned-label="size"]');
+      if (pinnedLabel) pinnedLabel.textContent = label;
+      const object = state.objects.find((entry) => entry.id === card.dataset.subjectId);
+      if (!object) continue;
+      const pose = decompose(objectEffectiveAttachmentMatrix(object) || object.matrix);
+      const inputs = ['scale-x', 'scale-y', 'scale-z']
+        .map((axis) => card.querySelector(`[data-pinned-id="${axis}"]`));
+      updateSizeInputs(inputs, object, null, pose.scale, pose.scale);
+    }
+  }
+  if (!state.inspectorDismissed && state.selected) updateInspector();
+}
+
 function updateInspector() {
   syncInspectorPin();
   updateCameraFitControls();
@@ -15988,6 +16110,7 @@ function updateInspector() {
     : (cameraKeyEditing
       ? state.cameraAnimationPreview.matrix
       : (attachedCameraMatrix || state.camera.matrix));
+  const objectTransform = decompose(matrix);
   const parts = decompose(matrix);
   const selectedPart = object ? selectedPartKey(object) : null;
   if (object && selectedPart) {
@@ -16007,9 +16130,21 @@ function updateInspector() {
     : 'CAM';
   posInputs.forEach((input, index) => { input.value = roundText(parts.position[index]); });
   rotInputs.forEach((input, index) => { input.value = roundText(parts.rotation[index]); });
-  scaleInputs.forEach((input, index) => { input.value = roundText(parts.scale[index]); });
+  if (object) {
+    updateSizeInputs(scaleInputs, object, selectedPart, objectTransform.scale, parts.scale);
+  } else {
+    scaleInputs.forEach((input, index) => { input.value = roundText(parts.scale[index]); });
+  }
   const light = Boolean(object && object.kind === 'light');
   scaleRow.hidden = camera || light;
+  if (sizeUnitsRow) sizeUnitsRow.hidden = camera || light;
+  if (sizeRowLabel) sizeRowLabel.textContent = state.sizeUnits === 'world' ? 'Size' : 'Scale';
+  if (sizeUnitsSelect) sizeUnitsSelect.value = state.sizeUnits;
+  if (scaleRow) {
+    scaleRow.title = state.sizeUnits === 'world'
+      ? 'Object dimensions in world units'
+      : 'Object size relative to its native dimensions';
+  }
   opacityRow.hidden = camera || light;
   let opacityValue = object ? objectRenderOpacity(object) : 1;
   if (object && selectedPart) {
@@ -16100,16 +16235,26 @@ function applyInspector() {
   const camera = cameraSelected();
   const position = posInputs.map((input) => Number(input.value) || 0);
   const rotation = rotInputs.map((input) => Number(input.value) || 0);
+  const sizeInputValues = scaleInputs.map((input) => Math.abs(Number(input.value) || 0));
   if (object) {
     const selectedPart = selectedPartKey(object);
+    const sizeObjectMatrix = previewEntry(object)?.matrix
+      || objectEffectiveAttachmentMatrix(object)
+      || object.matrix;
+    const sizeObjectScale = decompose(sizeObjectMatrix).scale;
+    const sizeScale = sizeScaleFromDisplay(object, selectedPart, sizeObjectScale, sizeInputValues);
     if (selectedPart) {
       const authored = authoredPartDeltas(object)[selectedPart] || M2.identity();
       const current = decomposePartAffine(authored);
-      const scale = scaleInputs.map((input) => Math.max(0.001, Math.abs(Number(input.value) || 0)));
+      const scale = sizeScale;
+      const currentDisplay = sizeDisplayFromScale(
+        object, selectedPart, sizeObjectScale, current.scale,
+      );
+      const scaleChanged = !closeNumbers(sizeInputValues, currentDisplay);
       const nextPriority = Math.trunc(Number(priorityInput.value) || 0);
       if (closeNumbers(position, current.position)
         && closeNumbers(rotation, current.rotation)
-        && closeNumbers(scale, current.scale)
+        && !scaleChanged
         && nextPriority === (object.renderPriority || 0)) return;
       const historyBefore = captureHistorySnapshot();
       const nextDelta = M2.multiply(
@@ -16129,11 +16274,13 @@ function applyInspector() {
     const keyEditing = Boolean(timelineEditingActive() && preview);
     const attachedObject = objectEffectiveAttachmentMatrix(object);
     const current = decompose(keyEditing ? preview.matrix : (attachedObject || object.matrix));
-    const scale = scaleInputs.map((input) => Math.max(0.001, Math.abs(Number(input.value) || 0)));
+    const scale = sizeScale;
+    const currentDisplay = sizeDisplayFromScale(object, null, null, current.scale);
+    const scaleChanged = !closeNumbers(sizeInputValues, currentDisplay);
     const nextPriority = Math.trunc(Number(priorityInput.value) || 0);
     if (closeNumbers(position, current.position) &&
         closeNumbers(rotation, current.rotation) &&
-        closeNumbers(scale, current.scale) &&
+        !scaleChanged &&
         nextPriority === (object.renderPriority || 0)) return;
     if (keyEditing) {
       // Editing the object in the inspector while a timeline key is previewed
@@ -16155,7 +16302,7 @@ function applyInspector() {
           rotation[2] - authored.rotation[2],
         ]);
       }
-      if (!closeNumbers(scale, current.scale)) {
+      if (scaleChanged) {
         const factor = (value, base) => (Math.abs(base) < 1e-6 ? 1 : value / base);
         setTimelineKeyValue(clip, object.id, null, 'scale', state.timelineTime, [
           factor(scale[0], authored.scale[0]),
@@ -16223,7 +16370,7 @@ function applyInspector() {
   }
   const historyBefore = captureHistorySnapshot();
   if (object) {
-    const scale = scaleInputs.map((input) => Math.max(0.001, Math.abs(Number(input.value) || 0)));
+    const scale = sizeScaleFromDisplay(object, null, null, sizeInputValues);
     const nextWorld = composeMatrix(position, rotation, scale);
     const attachment = attachmentForObject(object);
     if (attachment) updateAttachmentLocalFromWorld(attachment, nextWorld);
@@ -16582,6 +16729,7 @@ opacityInput.addEventListener('change', () => applyObjectOpacity(opacityInput.va
 for (const input of [...posInputs, ...rotInputs, ...scaleInputs]) {
   input.addEventListener('change', applyInspector);
 }
+sizeUnitsSelect?.addEventListener('change', () => setSizeUnits(sizeUnitsSelect.value));
 [fovInput, resWInput, resHInput].forEach((input) => input.addEventListener('change', applyInspector));
 priorityInput.addEventListener('change', applyInspector);
 cameraLensSelect.addEventListener('change', applyInspector);
@@ -28524,6 +28672,13 @@ window.__scene3d = {
     if (state.selected?.kind === 'object' && state.selected.id === id) updateInspector();
     pushHistory(historyBefore);
     requestRender(1);
+  },
+  sizeUnits() {
+    return state.sizeUnits;
+  },
+  setSizeUnits(units) {
+    setSizeUnits(units);
+    return state.sizeUnits;
   },
   setTransform(id, { position, rotation, scale } = {}) {
     const object = state.objects.find((entry) => entry.id === id);

@@ -24,6 +24,7 @@ node tools/timeline-event-check.mjs             # timeline events, loop firing, 
 node tools/clip-check.mjs                      # crossing planes must flip per pixel
 node tools/depth-check.mjs                     # priority-0 depth occlusion, floor/railing/player
 node tools/light-object-check.mjs              # light objects: placement, direction, color/brightness animation, export
+node tools/size-units-check.mjs                # object Size: world units default, relative scale toggle, parts, timeline, pinned cards
 node tools/pick-check.mjs                      # rendered-pixel picking, groups, scene names
 node tools/extrude-check.mjs                   # vector/face extrusion, history, project round-trip
 node tools/project-check.mjs                   # scene save/load/bundle/HTTP round-trip

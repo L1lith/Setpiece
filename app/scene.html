@@ -1073,6 +1073,7 @@
   .inspector-controls button[aria-pressed="true"] { background: #2a3346; border-color: #3d4f75; color: #fff; }
   .inspector-controls svg { display: block; width: 13px; height: 13px; }
   .field-row { display: grid; grid-template-columns: 48px 1fr 1fr 1fr; gap: 4px; align-items: center; margin: 0 0 6px; }
+  .field-row.size-units-row { grid-template-columns: 48px 1fr; }
   .field-row.light-row { grid-template-columns: 66px 1fr 1fr; }
   .field-row.light-row.single { grid-template-columns: 66px 1fr; }
   .field-row.light-row input[type="color"] { padding: 1px; height: 25px; cursor: pointer; }
@@ -2899,10 +2900,17 @@
       <input id="rot-z" type="number" step="1" title="Z">
     </div>
     <div class="field-row" id="scale-row">
-      <span>Scale</span>
-      <input id="scale-x" type="number" step="0.01" title="X">
-      <input id="scale-y" type="number" step="0.01" title="Y">
-      <input id="scale-z" type="number" step="0.01" title="Z">
+      <span id="size-row-label">Size</span>
+      <input id="scale-x" type="number" step="1" title="X world size">
+      <input id="scale-y" type="number" step="1" title="Y world size">
+      <input id="scale-z" type="number" step="1" title="Z world size">
+    </div>
+    <div class="field-row size-units-row" id="size-units-row">
+      <span>Units</span>
+      <select id="size-units" title="World units show absolute object dimensions; Relative scale shows multipliers of the object's native size">
+        <option value="world" selected>World units</option>
+        <option value="scale">Relative scale</option>
+      </select>
     </div>
     <div class="field-row slider-row" id="opacity-row">
       <span>Opacity</span>
