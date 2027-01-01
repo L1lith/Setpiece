@@ -3742,6 +3742,168 @@ try {
   `saving an unchanged setup dedupes, the slot × removes it, and Save disables outside Brush/Shapes (${JSON.stringify({ dedupeCount, afterRemove, saveDisabledOnSelect })})`);
   await page.evaluate(() => window.__scene3d.exitVoxelStudio?.());
 
+  // WorldEdit-style two-corner selection alongside existing drag-box selection.
+  const selectStart = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    ed.setRendererMode('webgl2');
+    ed.setRenderMode('editor');
+    const blank = ed.addBlankVoxel({ dimensions: [8, 6, 8], name: 'Corner select probe' });
+    const snap = await ed.sceneSnapshot();
+    const obj = snap.doc.objects.find((entry) => entry.id === blank.id);
+    const cells = [];
+    for (let z = 0; z < 8; z++) for (let y = 0; y < 6; y++) for (let x = 0; x < 8; x++) {
+      cells.push({ x, y, z, c: (x + z) % 2 });
+    }
+    obj.voxel = { dimensions: [8, 6, 8], palette: ['#6b3d22', '#b06a3b'], cells, cellSize: 1 };
+    ed.exitVoxelStudio?.();
+    await ed.loadSceneSnapshot(snap);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    ed.enterVoxelStudio(blank.id);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    window.__selectProbeId = blank.id;
+    ed.voxelStudioSetTool('select');
+    return { id: blank.id, cells: cells.length };
+  });
+  const selectModeState = () => page.evaluate(() => {
+    const st = window.__scene3d.voxelStudioState();
+    return {
+      active: st.active,
+      mode: st.selectionMode,
+      corner: st.selectCorner,
+      selection: st.selection,
+      activeButtons: {
+        box: document.getElementById('voxel-select-box')?.classList.contains('active'),
+        corners: document.getElementById('voxel-select-corners')?.classList.contains('active'),
+        wand: document.getElementById('voxel-select-wand')?.classList.contains('active'),
+      },
+      hint: document.getElementById('voxel-hud')?.textContent || '',
+    };
+  });
+  const hoverAt = async (point) => {
+    await page.mouse.move(point.x, point.y);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    return page.evaluate(() => window.__scene3d.voxelStudioState().hover);
+  };
+  const findHoverPoints = async (center, need, offsets) => {
+    const found = [];
+    for (const [dx, dy] of offsets) {
+      const point = { x: center.x + dx, y: center.y + dy };
+      const hover = await hoverAt(point);
+      if (!hover?.cell) continue;
+      const key = hover.cell.join(',');
+      if (found.some((entry) => entry.key === key)) continue;
+      found.push({ point, hover, key });
+      if (found.length >= need) break;
+    }
+    return found;
+  };
+  const selectButtons = await page.evaluate(() => ({
+    hasCorners: Boolean(document.getElementById('voxel-select-corners')),
+    labels: ['voxel-select-box', 'voxel-select-corners', 'voxel-select-wand']
+      .map((id) => document.getElementById(id)?.textContent?.trim() || ''),
+    groupClass: document.getElementById('voxel-select-corners')?.parentElement?.className || '',
+  }));
+  await page.click('#voxel-select-corners');
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const cornersMode = await selectModeState();
+  check(selectButtons.hasCorners && selectButtons.labels.join('|') === 'Drag box|Corners|Magic wand'
+    && selectButtons.groupClass.includes('three')
+    && cornersMode.mode === 'corners' && cornersMode.activeButtons.corners && !cornersMode.activeButtons.box
+    && cornersMode.hint.includes('Click two corners separately'),
+  `select panel adds a Corners mode beside Drag box and Magic wand (${JSON.stringify({ selectButtons, cornersMode })})`);
+
+  const selectCenter = await projectVoxelLocal([0, 0, 0]);
+  const cornerOffsets = [[-70, -40], [70, -40], [-70, 40], [70, 40], [0, 0], [-40, 0], [40, 0], [0, -35], [0, 35]];
+  const firstCorners = await findHoverPoints(selectCenter, 1, cornerOffsets);
+  const cornerA = firstCorners[0];
+  check(Boolean(cornerA), `found a visible first corner on the probe cube (${JSON.stringify(cornerA?.hover?.cell)})`);
+  await page.mouse.click(cornerA.point.x, cornerA.point.y);
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  const pendingFirst = await selectModeState();
+  check(pendingFirst.corner && pendingFirst.corner.start.join(',') === cornerA.key
+    && pendingFirst.selection === null && pendingFirst.hint.includes('Click the opposite corner'),
+  `first corner click stores a pending anchor without completing the selection (${JSON.stringify({ hoverA: cornerA.key, pendingFirst })})`);
+  const previewPoint = { x: selectCenter.x + 44, y: selectCenter.y + 30 };
+  await hoverAt(previewPoint);
+  await page.screenshot({ path: join(OUT, 'select-corners.png'), timeout: 30_000 });
+
+  // Orbit between clicks: the pending corner and preview survive right-drag.
+  const viewBeforeOrbit = await page.evaluate(() => JSON.parse(JSON.stringify(window.__scene3d.measure().view)));
+  await page.mouse.move(selectCenter.x, selectCenter.y);
+  await page.mouse.down({ button: 'right' });
+  await page.mouse.move(selectCenter.x + 48, selectCenter.y - 22, { steps: 6 });
+  await page.mouse.up({ button: 'right' });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const afterOrbit = await page.evaluate(() => ({
+    view: JSON.parse(JSON.stringify(window.__scene3d.measure().view)),
+    corner: window.__scene3d.voxelStudioState().selectCorner,
+  }));
+  check(afterOrbit.corner && afterOrbit.corner.start.join(',') === cornerA.key
+    && (Math.abs(afterOrbit.view.yaw - viewBeforeOrbit.yaw) > 0.005
+      || Math.abs(afterOrbit.view.pitch - viewBeforeOrbit.pitch) > 0.005),
+  `orbiting between corner clicks keeps the pending anchor (${JSON.stringify({ from: viewBeforeOrbit, to: afterOrbit.view, corner: afterOrbit.corner })})`);
+
+  const selectCenterB = await projectVoxelLocal([0, 0, 0]);
+  const secondCandidates = await findHoverPoints(
+    selectCenterB,
+    1,
+    cornerOffsets.map(([dx, dy]) => [-dx, -dy]).concat(cornerOffsets),
+  );
+  const cornerB = secondCandidates[0];
+  check(Boolean(cornerB) && cornerB.key !== cornerA.key,
+    `found a distinct second corner after orbiting (${JSON.stringify(cornerB?.hover?.cell)})`);
+  await page.mouse.click(cornerB.point.x, cornerB.point.y);
+  await new Promise((resolve) => setTimeout(resolve, 240));
+  const completedBox = await selectModeState();
+  const cornerACell = cornerA.key.split(',').map(Number);
+  const cornerBCell = cornerB.key.split(',').map(Number);
+  const expectedMin = [0, 1, 2].map((axis) => Math.min(cornerACell[axis], cornerBCell[axis]));
+  const expectedMax = [0, 1, 2].map((axis) => Math.max(cornerACell[axis], cornerBCell[axis]));
+  const expectedCells = (expectedMax[0] - expectedMin[0] + 1)
+    * (expectedMax[1] - expectedMin[1] + 1)
+    * (expectedMax[2] - expectedMin[2] + 1);
+  check(completedBox.corner === null && completedBox.selection?.kind === 'box'
+    && completedBox.selection.min.join(',') === expectedMin.join(',')
+    && completedBox.selection.max.join(',') === expectedMax.join(',')
+    && completedBox.selection.cells === expectedCells,
+  `second corner click completes the box through the orbited view (${JSON.stringify({ a: cornerA.key, b: cornerB.key, selection: completedBox.selection })})`);
+
+  // Shift on the first corner stores the add modifier and completes as an add.
+  const pairCenter = await projectVoxelLocal([0, 0, 0]);
+  const pair = await findHoverPoints(pairCenter, 2, cornerOffsets);
+  await page.keyboard.down('Shift');
+  await page.mouse.click(pair[0].point.x, pair[0].point.y);
+  await page.keyboard.up('Shift');
+  await new Promise((resolve) => setTimeout(resolve, 160));
+  const shiftPending = await selectModeState();
+  await page.mouse.move(pair[1].point.x, pair[1].point.y);
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  await page.mouse.click(pair[1].point.x, pair[1].point.y);
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  const multiSelection = await selectModeState();
+  check(shiftPending.corner?.mode === 'add' && multiSelection.corner === null
+    && multiSelection.selection?.kind === 'multi' && multiSelection.selection.regions === 2,
+  `Shift held on the first corner adds the completed box to the selection (${JSON.stringify({ shiftPending: shiftPending.corner, selection: multiSelection.selection })})`);
+
+  // Escape cancels a pending corner without leaving the studio.
+  await page.mouse.click(pair[0].point.x, pair[0].point.y);
+  await new Promise((resolve) => setTimeout(resolve, 160));
+  const beforeEscape = await selectModeState();
+  await page.keyboard.press('Escape');
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  const afterEscape = await selectModeState();
+  check(Boolean(beforeEscape.corner) && afterEscape.active && afterEscape.corner === null
+    && afterEscape.selection?.regions === multiSelection.selection.regions
+    && afterEscape.hint.includes('Click two corners separately'),
+  `Escape cancels only the pending corner and keeps the selection (${JSON.stringify({ before: beforeEscape.corner, after: afterEscape })})`);
+
+  await page.click('#voxel-select-box');
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const backToDrag = await selectModeState();
+  check(backToDrag.mode === 'box' && backToDrag.activeButtons.box && !backToDrag.activeButtons.corners,
+    `switching back to Drag box restores the drag-select mode (${JSON.stringify(backToDrag.activeButtons)})`);
+  await page.evaluate(() => window.__scene3d.exitVoxelStudio?.());
+
   await page.close();
 } finally {
   await browser.close();

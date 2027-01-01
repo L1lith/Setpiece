@@ -1582,3 +1582,27 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      swapping, localStorage persistence, dedupe, slot removal and Save
      disabling; the populated hotbar screenshot is
      `out/voxel-edit-check/mask-hotbar.png`.
+
+256. **Select supports Drag box, two-corner WorldEdit Corners and Magic wand
+     modes.** The Select panel exposes three buttons (`#voxel-select-box` Drag
+     box, `#voxel-select-corners` Corners, `#voxel-select-wand` Magic wand) in
+     a three-column grid; Drag box keeps the press-drag-release gesture and
+     `state.selectionMode` becomes `'box' | 'corners' | 'wand'`. In Corners
+     mode the first click stores `state.selectCorner = { start, mode }` plus
+     `state.anchor` without mutating the selection; moving the pointer draws
+     the growing dashed box from the pending anchor to the hovered cell
+     (`computePreviewCells` + overlay accept `selectCorner`), and the HUD asks
+     for the opposite corner. Right-click/context menu leaves the pending
+     corner intact so RMB orbit, Shift-RMB pan and wheel zoom work between the
+     two clicks; Escape, clicking empty space, Clear, mode switches, tool
+     switches and undo cancel the pending anchor without touching an existing
+     selection. The second click commits `boxRegion(min, max)` using the
+     second click's Shift/Alt modifier, or the first click's saved modifier
+     when the second has none, so Shift on the first corner adds the completed
+     box. `setSelection('corners')`, `voxelStudioState().selectionMode` and
+     `selectCorner` expose the mode/pending anchor. `voxel-edit-check` (353
+     assertions) adds browser checks for the three-button row, first click
+     only anchoring, orbiting a right-drag between clicks while preserving the
+     anchor and preview, completing the expected box through the orbited view,
+     Shift-add completion, Escape cancel, and switching back to Drag box; the
+     pending-box screenshot is `out/voxel-edit-check/select-corners.png`.

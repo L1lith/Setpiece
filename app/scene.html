@@ -2264,6 +2264,7 @@
   .voxel-row .voxel-field { flex: 1 1 0; }
   .voxel-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
   .voxel-grid.three { grid-template-columns: 1fr 1fr 1fr; }
+  .voxel-grid.three button { padding: 5px 2px !important; font-size: 10px; line-height: 1.2; white-space: nowrap; }
   .voxel-wall-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 4px; }
   .voxel-wall-grid button { padding: 4px 0 !important; font-size: 10.5px !important; }
   .voxel-wall-grid button.active { background: #2b3a57; border-color: #4d6fa9; color: #fff; }
@@ -3520,9 +3521,12 @@
       </div>
 
       <div class="voxel-tool-panel" data-voxel-panel="select" hidden>
+        <div class="voxel-grid three">
+          <button type="button" id="voxel-select-box" class="active" title="Drag from one corner to the opposite corner">Drag box</button>
+          <button type="button" id="voxel-select-corners" title="Click one corner, then click the opposite corner separately (WorldEdit style)">Corners</button>
+          <button type="button" id="voxel-select-wand" title="Select connected cells of the same block">Magic wand</button>
+        </div>
         <div class="voxel-grid">
-          <button type="button" id="voxel-select-box" class="active">Box select</button>
-          <button type="button" id="voxel-select-wand">Magic wand</button>
           <button type="button" id="voxel-select-all">Select all</button>
           <button type="button" id="voxel-select-clear">Clear</button>
         </div>
@@ -3564,7 +3568,7 @@
           <button type="button" id="voxel-flip-z" title="Mirror selection in Z">Flip Z</button>
         </div>
         <div class="voxel-info" id="voxel-selection-info">No selection</div>
-        <div class="voxel-hint">Drag a box or click with Magic wand. Shift adds to the selection; Alt removes.</div>
+        <div class="voxel-hint">Drag a box, click two corners separately, or use Magic wand. Shift adds to the selection; Alt removes.</div>
       </div>
 
       <div class="voxel-tool-panel" data-voxel-panel="paint" hidden>

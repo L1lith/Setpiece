@@ -112,7 +112,12 @@ The toolbox uses tool approximations rather than text commands:
   right-click cancels. Box and cylinder sizing come from the drag bounds rather
   than fixed radius/height inputs. Sphere and cylinder generators fill the
   inclusive bounds (`sphereBoundsCells`, `cylinderBoundsCells`).
-- **Select:** live drag box selection or Magic wand (connected same-colour
+- **Select:** three modes in the Select panel: **Drag box** (live
+  press-drag-release), **Corners** (WorldEdit-style: click one corner to store
+  a pending anchor, orbit/pan/zoom the camera freely between clicks, then click
+  the opposite corner to commit the box; Shift or Alt on either click
+  adds/subtracts; Escape or clicking empty space cancels the pending corner
+  without changing the selection), or **Magic wand** (connected same-colour
   cells). Shift-drag / Shift-click adds another region; Alt-drag / Alt-click
   subtracts. Multi-selection is `kind: 'multi'` with a `regions` list, and
   Select all / Clear, Fill (current block shape + colour), Replace colour,
@@ -123,8 +128,9 @@ The toolbox uses tool approximations rather than text commands:
   box corner, edge or single face can be filled without filling the rest. The
   wall mode uses each selected box (or the bounds of a Magic-wand selection);
   the pure helper `selectionFillCells` deduplicates wall unions and refuses
-  operations above 262,144 cells. Every selection region box and the active
-  drag anchor are drawn on the overlay.
+  operations above 262,144 cells. Every selection region box, the active drag
+  anchor and the pending two-corner anchor/growing preview box are drawn on the
+  overlay.
 - **Paint:** voxel paint (sphere brush with the same 0..16 slider + 0..32
   numeric size input, keeps block shape), face paint (writes a per-cell face
   colour override) and eyedropper.
@@ -335,7 +341,7 @@ than hidden behind a preview resolution drop:
   than using per-chunk `bufferSubData`; very sparse 100k+ face volumes still
   pay exposed-face O(n) work.
 
-Measured by `tools/voxel-edit-check.mjs` (344 assertions): cube mesh
+Measured by `tools/voxel-edit-check.mjs` (353 assertions): cube mesh
 6 faces/12 triangles/36 vertices; slab 6/12; wedge 5/8/24; mixed cube+slab
 culling gives 11 faces; a 4,368-cell mixed volume (4,697 faces, 9,364
 triangles) builds its full mesh in ~30 ms; browser studio entry isolates the

@@ -257,6 +257,7 @@ export function createVoxelStudio(host) {
     shapeAxis: byId('voxel-shape-axis'),
     shapeAxisRow: byId('voxel-shape-axis-row'),
     selectBox: byId('voxel-select-box'),
+    selectCorners: byId('voxel-select-corners'),
     selectWand: byId('voxel-select-wand'),
     selectAll: byId('voxel-select-all'),
     selectClear: byId('voxel-select-clear'),
@@ -370,13 +371,14 @@ export function createVoxelStudio(host) {
     anchor: null,
     shapeDrag: null,
     selectDrag: null,
+    selectCorner: null,
     lastShapeError: null,
     selection: null, // { kind: 'box'|'cells'|'multi', regions: [...] }
     clipboard: null,
     clipboardOrigin: null,
     pastePending: false,
     stroke: null,
-    selectionMode: 'box',
+    selectionMode: 'box', // 'box' drag, 'corners' two separate clicks, 'wand'
     fillMode: 'solid',
     fillWalls: { '-x': true, '+x': true, '-y': true, '+y': true, '-z': true, '+z': true },
     paletteSignature: '',
@@ -2545,6 +2547,10 @@ export function createVoxelStudio(host) {
     }
     if (state.tool === 'select') {
       if (state.selectionMode === 'wand') return 'Click a voxel for magic wand · Shift adds · Alt removes';
+      if (state.selectionMode === 'corners') {
+        if (state.selectCorner) return 'Click the opposite corner to finish · Esc cancels · Shift adds · Alt removes';
+        return 'Click two corners separately to select a box · Shift adds · Alt removes';
+      }
       if (state.selectDrag) return 'Release to select · Shift adds · Alt removes';
       return 'Drag a box to select · Shift adds · Alt removes';
     }
@@ -2656,6 +2662,7 @@ export function createVoxelStudio(host) {
     }
     dom.boundsSettings?.setAttribute('aria-expanded', String(state.boundsOpen === true));
     if (dom.selectBox) dom.selectBox.classList.toggle('active', state.selectionMode === 'box');
+    if (dom.selectCorners) dom.selectCorners.classList.toggle('active', state.selectionMode === 'corners');
     if (dom.selectWand) dom.selectWand.classList.toggle('active', state.selectionMode === 'wand');
     if (dom.fillMode) dom.fillMode.value = state.fillMode;
     if (dom.fillWallRow) dom.fillWallRow.hidden = state.fillMode !== 'custom';
@@ -3021,6 +3028,7 @@ export function createVoxelStudio(host) {
     state.pastePending = false;
     state.shapeDrag = null;
     state.selectDrag = null;
+    state.selectCorner = null;
   }
 
   function previewKindForMode() {
@@ -3179,7 +3187,7 @@ export function createVoxelStudio(host) {
     }
     if (state.tool === 'select') {
       if (state.selectionMode === 'wand') return [];
-      const start = state.selectDrag?.start || state.anchor;
+      const start = state.selectDrag?.start || state.selectCorner?.start || state.anchor;
       if (!start) return [{ x: hit.cell[0], y: hit.cell[1], z: hit.cell[2] }];
       const min = [0, 1, 2].map((axis) => Math.min(start[axis], hit.cell[axis]));
       const max = [0, 1, 2].map((axis) => Math.max(start[axis], hit.cell[axis]));
@@ -3609,6 +3617,7 @@ export function createVoxelStudio(host) {
         state.anchor = null;
         state.shapeDrag = null;
         state.selectDrag = null;
+        state.selectCorner = null;
         refreshPreview();
       }
       return true;
@@ -3681,6 +3690,27 @@ export function createVoxelStudio(host) {
         else if (mode === 'replace') state.selection = null;
         updateSelectionInfo();
         refreshPreview();
+        return true;
+      }
+      if (state.selectionMode === 'corners') {
+        const target = hit.cell.slice();
+        const pending = state.selectCorner;
+        if (pending) {
+          const min = [0, 1, 2].map((axis) => Math.min(pending.start[axis], target[axis]));
+          const max = [0, 1, 2].map((axis) => Math.max(pending.start[axis], target[axis]));
+          const eventMode = selectionModifierMode(event);
+          const mode = eventMode === 'replace' ? pending.mode : eventMode;
+          state.selectCorner = null;
+          state.anchor = null;
+          applySelectionRegion(boxRegion(min, max), mode);
+        } else {
+          state.selectCorner = { start: target, mode: selectionModifierMode(event) };
+          state.anchor = target.slice();
+        }
+        setPreviewForHit(hit);
+        updateSelectionInfo();
+        updateHud();
+        host.requestRender(1);
         return true;
       }
       const start = hit.cell.slice();
@@ -4009,7 +4039,10 @@ export function createVoxelStudio(host) {
     event.preventDefault();
     if (state.stroke) cancelStroke();
     else if (state.pastePending) state.pastePending = false;
-    else if (state.shapeDrag || state.selectDrag || state.anchor) {
+    else if (state.selectCorner) {
+      // Keep the pending two-corner selection anchor while the camera orbits
+      // or pans between clicks; Escape or Clear cancels it.
+    } else if (state.shapeDrag || state.selectDrag || state.anchor) {
       state.shapeDrag = null;
       state.selectDrag = null;
       state.anchor = null;
@@ -4027,7 +4060,6 @@ export function createVoxelStudio(host) {
       [0, 0, 0],
       [v.dimensions[0] - 1, v.dimensions[1] - 1, v.dimensions[2] - 1],
     )]);
-    state.selectionMode = 'box';
     syncControls();
     refreshPreview();
   }
@@ -4517,10 +4549,28 @@ export function createVoxelStudio(host) {
       updateLibraryPackFilter(state.libraryEntries);
       renderBlockLibrary({ resetScroll: true });
     });
-    dom.selectBox?.addEventListener('click', () => { state.selectionMode = 'box'; state.selectDrag = null; state.anchor = null; syncControls(); refreshPreview(); });
-    dom.selectWand?.addEventListener('click', () => { state.selectionMode = 'wand'; state.selectDrag = null; state.anchor = null; syncControls(); refreshPreview(); });
+    const setSelectionMode = (mode) => {
+      state.selectionMode = mode;
+      state.selectDrag = null;
+      state.selectCorner = null;
+      state.anchor = null;
+      syncControls();
+      refreshPreview();
+      host.requestRender(1);
+    };
+    dom.selectBox?.addEventListener('click', () => setSelectionMode('box'));
+    dom.selectCorners?.addEventListener('click', () => setSelectionMode('corners'));
+    dom.selectWand?.addEventListener('click', () => setSelectionMode('wand'));
     dom.selectAll?.addEventListener('click', selectAllVoxels);
-    dom.selectClear?.addEventListener('click', () => { state.selection = null; state.selectDrag = null; state.anchor = null; syncControls(); refreshPreview(); host.requestRender(1); });
+    dom.selectClear?.addEventListener('click', () => {
+      state.selection = null;
+      state.selectDrag = null;
+      state.selectCorner = null;
+      state.anchor = null;
+      syncControls();
+      refreshPreview();
+      host.requestRender(1);
+    });
     dom.fillMode?.addEventListener('change', () => {
       state.fillMode = dom.fillMode.value;
       syncControls();
@@ -4703,6 +4753,7 @@ export function createVoxelStudio(host) {
     state.paintMode = 'paint';
     state.paintRadius = 1;
     state.selectionMode = 'box';
+    state.selectCorner = null;
     state.fillMode = 'solid';
     state.fillWalls = { '-x': true, '+x': true, '-y': true, '+y': true, '-z': true, '+z': true };
     state.blockMask = normalizeVoxelBlockMask(null);
@@ -4809,9 +4860,10 @@ export function createVoxelStudio(host) {
     if (event.key === 'Escape') {
       event.preventDefault();
       if (state.stroke) cancelStroke();
-      else if (state.shapeDrag || state.selectDrag) {
+      else if (state.shapeDrag || state.selectDrag || state.selectCorner) {
         state.shapeDrag = null;
         state.selectDrag = null;
+        state.selectCorner = null;
         state.anchor = null;
       } else if (state.pastePending) state.pastePending = false;
       else if (state.anchor) state.anchor = null;
@@ -5177,8 +5229,8 @@ export function createVoxelStudio(host) {
         });
       }
     }
-    // Active selection drag preview.
-    if (state.tool === 'select' && state.selectDrag && state.anchor && state.hover?.cell) {
+    // Active selection drag / two-corner box preview.
+    if (state.tool === 'select' && (state.selectDrag || state.selectCorner) && state.anchor && state.hover?.cell) {
       const min = [0, 1, 2].map((axis) => Math.min(state.anchor[axis], state.hover.cell[axis]));
       const max = [0, 1, 2].map((axis) => Math.max(state.anchor[axis], state.hover.cell[axis]));
       projectBox(ctx, camera, project(localBoxPoints(obj, min, max)), {
@@ -5355,7 +5407,11 @@ export function createVoxelStudio(host) {
         fill: { mode: state.fillMode, walls: { ...state.fillWalls } },
         clipboard: state.clipboard ? { size: state.clipboard.size.slice(), cells: state.clipboard.cells.length } : null,
         pastePending: state.pastePending,
+        selectionMode: state.selectionMode,
         selectDragging: Boolean(state.selectDrag),
+        selectCorner: state.selectCorner
+          ? { start: state.selectCorner.start.slice(), mode: state.selectCorner.mode }
+          : null,
         hover: state.hover ? { cell: state.hover.cell.slice(), normal: state.hover.normal.slice(), shape: state.hover.shape, empty: Boolean(state.hover.empty), boundaryMode: state.hover.boundaryMode || null, boundaryFace: state.hover.boundaryFace ? { ...state.hover.boundaryFace } : null } : null,
         previewCells: state.previewCells.length,
         previewShape: state.previewShape
@@ -5525,8 +5581,9 @@ export function createVoxelStudio(host) {
       host.requestRender(1);
     },
     setSelection(mode) {
-      state.selectionMode = mode === 'wand' ? 'wand' : 'box';
+      state.selectionMode = mode === 'wand' ? 'wand' : (mode === 'corners' ? 'corners' : 'box');
       state.selectDrag = null;
+      state.selectCorner = null;
       state.anchor = null;
       syncControls();
       refreshPreview();
