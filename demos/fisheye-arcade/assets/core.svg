@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="180" height="180" viewBox="0 0 180 180">
+  <defs>
+    <radialGradient id="coreGlow" cx="42%" cy="38%" r="65%">
+      <stop offset="0%" stop-color="#f0fdff"/>
+      <stop offset="45%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#6d28d9"/>
+    </radialGradient>
+    <linearGradient id="spark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#fff3b0"/>
+      <stop offset="100%" stop-color="#ff5db1"/>
+    </linearGradient>
+  </defs>
+  <g id="spin">
+    <circle cx="90" cy="90" r="76" fill="none" stroke="#22d3ee" stroke-width="3" opacity="0.62" stroke-dasharray="10 6"/>
+    <circle cx="90" cy="90" r="60" fill="none" stroke="#ff5db1" stroke-width="3" opacity="0.78" stroke-dasharray="16 8"/>
+    <path d="M90 20 L104 56 L142 58 L112 82 L122 118 L90 98 L58 118 L68 82 L38 58 L76 56 Z" fill="url(#spark)" stroke="#fff 4" stroke-width="2.4" stroke-linejoin="round" opacity="0.94"/>
+    <circle cx="90" cy="90" r="25" fill="url(#coreGlow)" stroke="#e9feff" stroke-width="2.4"/>
+    <circle cx="83" cy="82" r="7" fill="#ffffff" opacity="0.75"/>
+  </g>
+</svg>

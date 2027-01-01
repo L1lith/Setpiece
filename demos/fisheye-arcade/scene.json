@@ -1,0 +1,674 @@
+{
+  "format": "setpiece.scene",
+  "version": 2,
+  "name": "Fisheye Arcade",
+  "assets": {
+    "core": {
+      "src": "assets/core.svg",
+      "type": "image/svg+xml"
+    }
+  },
+  "groups": [],
+  "camera": {
+    "matrix": [1, 0, 0, 0, 0, 0.9869802925154517, -0.1608412328543699, 0, 0, 0.1608412328543699, 0.9869802925154517, 0, 0, 81.99999999999999, -135, 1],
+    "lens": "fisheye",
+    "fov": 58,
+    "warp": 0.34,
+    "resolution": [1280, 720],
+    "orthoHeight": 360,
+    "cropAspect": true,
+    "aimFit": false
+  },
+  "objects": [
+    {
+      "id": "floor",
+      "name": "Arcade floor",
+      "kind": "cube",
+      "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -10, 0, 1],
+      "size": [520, 20, 520],
+      "materialId": "neonFloor",
+      "faces": {},
+      "faceCamera": {
+        "x": false,
+        "y": false,
+        "z": false,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 0
+    },
+    {
+      "id": "plinth",
+      "name": "Core plinth",
+      "kind": "cube",
+      "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 20, 0, 1],
+      "size": [58, 40, 58],
+      "materialId": "violet-triplanar",
+      "faces": {},
+      "faceCamera": {
+        "x": false,
+        "y": false,
+        "z": false,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 0
+    },
+    {
+      "id": "core",
+      "name": "Arcade core",
+      "kind": "svg",
+      "asset": "core",
+      "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 128, 0, 1],
+      "faceCamera": {
+        "x": true,
+        "y": true,
+        "z": true,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 4,
+      "size": [176, 176]
+    },
+    {
+      "id": "arcade-a",
+      "name": "Arcade block A",
+      "kind": "cube",
+      "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 147.82, 43, 61.23, 1],
+      "size": [54, 86, 54],
+      "materialId": "cyan-checker",
+      "faces": {},
+      "faceCamera": {
+        "x": false,
+        "y": false,
+        "z": false,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 0
+    },
+    {
+      "id": "arcade-b",
+      "name": "Arcade block B",
+      "kind": "cube",
+      "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 61.23, 66, 147.82, 1],
+      "size": [54, 132, 54],
+      "materialId": "magenta-checker",
+      "faces": {},
+      "faceCamera": {
+        "x": false,
+        "y": false,
+        "z": false,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 0
+    },
+    {
+      "id": "arcade-c",
+      "name": "Arcade block C",
+      "kind": "cube",
+      "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -61.23, 39, 147.82, 1],
+      "size": [54, 78, 54],
+      "materialId": "amber-grid",
+      "faces": {},
+      "faceCamera": {
+        "x": false,
+        "y": false,
+        "z": false,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 0
+    },
+    {
+      "id": "arcade-d",
+      "name": "Arcade block D",
+      "kind": "cube",
+      "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -147.82, 56, 61.23, 1],
+      "size": [54, 112, 54],
+      "materialId": "violet-triplanar",
+      "faces": {},
+      "faceCamera": {
+        "x": false,
+        "y": false,
+        "z": false,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 0
+    },
+    {
+      "id": "arcade-e",
+      "name": "Arcade block E",
+      "kind": "cube",
+      "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -147.82, 74, -61.23, 1],
+      "size": [54, 148, 54],
+      "materialId": "cyan-checker",
+      "faces": {},
+      "faceCamera": {
+        "x": false,
+        "y": false,
+        "z": false,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 0
+    },
+    {
+      "id": "arcade-h",
+      "name": "Arcade block H",
+      "kind": "cube",
+      "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 147.82, 52, -61.23, 1],
+      "size": [54, 104, 54],
+      "materialId": "violet-triplanar",
+      "faces": {},
+      "faceCamera": {
+        "x": false,
+        "y": false,
+        "z": false,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 0
+    },
+    {
+      "id": "arch-left",
+      "name": "Arch left",
+      "kind": "cube",
+      "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -220, 75, 100, 1],
+      "size": [50, 150, 50],
+      "materialId": "cyan-checker",
+      "faces": {},
+      "faceCamera": {
+        "x": false,
+        "y": false,
+        "z": false,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 0
+    },
+    {
+      "id": "arch-right",
+      "name": "Arch right",
+      "kind": "cube",
+      "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 220, 75, 100, 1],
+      "size": [50, 150, 50],
+      "materialId": "magenta-checker",
+      "faces": {},
+      "faceCamera": {
+        "x": false,
+        "y": false,
+        "z": false,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 0
+    }
+  ],
+  "editor": {
+    "view": {
+      "mode": "orbit",
+      "target": [0, 104, 0],
+      "yaw": 0,
+      "pitch": -9.256,
+      "distance": 136.781,
+      "zoom": 1,
+      "lens": "fisheye",
+      "fov": 58,
+      "warp": 0.34,
+      "orthoHeight": 360
+    }
+  },
+  "materials": [
+    {
+      "id": "neonFloor",
+      "name": "Neon Floor",
+      "kind": "checker",
+      "preset": "grid",
+      "tileSize": 64,
+      "rotation": 0,
+      "offset": [0, 0, 0],
+      "colorA": "#0a1024",
+      "colorB": "#111a36",
+      "colorC": "#0a1024",
+      "accent": "#25e5ff"
+    },
+    {
+      "id": "cyan-checker",
+      "name": "Cyan Checker",
+      "kind": "checker",
+      "preset": "checker",
+      "tileSize": 24,
+      "rotation": 0,
+      "offset": [0, 0, 0],
+      "colorA": "#22d3ee",
+      "colorB": "#0b2b3a",
+      "colorC": "#22d3ee",
+      "accent": "#e6fcff"
+    },
+    {
+      "id": "magenta-checker",
+      "name": "Magenta Checker",
+      "kind": "checker",
+      "preset": "checker",
+      "tileSize": 24,
+      "rotation": 0,
+      "offset": [0, 0, 0],
+      "colorA": "#ff4fa3",
+      "colorB": "#34102a",
+      "colorC": "#ff4fa3",
+      "accent": "#ffd166"
+    },
+    {
+      "id": "amber-grid",
+      "name": "Amber Grid",
+      "kind": "checker",
+      "preset": "grid",
+      "tileSize": 26,
+      "rotation": 0,
+      "offset": [0, 0, 0],
+      "colorA": "#ffc857",
+      "colorB": "#3a250e",
+      "colorC": "#ffc857",
+      "accent": "#ff7a45"
+    },
+    {
+      "id": "violet-triplanar",
+      "name": "Violet Triplanar",
+      "kind": "triplanar",
+      "preset": "triplanar",
+      "tileSize": 30,
+      "rotation": 0,
+      "offset": [0, 0, 0],
+      "colorA": "#7c5cff",
+      "colorB": "#1a123a",
+      "colorC": "#c4b5fd",
+      "accent": "#c4b5fd"
+    }
+  ],
+  "animations": [
+    {
+      "id": "arcade",
+      "name": "Arcade loop",
+      "duration": 10,
+      "loop": true,
+      "tracks": [
+        {
+          "target": "core",
+          "part": "spin",
+          "property": "rotation",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 10,
+              "value": [0, 0, 360],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "core",
+          "part": null,
+          "property": "scale",
+          "keys": [
+            {
+              "time": 0,
+              "value": [1, 1, 1],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 2.5,
+              "value": [1.06, 1.06, 1.06],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 5,
+              "value": [1, 1, 1],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 7.5,
+              "value": [1.06, 1.06, 1.06],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 10,
+              "value": [1, 1, 1],
+              "easing": "easeInOut"
+            }
+          ]
+        },
+        {
+          "target": "arcade-a",
+          "part": null,
+          "property": "rotation",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 5,
+              "value": [0, 180, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 10,
+              "value": [0, 360, 0],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "arcade-a",
+          "part": null,
+          "property": "position",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 2.5,
+              "value": [0, 4, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 5,
+              "value": [0, 0, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 7.5,
+              "value": [0, -2.8, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 10,
+              "value": [0, 0, 0],
+              "easing": "easeInOut"
+            }
+          ]
+        },
+        {
+          "target": "arcade-b",
+          "part": null,
+          "property": "rotation",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 5,
+              "value": [0, -180, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 10,
+              "value": [0, -360, 0],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "arcade-b",
+          "part": null,
+          "property": "position",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 3.3,
+              "value": [0, 4, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 5.8,
+              "value": [0, 0, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 8.3,
+              "value": [0, -2.8, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 10,
+              "value": [0, 0, 0],
+              "easing": "easeInOut"
+            }
+          ]
+        },
+        {
+          "target": "arcade-c",
+          "part": null,
+          "property": "rotation",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 5,
+              "value": [0, -180, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 10,
+              "value": [0, -360, 0],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "arcade-c",
+          "part": null,
+          "property": "position",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 4,
+              "value": [0, 4, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 6.5,
+              "value": [0, 0, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 9,
+              "value": [0, -2.8, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 10,
+              "value": [0, 0, 0],
+              "easing": "easeInOut"
+            }
+          ]
+        },
+        {
+          "target": "arcade-d",
+          "part": null,
+          "property": "rotation",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 5,
+              "value": [0, 180, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 10,
+              "value": [0, 360, 0],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "arcade-d",
+          "part": null,
+          "property": "position",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 2.7,
+              "value": [0, 4, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 5.2,
+              "value": [0, 0, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 7.7,
+              "value": [0, -2.8, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 10,
+              "value": [0, 0, 0],
+              "easing": "easeInOut"
+            }
+          ]
+        },
+        {
+          "target": "arcade-e",
+          "part": null,
+          "property": "rotation",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 5,
+              "value": [0, -180, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 10,
+              "value": [0, -360, 0],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "arcade-e",
+          "part": null,
+          "property": "position",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 3.3,
+              "value": [0, 4, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 5.8,
+              "value": [0, 0, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 8.3,
+              "value": [0, -2.8, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 10,
+              "value": [0, 0, 0],
+              "easing": "easeInOut"
+            }
+          ]
+        },
+        {
+          "target": "arcade-h",
+          "part": null,
+          "property": "rotation",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 5,
+              "value": [0, -180, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 10,
+              "value": [0, -360, 0],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "arcade-h",
+          "part": null,
+          "property": "position",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 3.3,
+              "value": [0, 4, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 5.8,
+              "value": [0, 0, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 8.3,
+              "value": [0, -2.8, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 10,
+              "value": [0, 0, 0],
+              "easing": "easeInOut"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

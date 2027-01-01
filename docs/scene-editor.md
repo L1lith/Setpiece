@@ -871,3 +871,28 @@ and YZ side wall are off. The switches are separate: `state.gridFloor`,
 `window.__scene3d.setGridPlanes({ floor, backdrop, side })` for a future View
 menu. `setGridWalls(true)` still enables both vertical planes. The axes remain
 visible.
+
+## Demo gallery
+
+`/demos/` is a static gallery of bundled scene projects: **Slice** and **Neon
+Runner** (playable `?demo=<id>&play=1`), **Solar Orrery** (looping SVG parts),
+**Voxel Harbor** (voxel diorama with a looping boat), **Form & Material**
+(extruded emblems on material pedestals) and **Fisheye Arcade** (fisheye camera
+and material blocks). `demos/catalog.js` carries each demo's id, title, badge,
+description, tags, accent, 1200×750 WebP thumbnail (`demos/thumbs/<id>.webp`),
+single-click launch/editor URLs and source file list; each demo lives in
+`demos/<id>/scene.json` with its SVG assets under `assets/`.
+
+`demos/index.html` + `demos/demos.js` render the searchable category rows (All,
+Playable, 3D, Voxel, Animation), responsive cards with Play/Launch and Source
+buttons, and a source modal with file tabs, syntax highlighting, line numbers,
+Copy/Raw actions, `?source=<id>&file=<path>` deep links and Open editor/Launch
+links. The root `index.html` navigation and footer link to `/demos/`, with
+mobile nav sizing adjusted to fit the extra item. `tools/serve.mjs` serves WebP
+and maps `/demos` to `/demos/index.html`; `tools/build-pages.mjs` already
+includes `demos` in `SITE_DIRS` so GitHub Pages deploys the scenes and
+thumbnails. `tools/build-demo-projects.mjs` rebuilds the scene JSON/SVG assets,
+`tools/build-demo-thumbnails.mjs` recaptures the WebP previews with the real
+scene editor, and `tools/demos-check.mjs` (86 assertions) checks the catalog,
+files, Pages artifact, filters, source modal/deep links and every launch URL
+including Play simulation runs.

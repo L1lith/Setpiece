@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400" viewBox="0 0 400 400">
+  <defs>
+    <radialGradient id="sunGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#fff7c2" stop-opacity="0.95"/>
+      <stop offset="55%" stop-color="#ffb347" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#ffb347" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="sunCore" cx="42%" cy="38%" r="62%">
+      <stop offset="0%" stop-color="#fffbe0"/>
+      <stop offset="48%" stop-color="#ffd166"/>
+      <stop offset="100%" stop-color="#f58a3c"/>
+    </radialGradient>
+    <linearGradient id="innerPlanet" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#9af3ff"/>
+      <stop offset="55%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#1d4ed8"/>
+    </linearGradient>
+    <linearGradient id="outerPlanet" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffd0b0"/>
+      <stop offset="55%" stop-color="#ff8a5b"/>
+      <stop offset="100%" stop-color="#c2415b"/>
+    </linearGradient>
+  </defs>
+
+  <g id="rings" fill="none" stroke-linecap="round">
+    <circle cx="200" cy="200" r="88" stroke="#7fe8ff" stroke-width="3.2" opacity="0.82" stroke-dasharray="10 8"/>
+    <circle cx="200" cy="200" r="148" stroke="#f5c76a" stroke-width="3" opacity="0.78"/>
+    <ellipse cx="200" cy="200" rx="178" ry="98" stroke="#ff6bcb" stroke-width="2.4" opacity="0.62" stroke-dasharray="4 8"/>
+    <path d="M378 200L392 200 M382.43 224.02L390.36 225.06 M377.73 247.62L385.46 249.69 M369.99 270.41L377.38 273.48 M354.15 289L366.28 296 M345.98 312.01L352.32 316.88 M330.11 330.11L335.76 335.76 M312.01 345.98L316.88 352.32 M289 354.15L296 366.28 M270.41 369.99L273.48 377.38 M247.62 377.73L249.69 385.46 M224.02 382.43L225.06 390.36 M200 378L200 392 M175.98 382.43L174.94 390.36 M152.38 377.73L150.31 385.46 M129.59 369.99L126.52 377.38 M111 354.15L104 366.28 M87.99 345.98L83.12 352.32 M69.89 330.11L64.24 335.76 M54.02 312.01L47.68 316.88 M45.85 289L33.72 296 M30.01 270.41L22.62 273.48 M22.27 247.62L14.54 249.69 M17.57 224.02L9.64 225.06 M22 200L8 200 M17.57 175.98L9.64 174.94 M22.27 152.38L14.54 150.31 M30.01 129.59L22.62 126.52 M45.85 111L33.72 104 M54.02 87.99L47.68 83.12 M69.89 69.89L64.24 64.24 M87.99 54.02L83.12 47.68 M111 45.85L104 33.72 M129.59 30.01L126.52 22.62 M152.38 22.27L150.31 14.54 M175.98 17.57L174.94 9.64 M200 22L200 8 M224.02 17.57L225.06 9.64 M247.62 22.27L249.69 14.54 M270.41 30.01L273.48 22.62 M289 45.85L296 33.72 M312.01 54.02L316.88 47.68 M330.11 69.89L335.76 64.24 M345.98 87.99L352.32 83.12 M354.15 111L366.28 104 M369.99 129.59L377.38 126.52 M377.73 152.38L385.46 150.31 M382.43 175.98L390.36 174.94" stroke="#f2d89a" stroke-width="2.2" opacity="0.85"/>
+    <circle cx="200" cy="200" r="194" stroke="#f5c76a" stroke-width="4" opacity="0.9"/>
+    <circle cx="200" cy="200" r="168" stroke="#f5c76a" stroke-width="1.6" opacity="0.38"/>
+  </g>
+
+  <g id="sun">
+    <circle cx="200" cy="200" r="86" fill="url(#sunGlow)"/>
+    <g stroke="#ffd166" stroke-width="4.5" stroke-linecap="round" opacity="0.92">
+      <path d="M200 120 V102"/>
+      <path d="M200 280 V298"/>
+      <path d="M120 200 H102"/>
+      <path d="M280 200 H298"/>
+      <path d="M144 144 L131 131"/>
+      <path d="M256 144 L269 131"/>
+      <path d="M256 256 L269 269"/>
+      <path d="M144 256 L131 269"/>
+    </g>
+    <circle cx="200" cy="200" r="42" fill="url(#sunCore)"/>
+    <circle cx="200" cy="200" r="42" fill="none" stroke="#fff2bd" stroke-width="2.6" opacity="0.95"/>
+    <circle cx="200" cy="200" r="26" fill="none" stroke="#fff7d6" stroke-width="2" opacity="0.75" stroke-dasharray="5 7"/>
+  </g>
+
+  <g id="planet-inner">
+    <circle cx="288" cy="200" r="18" fill="url(#innerPlanet)" stroke="#bff4ff" stroke-width="2"/>
+    <ellipse cx="288" cy="200" rx="28" ry="8" fill="none" stroke="#8fe8ff" stroke-width="2" opacity="0.62"/>
+    <circle cx="282" cy="194" r="5" fill="#effcff" opacity="0.85"/>
+  </g>
+
+  <g id="planet-outer">
+    <circle cx="200" cy="52" r="26" fill="url(#outerPlanet)" stroke="#ffd9bd" stroke-width="2.2"/>
+    <path d="M176 52 Q200 61 224 52" fill="none" stroke="#ffe1c8" stroke-width="4" opacity="0.75"/>
+    <circle cx="218" cy="67" r="6" fill="#ffd166" stroke="#fff2bd" stroke-width="1.5"/>
+  </g>
+
+  <g id="comet">
+    <path d="M375.703 272.308 L335.703 257.308" stroke="#ff6bcb" stroke-width="7" stroke-linecap="round" opacity="0.45"/>
+    <path d="M367.703 269.308 L333.703 256.308" stroke="#ffb3e6" stroke-width="3" stroke-linecap="round" opacity="0.8"/>
+    <circle cx="341.703" cy="259.308" r="8" fill="#fff0fb" stroke="#ff6bcb" stroke-width="2"/>
+  </g>
+</svg>

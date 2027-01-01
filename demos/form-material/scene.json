@@ -1,0 +1,525 @@
+{
+  "format": "setpiece.scene",
+  "version": 2,
+  "name": "Form & Material",
+  "assets": {
+    "star": {
+      "src": "assets/star.svg",
+      "type": "image/svg+xml"
+    },
+    "gem": {
+      "src": "assets/gem.svg",
+      "type": "image/svg+xml"
+    },
+    "bolt": {
+      "src": "assets/bolt.svg",
+      "type": "image/svg+xml"
+    }
+  },
+  "groups": [],
+  "camera": {
+    "matrix": [0.9692006771904653, 0, 0.24627230322052807, 0, -0.018727566105733083, 0.9971044521012792, 0.07370203435159471, 0, -0.24555920997042469, -0.0760441424424541, 0.9663943102061875, 0, 154.99999999999997, 130.00000000000003, -610, 1],
+    "lens": "perspective",
+    "fov": 42,
+    "warp": 0.5,
+    "resolution": [1280, 720],
+    "orthoHeight": 360,
+    "cropAspect": true,
+    "aimFit": false
+  },
+  "objects": [
+    {
+      "id": "floor",
+      "name": "Gallery floor",
+      "kind": "cube",
+      "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -10, 0, 1],
+      "size": [470, 20, 320],
+      "materialId": "floor-grid",
+      "faces": {},
+      "faceCamera": {
+        "x": false,
+        "y": false,
+        "z": false,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 0
+    },
+    {
+      "id": "backdrop",
+      "name": "Gallery wall",
+      "kind": "cube",
+      "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 100, 94, 1],
+      "size": [470, 220, 16],
+      "materialId": "wall-checker",
+      "faces": {},
+      "faceCamera": {
+        "x": false,
+        "y": false,
+        "z": false,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 0
+    },
+    {
+      "id": "pedestal-a",
+      "name": "Teal pedestal",
+      "kind": "cube",
+      "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -122, 17, 0, 1],
+      "size": [72, 34, 72],
+      "materialId": "pedestal-teal",
+      "faces": {},
+      "faceCamera": {
+        "x": false,
+        "y": false,
+        "z": false,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 0
+    },
+    {
+      "id": "cap-a",
+      "name": "Cap A",
+      "kind": "cube",
+      "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -122, 37, 0, 1],
+      "size": [82, 6, 82],
+      "materialId": "trim-gold",
+      "faces": {},
+      "faceCamera": {
+        "x": false,
+        "y": false,
+        "z": false,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 0
+    },
+    {
+      "id": "pedestal-b",
+      "name": "Rose pedestal",
+      "kind": "cube",
+      "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 17, 0, 1],
+      "size": [72, 34, 72],
+      "materialId": "pedestal-rose",
+      "faces": {},
+      "faceCamera": {
+        "x": false,
+        "y": false,
+        "z": false,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 0
+    },
+    {
+      "id": "cap-b",
+      "name": "Cap B",
+      "kind": "cube",
+      "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 37, 0, 1],
+      "size": [82, 6, 82],
+      "materialId": "trim-gold",
+      "faces": {},
+      "faceCamera": {
+        "x": false,
+        "y": false,
+        "z": false,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 0
+    },
+    {
+      "id": "pedestal-c",
+      "name": "Violet pedestal",
+      "kind": "cube",
+      "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 122, 17, 0, 1],
+      "size": [72, 34, 72],
+      "materialId": "pedestal-violet",
+      "faces": {},
+      "faceCamera": {
+        "x": false,
+        "y": false,
+        "z": false,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 0
+    },
+    {
+      "id": "cap-c",
+      "name": "Cap C",
+      "kind": "cube",
+      "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 122, 37, 0, 1],
+      "size": [82, 6, 82],
+      "materialId": "trim-gold",
+      "faces": {},
+      "faceCamera": {
+        "x": false,
+        "y": false,
+        "z": false,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 0
+    },
+    {
+      "id": "star",
+      "name": "Gold star",
+      "kind": "extrusion",
+      "asset": "star",
+      "matrix": [0.9612616959383189, 0, -0.27563735581699916, 0, 0, 1, 0, 0, 0.27563735581699916, 0, 0.9612616959383189, 0, -122, 106, 0, 1],
+      "faceCamera": {
+        "x": false,
+        "y": false,
+        "z": false,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 2,
+      "size": [112, 112],
+      "depth": 18,
+      "sideColorMode": "solid",
+      "sideSolidColor": "#a86b16"
+    },
+    {
+      "id": "gem",
+      "name": "Cyan gem",
+      "kind": "extrusion",
+      "asset": "gem",
+      "matrix": [0.9702957262759965, 0, 0.24192189559966773, 0, 0, 1, 0, 0, -0.24192189559966773, 0, 0.9702957262759965, 0, 0, 106, 0, 1],
+      "faceCamera": {
+        "x": false,
+        "y": false,
+        "z": false,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 2,
+      "size": [112, 112],
+      "depth": 18,
+      "sideColorMode": "solid",
+      "sideSolidColor": "#187f96"
+    },
+    {
+      "id": "bolt",
+      "name": "Lightning bolt",
+      "kind": "extrusion",
+      "asset": "bolt",
+      "matrix": [0.9510565162951535, 0, -0.3090169943749474, 0, 0, 1, 0, 0, 0.3090169943749474, 0, 0.9510565162951535, 0, 122, 106, 0, 1],
+      "faceCamera": {
+        "x": false,
+        "y": false,
+        "z": false,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 2,
+      "size": [112, 112],
+      "depth": 18,
+      "sideColorMode": "solid",
+      "sideSolidColor": "#d38a1e"
+    },
+    {
+      "id": "accent-a",
+      "name": "Accent cube",
+      "kind": "cube",
+      "matrix": [0.8295162105622798, 0.17631911356666424, -0.5299192642332049, 0, -0.037560129134760756, 0.964320032714683, 0.26206127375965516, 0, 0.5572181737109583, -0.19748023874863674, 0.8065416679812678, 0, -196, 58, 24, 1],
+      "size": [18, 18, 18],
+      "materialId": "trim-gold",
+      "faces": {},
+      "faceCamera": {
+        "x": false,
+        "y": false,
+        "z": false,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 0
+    },
+    {
+      "id": "accent-b",
+      "name": "Accent cube",
+      "kind": "cube",
+      "matrix": [0.8295162105622798, 0.17631911356666424, -0.5299192642332049, 0, -0.037560129134760756, 0.964320032714683, 0.26206127375965516, 0, 0.5572181737109583, -0.19748023874863674, 0.8065416679812678, 0, 196, 58, 24, 1],
+      "size": [18, 18, 18],
+      "materialId": "trim-gold",
+      "faces": {},
+      "faceCamera": {
+        "x": false,
+        "y": false,
+        "z": false,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 0
+    }
+  ],
+  "editor": {
+    "view": {
+      "mode": "orbit",
+      "target": [0, 82, 0],
+      "yaw": 14.257,
+      "pitch": 4.361,
+      "distance": 631.212,
+      "zoom": 1,
+      "lens": "perspective",
+      "fov": 42,
+      "warp": 0.5,
+      "orthoHeight": 360
+    }
+  },
+  "materials": [
+    {
+      "id": "floor-grid",
+      "name": "Gallery Floor",
+      "kind": "checker",
+      "preset": "grid",
+      "tileSize": 48,
+      "rotation": 0,
+      "offset": [0, 0, 0],
+      "colorA": "#0c1a20",
+      "colorB": "#12262f",
+      "colorC": "#0c1a20",
+      "accent": "#f0b45a"
+    },
+    {
+      "id": "wall-checker",
+      "name": "Gallery Wall",
+      "kind": "checker",
+      "preset": "checker",
+      "tileSize": 58,
+      "rotation": 0,
+      "offset": [0, 0, 0],
+      "colorA": "#161b2c",
+      "colorB": "#1d2438",
+      "colorC": "#161b2c",
+      "accent": "#3c4668"
+    },
+    {
+      "id": "pedestal-teal",
+      "name": "Teal Triplanar",
+      "kind": "triplanar",
+      "preset": "triplanar",
+      "tileSize": 32,
+      "rotation": 0,
+      "offset": [0, 0, 0],
+      "colorA": "#1b8f9c",
+      "colorB": "#13233f",
+      "colorC": "#f5e6c8",
+      "accent": "#f5e6c8"
+    },
+    {
+      "id": "pedestal-rose",
+      "name": "Rose Checker",
+      "kind": "checker",
+      "preset": "checker",
+      "tileSize": 26,
+      "rotation": 0,
+      "offset": [0, 0, 0],
+      "colorA": "#c0446a",
+      "colorB": "#2a1430",
+      "colorC": "#c0446a",
+      "accent": "#ffd166"
+    },
+    {
+      "id": "pedestal-violet",
+      "name": "Violet Grid",
+      "kind": "checker",
+      "preset": "grid",
+      "tileSize": 28,
+      "rotation": 0,
+      "offset": [0, 0, 0],
+      "colorA": "#2e2446",
+      "colorB": "#3c2c5a",
+      "colorC": "#2e2446",
+      "accent": "#5eead4"
+    },
+    {
+      "id": "trim-gold",
+      "name": "Gold Trim",
+      "kind": "checker",
+      "preset": "checker",
+      "tileSize": 18,
+      "rotation": 0,
+      "offset": [0, 0, 0],
+      "colorA": "#f0b45a",
+      "colorB": "#7a5a2b",
+      "colorC": "#f0b45a",
+      "accent": "#fff3d6"
+    }
+  ],
+  "animations": [
+    {
+      "id": "display",
+      "name": "Display",
+      "duration": 9,
+      "loop": true,
+      "tracks": [
+        {
+          "target": "star",
+          "part": null,
+          "property": "rotation",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 4.5,
+              "value": [0, 180, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 9,
+              "value": [0, 360, 0],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "star",
+          "part": null,
+          "property": "position",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 2.25,
+              "value": [0, 8, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 4.5,
+              "value": [0, 0, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 6.75,
+              "value": [0, 8, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 9,
+              "value": [0, 0, 0],
+              "easing": "easeInOut"
+            }
+          ]
+        },
+        {
+          "target": "gem",
+          "part": null,
+          "property": "rotation",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 4.5,
+              "value": [0, -180, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 9,
+              "value": [0, -360, 0],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "gem",
+          "part": null,
+          "property": "position",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 3, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 2.25,
+              "value": [0, -4, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 4.5,
+              "value": [0, 3, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 6.75,
+              "value": [0, -4, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 9,
+              "value": [0, 3, 0],
+              "easing": "easeInOut"
+            }
+          ]
+        },
+        {
+          "target": "bolt",
+          "part": null,
+          "property": "rotation",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 4.5,
+              "value": [0, 180, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 9,
+              "value": [0, 360, 0],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "bolt",
+          "part": null,
+          "property": "position",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 2.25,
+              "value": [0, 10, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 4.5,
+              "value": [0, 0, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 6.75,
+              "value": [0, 10, 0],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 9,
+              "value": [0, 0, 0],
+              "easing": "easeInOut"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

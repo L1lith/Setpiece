@@ -307,6 +307,15 @@ interpretable.
   cards, callout and shared navigation, and records `out/home-check/home.png`,
   `home-mobile.png`, `ai-disclosure.png` and `ai-disclosure-mobile.png`.
 
+- Demo gallery checks: `node tools/demos-check.mjs` (86 assertions) validates
+  `demos/catalog.js` and all six bundled scenes/assets/thumbnails, the
+  `tools/build-pages.mjs` artifact and static `/demos/` serving, category
+  filters, the source modal (tabs, highlighting, line numbers, Copy/Raw and
+  `?source=<id>&file=<path>` deep links), responsive desktop/mobile layout, and
+  every one-click launch/Play in the real scene editor without failed requests
+  or page errors; screenshots are `out/demos-check/demos.png`,
+  `demos-source.png`, `demos-mobile.png` and `demos-mobile-source.png`.
+
 - Project checks: `node tools/project-check.mjs` serializes the live scene,
   saves/reopens it through OPFS, exports/imports a bundle, loads the same
   `scene.json` over HTTP, exercises the FSA wrapper with a directory handle,

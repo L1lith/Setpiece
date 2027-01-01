@@ -33,6 +33,7 @@ const TYPES = {
   '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.webp': 'image/webp',
   '.json': 'application/json',
 };
 
@@ -130,6 +131,8 @@ const handler = async (req, res) => {
       path = '/index.html';
     } else if (path === '/ai-disclosure' || path === '/ai-disclosure/') {
       path = '/ai-disclosure/index.html';
+    } else if (path === '/demos' || path === '/demos/') {
+      path = '/demos/index.html';
     } else if (path === '/app' || path === '/app/') {
       res.writeHead(302, { location: '/app/scene.html' });
       res.end();
@@ -179,6 +182,7 @@ function start(attempt = 0) {
     const homeUrl = `http://localhost:${port}/`;
     const sceneUrl = `http://localhost:${port}/app/scene.html`;
     console.log(`Homepage:     ${homeUrl}`);
+    console.log(`Demos:        http://localhost:${port}/demos/`);
     console.log(`Scene editor: ${sceneUrl}`);
     console.log(`Slice demo:   http://localhost:${port}/play`);
     console.log(`Part editor:  http://localhost:${port}/app/3d.html`);

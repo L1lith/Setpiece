@@ -1,0 +1,768 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Demos — Setpiece</title>
+<meta name="description" content="Setpiece demo projects: launch a scene or view its source code.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23131722'/%3E%3Cpath d='M12 4.5 19 8.5v7l-7 4-7-4v-7z' fill='none' stroke='%238bafff' stroke-width='1.6' stroke-linejoin='round'/%3E%3Cpath d='m5 8.5 7 4 7-4M12 12.5v7' fill='none' stroke='%238bafff' stroke-width='1.6' stroke-linejoin='round'/%3E%3C/svg%3E">
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0d0e10;
+    --panel: #141518;
+    --panel-raised: #171a20;
+    --line: #24262b;
+    --line-strong: #333741;
+    --text: #e9e9ec;
+    --muted: #8b8d96;
+    --faint: #6d707a;
+    --accent: #5b8cff;
+    --accent-bright: #6c99ff;
+    --max-width: 1200px;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg);
+    color: var(--text);
+    font: 13px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    position: relative;
+    overflow-x: hidden;
+  }
+  body.modal-open { overflow: hidden; }
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    background-image:
+      linear-gradient(rgba(255, 255, 255, 0.024) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255, 255, 255, 0.024) 1px, transparent 1px);
+    background-size: 48px 48px;
+    -webkit-mask-image: radial-gradient(ellipse 95% 70% at 62% 22%, #000 12%, transparent 78%);
+    mask-image: radial-gradient(ellipse 95% 70% at 62% 22%, #000 12%, transparent 78%);
+  }
+  body::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    background:
+      radial-gradient(760px 460px at 78% -8%, rgba(70, 116, 255, 0.17), transparent 68%),
+      radial-gradient(560px 340px at 8% 28%, rgba(91, 140, 255, 0.055), transparent 72%);
+  }
+  a { color: inherit; }
+  a:focus-visible, button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  svg { display: block; }
+
+  .site-header, main, .site-footer { position: relative; z-index: 1; }
+  .site-header {
+    width: 100%;
+    max-width: var(--max-width);
+    margin: 0 auto;
+    padding: 20px 28px;
+    display: flex;
+    align-items: center;
+    gap: 24px;
+  }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    flex: 0 0 auto;
+    color: var(--text);
+    text-decoration: none;
+    font-size: 15px;
+    font-weight: 650;
+    letter-spacing: -0.015em;
+  }
+  .brand-mark {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    display: grid;
+    place-items: center;
+    color: #91b2ff;
+    background: linear-gradient(145deg, #1a2540, #121620);
+    border: 1px solid #2d3e66;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  }
+  .brand-mark svg { width: 15px; height: 15px; }
+  .nav {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+    min-width: 0;
+  }
+  .nav a {
+    padding: 6px 10px;
+    border-radius: 6px;
+    color: #9a9da7;
+    font-size: 12px;
+    text-decoration: none;
+    white-space: nowrap;
+    transition: color 0.15s ease, background 0.15s ease;
+  }
+  .nav a:hover { color: #fff; background: #191b20; }
+  .nav a[aria-current="page"] { color: #fff; background: #191b20; }
+  .nav .nav-github {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: 6px;
+    color: #c8cad2;
+    background: var(--panel);
+    border: 1px solid var(--line);
+  }
+  .nav .nav-github:hover { border-color: #383d48; background: #181a1f; color: #fff; }
+  .nav .nav-github svg { width: 12px; height: 12px; color: var(--muted); }
+
+  main {
+    flex: 1;
+    width: 100%;
+    max-width: var(--max-width);
+    margin: 0 auto;
+    padding: 0 28px;
+  }
+  .intro {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 24px;
+    flex-wrap: wrap;
+    padding: 46px 0 24px;
+  }
+  .intro-copy { min-width: 0; }
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    margin-bottom: 15px;
+    padding: 4px 9px 4px 8px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--panel);
+    color: #9ea4b3;
+    font: 500 10.5px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    letter-spacing: 0.015em;
+  }
+  .eyebrow-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 0 3px rgba(91, 140, 255, 0.14);
+  }
+  .intro h1 {
+    margin: 0;
+    color: #f2f2f4;
+    font-size: clamp(36px, 4.4vw, 52px);
+    font-weight: 680;
+    line-height: 1;
+    letter-spacing: -0.04em;
+  }
+  .lede {
+    margin: 11px 0 0;
+    color: #a5a8b3;
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  .intro-note {
+    color: var(--faint);
+    font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    padding-bottom: 3px;
+  }
+  .filter-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding-bottom: 18px;
+  }
+  .filters {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .filter-btn {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 29px;
+    padding: 0 10px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--panel);
+    color: var(--muted);
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 550;
+    cursor: pointer;
+    transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+  }
+  .filter-btn:hover { color: #d9dbe2; border-color: #363b47; background: #181a1f; }
+  .filter-btn[aria-pressed="true"] {
+    background: #202734;
+    border-color: #3a4a68;
+    color: #fff;
+    box-shadow: inset 0 0 0 1px rgba(91, 140, 255, 0.22);
+  }
+  .filter-count {
+    color: var(--faint);
+    font-size: 10px;
+    font-variant-numeric: tabular-nums;
+    margin-left: 1px;
+  }
+  .result-count {
+    color: var(--faint);
+    font: 10.5px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .demo-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 18px;
+    padding-bottom: 54px;
+  }
+  .demo-card {
+    --card-accent: var(--accent);
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: linear-gradient(180deg, #15171b, #121417);
+    overflow: hidden;
+    transition: border-color 0.16s ease, transform 0.16s ease, box-shadow 0.16s ease;
+  }
+  .demo-card:hover {
+    border-color: #364563;
+    transform: translateY(-2px);
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.38);
+  }
+  .demo-card[hidden] { display: none; }
+  .demo-preview {
+    position: relative;
+    aspect-ratio: 16 / 10;
+    overflow: hidden;
+    background: #0a0b0d;
+    border-bottom: 1px solid var(--line);
+  }
+  .demo-preview img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    transition: transform 0.3s ease;
+  }
+  .demo-card:hover .demo-preview img { transform: scale(1.025); }
+  .demo-badge {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 8px;
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    border-radius: 999px;
+    background: rgba(13, 14, 16, 0.82);
+    color: #e7eaf2;
+    font: 600 9.5px/1.15 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    letter-spacing: 0.055em;
+    text-transform: uppercase;
+    -webkit-backdrop-filter: blur(7px);
+    backdrop-filter: blur(7px);
+  }
+  .demo-badge::before {
+    content: "";
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--card-accent);
+  }
+  .demo-body {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    gap: 8px;
+    padding: 13px 14px 14px;
+  }
+  .demo-title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 620;
+    line-height: 1.25;
+    letter-spacing: -0.01em;
+  }
+  .demo-desc {
+    margin: 0;
+    min-height: 36px;
+    color: #9a9da8;
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  .demo-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin: 0 0 1px;
+    padding: 0;
+    list-style: none;
+  }
+  .demo-tag {
+    padding: 2px 6px;
+    border: 1px solid #262a32;
+    border-radius: 4px;
+    background: #181b21;
+    color: #9297a5;
+    font-size: 10px;
+    line-height: 1.4;
+  }
+  .demo-actions {
+    display: flex;
+    gap: 7px;
+    margin-top: auto;
+    padding-top: 2px;
+  }
+  .demo-launch, .demo-source {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    height: 34px;
+    border-radius: 7px;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    text-decoration: none;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease;
+  }
+  .demo-launch {
+    flex: 1 1 auto;
+    border: 1px solid #6e9aff;
+    background: var(--accent);
+    color: #fff;
+    box-shadow: 0 8px 22px rgba(55, 95, 220, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  }
+  .demo-launch:hover { background: var(--accent-bright); transform: translateY(-1px); }
+  .demo-launch svg { width: 12px; height: 12px; }
+  .demo-source {
+    flex: 0 0 auto;
+    padding: 0 11px;
+    border: 1px solid #2a2d35;
+    background: #17191e;
+    color: #c6c9d2;
+  }
+  .demo-source:hover { border-color: #3a3f4b; background: #1e2128; color: #fff; }
+  .demo-source svg { width: 13px; height: 13px; }
+  .demo-empty {
+    padding: 36px 0 70px;
+    color: var(--muted);
+    text-align: center;
+  }
+
+  .site-footer {
+    width: 100%;
+    max-width: var(--max-width);
+    margin: 0 auto;
+    padding: 18px 28px 28px;
+    border-top: 1px solid #1f2126;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    color: var(--faint);
+    font-size: 11px;
+  }
+  .footer-links { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .footer-links a { color: #8b8e98; text-decoration: none; }
+  .footer-links a:hover { color: #fff; }
+  .footer-sep { color: #3b3e46; }
+
+  /* Source viewer */
+  .source-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 100;
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    background: rgba(6, 7, 9, 0.76);
+    -webkit-backdrop-filter: blur(5px);
+    backdrop-filter: blur(5px);
+  }
+  .source-backdrop[hidden] { display: none; }
+  .source-dialog {
+    width: min(1040px, 94vw);
+    height: min(720px, 88vh);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    outline: none;
+    border: 1px solid #30333a;
+    border-radius: 12px;
+    background: var(--panel);
+    box-shadow: 0 28px 90px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.035);
+  }
+  .source-header {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 11px 12px 11px 15px;
+    border-bottom: 1px solid var(--line);
+    background: #16181c;
+  }
+  .source-heading {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .source-heading strong {
+    font-size: 13px;
+    font-weight: 620;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .source-heading span {
+    color: var(--faint);
+    font: 10.5px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .source-links {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 0 0 auto;
+  }
+  .source-link {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 28px;
+    padding: 0 9px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: #1b1d21;
+    color: #cfd2db;
+    font-size: 11px;
+    font-weight: 550;
+    text-decoration: none;
+    white-space: nowrap;
+    transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  }
+  .source-link:hover { background: #24272e; color: #fff; }
+  .source-link.primary { background: #2a3b60; border-color: #3d5685; color: #fff; }
+  .source-link.primary:hover { background: #344a77; }
+  .source-close {
+    width: 28px;
+    height: 28px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 19px;
+    line-height: 1;
+    cursor: pointer;
+  }
+  .source-close:hover { background: #23262b; color: #fff; }
+  .source-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 218px minmax(0, 1fr);
+  }
+  .source-files {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 8px;
+    overflow: auto;
+    border-right: 1px solid var(--line);
+    background: #121417;
+  }
+  .source-file {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    width: 100%;
+    min-width: 0;
+    padding: 7px 8px;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: #9ea2ae;
+    text-align: left;
+    font: 11.5px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+  .source-file:hover { background: #1b1e24; color: #fff; }
+  .source-file.active { background: #202734; color: #fff; box-shadow: inset 2px 0 0 var(--accent); }
+  .source-file svg { width: 12px; height: 12px; flex: 0 0 auto; color: var(--faint); }
+  .source-file.active svg { color: #9bb5ff; }
+  .source-file span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .source-code-wrap {
+    min-width: 0;
+    min-height: 0;
+    overflow: auto;
+    background: #0e1013;
+    scrollbar-color: #2d3139 transparent;
+  }
+  .source-code {
+    min-width: 100%;
+    width: max-content;
+    margin: 0;
+    padding: 10px 16px 18px 0;
+    color: #d7dbe4;
+    font: 11.5px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    tab-size: 2;
+  }
+  .code-line { display: flex; min-width: 100%; }
+  .code-line:hover { background: rgba(255, 255, 255, 0.025); }
+  .line-num {
+    flex: 0 0 52px;
+    padding-right: 13px;
+    color: #4d525d;
+    text-align: right;
+    user-select: none;
+    -webkit-user-select: none;
+    font-variant-numeric: tabular-nums;
+  }
+  .line-text { flex: 1 1 auto; white-space: pre; }
+  .source-message { color: var(--muted); padding: 18px; font-size: 12px; }
+  .source-message.error { color: #ff9e9e; }
+  .tok-comment { color: #6f7785; font-style: italic; }
+  .tok-string { color: #a5d6a7; }
+  .tok-keyword { color: #c792ea; }
+  .tok-number { color: #f78c6c; }
+  .tok-key { color: #7fdbca; }
+  .tok-tag { color: #f07178; }
+  .tok-attr { color: #ffcb6b; }
+  .tok-punct { color: #8fa2bd; }
+  .source-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 12px 8px 15px;
+    border-top: 1px solid var(--line);
+    background: #15171b;
+    color: var(--faint);
+    font-size: 10.5px;
+  }
+  .source-meta {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .source-meta .source-path {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .source-meta .source-size { flex: 0 0 auto; color: #5e6370; font-variant-numeric: tabular-nums; }
+  .source-buttons { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+  .source-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 26px;
+    padding: 0 9px;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    background: #1b1d21;
+    color: #c6c9d2;
+    font: inherit;
+    font-size: 11px;
+    text-decoration: none;
+    cursor: pointer;
+  }
+  .source-btn:hover { background: #24272e; color: #fff; }
+  .source-btn[disabled] { opacity: 0.45; cursor: default; }
+
+  @media (max-width: 980px) {
+    .demo-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 760px) {
+    .site-header {
+      padding: 16px 18px;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .nav {
+      order: 3;
+      width: 100%;
+      margin-left: 0;
+      justify-content: flex-start;
+      gap: 0;
+      overflow-x: auto;
+      flex-wrap: nowrap;
+      padding-bottom: 2px;
+      scrollbar-width: none;
+    }
+    .nav::-webkit-scrollbar { display: none; }
+    .nav a { padding: 5px 3px; font-size: 10px; }
+    .nav .nav-github { margin-left: 0; gap: 3px; padding: 5px 4px; }
+    main { padding: 0 18px; }
+    .intro { padding: 30px 0 18px; }
+    .intro h1 { font-size: 40px; }
+    .site-footer {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 16px 18px 24px;
+    }
+  }
+  @media (max-width: 640px) {
+    .demo-grid { grid-template-columns: 1fr; gap: 14px; }
+    .source-backdrop { padding: 10px; }
+    .source-dialog { width: 100%; height: min(780px, 94vh); }
+    .source-header { flex-wrap: wrap; padding: 10px 10px 10px 12px; }
+    .source-links { width: 100%; order: 3; }
+    .source-link { flex: 1 1 auto; }
+    .source-close { order: 0; }
+    .source-body { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
+    .source-files {
+      flex-direction: row;
+      gap: 4px;
+      padding: 6px;
+      overflow-x: auto;
+      border-right: 0;
+      border-bottom: 1px solid var(--line);
+    }
+    .source-file { width: auto; flex: 0 0 auto; padding: 6px 8px; }
+    .source-file.active { box-shadow: inset 0 -2px 0 var(--accent); }
+    .source-footer { flex-wrap: wrap; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    * { transition: none !important; }
+  }
+</style>
+</head>
+<body>
+  <header class="site-header">
+    <a class="brand" href="/" aria-label="Setpiece home">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round">
+          <path d="M12 3.5 20 8v8l-8 4.5L4 16V8z"/>
+          <path d="m4 8 8 4.5L20 8M12 12.5v8"/>
+        </svg>
+      </span>
+      <span>Setpiece</span>
+    </a>
+    <nav class="nav" aria-label="Main">
+      <a href="/demos/" aria-current="page">Demos</a>
+      <a href="/app/scene.html">Scene Editor</a>
+      <a href="/play">Play Demo</a>
+      <a href="/app/3d.html">Part Editor</a>
+      <a href="/app/index.html">2D Viewer</a>
+      <a class="nav-github" href="https://github.com/L1lith/Setpiece" target="_blank" rel="noopener">
+        GitHub
+        <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4.5 3.5h6v6M10.5 3.5 3.5 10.5"/>
+        </svg>
+      </a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="intro" aria-labelledby="demos-title">
+      <div class="intro-copy">
+        <div class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Scene projects</div>
+        <h1 id="demos-title">Demos</h1>
+        <p class="lede">Launch a project or view its source code.</p>
+      </div>
+      <span class="intro-note" id="intro-note"></span>
+    </section>
+
+    <div class="filter-bar">
+      <div class="filters" id="filters" role="group" aria-label="Filter demo projects"></div>
+      <span class="result-count" id="result-count" aria-live="polite"></span>
+    </div>
+
+    <section class="demo-grid" id="demo-grid" aria-label="Demo projects"></section>
+    <p class="demo-empty" id="demo-empty" hidden>No projects in this category.</p>
+  </main>
+
+  <footer class="site-footer">
+    <span>Setpiece</span>
+    <span class="footer-links">
+      <a href="/demos/">Demos</a>
+      <span class="footer-sep" aria-hidden="true">·</span>
+      <a href="/app/scene.html">Scene Editor</a>
+      <span class="footer-sep" aria-hidden="true">·</span>
+      <a href="/play">Play Demo</a>
+      <span class="footer-sep" aria-hidden="true">·</span>
+      <a href="https://github.com/L1lith/Setpiece" target="_blank" rel="noopener">GitHub</a>
+      <span class="footer-sep" aria-hidden="true">·</span>
+      <a href="/ai-disclosure/">AI Disclosure</a>
+    </span>
+  </footer>
+
+  <div class="source-backdrop" id="source-backdrop" hidden>
+    <section class="source-dialog" id="source-dialog" role="dialog" aria-modal="true" aria-labelledby="source-title" tabindex="-1">
+      <header class="source-header">
+        <div class="source-heading">
+          <strong id="source-title"></strong>
+          <span id="source-subtitle"></span>
+        </div>
+        <div class="source-links">
+          <a class="source-link" id="source-editor" href="#">Open editor</a>
+          <a class="source-link primary" id="source-launch" href="#">Launch</a>
+          <button class="source-close" id="source-close" type="button" aria-label="Close source viewer">×</button>
+        </div>
+      </header>
+      <div class="source-body">
+        <nav class="source-files" id="source-files" aria-label="Project files"></nav>
+        <div class="source-code-wrap" id="source-code-wrap">
+          <pre class="source-code" id="source-code" aria-live="polite"></pre>
+        </div>
+      </div>
+      <footer class="source-footer">
+        <div class="source-meta">
+          <span class="source-path" id="source-path"></span>
+          <span class="source-size" id="source-size"></span>
+        </div>
+        <div class="source-buttons">
+          <button class="source-btn" id="source-copy" type="button" disabled>Copy</button>
+          <a class="source-btn" id="source-raw" href="#" target="_blank" rel="noopener">Raw</a>
+        </div>
+      </footer>
+    </section>
+  </div>
+
+  <noscript>This page needs JavaScript to list the demo projects.</noscript>
+  <script type="module" src="./demos.js"></script>
+</body>
+</html>

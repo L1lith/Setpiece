@@ -28,6 +28,9 @@ node tools/extrude-check.mjs                   # vector/face extrusion, history,
 node tools/project-check.mjs                   # scene save/load/bundle/HTTP round-trip
 node tools/svg-image-check.mjs                 # ordinary SVG with embedded raster, both viewers
 node tools/home-check.mjs                      # homepage tabs/links, mobile layout, Pages build
+node tools/demos-check.mjs                     # demo gallery, source viewer, launch URLs, Play
+node tools/build-demo-projects.mjs             # rebuild demo scene.json + SVG assets
+node tools/build-demo-thumbnails.mjs           # recapture demos/thumbs/*.webp
 node tools/resolution-check.mjs                # view DPR, material/bake/export pixel budgets
 node tools/runtime-check.mjs                   # retained WebGL2 runtime: bake once, 60 FPS camera
 node tools/gpu-raster-check.mjs                # GPU coverage vs CPU reference on flat probes

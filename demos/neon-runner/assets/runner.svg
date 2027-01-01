@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="44" height="50" viewBox="0 0 44 50">
+  <g id="thruster">
+    <path d="M13 42 Q22 50 31 42 L27 35 L17 35 Z" fill="#22d3ee"/>
+    <path d="M18 42 Q22 46 26 42 L24 37 L20 37 Z" fill="#e0fbff"/>
+  </g>
+  <g id="legs">
+    <path d="M15 33 L11 46 L17 46 L21 35 Z" fill="#334155"/>
+    <path d="M23 35 L27 46 L33 46 L29 33 Z" fill="#334155"/>
+    <rect x="10" y="45" width="8" height="3" rx="1" fill="#0ea5e9"/>
+    <rect x="26" y="45" width="8" height="3" rx="1" fill="#0ea5e9"/>
+  </g>
+  <g id="body">
+    <path d="M9 18 Q22 10 35 18 L36 34 Q22 42 8 34 Z" fill="#ffb347"/>
+    <path d="M15 26 L22 20 L29 26 L22 32 Z" fill="#fff3d6"/>
+    <circle cx="22" cy="26" r="4" fill="#ff5d73"/>
+  </g>
+  <g id="visor">
+    <path d="M13 14 Q22 7 31 14 L30 21 Q22 17 14 21 Z" fill="#0f172a"/>
+    <path d="M17 15 Q22 11 27 15" fill="none" stroke="#22d3ee" stroke-width="2.4" stroke-linecap="round"/>
+  </g>
+  <g id="antenna">
+    <path d="M22 8 V2" stroke="#94a3b8" stroke-width="2" stroke-linecap="round"/>
+    <circle cx="22" cy="2" r="2.3" fill="#ff5d73"/>
+  </g>
+</svg>

@@ -1,0 +1,551 @@
+{
+  "format": "setpiece.scene",
+  "version": 2,
+  "name": "Solar Orrery",
+  "assets": {
+    "asset1": {
+      "src": "assets/orrery.svg",
+      "type": "image/svg+xml"
+    }
+  },
+  "groups": [],
+  "camera": {
+    "matrix": [0.9738412097417934, -1.7347234759768075e-18, 0.22722961560641844, 0, -0.009212650765776358, 0.9991777801967731, 0.0394827889961844, 0, -0.22704278291658717, -0.04054335409224771, 0.973040498213945, 0, 280, 250, -1200, 1],
+    "lens": "perspective",
+    "fov": 38,
+    "warp": 0.5,
+    "resolution": [1280, 720],
+    "orthoHeight": 360,
+    "cropAspect": true,
+    "aimFit": false
+  },
+  "objects": [
+    {
+      "id": "stage",
+      "name": "Stage floor",
+      "kind": "cube",
+      "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -10, 0, 1],
+      "size": [900, 20, 900],
+      "materialId": "floor-grid",
+      "faces": {},
+      "faceCamera": {
+        "x": false,
+        "y": false,
+        "z": false,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 0
+    },
+    {
+      "id": "dais",
+      "name": "Brass dais",
+      "kind": "cube",
+      "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 6, 0, 1],
+      "size": [180, 12, 90],
+      "materialId": "dais-gold",
+      "faces": {},
+      "faceCamera": {
+        "x": false,
+        "y": false,
+        "z": false,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 0
+    },
+    {
+      "id": "orrery",
+      "name": "Orrery",
+      "kind": "svg",
+      "asset": "asset1",
+      "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 212, 0, 1],
+      "faceCamera": {
+        "x": true,
+        "y": true,
+        "z": true,
+        "mode": "active"
+      },
+      "visible": true,
+      "renderPriority": 2
+    }
+  ],
+  "editor": {
+    "view": {
+      "mode": "orbit",
+      "target": [0, 200, 0],
+      "yaw": 13.134,
+      "pitch": 2.324,
+      "distance": 1233.248,
+      "zoom": 1,
+      "lens": "perspective",
+      "fov": 38,
+      "warp": 0.5,
+      "orthoHeight": 360
+    }
+  },
+  "materials": [
+    {
+      "id": "floor-grid",
+      "name": "Floor Grid",
+      "kind": "checker",
+      "preset": "grid",
+      "tileSize": 72,
+      "rotation": 0,
+      "offset": [0, 0, 0],
+      "colorA": "#0a0f1e",
+      "colorB": "#0f1730",
+      "colorC": "#0a0f1e",
+      "accent": "#8f733b"
+    },
+    {
+      "id": "dais-gold",
+      "name": "Brass Dais",
+      "kind": "checker",
+      "preset": "checker",
+      "tileSize": 24,
+      "rotation": 0,
+      "offset": [0, 0, 0],
+      "colorA": "#c99a45",
+      "colorB": "#3a2b1e",
+      "colorC": "#c99a45",
+      "accent": "#ffe4a3"
+    }
+  ],
+  "animations": [
+    {
+      "id": "orbits",
+      "name": "Orbits",
+      "duration": 12,
+      "loop": true,
+      "tracks": [
+        {
+          "target": "orrery",
+          "part": "rings",
+          "property": "rotation",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 12,
+              "value": [0, 0, 360],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "orrery",
+          "part": "sun",
+          "property": "scale",
+          "keys": [
+            {
+              "time": 0,
+              "value": [1, 1, 1],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 2,
+              "value": [1.07, 1.07, 1],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 4,
+              "value": [1, 1, 1],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 6,
+              "value": [1.07, 1.07, 1],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 8,
+              "value": [1, 1, 1],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 10,
+              "value": [1.07, 1.07, 1],
+              "easing": "easeInOut"
+            },
+            {
+              "time": 12,
+              "value": [1, 1, 1],
+              "easing": "easeInOut"
+            }
+          ]
+        },
+        {
+          "target": "orrery",
+          "part": "sun",
+          "property": "rotation",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 12,
+              "value": [0, 0, 360],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "orrery",
+          "part": "planet-inner",
+          "property": "position",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 0.5,
+              "value": [-11.79, 44, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 1,
+              "value": [-44, 76.21, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 1.5,
+              "value": [-88, 88, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 2,
+              "value": [-132, 76.21, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 2.5,
+              "value": [-164.21, 44, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 3,
+              "value": [-176, 0, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 3.5,
+              "value": [-164.21, -44, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 4,
+              "value": [-132, -76.21, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 4.5,
+              "value": [-88, -88, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 5,
+              "value": [-44, -76.21, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 5.5,
+              "value": [-11.79, -44, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 6,
+              "value": [0, 0, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 6.5,
+              "value": [-11.79, 44, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 7,
+              "value": [-44, 76.21, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 7.5,
+              "value": [-88, 88, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 8,
+              "value": [-132, 76.21, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 8.5,
+              "value": [-164.21, 44, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 9,
+              "value": [-176, 0, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 9.5,
+              "value": [-164.21, -44, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 10,
+              "value": [-132, -76.21, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 10.5,
+              "value": [-88, -88, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 11,
+              "value": [-44, -76.21, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 11.5,
+              "value": [-11.79, -44, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 12,
+              "value": [0, 0, 0],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "orrery",
+          "part": "planet-inner",
+          "property": "rotation",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 12,
+              "value": [0, 0, 360],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "orrery",
+          "part": "planet-outer",
+          "property": "position",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 0.75,
+              "value": [56.637, 11.266, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 1.5,
+              "value": [104.652, 43.348, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 2.25,
+              "value": [136.734, 91.363, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 3,
+              "value": [148, 148, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 3.75,
+              "value": [136.734, 204.637, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 4.5,
+              "value": [104.652, 252.652, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 5.25,
+              "value": [56.637, 284.734, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 6,
+              "value": [0, 296, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 6.75,
+              "value": [-56.637, 284.734, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 7.5,
+              "value": [-104.652, 252.652, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 8.25,
+              "value": [-136.734, 204.637, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 9,
+              "value": [-148, 148, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 9.75,
+              "value": [-136.734, 91.363, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 10.5,
+              "value": [-104.652, 43.348, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 11.25,
+              "value": [-56.637, 11.266, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 12,
+              "value": [0, 0, 0],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "orrery",
+          "part": "planet-outer",
+          "property": "rotation",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 12,
+              "value": [0, 0, -360],
+              "easing": "linear"
+            }
+          ]
+        },
+        {
+          "target": "orrery",
+          "part": "comet",
+          "property": "position",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 0.75,
+              "value": [30.437, -34.37, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 1.5,
+              "value": [34.668, -72.537, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 2.25,
+              "value": [12.048, -108.689, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 3,
+              "value": [-33.98, -137.324, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 3.75,
+              "value": [-96.407, -154.082, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 4.5,
+              "value": [-165.73, -156.411, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 5.25,
+              "value": [-231.396, -143.957, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 6,
+              "value": [-283.406, -118.616, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 6.75,
+              "value": [-313.843, -84.246, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 7.5,
+              "value": [-318.074, -46.079, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 8.25,
+              "value": [-295.454, -9.927, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 9,
+              "value": [-249.426, 18.708, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 9.75,
+              "value": [-186.999, 35.466, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 10.5,
+              "value": [-117.676, 37.795, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 11.25,
+              "value": [-52.01, 25.341, 0],
+              "easing": "linear"
+            },
+            {
+              "time": 12,
+              "value": [0, 0, 0],
+              "easing": "linear"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

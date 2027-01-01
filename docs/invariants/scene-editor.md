@@ -1172,3 +1172,26 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
     the `.world-layers` isolation/overflow wrapper, `#view` pointer-events
     auto, and the hidden boot banner, while `video-check` still passes after the
     WebM muxer rewrite.
+
+258. **`/demos/` gallery launches bundled projects in one click and exposes
+     editable source.** `demos/catalog.js` defines categories All / Playable /
+     3D / Voxel / Animation and six demos (`slice`, `neon-runner`,
+     `solar-orrery`, `voxel-harbor`, `form-material`, `fisheye-arcade`), each
+     with `demos/<id>/scene.json`, SVG assets, a 1200×750 WebP thumbnail in
+     `demos/thumbs/`, launch/editor URLs (`/app/scene.html?demo=<id>` plus
+     `&play=1` for playables), tags, accent and source files. `demos/index.html`
+     and `demos/demos.js` render the responsive card/filter gallery in the
+     homepage style, Play/Launch and Source actions, `?source=<id>&file=<path>`
+     deep links, and a source modal with file tabs, syntax highlighting, line
+     numbers, Copy/Raw and Open editor/Launch. Root `index.html` adds Demos to
+     the nav and footer (mobile nav sizing narrowed to keep GitHub visible).
+     `tools/serve.mjs` serves `.webp` and maps `/demos` to `/demos/index.html`;
+     `tools/build-pages.mjs` includes `demos` in `SITE_DIRS` so GitHub Pages
+     deploys scenes and thumbnails. `tools/build-demo-projects.mjs` rebuilds the
+     demo scenes/assets, `tools/build-demo-thumbnails.mjs` recaptures the WebP
+     previews, and `tools/demos-check.mjs` (86 assertions) checks catalog truth,
+     scenes/assets/thumbs, Pages artifact static serving, filters, source modal
+     and deep links, and launches all six demos in the real scene editor
+     (playables through Play) with no failed requests or page errors; screenshots
+     are `out/demos-check/demos.png`, `demos-source.png`, `demos-mobile.png` and
+     `demos-mobile-source.png`.
