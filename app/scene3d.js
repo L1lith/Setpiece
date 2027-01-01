@@ -297,7 +297,11 @@ import {
   rgbChannelsToHex,
   normalizeHexColor as normalizeLightHexColor,
 } from '../engine/src/light-objects.js';
+import { installColorPickers } from './color-picker.js';
 
+// Replace every native color dialog with the shared bespoke picker while
+// keeping the original color inputs hidden as the value/event bridge.
+installColorPickers(document);
 
 // Headless screenshot/export runs must render on demand, never animate.
 //
@@ -2983,7 +2987,7 @@ function buildWorldLightCard(light, index) {
   const body = document.createElement('div');
   body.innerHTML = `
     <div class="world-light-grid">
-      <label>Colour<input type="color" data-world-field="color"></label>
+      <label>Colour<input type="color" data-world-field="color" data-color-variant="bar"></label>
       <label>Intensity<input type="number" data-world-field="intensity" min="0" step="0.1"></label>
       <label data-world-row="range">Range<input type="number" data-world-field="range" min="1" step="10"></label>
     </div>
@@ -16690,7 +16694,8 @@ document.addEventListener('pointerdown', (event) => {
   if (voxelStudio?.active()) return;
   if (event.button === 2) return;
   if (inspector.hidden) return;
-  if (event.target instanceof Element && event.target.closest('#inspector')) return;
+  if (event.target instanceof Element
+    && event.target.closest('#inspector, .sp-color-picker, .sp-color-field')) return;
   dismissInspector();
 }, true);
 window.addEventListener('pointerdown', (event) => {

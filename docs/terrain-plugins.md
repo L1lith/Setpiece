@@ -90,7 +90,7 @@ Each `parameters` entry renders a control in the Terrain panel. `help` text beco
 | `range` | `min`, `max`, `step` | Slider plus numeric readout; coerced and clamped. |
 | `select` | `options` (`['a', 'b']` or `{value,label}`) | Dropdown; invalid value falls back to `default`/first option. |
 | `checkbox` | — | Boolean; `'false'`/`'0'`/`'off'`/`'no'` strings coerce to false. |
-| `color` | — | `<input type="color">`; normalized to `#rrggbb`. |
+| `color` | — | Shared bespoke colour picker backed by a hidden `<input type="color">`; normalized to `#rrggbb`. |
 | `text` | — | Text input; string truncated to 4000 chars. |
 
 Common fields: `key` (required, `/^[A-Za-z_][A-Za-z0-9_-]{0,47}$/`, unique), `label`, `help`, `default`. Parameters are resolved through the plugin's own defaults before `generate` runs, so `ctx.params` is complete and deterministic.

@@ -158,10 +158,11 @@ discarded sockets. Hovering a field label shows the same explanation. Each
 output channel samples a decorrelated N-dimensional value-noise field. The
 Perlin node also emits a combined Vector output, and Combine vector, Split
 vector and Vector to color move that value through the graph. The UV node
-exposes X/Y float outputs for wiring into scalar inputs. Color controls use a custom HSV
-popover with a draggable saturation/value square, hue slider and editable hex
-field; the hex value is always visible in the node. The popover is positioned
-beside the node being edited and closes on an outside pointerdown or Escape.
+exposes X/Y float outputs for wiring into scalar inputs. Color controls open the
+shared bespoke picker (HSV/HSL planes and hue slider, RGB channel sliders, hex
+entry, presets and eyedropper); the hex value is always visible in the node. The
+picker is positioned beside the node being edited and closes on an outside
+pointerdown or Escape.
 Graph connection changes invalidate the preview. A graph is active only when its
 Material output color input is connected, and it is applied only to its owning
 object; disconnecting the output clears that object material and restores its
@@ -779,6 +780,43 @@ both edit the same underlying matrix scale and record one undo step per change.
   extrusion/part conversions, world bounds, undo, timeline preview key edits,
   pinned cards, unit persistence and hidden rows; screenshots are
   `out/size-units-check/size-world.png`, `size-relative.png` and `size-part.png`.
+
+## Color picker
+
+Every editor colour field uses one bespoke shared picker (`app/color-picker.js`)
+instead of the browser's native `<input type="color">` dialog. Surfaces:
+light inspector color, extrusion Side color, world ambient colour and world
+light cards, timeline Color values, Voxel Studio palette/terrain colour params,
+and graph editor node color controls. Each original input remains a hidden
+`type="color"` element (`.sp-color-source`) so ids, `.value` assignment,
+`input`/`change` events and terrain-plugin control type checks keep working;
+the visible `.sp-color-field` wrapper draws one of three triggers that fit the
+surrounding layout: `bar` (full-width swatch chip + live hex label for side
+color, timeline, world light cards), `swatch` (chip fills the cell beside the
+light inspector's linked hex input) and `compact` (30×24 world ambient, 36×24
+terrain params, 34×28 voxel palette). A MutationObserver auto-enhances
+dynamically inserted inputs (world light cards, terrain plugin params, voxel
+rows). Programmatic input `.value` updates and `hidden`/`disabled` attribute
+changes mirror onto the trigger.
+
+The single `.sp-color-picker` popover (reused by the graph bundle through
+`globalThis.__setpieceColorPickerApi`) has HSV and HSL modes (2D
+saturation/value or saturation/lightness field with keyboard arrow support, hue
+slider, H/S/V or H/S/L numeric fields), RGB mode (three gradient channel
+sliders + numeric fields), a live preview swatch, editable hex field, ten preset
+swatches, and an eyedropper button. The eyedropper uses `window.EyeDropper`
+when available, ignores AbortError, and otherwise hides the popover for a
+crosshair click that samples canvas pixels or DOM backgrounds and reopens with
+the picked colour. Picker drags emit `input` continuously and `change` on
+release/preset/eyedropper; Escape, outside pointerdown and mode switches
+reposition or close it. The active mode persists in
+`localStorage.setItem('setpiece.colorPickerMode')` and the popover positions
+below the trigger or beside a graph node inside the viewport. The inspector's
+outside-pointerdown dismiss rule ignores `.sp-color-picker`/`.sp-color-field`
+so editing a color never closes the inspector panel. `tools/color-picker-check.mjs`
+(28 assertions) covers conversions, all surfaces, modes, eyedropper/fallback,
+mode persistence and dynamic enhancement; screenshots live under
+`out/color-picker-check/`.
 
 ## Face camera
 

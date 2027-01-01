@@ -158,8 +158,9 @@ The toolbox uses tool approximations rather than text commands:
   +X wedge geometry and rotates it for every direction. The schema stores a
   compact `s` code on non-cube cells (`slab`, `slab_top`, `slope:+x:2`), while
   cube-only volumes remain byte-compatible with previous files.
-- **Palette:** palette swatches select the active colour; color picker changes
-  it; Add appends a palette slot; Recolour edits the selected slot in place.
+- **Palette:** palette swatches select the active colour; the shared bespoke
+  colour picker (HSV/HSL/RGB, presets and eyedropper) changes it; Add appends a
+  palette slot; Recolour edits the selected slot in place.
   Painting with a new hex adds it to the palette automatically.
 - **Block mask:** the shared Mask section applies to Brush, Shapes,
   Select fills/replace/delete and clipboard paste/stack. Modes are Off,

@@ -2230,6 +2230,7 @@ export function createVoxelStudio(host) {
       } else if (def.type === 'color') {
         const input = document.createElement('input');
         input.type = 'color';
+        input.dataset.colorVariant = 'compact';
         input.value = store[def.key];
         input.dataset.terrainParam = def.key;
         input.setAttribute('aria-label', def.label || def.key);

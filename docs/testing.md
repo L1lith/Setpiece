@@ -453,6 +453,25 @@ interpretable.
   `out/plane-clipping-check/parallel-planes.png` and
   `out/plane-clipping-check/near-plane-floor.png`.
 
+- Shared color picker checks: `node tools/color-picker-check.mjs` (28
+  assertions) covers hex/HSV/HSL conversion round-trips, every static color
+  input hidden as a value/event bridge with a custom trigger, dynamic
+  auto-enhancement through the MutationObserver, and the same single `.sp-color-picker`
+  popover reused on the world ambient swatch (30×24), world light cards (bar with
+  hex label), light inspector, extrusion side color (bar, 196×24), timeline color
+  field (`hidden` mirror on the bridge), voxel palette (34×28), and graph node
+  color control (portaled beside the node). It exercises the HSV plane drag
+  (`#403030`, 5 input / 1 change events), HSL numeric entry (`#47b4eb` synced to
+  `#light-color-hex`), RGB gradient sliders (`#ff8000`), preset chips, 3-digit
+  hex entry, programmatic value sync, mode persistence in
+  `localStorage.setItem('setpiece.colorPickerMode')`, eyedropper API result and
+  cancel, DOM/canvas fallback sampling (`#123456`), outside-click/Escape close
+  and inspector persistence (the inspector outside-pointerdown rule ignores
+  `.sp-color-picker`/`.sp-color-field`). Screenshots:
+  `out/color-picker-check/light-hsv.png`, `light-hsl.png`, `light-rgb.png`,
+  `world-panel.png`, `side-picker.png`, `timeline-picker.png`,
+  `voxel-picker.png` and `graph-picker.png`.
+
 - Light object checks: `node tools/light-object-check.mjs` (53 assertions)
   covers light normalization/clamping, camera-style aim and directional
   conventions, colour/brightness interpolation, `prepareLighting` integration,

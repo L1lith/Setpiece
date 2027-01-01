@@ -503,8 +503,9 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
        gallery MAE 3.59 / 2.79 % >48 on content pixels; grass cube parity MAE
        3.14 / 0.044 %, 24x6x24 chunked grass MAE 0.89 / 0.075 %, uploaded custom
        pack MAE 4.19 / 0.26 %. The
-       colour field still uses the browser's native colour input (an app-wide
-       HSV picker + eyedropper is the next UI pass), runtime/Lili voxel
+       colour field still uses the browser's native colour input (resolved by
+       invariant 265: the shared HSV/HSL/RGB picker + eyedropper replaced it),
+       runtime/Lili voxel
        rendering still ignores block textures, and UVs for arbitrary partial
        shapes stretch one tile across each face instead of using world-scale
        tiling.

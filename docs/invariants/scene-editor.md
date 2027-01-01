@@ -1226,3 +1226,42 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      undo and unit-preference reset; screenshots are
      `out/size-units-check/size-world.png`, `size-relative.png` and
      `size-part.png`.
+
+265. **Every editor color field uses one bespoke shared picker, never the
+     browser color dialog.** `app/color-picker.js` (plain ESM, zero deps)
+     exports hex/HSV/HSL/RGB conversions plus `enhanceColorInput(s)`,
+     `installColorPickers`, `openColorPicker`, `closeColorPicker`,
+     `syncOpenColorPicker`, `isPickerOpenFor`, `sampleColorAtPoint` and
+     `getMode/setMode`; the API is shared with the bundled graph editor through
+     `globalThis.__setpieceColorPickerApi` so one hidden `.sp-color-picker`
+     popover serves every surface. Original `<input type="color">` elements stay
+     in the DOM as hidden `.sp-color-source` bridges: ids, `type`, `.value`
+     property writes (shadowed to refresh the trigger), `input`/`change`
+     events, terrain-plugin control-type checks and all existing listeners keep
+     working. `installColorPickers` wraps static inputs and observes added DOM
+     nodes so world light cards, terrain plugin `color` params and voxel rows are
+     auto-enhanced; `hidden`/`disabled` attributes mirror onto the wrapper.
+     Layout variants: `bar` (chip + live hex label) for extrusion Side color
+     (196×24), timeline Color (212×25) and world light cards (94×25); `swatch`
+     (chip fills the cell beside the linked hex field) for the light inspector;
+     `compact` for world ambient (30×24), terrain params (36×24) and voxel
+     palette (34×28). The popover provides HSV and HSL modes (2D field with
+     pointer drag and arrow keys, hue slider, H/S/V or H/S/L numeric inputs),
+     RGB mode (three gradient channel sliders + numbers), editable hex, a
+     preview swatch plus ten preset chips, and an eyedropper using
+     `window.EyeDropper` (AbortError ignored) with a
+     page-sampling fallback (canvas pixel, then DOM background, crosshair hint,
+     Esc cancel). Drags emit `input` live and `change` on release; presets and
+     eyedropper emit both; Escape/outside pointerdown close; mode persists in
+     `localStorage` `setpiece.colorPickerMode`; positioning keeps the popover
+     inside the viewport below the trigger or beside a graph node. The scene
+     inspector's outside-pointerdown capture rule must ignore
+     `.sp-color-picker`/`.sp-color-field`, otherwise clicking the portaled
+     popover dismisses the inspector and its trigger disappears (reproduced and
+     fixed). `tools/color-picker-check.mjs` (28 assertions) covers conversions,
+     all surfaces, dynamic enhancement, mode persistence, eyedropper/fallback,
+     HSV drag (`#403030`, 5 input / 1 change events), HSL (`#47b4eb`),
+     RGB (`#ff8000`), 3-digit hex, programmatic sync and graph HSL
+     (`#dd3cdd`); screenshots `out/color-picker-check/light-hsv.png`,
+     `light-hsl.png`, `light-rgb.png`, `world-panel.png`, `side-picker.png`,
+     `timeline-picker.png`, `voxel-picker.png` and `graph-picker.png`.

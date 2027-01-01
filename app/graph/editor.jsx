@@ -3,14 +3,13 @@ import { AreaPlugin, AreaExtensions, Drag, Zoom } from 'rete-area-plugin';
 import { ConnectionPlugin, Presets as ConnectionPresets } from 'rete-connection-plugin';
 import { ReactPlugin, Presets as ReactPresets } from 'rete-react-plugin';
 import { createRoot } from 'react-dom/client';
-import { createPortal } from 'react-dom';
 import { useEffect, useRef, useState } from 'react';
 import {
-  hexToRgb,
-  hsvToRgb,
-  rgbToHex,
-  rgbToHsv,
-} from './material.js';
+  closeColorPicker,
+  normalizeHex,
+  openColorPicker,
+  syncOpenColorPicker,
+} from '../color-picker.js';
 import {
   buildGraph,
   evaluateGraphEmission,
@@ -255,60 +254,32 @@ function serializeControl(control) {
   return null;
 }
 
-function normalizeHex(value) {
-  const match = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(String(value || '').trim());
-  if (!match) return null;
-  let digits = match[1];
-  if (digits.length === 3) digits = digits.split('').map((part) => part + part).join('');
-  return `#${digits.toLowerCase()}`;
-}
-
 function ColorControlView({ data }) {
   const initial = normalizeHex(data.value) || '#ffffff';
   const [value, setValue] = useState(initial);
   const [draft, setDraft] = useState(initial);
-  const [open, setOpen] = useState(false);
-  const [position, setPosition] = useState({ left: 0, top: 0 });
-  const [hsv, setHsv] = useState(() => rgbToHsv(hexToRgb(initial)));
   const swatchRef = useRef(null);
-  const popoverRef = useRef(null);
 
   useEffect(() => {
     const next = normalizeHex(data.value) || '#ffffff';
     setValue(next);
     setDraft(next);
-    setHsv(rgbToHsv(hexToRgb(next)));
   }, [data.value]);
 
   useEffect(() => {
-    if (!open) return undefined;
-    const close = (event) => {
-      if (popoverRef.current?.contains(event.target)) return;
-      if (swatchRef.current?.contains(event.target)) return;
-      setOpen(false);
-    };
-    const key = (event) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        event.stopPropagation();
-        setOpen(false);
-      }
-    };
-    document.addEventListener('pointerdown', close, true);
-    document.addEventListener('keydown', key);
+    const swatch = swatchRef.current;
     return () => {
-      document.removeEventListener('pointerdown', close, true);
-      document.removeEventListener('keydown', key);
+      if (swatch) closeColorPicker(swatch);
     };
-  }, [open]);
+  }, []);
 
-  const publish = (hex, nextHsv) => {
+  const publish = (hex) => {
     const next = normalizeHex(hex);
     if (!next) return;
     setValue(next);
     setDraft(next);
-    setHsv(nextHsv || rgbToHsv(hexToRgb(next)));
     data.setValue(next);
+    if (swatchRef.current) syncOpenColorPicker(swatchRef.current, next);
     document.dispatchEvent(new CustomEvent('setpiece-graph-change'));
   };
 
@@ -318,125 +289,42 @@ function ColorControlView({ data }) {
     if (next) publish(next);
   };
 
-  const openPicker = () => {
-    const rect = swatchRef.current.getBoundingClientRect();
-    const node = swatchRef.current.closest('[data-testid="node"]');
-    const nodeRect = node?.getBoundingClientRect() || rect;
-    const width = 204;
-    const height = 210;
-    const gap = 8;
-    let left = nodeRect.right + gap;
-    let top = nodeRect.top + (nodeRect.height - height) / 2;
-    if (left + width > window.innerWidth - gap) {
-      left = nodeRect.left - width - gap;
-    }
-    if (left < gap) {
-      left = Math.max(gap, Math.min(window.innerWidth - width - gap, nodeRect.left + (nodeRect.width - width) / 2));
-      top = nodeRect.bottom + gap;
-      if (top + height > window.innerHeight - gap) top = nodeRect.top - height - gap;
-    }
-    top = Math.max(gap, Math.min(window.innerHeight - height - gap, top));
-    setPosition({ left, top });
-    setOpen((current) => !current);
-  };
-
-  const pickSaturationValue = (event) => {
-    const rect = event.currentTarget.getBoundingClientRect();
-    const s = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
-    const v = 1 - Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
-    const next = hsvToRgb(hsv.h, s, v);
-    publish(rgbToHex(next), { ...hsv, s, v });
-  };
-
-  const setHue = (event) => {
-    const h = Number(event.target.value);
-    const next = hsvToRgb(h, hsv.s, hsv.v);
-    publish(rgbToHex(next), { ...hsv, h });
+  const togglePicker = () => {
+    if (!swatchRef.current) return;
+    openColorPicker(swatchRef.current, {
+      value,
+      placement: 'side',
+      onInput: publish,
+      onChange: publish,
+    });
   };
 
   return (
-    <>
-      <div className="color-control">
-        {data.label ? <span className="control-label">{data.label}</span> : null}
-        <button
-          ref={swatchRef}
-          type="button"
-          className="color-swatch"
-          style={{ background: value }}
-          aria-label="Edit color"
-          onClick={openPicker}
-        />
-        <input
-          className="color-hex"
-          value={draft}
-          spellCheck={false}
-          aria-label="Color hex"
-          onChange={(event) => updateFromHex(event.target.value)}
-          onBlur={() => {
-            if (!normalizeHex(draft)) setDraft(value);
-            else publish(draft);
-          }}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter') event.currentTarget.blur();
-          }}
-        />
-      </div>
-      {open && createPortal(
-        <div
-          ref={popoverRef}
-          className="color-popover"
-          style={{ left: position.left, top: position.top }}
-          onPointerDown={(event) => event.stopPropagation()}
-        >
-          <div
-            className="color-sv"
-            style={{ '--hue': `${hsv.h}` }}
-            onPointerDown={(event) => {
-              event.currentTarget.setPointerCapture(event.pointerId);
-              pickSaturationValue(event);
-            }}
-            onPointerMove={(event) => {
-              if (event.currentTarget.hasPointerCapture(event.pointerId)) pickSaturationValue(event);
-            }}
-            onPointerUp={(event) => event.currentTarget.releasePointerCapture(event.pointerId)}
-          >
-            <span className="color-sv-white" />
-            <span className="color-sv-black" />
-            <span
-              className="color-sv-knob"
-              style={{ left: `${hsv.s * 100}%`, top: `${(1 - hsv.v) * 100}%` }}
-            />
-          </div>
-          <input
-            className="color-hue"
-            type="range"
-            min="0"
-            max="360"
-            value={Math.round(hsv.h)}
-            aria-label="Hue"
-            onChange={setHue}
-          />
-          <div className="color-popover-row">
-            <span className="color-popover-preview" style={{ background: value }} />
-            <input
-              className="color-popover-hex"
-              value={draft}
-              spellCheck={false}
-              aria-label="Hex color"
-              onChange={(event) => updateFromHex(event.target.value)}
-              onBlur={() => {
-                if (!normalizeHex(draft)) setDraft(value);
-                else publish(draft);
-              }}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') event.currentTarget.blur();
-              }}
-            />
-          </div>
-        </div>,
-        document.body,
-      )}
-    </>
+    <div className="color-control">
+      {data.label ? <span className="control-label">{data.label}</span> : null}
+      <button
+        ref={swatchRef}
+        type="button"
+        className="color-swatch"
+        style={{ background: value }}
+        aria-label="Edit color"
+        onClick={togglePicker}
+      />
+      <input
+        className="color-hex"
+        value={draft}
+        spellCheck={false}
+        aria-label="Color hex"
+        onChange={(event) => updateFromHex(event.target.value)}
+        onBlur={() => {
+          if (!normalizeHex(draft)) setDraft(value);
+          else publish(draft);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter') event.currentTarget.blur();
+        }}
+      />
+    </div>
   );
 }
 
@@ -1409,7 +1297,7 @@ export async function mountGraph(container, options = {}) {
   });
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && workbench?.classList.contains('graph-fullscreen')) {
-      if (document.querySelector('.color-popover')) return;
+      if (document.querySelector('.sp-color-picker:not([hidden])')) return;
       event.preventDefault();
       event.stopPropagation();
       setFullscreen(false);
@@ -1417,7 +1305,7 @@ export async function mountGraph(container, options = {}) {
     }
     if (event.key !== 'Delete' && event.key !== 'Backspace') return;
     if (!container.offsetParent) return;
-    if (event.target.closest?.('input, textarea, select, .color-popover')) return;
+    if (event.target.closest?.('input, textarea, select, .sp-color-picker')) return;
     event.preventDefault();
     deleteSelected();
   });

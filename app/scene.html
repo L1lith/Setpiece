@@ -1089,7 +1089,8 @@
   .size-units-toggle[aria-pressed="true"] .icon-scale { display: block; }
   .field-row.light-row { grid-template-columns: 66px 1fr 1fr; }
   .field-row.light-row.single { grid-template-columns: 66px 1fr; }
-  .field-row.light-row input[type="color"] { padding: 1px; height: 25px; cursor: pointer; }
+  .field-row.light-row .sp-color-field { width: 100%; }
+  .field-row.light-row .sp-color-trigger { height: 25px; }
   .field-row.light-row input[type="checkbox"] { justify-self: start; accent-color: var(--accent); width: 15px; height: 15px; }
   .material-property-row { display: grid; grid-template-columns: 1fr 78px; gap: 6px; align-items: center; margin: 0 0 6px; }
   .material-property-row > span { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1139,12 +1140,8 @@
   .side-color-row .face-buttons button { flex: 1 1 0; }
   .side-color-row .side-color-mode[aria-pressed="true"] { background: #2a3346; border-color: #3d4f75; color: #fff; }
   .side-solid-row { grid-template-columns: 74px 1fr; align-items: center; }
-  .side-solid-row input[type="color"] {
-    width: 100%; height: 24px; padding: 2px 3px; cursor: pointer;
-    background: #14161a; border: 1px solid #30333a; border-radius: 5px;
-  }
-  .side-solid-row input[type="color"]::-webkit-color-swatch-wrapper { padding: 0; }
-  .side-solid-row input[type="color"]::-webkit-color-swatch { border: 0; border-radius: 3px; }
+  .side-solid-row .sp-color-field { width: 100%; }
+  .side-solid-row .sp-color-trigger { height: 24px; background: #14161a; border-color: #30333a; }
   .face-buttons { display: flex; align-items: center; gap: 3px; }
   .face-buttons button {
     height: 24px;
@@ -1280,14 +1277,9 @@
     font: inherit;
     font-size: 11.5px;
   }
-  .world-popover input[type="color"] {
-    width: 30px;
-    height: 24px;
-    padding: 0;
-    border: 1px solid var(--line);
-    border-radius: 4px;
-    background: transparent;
-  }
+  .world-popover .sp-color-field { width: 100%; }
+  .world-popover .sp-color-field[data-variant="compact"] { width: 30px; height: 24px; }
+  .world-popover .sp-color-trigger { height: 25px; }
   .world-popover .world-file-row { display: flex; gap: 6px; align-items: center; }
   .world-popover .world-file-row input[type="file"] { min-width: 0; flex: 1; color: var(--muted); font-size: 11px; }
   .world-popover .world-btn { padding: 4px 8px; border: 1px solid var(--line); border-radius: 5px; background: #1b1d21; color: var(--text); font: inherit; font-size: 11px; cursor: pointer; }
@@ -1643,76 +1635,336 @@
     font: 10px/1.2 ui-monospace, monospace !important;
     text-transform: lowercase;
   }
-  .color-popover {
-    position: fixed;
-    z-index: 1000;
-    width: 204px;
-    padding: 9px;
-    background: #181b20;
-    border: 1px solid #39414e;
-    border-radius: 8px;
-    box-shadow: 0 16px 40px rgba(0,0,0,.55);
+  /* Shared bespoke color picker: hidden native color inputs bridge value and
+     events; the visible trigger and popover are the same on every surface. */
+  .sp-color-source { display: none !important; }
+  .sp-color-field {
+    display: inline-flex;
+    align-items: center;
+    min-width: 0;
+    width: 100%;
+    vertical-align: middle;
   }
-  .color-sv {
-    position: relative;
-    width: 184px;
-    height: 118px;
-    margin-bottom: 9px;
+  .sp-color-field[data-variant="compact"] { width: 30px; height: 24px; flex: 0 0 auto; }
+  .sp-color-trigger {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    height: 25px;
+    min-width: 0;
+    padding: 2px 6px 2px 2px;
+    border: 1px solid var(--line);
     border-radius: 5px;
-    background: hsl(var(--hue) 100% 50%);
-    cursor: crosshair;
-    overflow: hidden;
-    touch-action: none;
+    background: #1b1d21;
+    color: var(--text);
+    font: inherit;
+    cursor: pointer;
+    outline: none;
+    transition: border-color .14s ease, background .14s ease;
   }
-  .color-sv-white, .color-sv-black { position: absolute; inset: 0; pointer-events: none; }
-  .color-sv-white { background: linear-gradient(to right, #fff, rgba(255,255,255,0)); }
-  .color-sv-black { background: linear-gradient(to top, #000, rgba(0,0,0,0)); }
-  .color-sv-knob {
+  .sp-color-trigger:hover { background: #1f2228; border-color: #3b4a66; }
+  .sp-color-trigger:focus-visible { border-color: #4d6fa9; box-shadow: 0 0 0 2px rgba(91,140,255,.22); }
+  .sp-color-trigger:disabled { opacity: .4; cursor: default; }
+  .sp-color-chip {
+    flex: 1 1 auto;
+    height: 100%;
+    min-width: 14px;
+    border-radius: 3px;
+    background: #fff;
+    box-shadow: inset 0 0 0 1px rgba(0,0,0,.28), inset 0 0 0 1px rgba(255,255,255,.12);
+  }
+  .sp-color-trigger-hex {
+    flex: 0 0 auto;
+    color: var(--muted);
+    font: 10px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+    letter-spacing: .02em;
+    text-transform: lowercase;
+  }
+  .sp-color-field[data-variant="swatch"] .sp-color-trigger { padding: 2px; }
+  .sp-color-field[data-variant="compact"] .sp-color-trigger { padding: 2px; height: 100%; }
+  .sp-color-field[data-variant="swatch"] .sp-color-chip { width: 100%; }
+
+  .sp-color-picker {
+    position: fixed;
+    z-index: 2600;
+    width: 240px;
+    max-height: calc(100vh - 16px);
+    overflow: auto;
+    padding: 10px;
+    background: linear-gradient(180deg, #1c1f25, #17191d);
+    border: 1px solid #39414e;
+    border-radius: 10px;
+    box-shadow: 0 18px 46px rgba(0,0,0,.6), 0 0 0 1px rgba(0,0,0,.28);
+    color: var(--text);
+    font: 11px/1.3 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    user-select: none;
+    outline: none;
+  }
+  .sp-color-picker[hidden] { display: none !important; }
+  .sp-color-picker-head { display: flex; align-items: center; gap: 6px; }
+  .sp-color-preview {
+    flex: 0 0 auto;
+    width: 28px;
+    height: 28px;
+    border: 1px solid #46505f;
+    border-radius: 6px;
+    box-shadow: inset 0 0 0 1px rgba(0,0,0,.25);
+  }
+  .sp-color-hex {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 28px;
+    padding: 0 7px;
+    border: 1px solid #303845;
+    border-radius: 6px;
+    background: #101318;
+    color: var(--text);
+    font: 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+    letter-spacing: .02em;
+    outline: none;
+  }
+  .sp-color-hex:focus { border-color: #4d6fa9; box-shadow: 0 0 0 2px rgba(91,140,255,.18); }
+  .sp-color-eye {
+    flex: 0 0 auto;
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 1px solid #303845;
+    border-radius: 6px;
+    background: #1b1f25;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .sp-color-eye:hover { background: #253044; border-color: #4d6fa9; color: #fff; }
+  .sp-color-eye:active { transform: translateY(1px); }
+  .sp-color-eye svg { width: 15px; height: 15px; }
+  .sp-color-modes {
+    display: flex;
+    gap: 2px;
+    margin: 8px 0;
+    padding: 2px;
+    border: 1px solid #282d36;
+    border-radius: 6px;
+    background: #101318;
+  }
+  .sp-color-mode {
+    flex: 1 1 0;
+    height: 22px;
+    padding: 0;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--muted);
+    font: 600 9.5px/1 ui-sans-serif, system-ui, sans-serif;
+    letter-spacing: .06em;
+    cursor: pointer;
+  }
+  .sp-color-mode:hover { color: var(--text); }
+  .sp-color-mode[aria-selected="true"] {
+    background: #2a3346;
+    color: #fff;
+    box-shadow: inset 0 0 0 1px #3d4f75;
+  }
+  .sp-color-mode:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
+  .sp-color-plane {
+    position: relative;
+    width: 100%;
+    height: 132px;
+    margin-bottom: 9px;
+    border-radius: 7px;
+    overflow: hidden;
+    cursor: crosshair;
+    touch-action: none;
+    box-shadow: inset 0 0 0 1px rgba(255,255,255,.08);
+  }
+  .sp-color-plane[hidden] { display: none !important; }
+  .sp-color-plane[data-space="hsv"] {
+    background:
+      linear-gradient(to top, #000, rgba(0,0,0,0)),
+      linear-gradient(to right, #fff, rgba(255,255,255,0)),
+      hsl(var(--sp-hue) 100% 50%);
+  }
+  .sp-color-plane[data-space="hsl"] {
+    background:
+      linear-gradient(to bottom, #fff 0%, rgba(255,255,255,0) 50%, rgba(0,0,0,0) 50%, #000 100%),
+      linear-gradient(to right, #808080, hsl(var(--sp-hue) 100% 50%));
+  }
+  .sp-color-plane:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
+  .sp-color-plane-knob {
     position: absolute;
-    width: 11px;
-    height: 11px;
+    width: 12px;
+    height: 12px;
     transform: translate(-50%, -50%);
     border: 2px solid #fff;
     border-radius: 50%;
-    box-shadow: 0 0 0 1px #000;
+    box-shadow: 0 0 0 1px #000, 0 1px 4px rgba(0,0,0,.5);
     pointer-events: none;
   }
-  .color-hue {
-    width: 100%;
-    height: 9px;
-    margin: 0 0 9px;
+  .sp-color-hue {
     appearance: none;
+    -webkit-appearance: none;
+    width: 100%;
+    height: 10px;
+    margin: 0 0 9px;
     border: 0;
     border-radius: 5px;
     background: linear-gradient(90deg, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00);
     cursor: pointer;
+    box-shadow: inset 0 0 0 1px rgba(255,255,255,.08);
   }
-  .color-hue::-webkit-slider-thumb {
+  .sp-color-hue[hidden] { display: none !important; }
+  .sp-color-hue::-webkit-slider-thumb {
     appearance: none;
+    -webkit-appearance: none;
+    width: 14px;
+    height: 14px;
+    border: 2px solid #111;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 0 0 1px #fff, 0 1px 4px rgba(0,0,0,.5);
+    cursor: pointer;
+  }
+  .sp-color-hue::-moz-range-thumb {
+    width: 12px;
+    height: 12px;
+    border: 2px solid #111;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 0 0 1px #fff;
+    cursor: pointer;
+  }
+  .sp-color-tuples {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+    margin-bottom: 9px;
+  }
+  .sp-color-tuples[hidden] { display: none !important; }
+  .sp-color-num { display: flex; align-items: center; gap: 3px; color: var(--faint); font-size: 9.5px; }
+  .sp-color-num-label { flex: 0 0 auto; width: 10px; color: var(--muted); font-weight: 600; }
+  .sp-color-num-wrap {
+    display: flex;
+    align-items: center;
+    flex: 1 1 auto;
+    min-width: 0;
+    border: 1px solid #303845;
+    border-radius: 5px;
+    background: #101318;
+    padding: 0 4px;
+  }
+  .sp-color-num-wrap:focus-within { border-color: #4d6fa9; }
+  .sp-color-num input {
+    width: 100%;
+    min-width: 0;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    font: 10px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+    text-align: right;
+    outline: none;
+    -moz-appearance: textfield;
+  }
+  .sp-color-num input::-webkit-inner-spin-button,
+  .sp-color-num input::-webkit-outer-spin-button { appearance: none; -webkit-appearance: none; margin: 0; }
+  .sp-color-num-unit { flex: 0 0 auto; margin-left: 2px; color: var(--faint); font-size: 9px; }
+  .sp-color-channels { display: flex; flex-direction: column; gap: 10px; padding: 5px 0 9px; }
+  .sp-color-channels[hidden] { display: none !important; }
+  .sp-color-channel {
+    display: grid;
+    grid-template-columns: 12px minmax(0, 1fr) 42px;
+    gap: 7px;
+    align-items: center;
+    color: var(--muted);
+    font-size: 10px;
+    font-weight: 600;
+  }
+  .sp-color-channel input[type="range"] {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 100%;
+    height: 12px;
+    margin: 0;
+    border: 0;
+    border-radius: 6px;
+    cursor: pointer;
+    box-shadow: inset 0 0 0 1px rgba(255,255,255,.1);
+  }
+  .sp-color-channel input[type="range"]::-webkit-slider-thumb {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 15px;
+    height: 15px;
+    border: 2px solid #111;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 0 0 1px #fff, 0 1px 4px rgba(0,0,0,.5);
+    cursor: pointer;
+  }
+  .sp-color-channel input[type="range"]::-moz-range-thumb {
     width: 13px;
     height: 13px;
-    border: 2px solid #fff;
+    border: 2px solid #111;
     border-radius: 50%;
-    background: transparent;
-    box-shadow: 0 0 0 1px #000;
+    background: #fff;
+    box-shadow: 0 0 0 1px #fff;
+    cursor: pointer;
   }
-  .color-popover-row { display: flex; align-items: center; gap: 7px; }
-  .color-popover-preview {
-    width: 28px;
-    height: 24px;
-    flex: 0 0 28px;
-    border: 1px solid #46505f;
-    border-radius: 4px;
-  }
-  .color-popover-hex {
+  .sp-color-channel-number {
+    width: 100%;
     min-width: 0;
-    flex: 1;
-    background: #101318;
+    height: 24px;
+    padding: 0 4px;
     border: 1px solid #303845;
-    border-radius: 4px;
+    border-radius: 5px;
+    background: #101318;
     color: var(--text);
-    font: 11px/1.2 ui-monospace, monospace;
-    padding: 5px 6px;
+    font: 10px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+    text-align: right;
+    outline: none;
+    -moz-appearance: textfield;
+  }
+  .sp-color-channel-number:focus { border-color: #4d6fa9; }
+  .sp-color-channel-number::-webkit-inner-spin-button,
+  .sp-color-channel-number::-webkit-outer-spin-button { appearance: none; -webkit-appearance: none; margin: 0; }
+  .sp-color-presets {
+    display: flex;
+    justify-content: space-between;
+    gap: 4px;
+    padding-top: 8px;
+    border-top: 1px solid #282d36;
+  }
+  .sp-color-preset {
+    flex: 0 0 auto;
+    width: 17px;
+    height: 17px;
+    padding: 0;
+    border: 1px solid rgba(255,255,255,.18);
+    border-radius: 4px;
+    box-shadow: inset 0 0 0 1px rgba(0,0,0,.25);
+    cursor: pointer;
+  }
+  .sp-color-preset:hover { transform: translateY(-1px); border-color: #fff; }
+  .sp-color-preset[aria-pressed="true"] { outline: 1px solid var(--accent); outline-offset: 1px; }
+  body.sp-color-eyedropping, body.sp-color-eyedropping * { cursor: crosshair !important; }
+  .sp-color-eyedropper-hint {
+    position: fixed;
+    left: 50%;
+    bottom: 22px;
+    transform: translateX(-50%);
+    z-index: 2700;
+    padding: 7px 12px;
+    border: 1px solid #39414e;
+    border-radius: 7px;
+    background: rgba(16,18,22,.94);
+    color: var(--text);
+    font: 11px/1.2 ui-sans-serif, system-ui, sans-serif;
+    box-shadow: 0 10px 30px rgba(0,0,0,.5);
+    pointer-events: none;
   }
   .number-control {
     display: grid;
@@ -2007,7 +2259,8 @@
   }
   #timeline-easing-preview { width: 100%; height: 54px; display: block; background: #111317; border: 1px solid var(--line); border-radius: 6px; }
   .timeline-value input { width: 0; flex: 1 1 0; }
-  .timeline-value input[type="color"] { width: 100%; flex: 1 1 auto; height: 25px; padding: 1px; cursor: pointer; }
+  .timeline-value .sp-color-field { width: 100%; flex: 1 1 auto; }
+  .timeline-value .sp-color-trigger { height: 25px; }
   .timeline-time { color: var(--faint); font-size: 10px; font-variant-numeric: tabular-nums; }
   .timeline-states {
     border-top: 1px solid var(--line);
@@ -2321,10 +2574,7 @@
     background: #1b1d21; color: var(--text); border: 1px solid var(--line);
     border-radius: 5px; padding: 4px 6px; font: inherit; font-size: 11.5px; outline: none;
   }
-  .voxel-terrain-param .voxel-field input[type="color"] {
-    width: 36px; height: 24px; padding: 2px; border: 1px solid var(--line);
-    border-radius: 5px; background: #1b1d21; cursor: pointer;
-  }
+  .voxel-terrain-param .voxel-field .sp-color-field[data-variant="compact"] { width: 36px; height: 24px; }
   .voxel-terrain-param .voxel-field input[type="checkbox"] { accent-color: var(--accent); }
   #voxel-terrain-generate { background: #2b3a57; border-color: #4d6fa9; color: #fff; font-weight: 600; }
   #voxel-terrain-generate:disabled { opacity: .4; cursor: default; }
@@ -2342,10 +2592,7 @@
   .voxel-swatch.selected { outline: 2px solid var(--accent); outline-offset: 1px; border-color: #fff !important; }
   .voxel-palette-empty { grid-column: 1 / -1; color: var(--faint); font-size: 10.5px; }
   .voxel-color-row { display: flex; gap: 5px; align-items: center; }
-  .voxel-color-row input[type="color"] {
-    width: 34px; height: 28px; padding: 2px; border: 1px solid var(--line);
-    border-radius: 6px; background: #1b1d21; cursor: pointer;
-  }
+  .voxel-color-row .sp-color-field[data-variant="compact"] { width: 34px; height: 28px; }
   .voxel-color-row button { flex: 1 1 auto; padding: 5px 4px !important; }
   .voxel-hud {
     position: absolute; left: 50%; bottom: 86px; transform: translateX(-50%);
@@ -2820,7 +3067,7 @@
       <label class="world-check" title="Lighting is off by default so Rendered mode matches the source vectors."><input id="world-lighting-enabled" type="checkbox"> Enable lighting</label>
       <div id="world-lighting-fields">
         <label class="world-row"><span>Exposure</span><input id="world-exposure" type="number" min="0" step="0.1" value="1"></label>
-        <label class="world-row"><span>Ambient colour</span><span style="display:flex;gap:6px;align-items:center;justify-content:flex-end"><input id="world-ambient-color" type="color" value="#ffffff"><input id="world-ambient-intensity" type="number" min="0" step="0.05" value="0.15"></span></label>
+        <label class="world-row"><span>Ambient colour</span><span style="display:flex;gap:6px;align-items:center;justify-content:flex-end"><input id="world-ambient-color" type="color" value="#ffffff" data-color-variant="compact"><input id="world-ambient-intensity" type="number" min="0" step="0.05" value="0.15"></span></label>
         <label class="world-row" title="Scales the HDRI ambient contribution."><span>HDRI light strength</span><input id="world-environment-intensity" type="number" min="0" step="0.1" value="1"></label>
         <label class="world-row" title="Scales light emitted by objects whose material graph connects Emission."><span>Emitter strength</span><input id="world-emitter-strength" type="number" min="0" step="0.5" value="4"></label>
         <div class="world-section-title">Lights</div>
@@ -2940,7 +3187,7 @@
       </div>
       <div class="field-row light-row">
         <span>Color</span>
-        <input id="light-color" type="color" value="#ffffff" title="Light color">
+        <input id="light-color" type="color" value="#ffffff" title="Light color" data-color-variant="swatch">
         <input id="light-color-hex" type="text" value="#ffffff" maxlength="7" spellcheck="false" title="Light color hex">
       </div>
       <div class="field-row slider-row light-row">
@@ -3004,7 +3251,7 @@
     </div>
     <div class="field-row side-solid-row" id="side-solid-row" hidden>
       <span>Side color</span>
-      <input id="side-solid-color" type="color" value="#7f8792" title="Colour for every side face">
+      <input id="side-solid-color" type="color" value="#7f8792" title="Colour for every side face" data-color-variant="bar">
     </div>
     <div class="field-row face-camera-row" id="face-camera-row">
       <span>Face camera</span>
@@ -3265,7 +3512,7 @@
               <input id="timeline-value-x" type="number" step="1" value="0" title="X / value">
               <input id="timeline-value-y" type="number" step="1" value="0" title="Y">
               <input id="timeline-value-z" type="number" step="1" value="0" title="Z">
-              <input id="timeline-value-color" type="color" value="#ffffff" title="Color value" hidden>
+              <input id="timeline-value-color" type="color" value="#ffffff" title="Color value" hidden data-color-variant="bar">
             </div>
             <label class="timeline-field"><span>Easing</span><select id="timeline-easing" title="Timing function for the selected key's outgoing segment"></select></label>
             <div class="timeline-easing-params" id="timeline-easing-bezier" hidden>
@@ -3714,7 +3961,7 @@
       <div class="voxel-panel-title">Blocks</div>
       <div class="voxel-palette" id="voxel-palette"></div>
       <div class="voxel-color-row">
-        <input type="color" id="voxel-color-input" value="#ffffff" aria-label="Colour block">
+        <input type="color" id="voxel-color-input" value="#ffffff" aria-label="Colour block" data-color-variant="compact">
         <button type="button" id="voxel-color-add" title="Add a textureless colour block to the palette">Add colour</button>
         <button type="button" id="voxel-color-recolor" title="Assign the active block or colour to the selected palette slot">Apply</button>
       </div>
