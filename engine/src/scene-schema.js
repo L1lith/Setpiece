@@ -341,7 +341,7 @@ export function normalizeCameraDocument(camera) {
   const resolution = Array.isArray(source.resolution) && source.resolution.length >= 2
     ? source.resolution.slice(0, 2).map((value) => Math.max(16, Math.round(finiteNumber(value, 16))))
     : [1280, 960];
-  return {
+  const doc = {
     matrix,
     lens: ['orthographic', 'perspective', 'fisheye'].includes(source.lens)
       ? source.lens
@@ -353,6 +353,10 @@ export function normalizeCameraDocument(camera) {
     cropAspect: source.cropAspect !== false,
     aimFit: source.aimFit === true,
   };
+  if (source.graph && typeof source.graph === 'object' && !Array.isArray(source.graph)) {
+    doc.graph = clone(source.graph);
+  }
+  return doc;
 }
 
 export function normalizeCameraRecord(camera, index = 0, fallback = null) {
@@ -369,11 +373,16 @@ export function normalizeCameraRecord(camera, index = 0, fallback = null) {
   const name = typeof source.name === 'string' && source.name.trim()
     ? source.name.trim()
     : fallbackName;
-  return {
+  const record = {
     id: baseId,
     name,
     ...normalizeCameraDocument(baseSource),
   };
+  if (!record.graph && fallbackRecord?.graph) record.graph = clone(fallbackRecord.graph);
+  if (!record.graph && source.graph && typeof source.graph === 'object' && !Array.isArray(source.graph)) {
+    record.graph = clone(source.graph);
+  }
+  return record;
 }
 
 export function normalizeCameraCollection(doc = {}) {
@@ -1043,6 +1052,79 @@ export function normalizeOptionalSections(doc = {}) {
   };
 }
 
+const WORLD_PAYLOAD_SECTIONS = [
+  'colliders', 'triggers', 'rig', 'animations', 'stateMachines', 'voxel',
+  'world', 'cameraAnimations', 'attachments', 'cameraShots',
+];
+
+export function defaultWorldsSection() {
+  return { enabled: false, activeWorldId: null, worlds: [] };
+}
+
+function normalizeWorldPayload(entry, index = 0) {
+  const raw = entry && typeof entry === 'object' ? entry : {};
+  const id = String(raw.id || `world${index + 1}`);
+  const name = String(raw.name || `World ${index + 1}`).trim() || `World ${index + 1}`;
+  const sourceDoc = {
+    format: SCENE_FORMAT,
+    version: SCENE_VERSION,
+    name,
+    objects: raw.objects,
+    groups: raw.groups,
+    cameras: raw.cameras,
+    activeCameraId: raw.activeCameraId,
+    camera: raw.camera,
+    editor: raw.editor,
+  };
+  for (const key of WORLD_PAYLOAD_SECTIONS) {
+    if (raw[key] !== undefined) sourceDoc[key] = clone(raw[key]);
+  }
+  const normalized = migrateSceneDocument(sourceDoc);
+  const payload = {
+    id,
+    name,
+    objects: normalized.objects,
+    groups: normalized.groups,
+    cameras: normalized.cameras,
+    activeCameraId: normalized.activeCameraId,
+    camera: normalized.camera,
+    editor: normalized.editor && typeof normalized.editor === 'object' ? normalized.editor : {},
+  };
+  for (const key of WORLD_PAYLOAD_SECTIONS) payload[key] = normalized[key];
+  return payload;
+}
+
+export function normalizeWorldsSection(doc = {}) {
+  const source = doc && doc.worlds && typeof doc.worlds === 'object' ? doc.worlds : null;
+  if (!source) return defaultWorldsSection();
+  const raw = Array.isArray(source.worlds) ? source.worlds.filter((entry) => entry && typeof entry === 'object') : [];
+  const worlds = [];
+  const seen = new Set();
+  raw.forEach((entry, index) => {
+    const world = normalizeWorldPayload(entry, index);
+    let id = world.id;
+    let suffix = 2;
+    while (seen.has(id)) {
+      id = `${world.id}-${suffix}`;
+      suffix += 1;
+    }
+    seen.add(id);
+    world.id = id;
+    worlds.push(world);
+  });
+  const requested = typeof source.activeWorldId === 'string' && source.activeWorldId
+    ? source.activeWorldId
+    : null;
+  const activeWorldId = worlds.some((world) => world.id === requested)
+    ? requested
+    : (worlds[0]?.id || null);
+  return {
+    enabled: source.enabled === true,
+    activeWorldId,
+    worlds,
+  };
+}
+
 /**
  * Bring any older document up to the current schema version.
  * v1 had only the core scene fields; v2 adds the optional play/collision,
@@ -1085,6 +1167,9 @@ export function migrateSceneDocument(input) {
   for (const key of OPTIONAL_SECTIONS) {
     doc[key] = sections[key];
   }
+  const worlds = normalizeWorldsSection(doc);
+  if (worlds.enabled || worlds.worlds.length) doc.worlds = worlds;
+  else delete doc.worlds;
   return doc;
 }
 
@@ -1101,6 +1186,7 @@ export function createSceneDocument(fields = {}) {
     activeCameraId: fields.activeCameraId || null,
     objects: fields.objects || [],
     editor: fields.editor || {},
+    ...(fields.worlds !== undefined ? { worlds: fields.worlds } : {}),
     ...emptyOptionalSections(),
   };
   for (const key of OPTIONAL_SECTIONS) {

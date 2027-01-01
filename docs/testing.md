@@ -457,6 +457,33 @@ interpretable.
   `spot-light-object.png`, `point-light-object.png`, `viewport-shadow.png`,
   `softness-inspector.png` and `softness-controls.png`.
 
+- Camera graph checks: `node tools/camera-graph-check.mjs` (29 assertions)
+  covers Camera output replacing Material output for cameras, Camera image UV
+  orientation and pixel sampling, Invert exact RGB inversion with alpha
+  preservation, Film Grain modest change with alpha preserved (mean diff 7.25
+  on the unit source), Time-driven camera graphs, schema deep-clone/round-trip
+  of `camera.graph`, the camera-only Add/Templates menus (Film Grain, Color
+  Grade, Invert), graph title and target switching back to a Material graph,
+  viewport activation/preview capture, film grain export (mean diff 20.60 over
+  76,800 px), exact invert export (max channel error 1), Editor-style and
+  orbit exports staying unaffected, CPU fallback parity, project bundle
+  round-trip and active effect after reload. Screenshots:
+  `out/camera-graph-check/camera-grain.png` and `camera-graph-editor.png`.
+
+- Multi-world project checks: `node tools/multi-world-check.mjs` (24
+  assertions) covers disabled-by-default settings (`Enable Multi-World
+  Project` unchecked, selector hidden), schema normalization/deep-clone and
+  legacy documents without a `worlds` section, enabling from the current scene
+  (World 1), additive World 2 creation, independent object trees with globally
+  unique object ids, per-world groups, per-world lighting settings reflected in
+  the World panel, selector switching back/forward, undo history clearing on
+  world changes, imported SVG assets surviving world round-trips, hiding the
+  selector while retaining worlds when disabled, `scene.json` saving all worlds
+  with independent environment settings while mirroring the active world in
+  top-level fields, project bundle reload restoring worlds/selector/assets, and
+  deleting the active world falling back to the remaining world. Screenshot:
+  `out/multi-world-check/world-switcher.png`.
+
 - Plane clipping checks: `node tools/plane-clipping-check.mjs` (8 assertions)
   covers parallel-plane ordering and near-plane culling in both retained WebGL2
   and CPU paths. Two horizontal 100×100 planes with the upper plane offset in +X

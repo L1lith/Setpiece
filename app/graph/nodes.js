@@ -26,6 +26,11 @@ export const MATERIAL_OUTPUT_INPUTS = [
   ['metallic', 'Metallic', 'float'],
 ];
 
+export const CAMERA_OUTPUT_INPUTS = [
+  ['color', 'Image', 'color'],
+  ['alpha', 'Alpha', 'float'],
+];
+
 const def = (entry) => entry;
 
 export const NODE_DEFS = [
@@ -42,6 +47,10 @@ export const NODE_DEFS = [
     kind: 'environment', label: 'Environment (HDRI)', group: 'Input',
     inputs: [['direction', 'Direction', 'vector']],
     outputs: [['color', 'Radiance', 'color'], ['irradiance', 'Irradiance', 'color']],
+  }),
+  def({
+    kind: 'cameraImage', label: 'Camera image', group: 'Input',
+    outputs: [['color', 'Color', 'color'], ['alpha', 'Alpha', 'float']],
   }),
   def({ kind: 'time', label: 'Time', group: 'Input', outputs: [['value', 'Time', 'float']] }),
   def({
@@ -193,6 +202,10 @@ export const NODE_DEFS = [
   def({
     kind: 'output', label: 'Material output', group: 'Output',
     inputs: MATERIAL_OUTPUT_INPUTS,
+  }),
+  def({
+    kind: 'cameraOutput', label: 'Camera output', group: 'Output',
+    inputs: CAMERA_OUTPUT_INPUTS,
   }),
   // Composite helpers only appear while editing a composite definition.
   def({ kind: 'inputFloat', label: 'Input (float)', group: 'Composite', compositePort: 'input', outputs: [['value', 'Value', 'float']], controls: { key: { type: 'text', initial: 'value' } } }),
@@ -363,6 +376,18 @@ export function compositePortNodes(definition) {
   return { inputNodes, outputNodes };
 }
 
-export function graphOutputNode(graph) {
-  return [...(graph?.nodes || [])].reverse().find((node) => node.kind === 'output') || null;
+export function graphNodesArray(graph) {
+  if (!graph) return [];
+  if (graph.nodes instanceof Map) return [...graph.nodes.values()];
+  return Array.isArray(graph.nodes) ? graph.nodes : [];
+}
+
+export function graphOutputKind(graph) {
+  return graphNodesArray(graph).some((node) => node.kind === 'cameraOutput') ? 'camera' : 'material';
+}
+
+export function graphOutputNode(graph, preferredKind = null) {
+  const nodes = graphNodesArray(graph);
+  const kind = preferredKind || (nodes.some((node) => node.kind === 'cameraOutput') ? 'cameraOutput' : 'output');
+  return [...nodes].reverse().find((node) => node.kind === kind) || null;
 }

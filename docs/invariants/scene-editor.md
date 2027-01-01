@@ -1313,3 +1313,69 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      wrapping, group + loose object nesting, nested one-level Ungroup, unrelated
      selection Ungroup, and undo; screenshots
      `out/group-menu-check/object-make-group.png` and `group-menu.png`.
+
+270. **Cameras own camera graphs with Camera output/Camera image, not material
+     graphs.** Every camera record can carry `graph` (persisted under both
+     `camera` and `cameras[]` via `normalizeCameraDocument`/`normalizeCameraRecord`,
+     deep-cloned in history snapshots). Selecting a camera targets its graph
+     instead of clearing the graph editor, and `emptyGraphDoc('camera')` starts
+     with one Camera output node; object graphs still start with Material output.
+     `app/graph/nodes.js` adds `cameraImage` (rendered frame colour + alpha at
+     graph UV) and `cameraOutput` (Image + Alpha); the graph editor exposes a
+     target kind (`setTargetKind`), filters Material output/camera-only nodes and
+     templates by owner, titles the graph `Camera graph`, and previews camera
+     graphs over the captured camera view. Camera output is active only when its
+     Image input is connected. `app/graph/evaluate.js` samples the source image
+     in graph UV orientation and evaluates Camera output without lighting;
+     `compile-glsl.js` compiles the same graph to a WebGL2 post-process shader
+     (`u_camera_image`, `u_time`) with a full-screen renderer. Scene3d saves the
+     camera graph on preview and before exports, applies the effect over the
+     camera region in Rendered camera view with adaptive preview resolution
+     (`#camera-effect-view`, CPU fallback draws back to the viewport), and
+     applies it to camera still and animated exports after both GPU-session and
+     CPU compositor paths; Editor-style and orbit exports ignore it. Templates
+     add Film Grain, Color Grade and Invert. Measured: `tools/camera-graph-check.mjs`
+     (29 assertions) verifies Camera output initial node, UV sampling exactness,
+     Invert exact RGB/alpha (max export error 1), Film Grain mean diff 7.25 on
+     the unit source and 20.60 over 76,800 export px, Time animation, schema
+     deep-clone/round-trip, camera-only Add/Templates menus, target switching,
+     viewport activation/preview capture, CPU fallback parity (`[235,215,165,255]`),
+     Editor/orbit export invariance (0 changed px), and project bundle reload;
+     screenshots `out/camera-graph-check/camera-grain.png` and
+     `camera-graph-editor.png`. Limitations: Post-process runs in editor camera
+     view and camera exports, not standalone runtime/Lili/Play; camera graphs
+     are project data rather than undo entries.
+
+271. **Multi-world projects are opt-in and keep object trees and world space
+     separate.** `Enable Multi-World Project` defaults off; while off the
+     sidebar world selector is hidden and legacy scene documents have no
+     `worlds` section. Enabling initializes World 1 from the current scene and
+     reveals the sidebar `World` selector with `+ World` and delete controls.
+     Each world owns objects, groups, attachments, cameras/camera clips/shots,
+     colliders/triggers, animations/state machines/rig, voxel section, world
+     environment and saved view; assets, materials, scripts, input and play
+     settings remain project-level, and object ids stay globally unique.
+     Active world data lives in the existing editor state fields; inactive
+     worlds keep prebuilt runtime payloads in `state.multiWorldWorlds`, and
+     switching captures the active payload then applies the target payload
+     synchronously. `scene.json` stores an optional
+     `worlds: { enabled, activeWorldId, worlds: [...] }` section while top-level
+     fields mirror the active world; schema normalization deep-clones world
+     payloads, de-duplicates ids and fills defaults, and legacy docs remain
+     without the section. All worlds' object and HDRI/shader-pack assets are
+     collected into the project manifest/bundle, and all inactive worlds are
+     prebuilt and their environments preloaded during scene load. Adding,
+     switching, or deleting worlds clears undo/redo so history cannot leak
+     between worlds; deleting the active world falls back to a neighbor and the
+     last world cannot be deleted. Scripted API: `setMultiWorldEnabled`,
+     `worlds`, `addWorld`, `switchWorld`, `removeWorld`, `renameWorld`,
+     `measure().multiWorld`. Measured: `tools/multi-world-check.mjs` (24
+     assertions) covers defaults/hidden selector, schema de-dup/deep-clone,
+     enabling World 1, adding empty World 2, independent object ids/groups/
+     lighting, UI selector switching, history clearing, imported SVG asset
+     round-trip, disable/re-enable retention, `scene.json` worlds + active
+     mirror, bundle reload restoring active world and assets, and active-world
+     deletion; screenshot `out/multi-world-check/world-switcher.png`.
+     Limitation: only the active world is rendered/played/exported; runtime/
+     Lili ignore alternate worlds, world operations are not undoable, and
+     cross-world interactions are future work.

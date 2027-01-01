@@ -76,6 +76,7 @@ export function createEditorState({ initialProjectMode = () => 'folder', cameraM
     lastRenderQuality: 1,
     materialGraphActive: false,
     graphTargetId: null,
+    graphTargetKind: 'material',
     graphLoading: false,
     // state.camera is an alias/reference to the selected (and active) record in
     // state.cameras. Every existing camera-inspector and viewport path mutates
@@ -163,6 +164,10 @@ export function createEditorState({ initialProjectMode = () => 'folder', cameraM
     scriptSourceBaseUrl: null,
     play: defaultPlaySection(),
     world: defaultWorldSection(),
+    multiWorldEnabled: false,
+    multiWorldWorlds: [],
+    multiWorldActiveId: null,
+    worldSeq: 0,
     // Derived HDRI runtime records (bytes/environment/background caches) are
     // rebuilt from world.hdri.asset and live outside history snapshots.
     worldHdriAsset: null,
@@ -193,6 +198,7 @@ export function cloneCameraStateFrom(camera) {
     ...camera,
     matrix: camera.matrix.slice(),
     resolution: [...camera.resolution],
+    graph: camera.graph ? JSON.parse(JSON.stringify(camera.graph)) : undefined,
   };
 }
 

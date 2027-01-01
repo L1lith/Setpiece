@@ -15,6 +15,7 @@ import {
   evaluateGraphEmission,
   evaluateGraphSample,
   graphFromDocument,
+  renderCameraGraphPreview,
   renderGraphPreview,
 } from './evaluate.js';
 import {
@@ -30,6 +31,7 @@ import {
   NODE_BY_KIND,
   NODE_DEFS,
   NODE_LABELS,
+  graphOutputNode,
   normalizeCompositeDefinition,
   normalizeGraphDoc,
 } from './nodes.js';
@@ -377,8 +379,8 @@ function ChoiceControlView({ data }) {
   );
 }
 
-function buildInitialGraph() {
-  return { output: createNode('output') };
+function buildInitialGraph(targetKind = 'material') {
+  return { output: createNode(targetKind === 'camera' ? 'cameraOutput' : 'output') };
 }
 
 function makeButton(label) {
@@ -434,6 +436,7 @@ export async function mountGraph(container, options = {}) {
   let compositeDirty = false;
   let compositeSeq = 0;
   let loading = false;
+  let targetKind = 'material';
 
   const allDefinitions = () => ({ ...builtinDefs, ...compositeDocs });
   const resolveComposite = (id) => allDefinitions()[id] || null;
@@ -484,17 +487,25 @@ export async function mountGraph(container, options = {}) {
   const templateMenu = document.createElement('div');
   templateMenu.className = 'node-menu template-menu';
   templateMenu.hidden = true;
-  for (const template of GRAPH_TEMPLATES) {
-    const item = makeButton(template.name);
-    item.title = template.description;
-    item.addEventListener('click', async () => {
-      templateMenu.hidden = true;
-      await load(template.graph, { fit: true });
-      markGraphTouched();
-      refresh();
-    });
-    templateMenu.appendChild(item);
-  }
+  const populateTemplateMenu = () => {
+    templateMenu.replaceChildren();
+    let count = 0;
+    for (const template of GRAPH_TEMPLATES) {
+      if ((template.kind || 'material') !== targetKind) continue;
+      count += 1;
+      const item = makeButton(template.name);
+      item.title = template.description;
+      item.addEventListener('click', async () => {
+        templateMenu.hidden = true;
+        await load(template.graph, { fit: true });
+        markGraphTouched();
+        refresh();
+      });
+      templateMenu.appendChild(item);
+    }
+    templatesButton.hidden = count === 0;
+  };
+  populateTemplateMenu();
 
   const menu = document.createElement('div');
   menu.className = 'node-menu';
@@ -520,10 +531,14 @@ export async function mountGraph(container, options = {}) {
       });
       menu.appendChild(item);
     };
+    const camera = targetKind === 'camera';
     for (const entry of NODE_DEFS) {
       if (entry.hidden) continue;
       if (entry.compositePort && !editingCompositeId) continue;
-      if (entry.kind === 'output' && editingCompositeId) continue;
+      if (entry.kind === 'output' && (editingCompositeId || camera)) continue;
+      if (entry.kind === 'cameraOutput' && (editingCompositeId || !camera)) continue;
+      if (entry.kind === 'cameraImage' && !camera) continue;
+      if (camera && ['position', 'normal', 'environment'].includes(entry.kind)) continue;
       appendHeading(entry.group);
       appendItem(entry.label, () => addNode(entry.kind));
     }
@@ -554,12 +569,13 @@ export async function mountGraph(container, options = {}) {
     deleteButton.disabled = selected.length === 0;
     editCompositeButton.disabled = !selected.some((node) => node.kind === 'composite');
     groupButton.disabled = Boolean(editingCompositeId) || selected.length === 0
-      || selected.some((node) => node.kind === 'composite' || node.kind === 'output');
+      || selected.some((node) => node.kind === 'composite' || node.kind === 'output' || node.kind === 'cameraOutput');
     backButton.hidden = !editingCompositeId;
     if (titleElement) {
+      const graphTitle = targetKind === 'camera' ? 'Camera graph' : 'Material graph';
       titleElement.textContent = editingCompositeId
-        ? `Material graph / ${compositeMeta?.name || editingCompositeId}`
-        : 'Material graph';
+        ? `${graphTitle} / ${compositeMeta?.name || editingCompositeId}`
+        : graphTitle;
     }
     for (const [id, view] of area.nodeViews) {
       const element = view.element.querySelector('[data-testid="node"]') || view.element;
@@ -623,9 +639,22 @@ export async function mountGraph(container, options = {}) {
   };
 
   const outputConnected = (graph) => {
-    const output = [...graph.nodes.values()].find((node) => node.kind === 'output');
-    return Boolean(output && [...graph.incoming.keys()].some((key) => key.startsWith(`${output.id}:`)));
+    const camera = targetKind === 'camera';
+    const output = graphOutputNode(graph, camera ? 'cameraOutput' : 'output');
+    if (!output) return false;
+    if (camera) return graph.incoming.has(`${output.id}:color`);
+    return [...graph.incoming.keys()].some((key) => key.startsWith(`${output.id}:`));
   };
+  const setTargetKind = (kind) => {
+    const next = kind === 'camera' ? 'camera' : 'material';
+    if (next === targetKind) return targetKind;
+    targetKind = next;
+    populateTemplateMenu();
+    preview.setAttribute('aria-label', targetKind === 'camera' ? 'Camera preview' : 'Material preview');
+    updateActionState();
+    return targetKind;
+  };
+  preview.setAttribute('aria-label', 'Material preview');
 
   let animationLoop = 0;
   let lastAnimationTick = 0;
@@ -739,15 +768,20 @@ export async function mountGraph(container, options = {}) {
       preview.height = resolution;
       graphRenderer?.resize?.(resolution, resolution);
     }
+    const isCamera = targetKind === 'camera';
     const active = outputConnected(graph);
     const time = performance.now() / 1000;
     const frame = typeof options.getContext === 'function' ? (options.getContext() || {}) : {};
     let rendered = false;
     let previewSurface = null;
     let flatPreview = null;
-    const compiled = active ? compileGraphOutputs(graph) : null;
+    const compiled = active && !isCamera ? compileGraphOutputs(graph) : null;
 
-    if (active && graphRenderer) {
+    if (active && isCamera) {
+      const cameraPreview = frame.cameraImage || options.getCameraPreviewImage?.() || null;
+      renderCameraGraphPreview(graph, preview, cameraPreview, { time });
+      rendered = true;
+    } else if (active && graphRenderer) {
       const shader = compileGraphShader(graph, frame);
       const surface = shader && graphRenderer.render(shader, time, frame);
       if (surface) {
@@ -758,7 +792,7 @@ export async function mountGraph(container, options = {}) {
         rendered = true;
       }
     }
-    if (active && compiled?.hasOffset && time * 1000 - lastFlatPreviewAt >= 100) {
+    if (active && !isCamera && compiled?.hasOffset && time * 1000 - lastFlatPreviewAt >= 100) {
       lastFlatPreviewAt = time * 1000;
       const shader = compileGraphShader(graph, frame);
       if (shader) {
@@ -780,8 +814,8 @@ export async function mountGraph(container, options = {}) {
 
     let emissionColor = [0, 0, 0];
     let centerSample = null;
-    if (active) {
-      const output = [...graph.nodes.values()].find((node) => node.kind === 'output');
+    if (active && !isCamera) {
+      const output = graphOutputNode(graph, 'output');
       const hasEmission = Boolean(output && graph.incoming.has(`${output.id}:emission`));
       if (hasEmission) {
         try {
@@ -798,9 +832,11 @@ export async function mountGraph(container, options = {}) {
     }
 
     if (options.onPreview) {
-      const image = previewSurface ? null : preview.getContext('2d').getImageData(0, 0, preview.width, preview.height);
+      const image = previewSurface || isCamera ? null : preview.getContext('2d').getImageData(0, 0, preview.width, preview.height);
       options.onPreview(
         {
+          graphKind: targetKind,
+          cameraGraph: isCamera,
           width: preview.width,
           height: preview.height,
           data: image?.data || null,
@@ -996,7 +1032,7 @@ export async function mountGraph(container, options = {}) {
     if (editingCompositeId) return false;
     const selected = editor.getNodes().filter((node) => node.selected);
     if (!selected.length) return false;
-    if (selected.some((node) => node.kind === 'composite' || node.kind === 'output')) return false;
+    if (selected.some((node) => node.kind === 'composite' || node.kind === 'output' || node.kind === 'cameraOutput')) return false;
     const selectedIds = new Set(selected.map((node) => node.id));
     const allConnections = editor.getConnections();
     const internalConnections = allConnections.filter((entry) => (
@@ -1325,7 +1361,7 @@ export async function mountGraph(container, options = {}) {
 
   const applyTemplate = async (id) => {
     const template = GRAPH_TEMPLATES.find((entry) => entry.id === id);
-    if (!template) return false;
+    if (!template || (template.kind || 'material') !== targetKind) return false;
     await load(template.graph, { fit: true });
     markGraphTouched();
     refresh();
@@ -1390,6 +1426,8 @@ export async function mountGraph(container, options = {}) {
     getProperties,
     setProperty,
     setTargetResolution,
+    setTargetKind,
+    targetKind: () => targetKind,
     refresh: () => renderNow(),
     editingComposite: () => editingCompositeId,
     composites: () => Object.fromEntries(Object.entries(compositeDocs)),

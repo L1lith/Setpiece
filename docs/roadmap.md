@@ -669,3 +669,23 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
     not run arbitrary custom code directly (custom Lili plugins can listen to
     emitted timelineEvent/trigger events). Timeline event playback in the editor
     is scrub-only; firing happens in editor Play, runtime, Lili and exports.
+
+33. Camera graph limits: camera graphs run as a screen-space post-process in the
+    Rendered camera viewport and camera still/animated exports (GPU shader with
+    CPU evaluator fallback). They are not yet applied by the standalone
+    `runtime/runtime.js`, Lili renderer or editor Play simulation, and material
+    graphs remain authoring/editor-export data. Camera graph nodes are restricted
+    to screen-space inputs (Camera image, UV, Time, procedural/color nodes);
+    material-only surface inputs are hidden in the camera palette. Camera graph
+    edits are project data saved with the scene, not undo-stack entries.
+
+34. Multi-world project limits: worlds are fully separate object trees and
+    world spaces with their own objects, groups, attachments, cameras,
+    animations, voxel section, world environment and saved view; only the
+    active world is rendered, edited, played and exported by the existing
+    runtime/Lili paths. Cross-world interactions, portal/teleport links,
+    shared instancing and per-world overrides of project-level assets/materials/
+    scripts/play settings are not implemented yet. World operations clear the
+    undo stack rather than storing undoable cross-world history; the selector
+    supports add/switch/delete, with `renameWorld` available through the API
+    but no inline rename control yet.

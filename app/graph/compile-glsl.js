@@ -10,6 +10,7 @@
 import { hexToRgb } from './material.js';
 import { BUILTIN_COMPOSITES } from './composites.js';
 import {
+  graphOutputNode,
   normalizeCompositeDefinition,
   normalizeGraphDoc,
   withBuiltinComposites,
@@ -248,6 +249,13 @@ function compileNode(graph, node, outputKey, stack, scope) {
   }
 
   switch (node.kind) {
+    case 'cameraImage':
+      return outputKey === 'alpha'
+        ? 'texture(u_camera_image, uv).a'
+        : 'texture(u_camera_image, uv).rgb';
+    case 'cameraOutput':
+      if (outputKey === 'alpha') return hasInput('alpha') ? input('alpha', '1.0') : '1.0';
+      return hasInput('color') ? input('color', 'vec3(0.0)') : 'vec3(0.0)';
     case 'uv': {
       const index = componentIndex(outputKey);
       if (index === 0) return 'uv.x';
@@ -457,6 +465,10 @@ function outputOf(graph) {
   return [...graph.nodes.values()].find((node) => node.kind === 'output') || null;
 }
 
+function cameraOutputOf(graph) {
+  return [...graph.nodes.values()].find((node) => node.kind === 'cameraOutput') || null;
+}
+
 /**
  * Compile every Material output socket once. `offset` is a vec3 expression in
  * normalized object axes (0 = unchanged, ±1 = one full object extent), and
@@ -560,6 +572,39 @@ void main() {
   vec3 shaded = surfaceLighting(baseLinear, worldPos, normal, viewDir, roughness, metallic, emissionLinear);
   vec3 outRgb = u_lighting_enabled == 1 ? linearToOutput(shaded) : color;
   outColor = vec4(outRgb, alpha);
+}
+`;
+}
+
+/** Compile a Camera output graph to a full-screen post-process fragment shader. */
+export function compileCameraShader(graph, options = {}) {
+  const sourceGraph = compilerGraph(graph);
+  if (!sourceGraph) return null;
+  const output = cameraOutputOf(sourceGraph);
+  if (!output) return null;
+  if (!sourceGraph.incoming.has(`${output.id}:color`)) return null;
+  const scope = { namespace: '', bindings: null, options };
+  const stack = new Set();
+  const read = (key, fallback) => {
+    const connection = sourceGraph.incoming.get(`${output.id}:${key}`);
+    if (!connection) return fallback;
+    return compileNode(sourceGraph, sourceGraph.nodes.get(connection.source), connection.sourceOutput, stack, scope) ?? fallback;
+  };
+  const color = read('color', 'vec3(0.0)');
+  const alpha = read('alpha', '1.0');
+  return `#version 300 es
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D u_camera_image;
+uniform float u_time;
+in vec2 v_uv;
+out vec4 outColor;
+${NOISE}
+void main() {
+  vec2 uv = v_uv;
+  vec3 color = clamp(${color}, 0.0, 1.0);
+  float alpha = clamp(${alpha}, 0.0, 1.0);
+  outColor = vec4(color, alpha);
 }
 `;
 }
@@ -704,6 +749,115 @@ export function createGraphRenderer() {
       if (program) gl.deleteProgram(program);
       program = null;
       cachedSource = '';
+    },
+  };
+}
+
+/**
+ * Full-screen WebGL2 post-process renderer for camera graphs. Uploads the
+ * rendered camera frame as a texture (UNPACK_FLIP_Y so graph UV y=0 is the
+ * bottom row, matching the CPU evaluator) and draws the compiled Camera output
+ * shader into `canvas` (or an internal canvas when none is supplied).
+ */
+export function createCameraGraphRenderer(canvasOverride = null) {
+  const canvas = canvasOverride || document.createElement('canvas');
+  if (!canvasOverride) {
+    canvas.width = 320;
+    canvas.height = 180;
+  }
+  const gl = canvas.getContext('webgl2', {
+    preserveDrawingBuffer: true,
+    alpha: true,
+    premultipliedAlpha: false,
+  });
+  if (!gl) return null;
+  const vertexSource = `#version 300 es
+    in vec2 a_position;
+    out vec2 v_uv;
+    void main() {
+      v_uv = a_position * 0.5 + 0.5;
+      gl_Position = vec4(a_position, 0.0, 1.0);
+    }
+  `;
+  const compile = (type, source) => {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      const message = gl.getShaderInfoLog(shader);
+      gl.deleteShader(shader);
+      throw new Error(message);
+    }
+    return shader;
+  };
+  const buffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  const texture = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  let cachedSource = '';
+  let program = null;
+  let locations = null;
+  const findLocations = () => ({
+    position: gl.getAttribLocation(program, 'a_position'),
+    time: gl.getUniformLocation(program, 'u_time'),
+    cameraImage: gl.getUniformLocation(program, 'u_camera_image'),
+  });
+  return {
+    canvas,
+    render(shaderSource, sourceCanvas, time = 0) {
+      try {
+        if (!shaderSource || !sourceCanvas) return null;
+        const width = Math.max(1, Math.round(sourceCanvas.width || 1));
+        const height = Math.max(1, Math.round(sourceCanvas.height || 1));
+        if (canvas.width !== width || canvas.height !== height) {
+          canvas.width = width;
+          canvas.height = height;
+        }
+        if (shaderSource !== cachedSource) {
+          if (program) gl.deleteProgram(program);
+          program = gl.createProgram();
+          gl.attachShader(program, compile(gl.VERTEX_SHADER, vertexSource));
+          gl.attachShader(program, compile(gl.FRAGMENT_SHADER, shaderSource));
+          gl.linkProgram(program);
+          if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+            throw new Error(gl.getProgramInfoLog(program));
+          }
+          cachedSource = shaderSource;
+          locations = findLocations();
+        }
+        gl.viewport(0, 0, canvas.width, canvas.height);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.useProgram(program);
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+        gl.enableVertexAttribArray(locations.position);
+        gl.vertexAttribPointer(locations.position, 2, gl.FLOAT, false, 0, 0);
+        if (locations.time) gl.uniform1f(locations.time, Number(time) || 0);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sourceCanvas);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+        if (locations.cameraImage) gl.uniform1i(locations.cameraImage, 0);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        return canvas;
+      } catch (error) {
+        console.error('camera graph shader failed', error);
+        cachedSource = '';
+        program = null;
+        return null;
+      }
+    },
+    dispose() {
+      if (program) gl.deleteProgram(program);
+      if (texture) gl.deleteTexture(texture);
+      if (buffer) gl.deleteBuffer(buffer);
+      program = null;
     },
   };
 }

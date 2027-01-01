@@ -13,6 +13,10 @@ const node = (id, kind, label, x, y, controls = {}, extra = {}) => ({
 
 const output = (x = 820, y = 90) => node('output', 'output', 'Material output', x, y);
 
+const cameraImage = (x = 20, y = 70) => node('cameraImage', 'cameraImage', 'Camera image', x, y);
+
+const cameraOutput = (x = 820, y = 90) => node('output', 'cameraOutput', 'Camera output', x, y);
+
 const uv = (x = 20, y = 50) => node('uv', 'uv', 'Texture coordinates', x, y, {}, {
   modes: { output: 'vector' },
 });
@@ -265,6 +269,86 @@ export const GRAPH_TEMPLATES = [
         connection('env', 'irradiance', 'brightness', 'color'),
         connection('brightness', 'color', 'output', 'color'),
         connection('brightness', 'color', 'output', 'emission'),
+      ],
+    },
+  },
+  {
+    id: 'camera-film-grain',
+    kind: 'camera',
+    name: 'Film Grain',
+    description: 'Overlays screen-space film grain on the camera image while preserving alpha.',
+    graph: {
+      version: 2,
+      touched: true,
+      nodes: [
+        cameraImage(20, 80),
+        uv(20, 250),
+        node('grain', 'noise', 'Film grain', 300, 60, {
+          scale: num(420), detail: num(2), dimensions: num(2),
+        }, { dimensions: 2, modes: { input: 'vector', output: 'components' } }),
+        node('grainTone', 'ramp', 'Grain tone', 560, 60, {
+          dark: color('#000000'), light: color('#ffffff'),
+        }),
+        value('grainAmount', 'Grain amount', 560, 260, 0.18),
+        node('mix', 'mixColor', 'Grain over image', 840, 120, {
+          factor: num(0.18),
+        }),
+        cameraOutput(1120, 120),
+      ],
+      connections: [
+        connection('uv', 'vector', 'grain', 'vector'),
+        connection('grain', 'x', 'grainTone', 'value'),
+        connection('grainAmount', 'value', 'mix', 'factor'),
+        connection('cameraImage', 'color', 'mix', 'a'),
+        connection('grainTone', 'color', 'mix', 'b'),
+        connection('mix', 'color', 'output', 'color'),
+        connection('cameraImage', 'alpha', 'output', 'alpha'),
+      ],
+    },
+  },
+  {
+    id: 'camera-color-grade',
+    kind: 'camera',
+    name: 'Color Grade',
+    description: 'Contrast, brightness and desaturation applied to the rendered camera image.',
+    graph: {
+      version: 2,
+      touched: true,
+      nodes: [
+        cameraImage(20, 80),
+        node('grade', 'brightness', 'Brightness / contrast', 300, 60, {
+          amount: num(1.08), contrast: num(1.12),
+        }),
+        node('tone', 'hueSat', 'Hue / saturation', 580, 60, {
+          hue: num(0), saturation: num(0.82), value: num(1),
+        }),
+        cameraOutput(880, 100),
+      ],
+      connections: [
+        connection('cameraImage', 'color', 'grade', 'color'),
+        connection('grade', 'color', 'tone', 'color'),
+        connection('tone', 'color', 'output', 'color'),
+        connection('cameraImage', 'alpha', 'output', 'alpha'),
+      ],
+    },
+  },
+  {
+    id: 'camera-invert',
+    kind: 'camera',
+    name: 'Invert',
+    description: 'Inverts the rendered camera image, leaving alpha untouched.',
+    graph: {
+      version: 2,
+      touched: true,
+      nodes: [
+        cameraImage(20, 80),
+        node('invert', 'invert', 'Invert', 320, 70, {}),
+        cameraOutput(620, 100),
+      ],
+      connections: [
+        connection('cameraImage', 'color', 'invert', 'color'),
+        connection('invert', 'color', 'output', 'color'),
+        connection('cameraImage', 'alpha', 'output', 'alpha'),
       ],
     },
   },

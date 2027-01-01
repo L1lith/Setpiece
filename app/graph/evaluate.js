@@ -20,6 +20,8 @@ import { sampleWater, waterParamsFromControls } from './water.js';
 import { BUILTIN_COMPOSITES } from './composites.js';
 import {
   NODE_BY_KIND,
+  graphOutputKind,
+  graphOutputNode,
   normalizeCompositeDefinition,
   normalizeGraphDoc,
   withBuiltinComposites,
@@ -82,6 +84,54 @@ const toColor = (value, fallback = '#000000') => {
 function normalizeValue(value) {
   if (Array.isArray(value)) return value.map((entry) => finite(entry, 0));
   return value;
+}
+
+function cameraImagePixels(image) {
+  if (!image) return null;
+  if (image.data && Number(image.width) > 0 && Number(image.height) > 0) {
+    return { width: Math.round(image.width), height: Math.round(image.height), data: image.data };
+  }
+  if (typeof image.getContext === 'function') {
+    const width = Math.round(image.width || 0);
+    const height = Math.round(image.height || 0);
+    if (!(width > 0) || !(height > 0)) return null;
+    const context = image.getContext('2d', { willReadFrequently: true });
+    if (!context) return null;
+    const data = context.getImageData(0, 0, width, height).data;
+    return { width, height, data };
+  }
+  return null;
+}
+
+/**
+ * Bilinear sample of the rendered camera image in graph UV space (x right,
+ * y up; the image's top row is graph y = 1). Pixel-centre graph samples map
+ * back to the exact source pixel without blur.
+ */
+export function sampleCameraImage(image, u, v) {
+  const source = cameraImagePixels(image);
+  if (!source) return [0, 0, 0, 0];
+  const { width, height, data } = source;
+  const px = clamp(finite(u, 0), 0, 1) * width - 0.5;
+  const py = clamp(1 - finite(v, 1), 0, 1) * height - 0.5;
+  const x0 = Math.floor(px);
+  const y0 = Math.floor(py);
+  const tx = px - x0;
+  const ty = py - y0;
+  const clampX = (x) => Math.max(0, Math.min(width - 1, x));
+  const clampY = (y) => Math.max(0, Math.min(height - 1, y));
+  const sample = (x, y) => {
+    const index = (clampY(y) * width + clampX(x)) * 4;
+    return [data[index], data[index + 1], data[index + 2], data[index + 3]];
+  };
+  const c00 = sample(x0, y0);
+  const c10 = sample(x0 + 1, y0);
+  const c01 = sample(x0, y0 + 1);
+  const c11 = sample(x0 + 1, y0 + 1);
+  return [0, 1, 2, 3].map((channel) => (
+    (c00[channel] * (1 - tx) + c10[channel] * tx) * (1 - ty)
+    + (c01[channel] * (1 - tx) + c11[channel] * tx) * ty
+  ));
 }
 
 const innerGraphCache = new WeakMap();
@@ -205,6 +255,12 @@ function evaluateNode(graph, node, x, y, ctx, cache, stack, bindings, namespace,
       else if (outputKey === 'y') result = y;
       else result = [x, y, 0, 0];
       break;
+    case 'cameraImage': {
+      const sample = sampleCameraImage(ctx.cameraImage, x, y);
+      if (outputKey === 'alpha') result = sample[3] / 255;
+      else result = rgbToHex(sample.slice(0, 3));
+      break;
+    }
     case 'position': {
       const position = ctx.surface?.worldPos || [x, y, 0];
       result = [position[0], position[1], position[2], 1];
@@ -478,6 +534,14 @@ function evaluateNode(graph, node, x, y, ctx, cache, stack, bindings, namespace,
       result = sampleWater(u, v, t, waterParamsFromControls(node.controls));
       break;
     }
+    case 'cameraOutput': {
+      if (outputKey === 'alpha') {
+        result = clamp(hasInput('alpha') ? toFloat(get('alpha'), 1) : 1, 0, 1);
+      } else {
+        result = hasInput('color') ? toColor(get('color'), '#000000') : '#000000';
+      }
+      break;
+    }
     case 'output': {
       if (outputKey === 'alpha') {
         result = clamp(hasInput('alpha') ? toFloat(get('alpha'), 1) : 1, 0, 1);
@@ -554,11 +618,12 @@ export function graphContextDefaults(options = {}) {
     world: options.world || null,
     envSH: options.envSH || null,
     lighting: options.lighting || null,
+    cameraImage: options.cameraImage || null,
   };
 }
 
 function graphOutputs(graph, x, y, cache, stack, context, outputKeys) {
-  const output = [...graph.nodes.values()].find((node) => node.kind === 'output');
+  const output = graphOutputNode(graph);
   if (!output) return null;
   const values = {};
   for (const key of outputKeys) {
@@ -653,8 +718,84 @@ function renderGraphOutputData(graph, width, height, options = {}, collectOffset
 
 export function renderGraphPreview(graph, canvas, options = {}) {
   const context = canvas.getContext('2d');
+  if (graphOutputKind(graph) === 'camera') {
+    renderCameraGraphPreview(graph, canvas, options.cameraImage, options);
+    return;
+  }
   const { color } = renderGraphOutputData(graph, canvas.width, canvas.height, options, false);
   context.putImageData(new ImageData(color, canvas.width, canvas.height), 0, 0);
+}
+
+function fallbackCameraImage(width, height) {
+  const data = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const u = (x + 0.5) / width;
+      const v = (y + 0.5) / height;
+      const glow = Math.max(0, 1 - Math.hypot(u - 0.5, v - 0.45) * 1.8);
+      const index = (y * width + x) * 4;
+      data[index] = Math.round(26 + 72 * glow + 28 * (1 - v));
+      data[index + 1] = Math.round(34 + 92 * glow + 34 * (1 - v));
+      data[index + 2] = Math.round(52 + 126 * glow + 44 * (1 - v));
+      data[index + 3] = 255;
+    }
+  }
+  return { width, height, data };
+}
+
+/**
+ * Evaluate a camera graph over a rendered camera image. The graph reads the
+ * frame through Camera image nodes and writes the final image through Camera
+ * output; no material lighting is applied.
+ */
+export function renderCameraGraphData(graph, source, options = {}) {
+  const built = graph?.nodes instanceof Map ? graph : graphFromDocument(graph || {});
+  const output = graphOutputNode(built, 'cameraOutput');
+  if (!output || !built.incoming.has(`${output.id}:color`)) return null;
+  const sourceImage = cameraImagePixels(options.cameraImage) || cameraImagePixels(source);
+  const width = Math.max(1, Math.round(finite(options.width, sourceImage?.width || 1)));
+  const height = Math.max(1, Math.round(finite(options.height, sourceImage?.height || 1)));
+  const image = sourceImage || fallbackCameraImage(width, height);
+  graphTime = finite(options.time, 0);
+  const context = graphContextDefaults({ ...options, cameraImage: image });
+  const ctx = { ...context, time: graphTime };
+  const data = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const cache = new Map();
+      const u = (x + 0.5) / width;
+      const v = 1 - (y + 0.5) / height;
+      const values = graphOutputs(built, u, v, cache, new Set(), ctx, ['color', 'alpha']);
+      const rgb = hexToRgb(toColor(values?.color, '#000000'));
+      const index = (y * width + x) * 4;
+      data[index] = rgb[0];
+      data[index + 1] = rgb[1];
+      data[index + 2] = rgb[2];
+      data[index + 3] = Math.round(clamp(toFloat(values?.alpha, 1), 0, 1) * 255);
+    }
+  }
+  return { width, height, data };
+}
+
+export function renderCameraGraphPreview(graph, canvas, source, options = {}) {
+  const width = Math.max(1, Math.round(finite(options.width, canvas.width)));
+  const height = Math.max(1, Math.round(finite(options.height, canvas.height)));
+  const sourceImage = cameraImagePixels(source) || fallbackCameraImage(width, height);
+  const rendered = renderCameraGraphData(graph, sourceImage, {
+    ...options, cameraImage: sourceImage, width, height,
+  });
+  const context = canvas.getContext('2d');
+  context.clearRect(0, 0, canvas.width, canvas.height);
+  const result = rendered || sourceImage;
+  if (result.width === canvas.width && result.height === canvas.height) {
+    context.putImageData(new ImageData(result.data, result.width, result.height), 0, 0);
+    return;
+  }
+  const scratch = document.createElement('canvas');
+  scratch.width = result.width;
+  scratch.height = result.height;
+  scratch.getContext('2d').putImageData(new ImageData(result.data, result.width, result.height), 0, 0);
+  context.drawImage(scratch, 0, 0, canvas.width, canvas.height);
 }
 
 export function evaluateGraphEmission(graph, options = {}) {

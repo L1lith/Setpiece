@@ -131,6 +131,21 @@
   }
   .add-row button:hover { background: #23262b; }
 
+  .world-switcher { display: flex; align-items: center; gap: 5px; margin-top: 9px; }
+  .world-switcher[hidden] { display: none; }
+  .world-switcher > span { color: var(--faint); font-size: 10px; letter-spacing: .08em; text-transform: uppercase; }
+  .world-switcher select {
+    flex: 1 1 auto; min-width: 0; border: 1px solid var(--line); background: #1b1d21;
+    color: var(--text); border-radius: 5px; padding: 4px 6px; font: inherit; font-size: 11px; outline: none;
+  }
+  .world-switcher select:focus { border-color: #34446a; }
+  .world-switcher button {
+    flex: 0 0 auto; border: 1px solid var(--line); background: #1b1d21; color: var(--muted);
+    border-radius: 5px; padding: 4px 7px; font: inherit; font-size: 10.5px; cursor: pointer;
+  }
+  .world-switcher button:hover:not(:disabled) { background: #23262b; color: var(--text); }
+  .world-switcher button:disabled { opacity: .3; cursor: default; }
+
   .section-head {
     display: flex;
     align-items: center;
@@ -592,6 +607,8 @@
   #water-view[hidden] { display: none; }
   #gl-view { position: absolute; inset: 0; top: 0; right: 0; bottom: 0; left: 0; z-index: 1; pointer-events: none; }
   #gl-view[hidden] { display: none; }
+  #camera-effect-view { position: absolute; z-index: 2; pointer-events: none; }
+  #camera-effect-view[hidden] { display: none; }
   #gpu-view { position: absolute; inset: 0; top: 0; right: 0; bottom: 0; left: 0; z-index: 1; pointer-events: none; }
   #gpu-view[hidden] { display: none; }
   #overlay-view { position: absolute; inset: 0; top: 0; right: 0; bottom: 0; left: 0; z-index: 2; pointer-events: none; }
@@ -2735,6 +2752,12 @@
   <header class="app">
     <input id="scene-name" class="scene-name" value="Untitled" aria-label="Scene name" title="Click to rename the scene" spellcheck="false">
     <p id="scene-meta">loading</p>
+    <div id="world-switcher" class="world-switcher" hidden>
+      <span>World</span>
+      <select id="world-select" aria-label="Active world" title="Switch world"></select>
+      <button id="world-add" type="button" title="Add a new world" aria-label="Add world">+ World</button>
+      <button id="world-remove" type="button" title="Delete this world" aria-label="Delete world">&times;</button>
+    </div>
     <div id="project-status" class="project-status" hidden></div>
   </header>
   <div class="add-row">
@@ -2904,6 +2927,7 @@
     <canvas id="water-view" aria-hidden="true" hidden></canvas>
     <canvas id="gl-view" aria-hidden="true" hidden></canvas>
     <canvas id="gpu-view" aria-hidden="true" hidden></canvas>
+    <canvas id="camera-effect-view" aria-hidden="true" hidden></canvas>
     <canvas id="overlay-view" aria-hidden="true" hidden></canvas>
   </div>
   <div class="drop-overlay" id="drop-overlay" hidden>Drop image</div>
@@ -3121,6 +3145,7 @@
     <label title="Redraw every frame even when nothing changes"><input type="checkbox" id="continuous-render-toggle"> Continuous rendering</label>
     <label title="Draw editor outlines over geometry; turn off to hide outlines behind walls"><input type="checkbox" id="xray-outlines-toggle" checked> Outlines through geometry</label>
     <label title="Clicks on a transparent pixel pass through to whatever is visible behind it"><input type="checkbox" id="pick-transparent-toggle" checked> Click through transparency</label>
+    <label title="Keep separate worlds with their own object trees and world space inside this project"><input type="checkbox" id="multi-world-enabled"> Enable Multi-World Project</label>
   </div>
 
   <div class="fps-meter" id="fps-meter" aria-live="polite">0 FPS</div>

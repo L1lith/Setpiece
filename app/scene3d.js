@@ -84,6 +84,7 @@ import {
   normalizeAttachment,
   defaultWorldLight,
   defaultWorldSection,
+  defaultVoxelSection,
   defaultPlaySection,
   defaultScriptsSection,
   normalizeScriptsSection,
@@ -181,7 +182,7 @@ import {
   sanitizeAssetFileName,
   readAssetBytes,
 } from './editor/project-bridge.js';
-import { emptyGraphDoc } from './editor/graph-bridge.js';
+import { emptyGraphDoc, cameraGraphIsWired } from './editor/graph-bridge.js';
 import { createPlayController } from './editor/play-controller.js';
 import { createProjectFilesViewer } from './editor/files-viewer.js';
 import { loadScriptModule } from './script-loader.js';
@@ -358,6 +359,7 @@ const canvas = document.getElementById('view');
 const waterCanvas = document.getElementById('water-view');
 const glCanvas = document.getElementById('gl-view');
 const gpuCanvas = document.getElementById('gpu-view');
+const cameraEffectCanvas = document.getElementById('camera-effect-view');
 const overlayCanvas = document.getElementById('overlay-view');
 const sidebar = document.getElementById('sidebar');
 const sidebarToggle = document.getElementById('sidebar-toggle');
@@ -440,6 +442,11 @@ const fpsToggle = document.getElementById('fps-toggle');
 const continuousRenderToggle = document.getElementById('continuous-render-toggle');
 const xrayOutlinesToggle = document.getElementById('xray-outlines-toggle');
 const pickTransparentToggle = document.getElementById('pick-transparent-toggle');
+const multiWorldEnabledInput = document.getElementById('multi-world-enabled');
+const worldSwitcher = document.getElementById('world-switcher');
+const worldSelect = document.getElementById('world-select');
+const worldAddButton = document.getElementById('world-add');
+const worldRemoveButton = document.getElementById('world-remove');
 const rendererModeSelect = document.getElementById('renderer-mode');
 const renderStyleModeSelect = document.getElementById('render-style-mode');
 const rendererStatusEl = document.getElementById('renderer-status');
@@ -2745,6 +2752,15 @@ function previewSurfaceContext(object) {
 }
 
 function graphPreviewContext() {
+  if (state.graphTargetKind === 'camera') {
+    return {
+      cameraImage: state.cameraGraphPreviewImage || null,
+      world: state.world,
+      environment: state.worldEnvironment,
+      surface: null,
+      lighting: null,
+    };
+  }
   const object = state.objects.find((entry) => entry.id === state.graphTargetId);
   const caches = ensureWorldCaches();
   const lighting = currentLightingFrame({ excludeObjectId: state.graphTargetId });
@@ -11758,6 +11774,14 @@ function buildGraphSurfaceScene(relief) {
 function queueMaterialPreview(raster, { initial = false, active = false } = {}) {
   const targetId = state.graphTargetId;
   state.lastGraphPreview = raster;
+  if (state.graphTargetKind === 'camera') {
+    state.cameraGraphActive = Boolean(active);
+    state.materialGraphActive = false;
+    if (!targetId) return;
+    if (state.graphEditor && !initial) saveGraphForTarget(targetId, 'camera');
+    if (!initial || active) requestRender(1);
+    return;
+  }
   state.materialGraphActive = Boolean(active);
   if (!targetId) return;
   const target = state.objects.find((object) => object.id === targetId);
@@ -13672,15 +13696,72 @@ function setSidebarCollapsed(collapsed) {
   sidebarToggle.setAttribute('aria-label', label);
 }
 
-function updateGraphTitle() {
-  const object = selectedObject();
-  graphTitle.textContent = object ? `Material · ${object.name}` : 'Material graph';
+let cameraOutputModule = null;
+let cameraOutputModulePromise = null;
+let cameraViewPostRenderer = null;
+let cameraExportPostRenderer = null;
+let cameraBaseCanvas = null;
+
+function ensureCameraOutputModule() {
+  if (cameraOutputModule) return Promise.resolve(cameraOutputModule);
+  if (!cameraOutputModulePromise) {
+    cameraOutputModulePromise = import('./graph/camera-output.js')
+      .then((module) => {
+        cameraOutputModule = module;
+        return module;
+      })
+      .catch((error) => {
+        console.error('camera graph module failed to load', error);
+        cameraOutputModulePromise = null;
+        return null;
+      });
+  }
+  return cameraOutputModulePromise;
 }
 
-function saveGraphForTarget(id = state.graphTargetId) {
+function selectedGraphOwner() {
+  if (cameraSelected()) {
+    return cameraRecordById(state.selected?.id || state.activeCameraId) || activeCameraRecord();
+  }
+  return selectedObject();
+}
+
+function graphOwnerKind(owner) {
+  if (!owner) return 'material';
+  return cameraRecords().includes(owner) ? 'camera' : 'material';
+}
+
+function graphTargetOwner() {
+  if (state.graphTargetKind === 'camera') return cameraRecordById(state.graphTargetId);
+  return state.objects.find((entry) => entry.id === state.graphTargetId) || null;
+}
+
+function activeCameraGraphDocument() {
+  const record = activeCameraRecord();
+  const graph = record?.graph;
+  return graph && cameraGraphIsWired(graph) ? graph : null;
+}
+
+function updateGraphTitle() {
+  const owner = selectedGraphOwner();
+  if (!owner) {
+    graphTitle.textContent = 'Material graph';
+    return;
+  }
+  const camera = graphOwnerKind(owner) === 'camera';
+  graphTitle.textContent = `${camera ? 'Camera' : 'Material'} · ${owner.name || owner.id || 'Graph'}`;
+}
+
+function saveGraphForTarget(id = state.graphTargetId, kind = state.graphTargetKind) {
   if (!id || !state.graphEditor) return;
+  const doc = state.graphEditor.serialize();
+  if (kind === 'camera') {
+    const camera = cameraRecordById(id);
+    if (camera) camera.graph = doc;
+    return;
+  }
   const object = state.objects.find((entry) => entry.id === id);
-  if (object) object.graph = state.graphEditor.serialize();
+  if (object) object.graph = doc;
 }
 
 let graphSyncQueue = Promise.resolve();
@@ -13688,21 +13769,33 @@ let graphSyncQueue = Promise.resolve();
 function syncGraphTarget() {
   graphSyncQueue = graphSyncQueue.then(async () => {
     if (!state.graphEditor) return;
-    const object = selectedObject();
-    const nextId = object?.id || null;
-    if (nextId === state.graphTargetId) return;
-    if (state.graphTargetId) saveGraphForTarget(state.graphTargetId);
+    const owner = selectedGraphOwner();
+    const nextId = owner?.id || null;
+    const nextKind = nextId ? graphOwnerKind(owner) : 'material';
+    const currentKind = state.graphTargetKind || 'material';
+    if (nextId === state.graphTargetId && (!nextId || nextKind === currentKind)) return;
+    if (state.graphTargetId) saveGraphForTarget(state.graphTargetId, currentKind);
     state.graphTargetId = nextId;
+    state.graphTargetKind = nextKind;
     state.graphLoading = true;
     try {
-      if (!object) {
+      state.graphEditor.setTargetKind?.(nextKind);
+      if (!owner) {
         await state.graphEditor.load({ touched: false, nodes: [], connections: [] });
         updateMaterialProperties();
         return;
       }
-      if (!object.graph) object.graph = emptyGraphDoc();
-      await state.graphEditor.load(object.graph);
-      updateMaterialProperties(selectedObject());
+      if (nextKind === 'camera') {
+        ensureCameraOutputModule();
+        if (!owner.graph) owner.graph = emptyGraphDoc('camera');
+        await state.graphEditor.load(owner.graph);
+        updateMaterialProperties();
+        requestRender(1);
+        return;
+      }
+      if (!owner.graph) owner.graph = emptyGraphDoc();
+      await state.graphEditor.load(owner.graph);
+      updateMaterialProperties();
     } finally {
       state.graphLoading = false;
     }
@@ -16242,9 +16335,14 @@ function selectedMatrix() {
   return object ? object.matrix : cameraSelected() ? state.camera.matrix : null;
 }
 
-function updateMaterialProperties(object = selectedObject()) {
+function updateMaterialProperties(object = null) {
   if (!materialProperties) return;
-  const target = object && state.graphTargetId === object.id ? state.graphEditor : null;
+  const owner = object || graphTargetOwner();
+  const kind = owner ? graphOwnerKind(owner) : null;
+  const target = owner && state.graphTargetId === owner.id
+    && (kind === 'camera' ? state.graphTargetKind === 'camera' : state.graphTargetKind !== 'camera')
+    ? state.graphEditor
+    : null;
   // Resolution is derived from the object's projected size. Keep older
   // documents' Foam resolution property as an internal floor, not a knob.
   const properties = (target?.getProperties?.() || []).filter(
@@ -16547,7 +16645,7 @@ function updateInspector() {
       : 'Numpad 0 to view · G/R move and turn');
   syncAttachmentInspector(object, camera);
   state.syncingInspector = false;
-  updateMaterialProperties(object);
+  updateMaterialProperties();
   setInspectorOpen(true);
 }
 
@@ -18792,14 +18890,30 @@ function adaptWebGPUScene() {
 
 function syncGraphPreviewContext() {
   if (!state.graphEditor || !state.graphTargetId) return;
-  const object = state.objects.find((entry) => entry.id === state.graphTargetId);
-  if (!object) return;
-  const signature = [
-    state.renderMode,
-    state.worldRevision || 0,
-    object.kind,
-    object.matrix.map((value) => Number(value).toFixed(4)).join(','),
-  ].join('|');
+  let signature;
+  if (state.graphTargetKind === 'camera') {
+    const camera = cameraRecordById(state.graphTargetId);
+    if (!camera) return;
+    signature = [
+      'camera',
+      state.graphTargetId,
+      state.renderMode,
+      state.worldRevision || 0,
+      camera.matrix.map((value) => Number(value).toFixed(4)).join(','),
+      camera.lens,
+      camera.fov,
+      camera.resolution.join(','),
+    ].join('|');
+  } else {
+    const object = state.objects.find((entry) => entry.id === state.graphTargetId);
+    if (!object) return;
+    signature = [
+      state.renderMode,
+      state.worldRevision || 0,
+      object.kind,
+      object.matrix.map((value) => Number(value).toFixed(4)).join(','),
+    ].join('|');
+  }
   if (state.graphContextSignature === signature) return;
   state.graphContextSignature = signature;
   refreshGraphLightingContext();
@@ -18967,6 +19081,128 @@ function retainedOverlayCacheKey(w, h, gpu, camera, region, playing, waterVisibl
   ].join('|');
 }
 
+function composeCameraBaseCanvas(region, width, height, gpu) {
+  if (!cameraBaseCanvas) cameraBaseCanvas = document.createElement('canvas');
+  const w = Math.max(1, Math.round(width));
+  const h = Math.max(1, Math.round(height));
+  if (cameraBaseCanvas.width !== w || cameraBaseCanvas.height !== h) {
+    cameraBaseCanvas.width = w;
+    cameraBaseCanvas.height = h;
+  }
+  const context = cameraBaseCanvas.getContext('2d', { willReadFrequently: true });
+  context.setTransform(1, 0, 0, 1, 0, 0);
+  context.clearRect(0, 0, w, h);
+  context.imageSmoothingEnabled = true;
+  context.imageSmoothingQuality = 'low';
+  context.drawImage(
+    canvas,
+    region.x, region.y, region.w, region.h,
+    0, 0, w, h,
+  );
+  if (gpu) {
+    const layer = state.rendererEffective === 'webgpu' ? gpuCanvas : glCanvas;
+    if (layer && !layer.hidden) {
+      context.drawImage(layer, region.x, region.y, region.w, region.h, 0, 0, w, h);
+    }
+  }
+  if (waterCanvas && !waterCanvas.hidden) {
+    context.drawImage(waterCanvas, 0, 0, waterCanvas.width, waterCanvas.height, 0, 0, w, h);
+  }
+  return cameraBaseCanvas;
+}
+
+function paintCameraEffect(region, camera, gpu, rendered) {
+  if (!cameraEffectCanvas) return;
+  const graph = rendered && state.view.mode === 'camera' ? activeCameraGraphDocument() : null;
+  // Keep the graph editor's camera preview fed from the actual camera view
+  // (unprocessed scene) whenever the camera graph target is open.
+  if (state.graphEditor && state.graphTargetKind === 'camera' && state.view.mode === 'camera') {
+    const pw = 160;
+    const ph = Math.max(1, Math.round((pw * region.h) / Math.max(1, region.w)));
+    const base = composeCameraBaseCanvas(region, pw, ph, gpu);
+    const image = base.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, pw, ph);
+    state.cameraGraphPreviewImage = image;
+    const signature = [
+      state.renderMode,
+      state.editRevision || 0,
+      state.worldRevision || 0,
+      camera?.matrix?.map((value) => Number(value).toFixed(4)).join(',') || '',
+      camera?.lens || '',
+      Number(camera?.fov || 0).toFixed(3),
+      camera?.resolution?.join(',') || '',
+    ].join('|');
+    if (state.cameraGraphPreviewSignature !== signature) {
+      state.cameraGraphPreviewSignature = signature;
+      refreshGraphLightingContext();
+    }
+  }
+  if (!graph) {
+    cameraEffectCanvas.hidden = true;
+    return;
+  }
+  if (!cameraOutputModule) {
+    ensureCameraOutputModule().then(() => requestRender(1));
+    cameraEffectCanvas.hidden = true;
+    return;
+  }
+  const quality = state.lastRenderQuality || 1;
+  const scale = quality >= 0.99 ? 1 : Math.max(0.4, Math.min(1, quality));
+  const ew = Math.max(1, Math.round(region.w * scale));
+  const eh = Math.max(1, Math.round(region.h * scale));
+  const base = composeCameraBaseCanvas(region, ew, eh, gpu);
+  const time = performance.now() / 1000;
+  if (!cameraViewPostRenderer) {
+    cameraViewPostRenderer = cameraOutputModule.createCameraOutputRenderer(cameraEffectCanvas);
+  }
+  const processed = cameraViewPostRenderer?.render(base, graph, time);
+  if (processed) {
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = rect.width / Math.max(1, canvas.width);
+    const scaleY = rect.height / Math.max(1, canvas.height);
+    cameraEffectCanvas.style.left = `${region.x * scaleX}px`;
+    cameraEffectCanvas.style.top = `${region.y * scaleY}px`;
+    cameraEffectCanvas.style.width = `${region.w * scaleX}px`;
+    cameraEffectCanvas.style.height = `${region.h * scaleY}px`;
+    cameraEffectCanvas.hidden = false;
+    return;
+  }
+  cameraEffectCanvas.hidden = true;
+  if (!gpu) {
+    const fallback = cameraOutputModule.renderCameraGraphCpu(base, graph, { time });
+    if (fallback) {
+      underlayCtx.setTransform(1, 0, 0, 1, 0, 0);
+      underlayCtx.drawImage(fallback, region.x, region.y, region.w, region.h);
+    }
+  }
+}
+
+function renderCameraGraphCanvas(sourceCanvas, graph, { time = 0 } = {}) {
+  if (!cameraOutputModule || !sourceCanvas || !graph) return null;
+  if (!cameraExportPostRenderer) {
+    cameraExportPostRenderer = cameraOutputModule.createCameraOutputRenderer();
+  }
+  const gpuResult = cameraExportPostRenderer?.render(sourceCanvas, graph, time);
+  if (gpuResult) return gpuResult;
+  return cameraOutputModule.renderCameraGraphCpu(sourceCanvas, graph, { time });
+}
+
+function applyCameraGraphToExportCanvas(frameCanvas, { source = 'orbit', style = 'editor', timeSeconds = 0 } = {}) {
+  if (!frameCanvas || source !== 'camera' || style !== 'rendered') return frameCanvas;
+  const graph = activeCameraGraphDocument();
+  if (!graph) return frameCanvas;
+  const base = document.createElement('canvas');
+  base.width = frameCanvas.width;
+  base.height = frameCanvas.height;
+  base.getContext('2d').drawImage(frameCanvas, 0, 0);
+  const processed = renderCameraGraphCanvas(base, graph, { time: timeSeconds });
+  if (!processed) return frameCanvas;
+  const out = document.createElement('canvas');
+  out.width = frameCanvas.width;
+  out.height = frameCanvas.height;
+  out.getContext('2d').drawImage(processed, 0, 0);
+  return out;
+}
+
 function paint() {
   const w = canvas.width;
   const h = canvas.height;
@@ -19041,6 +19277,7 @@ function paint() {
     state.last.height,
     region,
   );
+  paintCameraEffect(region, camera, gpu, rendered);
   if (voxelStudio?.active()) {
     if (overlayCanvas) overlayCanvas.hidden = false;
     ctx2d = overlayCtx;
@@ -19411,6 +19648,7 @@ function renderExportCanvas({
   background = 'transparent',
   camera: cameraOverride = null,
   dayNightTime = null,
+  cameraGraphTime = 0,
 } = {}) {
   if (source !== 'orbit' && source !== 'camera') throw new Error('unknown camera');
   const renderMode = style === 'editor' ? 'editor' : 'rendered';
@@ -19558,6 +19796,16 @@ function renderExportCanvas({
   const composite = compositeEntryCanvases(images, w, h, camera);
   const compositeMs = performance.now() - compositeStarted;
   context.drawImage(composite, 0, 0);
+  if (source === 'camera' && renderMode === 'rendered') {
+    const cameraGraph = activeCameraGraphDocument();
+    if (cameraGraph) {
+      const processed = renderCameraGraphCanvas(out, cameraGraph, { time: cameraGraphTime });
+      if (processed) {
+        context.clearRect(0, 0, w, h);
+        context.drawImage(processed, 0, 0);
+      }
+    }
+  }
   return {
     canvas: out,
     width: w,
@@ -19664,6 +19912,12 @@ async function exportAnimatedScene(options) {
   if (frameCount > 2400) throw new Error('animation export is limited to 2400 frames');
   const source = options.source === 'camera' ? 'camera' : 'orbit';
   const style = options.style === 'editor' ? 'editor' : 'rendered';
+  if (state.graphEditor && state.graphTargetKind === 'camera' && state.graphTargetId) {
+    saveGraphForTarget(state.graphTargetId, 'camera');
+  }
+  if (source === 'camera' && style === 'rendered' && activeCameraGraphDocument()) {
+    await ensureCameraOutputModule();
+  }
   let background = options.background || 'transparent';
   if (formatKey === 'mp4' && background === 'transparent') background = 'white';
   const orbitCamera = source === 'orbit' ? buildOrbitCamera(w, h) : null;
@@ -19803,7 +20057,7 @@ async function exportAnimatedScene(options) {
           throw error;
         }
         return {
-          canvas: frame.canvas,
+          canvas: applyCameraGraphToExportCanvas(frame.canvas, { source, style, timeSeconds: time }),
           timings: frame.timings,
           acceleration: 'webgl2',
           shaderPack: frame.shaderPack || null,
@@ -19819,6 +20073,7 @@ async function exportAnimatedScene(options) {
         background,
         camera: frameCamera,
         dayNightTime,
+        cameraGraphTime: time,
       });
       return {
         canvas: rendered.canvas,
@@ -20084,6 +20339,12 @@ async function exportScene(options) {
   // renders the active material at the requested square size; wait for the
   // preview callback to publish it before rasterising the scene.
   const style = options.style === 'editor' ? 'editor' : 'rendered';
+  if (state.graphEditor && state.graphTargetKind === 'camera' && state.graphTargetId) {
+    saveGraphForTarget(state.graphTargetId, 'camera');
+  }
+  if (source === 'camera' && style === 'rendered' && activeCameraGraphDocument()) {
+    await ensureCameraOutputModule();
+  }
   const material = style === 'editor'
     ? null
     : syncMaterialTextureResolution(MAX_EXPORT_TEXTURE_SIDE, { camera, force: true });
@@ -20112,7 +20373,7 @@ async function exportScene(options) {
       const frame = gpuSession.renderFrame(camera, background, frameOptions);
       if (frame.ok) {
         rendered = {
-          canvas: frame.canvas,
+          canvas: applyCameraGraphToExportCanvas(frame.canvas, { source, style, timeSeconds: 0 }),
           width: w,
           height: h,
           timings: { ...frame.timings, prepare: gpuSession.prepareMs },
@@ -25205,12 +25466,7 @@ async function listWorkspaceFilePaths() {
     }
   }
   if (!projectListed) {
-    const assets = [];
-    for (const object of state.objects) {
-      if (object.asset) assets.push(object.asset);
-    }
-    if (state.worldHdriAsset) assets.push(state.worldHdriAsset);
-    if (state.worldShaderPackAsset) assets.push(state.worldShaderPackAsset);
+    const assets = allWorldAssetObjects();
     for (const asset of assets) {
       for (const key of [asset?.src, asset?.path]) {
         if (typeof key !== 'string' || !key) continue;
@@ -25298,12 +25554,7 @@ async function collectSceneAssets({ all = false } = {}) {
   const files = [];
   const usedSrc = new Set();
   const written = new Set();
-  const assetsToCollect = [];
-  for (const object of state.objects) {
-    if (object.asset) assetsToCollect.push(object.asset);
-  }
-  if (state.worldHdriAsset) assetsToCollect.push(state.worldHdriAsset);
-  if (state.worldShaderPackAsset) assetsToCollect.push(state.worldShaderPackAsset);
+  const assetsToCollect = allWorldAssetObjects();
   for (const asset of assetsToCollect) {
     if (!asset) continue;
     if (!asset.src) {
@@ -25334,6 +25585,419 @@ async function collectSceneAssets({ all = false } = {}) {
     files.push({ src: asset.src, bytes: await assetBytes(asset) });
   }
   return { manifest, files };
+}
+
+function cloneWorldView(view = state.view) {
+  return {
+    ...view,
+    target: Array.isArray(view?.target) ? view.target.slice(0, 3) : [0, 0, 0],
+  };
+}
+
+function captureWorldData() {
+  return {
+    objects: state.objects,
+    groups: state.groups,
+    cameras: state.cameras,
+    camera: state.camera,
+    activeCameraId: state.activeCameraId,
+    cameraAnimations: state.cameraAnimations,
+    attachments: state.attachments,
+    cameraShots: state.cameraShots,
+    animations: state.animations,
+    stateMachines: state.stateMachines,
+    rig: state.rig,
+    colliders: state.colliders,
+    triggers: state.triggers,
+    voxel: state.voxel,
+    world: state.world,
+    view: cloneWorldView(state.view),
+    sceneRadius: state.sceneRadius,
+  };
+}
+
+function emptyWorldData() {
+  const camId = nextCameraId();
+  const source = activeCameraRecord() || defaultCameraRecord();
+  const camera = normalizeCameraRecord({
+    ...source,
+    id: camId,
+    name: 'Camera',
+    matrix: Array.isArray(source.matrix) ? source.matrix.slice(0, 16) : undefined,
+    resolution: Array.isArray(source.resolution) ? source.resolution.slice(0, 2) : [1280, 960],
+    graph: undefined,
+  }, 0);
+  return {
+    objects: [],
+    groups: [],
+    cameras: [camera],
+    camera,
+    activeCameraId: camId,
+    cameraAnimations: [],
+    attachments: [],
+    cameraShots: [],
+    animations: [],
+    stateMachines: [],
+    rig: [],
+    colliders: [],
+    triggers: [],
+    voxel: defaultVoxelSection(),
+    world: defaultWorldSection(),
+    view: cloneWorldView(state.view),
+    sceneRadius: Number(state.sceneRadius) || 120,
+  };
+}
+
+function worldPayloadForDocument(data) {
+  const source = data || {};
+  const cache = {
+    groups: Array.isArray(source.groups) ? source.groups : [],
+    cameras: Array.isArray(source.cameras) ? source.cameras : [],
+    camera: source.camera,
+    activeCameraId: source.activeCameraId,
+    cameraAnimations: Array.isArray(source.cameraAnimations) ? source.cameraAnimations : [],
+    attachments: Array.isArray(source.attachments) ? source.attachments : [],
+    cameraShots: Array.isArray(source.cameraShots) ? source.cameraShots : [],
+    animations: Array.isArray(source.animations) ? source.animations : [],
+    stateMachines: Array.isArray(source.stateMachines) ? source.stateMachines : [],
+    rig: Array.isArray(source.rig) ? source.rig : [],
+    colliders: Array.isArray(source.colliders) ? source.colliders : [],
+    triggers: Array.isArray(source.triggers) ? source.triggers : [],
+    voxel: source.voxel || defaultVoxelSection(),
+    world: source.world || defaultWorldSection(),
+  };
+  const sections = normalizeOptionalSections(cache);
+  const cameraList = cache.cameras.length ? cache.cameras : [normalizeCameraRecord(defaultCameraRecord(), 0)];
+  const activeCameraId = cameraList.some((camera) => camera.id === cache.activeCameraId)
+    ? cache.activeCameraId
+    : cameraList[0].id;
+  const activeCamera = cameraList.find((camera) => camera.id === activeCameraId) || cameraList[0];
+  return {
+    objects: (Array.isArray(source.objects) ? source.objects : []).map(objectToDocument),
+    groups: cache.groups.map((group) => ({ ...group })),
+    cameras: cameraList.map(cameraRecordToDocument),
+    activeCameraId,
+    camera: cameraToDocument(activeCamera),
+    cameraAnimations: sections.cameraAnimations,
+    attachments: sections.attachments,
+    cameraShots: sections.cameraShots,
+    animations: sections.animations,
+    stateMachines: sections.stateMachines,
+    rig: sections.rig,
+    colliders: sections.colliders,
+    triggers: sections.triggers,
+    voxel: sections.voxel,
+    world: sections.world,
+    editor: {
+      view: cloneWorldView(source.view || state.view),
+      sceneRadius: Math.max(1, Number(source.sceneRadius) || Number(state.sceneRadius) || 120),
+    },
+  };
+}
+
+function worldSequenceFromId(id) {
+  const match = /(\d+)$/.exec(String(id || ''));
+  return match ? Number(match[1]) || 0 : 0;
+}
+
+function uniqueWorldName(label = 'World') {
+  const base = String(label || 'World').trim() || 'World';
+  const names = new Set(state.multiWorldWorlds.map((world) => world.name));
+  if (!names.has(base)) return base;
+  let index = 2;
+  while (names.has(`${base} ${index}`)) index += 1;
+  return `${base} ${index}`;
+}
+
+function nextWorldId() {
+  const used = new Set(state.multiWorldWorlds.map((world) => world.id));
+  let seq = Math.max(
+    Number(state.worldSeq) || 0,
+    state.multiWorldWorlds.length,
+    ...state.multiWorldWorlds.map((world) => worldSequenceFromId(world.id)),
+  );
+  let id = '';
+  do {
+    seq += 1;
+    id = `world${seq}`;
+  } while (used.has(id));
+  state.worldSeq = seq;
+  return id;
+}
+
+function initializeMultiWorlds() {
+  if (!Array.isArray(state.multiWorldWorlds)) state.multiWorldWorlds = [];
+  if (!state.multiWorldWorlds.length) {
+    const id = nextWorldId();
+    state.multiWorldWorlds = [{ id, name: 'World 1', data: null }];
+    state.multiWorldActiveId = id;
+    return;
+  }
+  if (!state.multiWorldWorlds.some((world) => world.id === state.multiWorldActiveId)) {
+    state.multiWorldActiveId = state.multiWorldWorlds[0].id;
+  }
+}
+
+function worldSummaries() {
+  return state.multiWorldWorlds.map((world) => {
+    const active = world.id === state.multiWorldActiveId;
+    const data = active ? null : world.data;
+    return {
+      id: world.id,
+      name: world.name,
+      active,
+      objects: active ? state.objects.length : (data?.objects?.length || 0),
+      groups: active ? state.groups.length : (data?.groups?.length || 0),
+      cameras: active ? state.cameras.length : (data?.cameras?.length || 0),
+    };
+  });
+}
+
+function syncMultiWorldUI() {
+  if (multiWorldEnabledInput) multiWorldEnabledInput.checked = Boolean(state.multiWorldEnabled);
+  if (worldSwitcher) worldSwitcher.hidden = !state.multiWorldEnabled;
+  if (!worldSwitcher || worldSwitcher.hidden) return;
+  if (worldSelect) {
+    worldSelect.replaceChildren();
+    for (const world of state.multiWorldWorlds) {
+      const option = document.createElement('option');
+      option.value = world.id;
+      option.textContent = world.name;
+      worldSelect.appendChild(option);
+    }
+    worldSelect.value = state.multiWorldActiveId || state.multiWorldWorlds[0]?.id || '';
+  }
+  if (worldRemoveButton) worldRemoveButton.disabled = state.multiWorldWorlds.length <= 1;
+  if (worldAddButton) worldAddButton.disabled = false;
+}
+
+function clearWorldHistory() {
+  state.history.undo = [];
+  state.history.redo = [];
+  syncHistoryButtons();
+}
+
+function applyWorldData(data, { activeId = state.multiWorldActiveId } = {}) {
+  playController.stop();
+  pauseTimelinePreview();
+  stopCameraAnimationPlayback({ request: false });
+  clearCameraAnimationPreview({ request: false });
+  stopCameraShotPreview({ restore: false, request: false });
+  cancelModal();
+  state.cameraAnimationPreview = null;
+  state.cameraAnimationPreviewActive = false;
+  state.timelineTransition = null;
+  state.animationPreview = null;
+  state.timelineKey = null;
+  state.timelineEventId = null;
+  state.timelineStateName = null;
+  state.timelineTime = 0;
+  state.selected = null;
+  state.selectedIds = [];
+  state.selectedGroups = [];
+  state.cameraInSelection = false;
+  state.selectionAnchor = null;
+  clearSelectedParts();
+  state.selectedPart = null;
+  state.inspectorDismissed = false;
+  state.vectorExpanded?.clear?.();
+  state.vectorPartCollapsed?.clear?.();
+  const source = data || {};
+  state.objects = Array.isArray(source.objects) ? source.objects : [];
+  state.groups = Array.isArray(source.groups) ? source.groups : [];
+  const cameras = Array.isArray(source.cameras) && source.cameras.length
+    ? source.cameras
+    : [normalizeCameraRecord(defaultCameraRecord(), 0)];
+  state.cameras = cameras;
+  state.activeCameraId = cameras.some((camera) => camera.id === source.activeCameraId)
+    ? source.activeCameraId
+    : cameras[0].id;
+  state.camera = cameras.find((camera) => camera.id === state.activeCameraId) || cameras[0];
+  state.cameraAnimations = Array.isArray(source.cameraAnimations) ? source.cameraAnimations : [];
+  state.attachments = Array.isArray(source.attachments) ? source.attachments : [];
+  state.cameraShots = Array.isArray(source.cameraShots) ? source.cameraShots : [];
+  state.animations = Array.isArray(source.animations) ? source.animations : [];
+  state.stateMachines = Array.isArray(source.stateMachines) ? source.stateMachines : [];
+  state.rig = Array.isArray(source.rig) ? source.rig : [];
+  state.colliders = Array.isArray(source.colliders) ? source.colliders : [];
+  state.triggers = Array.isArray(source.triggers) ? source.triggers : [];
+  state.voxel = source.voxel && typeof source.voxel === 'object' ? source.voxel : defaultVoxelSection();
+  state.voxel = ensureVoxelSection();
+  state.world = source.world && typeof source.world === 'object' ? source.world : defaultWorldSection();
+  if (source.view) state.view = cloneWorldView(source.view);
+  state.sceneRadius = Math.max(1, Number(source.sceneRadius) || state.sceneRadius || 120);
+  state.cameraClipId = state.cameraAnimations[0]?.id || null;
+  state.cameraAnimTime = 0;
+  state.cameraAnimationPlaying = false;
+  state.animationClipId = null;
+  state.cameraFitInfo = null;
+  state.multiWorldActiveId = activeId || state.multiWorldActiveId;
+  state.graphTargetId = null;
+  state.graphTargetKind = 'material';
+  state.graphContextSignature = null;
+  state.cameraGraphPreviewImage = null;
+  state.cameraGraphPreviewSignature = null;
+  if (state.graphEditor) {
+    state.graphEditor.setTargetKind?.('material');
+    state.graphEditor.load({ touched: false, nodes: [], connections: [] })?.catch?.(() => {});
+  }
+  if (cameraEffectCanvas) cameraEffectCanvas.hidden = true;
+  state.last = null;
+  state.lastCamera = null;
+  state.lastRegion = null;
+  state.worldRevision = (state.worldRevision || 0) + 1;
+  state.worldCaches = null;
+  state.lightingFrame = null;
+  state.backgroundCache = null;
+  resolveSelectedHdri();
+  resolveSelectedShaderPack();
+  invalidateWorldCaches();
+  if (typeof rebuildVoxelBlockLibrary === 'function') rebuildVoxelBlockLibrary();
+  syncWorldUI();
+  syncToolbar();
+  updateObjectList();
+  updateInspector();
+  updateSceneMeta();
+  syncHistoryButtons();
+  syncTimelineUI?.();
+  requestRender(1);
+}
+
+function serializeMultiWorldSection() {
+  if (!state.multiWorldEnabled && state.multiWorldWorlds.length <= 1) return null;
+  if (!state.multiWorldWorlds.length) initializeMultiWorlds();
+  const activeId = state.multiWorldActiveId || state.multiWorldWorlds[0]?.id || null;
+  const livePayload = worldPayloadForDocument(captureWorldData());
+  const worlds = state.multiWorldWorlds.map((world) => {
+    if (world.id === activeId) return { id: world.id, name: world.name, ...livePayload };
+    const data = world.data || emptyWorldData();
+    return { id: world.id, name: world.name, ...worldPayloadForDocument(data) };
+  });
+  return {
+    enabled: Boolean(state.multiWorldEnabled),
+    activeWorldId: activeId,
+    worlds,
+  };
+}
+
+function allWorldAssetObjects() {
+  const assets = [];
+  const activeId = state.multiWorldActiveId;
+  const pushData = (data) => {
+    if (!data) return;
+    for (const object of data.objects || []) {
+      if (object?.asset) assets.push(object.asset);
+    }
+    const hdriId = data.world?.hdri?.asset;
+    if (hdriId) {
+      const record = state.worldHdriAssets?.get?.(hdriId);
+      if (record?.asset) assets.push(record.asset);
+    }
+    const packId = data.world?.shaderPack?.asset;
+    if (packId) {
+      const record = state.worldShaderPacks?.get?.(packId);
+      if (record?.asset) assets.push(record.asset);
+    }
+  };
+  if (state.multiWorldWorlds.length) {
+    for (const world of state.multiWorldWorlds) {
+      pushData(world.id === activeId ? captureWorldData() : world.data);
+    }
+  } else {
+    for (const object of state.objects) if (object?.asset) assets.push(object.asset);
+    if (state.worldHdriAsset) assets.push(state.worldHdriAsset);
+    if (state.worldShaderPackAsset) assets.push(state.worldShaderPackAsset);
+  }
+  return assets;
+}
+
+function setMultiWorldEnabled(enabled) {
+  const next = Boolean(enabled);
+  if (next) initializeMultiWorlds();
+  state.multiWorldEnabled = next;
+  syncMultiWorldUI();
+  updateSceneMeta();
+  markProjectDirty();
+  requestRender(1);
+  return state.multiWorldEnabled;
+}
+
+function switchMultiWorld(id) {
+  if (!state.multiWorldEnabled) return false;
+  if (!id || id === state.multiWorldActiveId) return true;
+  const target = state.multiWorldWorlds.find((world) => world.id === id);
+  if (!target) return false;
+  if (state.graphEditor && state.graphTargetId) saveGraphForTarget(state.graphTargetId);
+  const activeRecord = state.multiWorldWorlds.find((world) => world.id === state.multiWorldActiveId);
+  if (activeRecord) activeRecord.data = captureWorldData();
+  const nextData = target.data || emptyWorldData();
+  target.data = null;
+  state.multiWorldActiveId = target.id;
+  applyWorldData(nextData, { activeId: target.id });
+  clearWorldHistory();
+  syncMultiWorldUI();
+  markProjectDirty();
+  updateSceneMeta();
+  requestRender(1);
+  return true;
+}
+
+function addMultiWorld(name = null) {
+  if (!state.multiWorldEnabled) return null;
+  if (state.graphEditor && state.graphTargetId) saveGraphForTarget(state.graphTargetId);
+  const activeRecord = state.multiWorldWorlds.find((world) => world.id === state.multiWorldActiveId);
+  if (activeRecord) activeRecord.data = captureWorldData();
+  const id = nextWorldId();
+  const world = { id, name: uniqueWorldName(name || `World ${state.multiWorldWorlds.length + 1}`), data: null };
+  const data = emptyWorldData();
+  state.multiWorldWorlds.push(world);
+  state.multiWorldActiveId = id;
+  applyWorldData(data, { activeId: id });
+  clearWorldHistory();
+  syncMultiWorldUI();
+  markProjectDirty();
+  updateSceneMeta();
+  requestRender(1);
+  return worldSummaries().find((entry) => entry.id === id) || null;
+}
+
+function removeMultiWorld(id = state.multiWorldActiveId) {
+  if (!state.multiWorldEnabled || state.multiWorldWorlds.length <= 1) return false;
+  const index = state.multiWorldWorlds.findIndex((world) => world.id === id);
+  if (index < 0) return false;
+  if (state.graphEditor && state.graphTargetId) saveGraphForTarget(state.graphTargetId);
+  if (id === state.multiWorldActiveId) {
+    const fallback = state.multiWorldWorlds[index === 0 ? 1 : index - 1];
+    const data = fallback.data || emptyWorldData();
+    fallback.data = null;
+    state.multiWorldWorlds.splice(index, 1);
+    state.multiWorldActiveId = null;
+    applyWorldData(data, { activeId: fallback.id });
+  } else {
+    state.multiWorldWorlds.splice(index, 1);
+  }
+  clearWorldHistory();
+  syncMultiWorldUI();
+  markProjectDirty();
+  updateSceneMeta();
+  requestRender(1);
+  return true;
+}
+
+function renameMultiWorld(id, name) {
+  const world = state.multiWorldWorlds.find((entry) => entry.id === id);
+  const next = String(name || '').trim();
+  if (!world || !next) return null;
+  const names = new Set(state.multiWorldWorlds.filter((entry) => entry.id !== id).map((entry) => entry.name));
+  let unique = next;
+  let suffix = 2;
+  while (names.has(unique)) {
+    unique = `${next} ${suffix++}`;
+  }
+  world.name = unique;
+  syncMultiWorldUI();
+  markProjectDirty();
+  return world.name;
 }
 
 async function serializeSceneDocument({ allAssets = false } = {}) {
@@ -25385,6 +26049,7 @@ async function serializeSceneDocument({ allAssets = false } = {}) {
     }
   }
   const sections = normalizeOptionalSections(state);
+  const worldsSection = serializeMultiWorldSection();
   const doc = migrateSceneDocument({
     format: SCENE_FORMAT,
     version: SCENE_VERSION,
@@ -25405,6 +26070,7 @@ async function serializeSceneDocument({ allAssets = false } = {}) {
         side: state.gridSide,
       },
     },
+    ...(worldsSection ? { worlds: worldsSection } : {}),
     ...sections,
   });
   return { doc, files };
@@ -25655,6 +26321,72 @@ async function refreshLoadedMaterials() {
   }
 }
 
+async function loadWorldHdriRecord(assetId, manifest, sources, assetCache) {
+  const hdriMeta = manifest[assetId];
+  if (!hdriMeta?.src) throw new Error(`missing manifest entry for ${assetId}`);
+  let cached = assetCache.get(assetId);
+  if (!cached) {
+    cached = {
+      meta: hdriMeta,
+      bytes: await readAssetBytes(hdriMeta, sources, normalizeProjectPath),
+    };
+    assetCache.set(assetId, cached);
+  }
+  const name = cached.meta.name || assetBaseName(cached.meta.src);
+  const mime = cached.meta.type
+    || (/\.hdr$/i.test(name) ? 'image/vnd.radiance' : /\.exr$/i.test(name) ? 'image/x-exr' : 'image/png');
+  const decoded = await decodeHdriBytes(cached.bytes, { name, mime });
+  return {
+    asset: {
+      id: assetId,
+      name,
+      mime,
+      bytes: cached.bytes,
+      text: null,
+      blob: null,
+      src: cached.meta.src,
+      persisted: true,
+    },
+    env: decoded.env,
+    meta: decoded.meta,
+  };
+}
+
+async function loadWorldShaderPackRecord(assetId, manifest, sources, assetCache) {
+  const packMeta = manifest[assetId];
+  if (!packMeta?.src) throw new Error(`missing manifest entry for ${assetId}`);
+  let cached = assetCache.get(assetId);
+  if (!cached) {
+    cached = {
+      meta: packMeta,
+      bytes: await readAssetBytes(packMeta, sources, normalizeProjectPath),
+    };
+    assetCache.set(assetId, cached);
+  }
+  const name = cached.meta.name || assetBaseName(cached.meta.src);
+  const parsed = await parseShaderPackArchive(cached.bytes, { name });
+  return {
+    asset: {
+      id: assetId,
+      name,
+      mime: cached.meta.type || 'application/zip',
+      bytes: cached.bytes,
+      text: null,
+      blob: null,
+      src: cached.meta.src,
+      persisted: true,
+    },
+    pack: parsed.pack,
+    textures: parsed.textures,
+    info: {
+      name: parsed.name || name,
+      programs: parsed.programs || 0,
+      customTextures: parsed.customTextures || [],
+      worldDirs: parsed.worldDirs || [],
+    },
+  };
+}
+
 async function applySceneDocument(input, sources = {}) {
   if (!input || input.format !== SCENE_FORMAT) throw new Error('not a Setpiece scene');
   stopCameraShotPreview({ restore: false, request: false });
@@ -25672,6 +26404,50 @@ async function applySceneDocument(input, sources = {}) {
   const builtObjects = [];
   for (const entry of doc.objects || []) {
     builtObjects.push(await objectFromDocument(entry, manifest, sources, assetCache));
+  }
+  const worldsDoc = doc.worlds && typeof doc.worlds === 'object' ? doc.worlds : null;
+  const builtWorlds = [];
+  if (worldsDoc && Array.isArray(worldsDoc.worlds) && worldsDoc.worlds.length) {
+    for (const entry of worldsDoc.worlds) {
+      if (entry.id === worldsDoc.activeWorldId) {
+        builtWorlds.push({ id: entry.id, name: entry.name, data: null });
+        continue;
+      }
+      const worldObjects = [];
+      for (const objectEntry of entry.objects || []) {
+        worldObjects.push(await objectFromDocument(objectEntry, manifest, sources, assetCache));
+      }
+      const cameras = (Array.isArray(entry.cameras) ? entry.cameras : [])
+        .map((camera, index) => normalizeCameraRecord(camera, index));
+      if (!cameras.length) cameras.push(normalizeCameraRecord(defaultCameraRecord(), 0));
+      const activeCameraId = cameras.some((camera) => camera.id === entry.activeCameraId)
+        ? entry.activeCameraId
+        : cameras[0].id;
+      const camera = cameras.find((item) => item.id === activeCameraId) || cameras[0];
+      builtWorlds.push({
+        id: entry.id,
+        name: entry.name,
+        data: {
+          objects: worldObjects,
+          groups: Array.isArray(entry.groups) ? entry.groups : [],
+          cameras,
+          camera,
+          activeCameraId,
+          cameraAnimations: Array.isArray(entry.cameraAnimations) ? entry.cameraAnimations : [],
+          attachments: Array.isArray(entry.attachments) ? entry.attachments : [],
+          cameraShots: Array.isArray(entry.cameraShots) ? entry.cameraShots : [],
+          animations: Array.isArray(entry.animations) ? entry.animations : [],
+          stateMachines: Array.isArray(entry.stateMachines) ? entry.stateMachines : [],
+          rig: Array.isArray(entry.rig) ? entry.rig : [],
+          colliders: Array.isArray(entry.colliders) ? entry.colliders : [],
+          triggers: Array.isArray(entry.triggers) ? entry.triggers : [],
+          voxel: entry.voxel,
+          world: entry.world,
+          view: entry.editor?.view ? cloneWorldView(entry.editor.view) : cloneWorldView(),
+          sceneRadius: entry.editor?.sceneRadius,
+        },
+      });
+    }
   }
   const sections = normalizeOptionalSections(doc);
   const scriptFiles = new Map();
@@ -25804,8 +26580,29 @@ async function applySceneDocument(input, sources = {}) {
     };
   }
 
+  const extraHdriRecords = [];
+  const extraShaderPackRecords = [];
+  if (worldsDoc && Array.isArray(worldsDoc.worlds) && worldsDoc.worlds.length) {
+    const seenHdri = new Set(sections.world.hdri.asset ? [sections.world.hdri.asset] : []);
+    const seenPacks = new Set(sections.world.shaderPack?.asset ? [sections.world.shaderPack.asset] : []);
+    for (const entry of worldsDoc.worlds) {
+      const hdriId = entry.world?.hdri?.asset;
+      if (hdriId && !seenHdri.has(hdriId)) {
+        seenHdri.add(hdriId);
+        extraHdriRecords.push(await loadWorldHdriRecord(hdriId, manifest, sources, assetCache));
+      }
+      const packId = entry.world?.shaderPack?.asset;
+      if (packId && !seenPacks.has(packId)) {
+        seenPacks.add(packId);
+        extraShaderPackRecords.push(await loadWorldShaderPackRecord(packId, manifest, sources, assetCache));
+      }
+    }
+  }
+
   if (state.graphEditor) {
     state.graphTargetId = null;
+    state.graphTargetKind = 'material';
+    state.graphEditor.setTargetKind?.('material');
     await state.graphEditor.load({ touched: false, nodes: [], connections: [] });
   }
   state.sceneName = String(doc.name || 'Untitled').trim() || 'Untitled';
@@ -25887,9 +26684,11 @@ async function applySceneDocument(input, sources = {}) {
   clearCameraAnimationPreview();
   state.worldHdriAssets = new Map();
   if (loadedHdri) state.worldHdriAssets.set(loadedHdri.asset.id, loadedHdri);
+  for (const record of extraHdriRecords) state.worldHdriAssets.set(record.asset.id, record);
   resolveSelectedHdri();
   state.worldShaderPacks = new Map();
   if (loadedShaderPack) state.worldShaderPacks.set(loadedShaderPack.asset.id, loadedShaderPack);
+  for (const record of extraShaderPackRecords) state.worldShaderPacks.set(record.asset.id, record);
   state.shaderPackLoadError = null;
   state.lastShaderPackInfo = null;
   state.lastShaderPackError = null;
@@ -25911,11 +26710,38 @@ state.dayNightAnchor = null;
     if (object.asset) state.assetSeq = Math.max(state.assetSeq, sequenceFromId(object.asset.id));
     if (object.groupId) state.groupSeq = Math.max(state.groupSeq, sequenceFromId(object.groupId));
   }
+  for (const world of builtWorlds) {
+    const data = world.data;
+    if (!data) continue;
+    for (const object of data.objects || []) {
+      state.objectSeq = Math.max(state.objectSeq, sequenceFromId(object.id));
+      if (object.asset) state.assetSeq = Math.max(state.assetSeq, sequenceFromId(object.asset.id));
+      if (object.groupId) state.groupSeq = Math.max(state.groupSeq, sequenceFromId(object.groupId));
+    }
+    for (const group of data.groups || []) {
+      state.groupSeq = Math.max(state.groupSeq, sequenceFromId(group.id));
+    }
+    for (const camera of data.cameras || []) {
+      state.cameraSeq = Math.max(state.cameraSeq || 0, sequenceFromId(camera.id));
+    }
+    for (const attachment of data.attachments || []) {
+      state.attachmentSeq = Math.max(state.attachmentSeq || 0, sequenceFromId(attachment.id));
+    }
+    for (const shot of data.cameraShots || []) {
+      state.cameraShotSeq = Math.max(state.cameraShotSeq || 0, sequenceFromId(shot.id));
+    }
+  }
   if (state.worldHdriAsset) {
     state.assetSeq = Math.max(state.assetSeq, sequenceFromId(state.worldHdriAsset.id));
   }
   if (state.worldShaderPackAsset) {
     state.assetSeq = Math.max(state.assetSeq, sequenceFromId(state.worldShaderPackAsset.id));
+  }
+  for (const record of state.worldHdriAssets?.values?.() || []) {
+    if (record?.asset?.id) state.assetSeq = Math.max(state.assetSeq, sequenceFromId(record.asset.id));
+  }
+  for (const record of state.worldShaderPacks?.values?.() || []) {
+    if (record?.asset?.id) state.assetSeq = Math.max(state.assetSeq, sequenceFromId(record.asset.id));
   }
   for (const group of state.groups) {
     state.groupSeq = Math.max(state.groupSeq, sequenceFromId(group.id));
@@ -25940,6 +26766,10 @@ state.dayNightAnchor = null;
   state.materialPreviewScheduled = false;
   state.materialPreviewTargetId = null;
   state.materialGraphActive = false;
+  state.cameraGraphActive = false;
+  state.cameraGraphPreviewImage = null;
+  state.cameraGraphPreviewSignature = null;
+  if (cameraEffectCanvas) cameraEffectCanvas.hidden = true;
 
   pauseTimelinePreview();
   state.animationPreview = null;
@@ -25958,6 +26788,27 @@ state.dayNightAnchor = null;
     ? doc.activeCameraId
     : state.cameras[0].id;
   state.camera = state.cameras.find((camera) => camera.id === state.activeCameraId) || state.cameras[0];
+  if (worldsDoc && Array.isArray(worldsDoc.worlds) && worldsDoc.worlds.length) {
+    const activeEntry = worldsDoc.worlds.find((entry) => entry.id === worldsDoc.activeWorldId)
+      || worldsDoc.worlds[0];
+    const activeWorldId = activeEntry.id;
+    state.multiWorldEnabled = worldsDoc.enabled === true;
+    state.multiWorldWorlds = builtWorlds.map((entry) => {
+      if (entry.id === activeWorldId) {
+        return { id: entry.id, name: activeEntry.name || entry.name || 'World 1', data: null };
+      }
+      return { id: entry.id, name: entry.name || entry.id, data: entry.data };
+    });
+    state.multiWorldActiveId = activeWorldId;
+  } else {
+    state.multiWorldEnabled = false;
+    state.multiWorldWorlds = [];
+    state.multiWorldActiveId = null;
+  }
+  state.worldSeq = Math.max(
+    state.multiWorldWorlds.length,
+    ...state.multiWorldWorlds.map((world) => worldSequenceFromId(world.id)),
+  );
   const editor = doc.editor || {};
   if (editor.grid) {
     state.gridFloor = editor.grid.floor ?? state.gridFloor;
@@ -25976,6 +26827,7 @@ state.dayNightAnchor = null;
   }
   syncToolbar();
   syncWorldUI();
+  syncMultiWorldUI();
   syncInputUI();
   updateObjectList();
   updateInspector();
@@ -26437,6 +27289,10 @@ function newProject() {
   state.view = defaultViewState();
   state.sceneRadius = 120;
   state.world = defaultWorldSection();
+  state.multiWorldEnabled = false;
+  state.multiWorldWorlds = [];
+  state.multiWorldActiveId = null;
+  state.worldSeq = 0;
   stopDayNightLoop();
   state.worldHdriAssets = new Map();
   state.worldHdriAsset = null;
@@ -26452,6 +27308,7 @@ function newProject() {
   resolveSelectedShaderPack();
   invalidateWorldCaches();
   syncWorldUI();
+  syncMultiWorldUI();
   syncInputUI();
   state.history.undo = [];
   state.history.redo = [];
@@ -26461,6 +27318,10 @@ function newProject() {
   state.materialPreviewScheduled = false;
   state.materialPreviewTargetId = null;
   state.materialGraphActive = false;
+  state.cameraGraphActive = false;
+  state.cameraGraphPreviewImage = null;
+  state.cameraGraphPreviewSignature = null;
+  if (cameraEffectCanvas) cameraEffectCanvas.hidden = true;
   // updateInspector() below runs syncGraphTarget(), which saves the old graph,
   // clears the target and loads the empty graph exactly once.
   syncToolbar();
@@ -28953,6 +29814,24 @@ window.__scene3d = {
     updateSceneMeta();
     markProjectDirty();
   },
+  setMultiWorldEnabled(enabled) {
+    return setMultiWorldEnabled(enabled);
+  },
+  worlds() {
+    return worldSummaries();
+  },
+  addWorld(name = null) {
+    return addMultiWorld(name);
+  },
+  switchWorld(id) {
+    return switchMultiWorld(id);
+  },
+  removeWorld(id) {
+    return removeMultiWorld(id);
+  },
+  renameWorld(id, name) {
+    return renameMultiWorld(id, name);
+  },
   renameObject(id, name) {
     renameObject(id, name);
   },
@@ -29376,7 +30255,20 @@ window.__scene3d = {
       selectedPart: state.selectedPart && selectedPartKey() ? { ...state.selectedPart } : null,
       selectedParts: partSelectionEntries().map((entry) => ({ ...entry })),
       graphTargetId: state.graphTargetId,
+      graphTargetKind: state.graphTargetKind || 'material',
       graphLoading: state.graphLoading,
+      multiWorld: {
+        enabled: Boolean(state.multiWorldEnabled),
+        activeWorldId: state.multiWorldActiveId || null,
+        worlds: worldSummaries(),
+      },
+      cameraGraph: {
+        active: Boolean(activeCameraGraphDocument()),
+        effectVisible: Boolean(cameraEffectCanvas && !cameraEffectCanvas.hidden),
+        previewCaptured: Boolean(state.cameraGraphPreviewImage),
+        targetKind: state.graphTargetKind || 'material',
+        targetId: state.graphTargetId || null,
+      },
       lightingDebug: state.lastLightingDebug || null,
       world: {
         settings: cloneWorldSettings(state.world),
@@ -29908,6 +30800,18 @@ async function startWaterDemo() {
 
 loadRendererPreferences();
 updateRendererStatus();
+multiWorldEnabledInput?.addEventListener('change', () => {
+  setMultiWorldEnabled(multiWorldEnabledInput.checked);
+});
+worldSelect?.addEventListener('change', () => {
+  if (!switchMultiWorld(worldSelect.value)) syncMultiWorldUI();
+});
+worldAddButton?.addEventListener('click', () => {
+  addMultiWorld();
+});
+worldRemoveButton?.addEventListener('click', () => {
+  removeMultiWorld();
+});
 rendererModeSelect?.addEventListener('change', () => {
   setRendererPreference(rendererModeSelect.value);
 });

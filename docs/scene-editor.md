@@ -100,14 +100,36 @@ blocks are collapsed `<details>` sections by default, and the render-time
 readout lives in Statistics instead of a permanent floating badge. The badge is
 now only a transient action message.
 
+The sidebar header carries the scene name/meta and, only while
+**Settings → Enable Multi-World Project** is on (default off), a **World**
+selector with `+ World` and delete buttons for projects with independent
+objects, groups, cameras, world environments and saved views. See
+`docs/projects.md` for the multi-world document format and limitations.
+
 The scene editor has a collapsed bottom workbench with Graph and Timeline
 tabs. The Graph tab lazily mounts a Rete 2 editor from `app/graph/editor.jsx`,
 bundled to `app/graph-editor.bundle.js` with `npm run build:graph`; the bundle
 is committed so the editor still runs without a build step. Every scene object
-owns its own material graph. Selecting an object saves the previous graph to its
-owner and loads the selected object graph; a new object starts with its own
-inert graph (only a Material output node), not a copy of the previous graph.
-Graphs are not exported yet. The Timeline tab is a functional graph-over-time
+owns its own **material graph** and every camera record owns its own **camera
+graph** (`camera.graph`, persisted in `scene.json` under both `camera` and
+`cameras[]`). Selecting an object or camera saves the previous graph to its
+owner and loads the selected target graph; a new object starts with an inert
+Material output graph and a new camera starts with an inert Camera output graph,
+not a copy of the previous graph. The graph title and palette follow the owner:
+camera graphs hide Material output and material-only surface inputs
+(Position/Normal/Environment), offer **Camera image** (rendered frame colour +
+alpha at UV) and **Camera output** (Image + Alpha), and their Templates menu
+filters to camera effects (Film Grain, Color Grade, Invert). A camera graph is
+active only when Camera output's Image input is connected. Its effect is applied
+after the scene is rendered in the **Rendered camera viewport** (a WebGL2
+post-process shader on the camera region, with CPU evaluator fallback; adaptive
+resolution during drags) and to **camera still/animated exports**, while
+Editor-style exports and orbit exports ignore it. The graph preview samples the
+captured camera view (unprocessed scene), so camera effects preview in the graph
+panel too. Camera graph edits are saved on preview and before export/project
+save; the graph editor itself remains a visual authoring tool (material and
+camera graphs are data in the scene document, not runtime shaders). The
+Timeline tab is a functional graph-over-time
 editor: it shows the clip's tracks in a left gutter and an interactive canvas
 with a time ruler, per-channel curves, diamond keyframes and a playhead. Drag
 keys horizontally to retime and vertically to edit the value, click the graph
@@ -143,13 +165,15 @@ selection is outlined, Delete/Backspace removes selected nodes, and the graph
 header provides + Node and Delete buttons for the same actions. Deleting a node
 also removes every connection touching it before removing the node itself.
 
-The node library has 24 entries in Input/Pattern/Math/Color/Vector/Water/Output
-groups: texture coordinates, time, value, constant color, Perlin noise,
-Voronoi, checker, linear gradient, math, map range, mix value, color ramp,
-mix color, brightness/contrast, hue/saturation, invert, combine vector, split
-vector, vector to color, Voronoi edges, surface wave, water surface, object property and material output. The CPU
-evaluator follows connections from the material output, so previews reflect
-the graph rather than a fixed starter chain. Perlin noise has labeled Scale,
+The node library has 26 visible entries in
+Input/Pattern/Math/Color/Vector/Water/Output groups: texture coordinates,
+camera image, time, value, constant color, Perlin noise, Voronoi, checker,
+linear gradient, math, map range, mix value, color ramp, mix color,
+brightness/contrast, hue/saturation, invert, combine vector, split vector,
+vector to color, Voronoi edges, surface wave, water surface, object property,
+material output and camera output. The CPU/GPU evaluator follows connections
+from the target's output node (Material output for objects, Camera output for
+cameras), so previews reflect the graph rather than a fixed starter chain. Perlin noise has labeled Scale,
 Detail and Dimensions controls above its port rows; controls occupy full-width
 rows while input/output port pairs share rows on their own sides. Nodes with
 vector-capable ports carry tiny representation buttons in the title bar:

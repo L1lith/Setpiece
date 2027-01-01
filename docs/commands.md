@@ -27,6 +27,8 @@ node tools/light-object-check.mjs              # light objects: placement, direc
 node tools/size-units-check.mjs                # object Size: world units default, relative scale toggle, parts, timeline, pinned cards
 node tools/two-sided-lighting-check.mjs       # planar back-face normals: viewer-facing flip, CPU/WebGL2 parity, light behind
 node tools/shadow-check.mjs                   # direct-light planar/cube shadows: CPU oracle, softness, rendered export, cache invalidation
+node tools/camera-graph-check.mjs               # camera graphs: Camera image/output nodes, effects, templates, persistence
+node tools/multi-world-check.mjs                # multi-world setting, selector, independent worlds, payload persistence
 node tools/plane-clipping-check.mjs           # parallel plane order and near-plane culling, retained/CPU
 node tools/color-picker-check.mjs              # shared color picker: HSV/HSL/RGB, eyedropper, every editor surface
 node tools/rotation-check.mjs                  # circular multi-turn R rotation across preview quality/overlays/camera view
