@@ -19,7 +19,7 @@ import { storeVoxelShape } from './voxel-shapes.js';
 import { MAX_EDIT_DIMENSION } from './voxel.js';
 import { normalizeVoxelPaletteValue, normalizeVoxelBlockTypes, normalizeVoxelPacks } from './voxel-blocks.js';
 import { normalizeVoxelMinecraftRules } from './voxel-minecraft.js';
-import { normalizeLightObjectLight } from './light-objects.js';
+import { normalizeLightObjectLight, LIGHT_OBJECT_DEFAULT_SHADOW_SOFTNESS } from './light-objects.js';
 import { normalizeTerrainMetadata } from './voxel-terrain.js';
 
 export const SCENE_FORMAT = 'setpiece.scene';
@@ -157,6 +157,7 @@ export function defaultWorldLight(index = 0) {
     range: 500,
     coneAngle: 35,
     penumbra: 0.45,
+    shadowSoftness: LIGHT_OBJECT_DEFAULT_SHADOW_SOFTNESS,
   };
 }
 
@@ -257,6 +258,9 @@ function normalizeWorldSection(world = {}) {
           range: Math.max(1, finiteNumber(light.range, 500)),
           coneAngle: Math.max(1, Math.min(89, finiteNumber(light.coneAngle, 35))),
           penumbra: Math.max(0, Math.min(1, finiteNumber(light.penumbra, 0.45))),
+          shadowSoftness: Math.max(0, Math.min(1, finiteNumber(
+            light.shadowSoftness, LIGHT_OBJECT_DEFAULT_SHADOW_SOFTNESS,
+          ))),
         })),
     },
     shaderPack: {

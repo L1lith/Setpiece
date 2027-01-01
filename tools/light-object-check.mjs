@@ -49,18 +49,23 @@ const defaults = normalizeLightObjectLight({});
 check(LIGHT_OBJECT_TYPES.join('|') === 'point|spot|directional'
   && defaults.type === 'spot' && defaults.color === '#ffffff'
   && defaults.intensity === 2 && defaults.range === 600
-  && defaults.coneAngle === 35 && defaults.penumbra === 0.45 && defaults.enabled === true,
-  `light defaults normalize to Spot / white / brightness 2 / range 600 (${JSON.stringify(defaults)})`);
+  && defaults.coneAngle === 35 && defaults.penumbra === 0.45
+  && defaults.shadowSoftness === 0.35 && defaults.enabled === true,
+  `light defaults normalize to Spot / white / brightness 2 / range 600 / softness 0.35 (${JSON.stringify(defaults)})`);
 const clamped = normalizeLightObjectLight({
-  type: 'spot', color: '#f80', intensity: -3, range: 0, coneAngle: 120, penumbra: -2, enabled: false,
+  type: 'spot', color: '#f80', intensity: -3, range: 0, coneAngle: 120, penumbra: -2,
+  shadowSoftness: 2, enabled: false,
 });
 check(clamped.color === '#ff8800' && clamped.intensity === 0 && clamped.range === 1
-  && clamped.coneAngle === 89 && clamped.penumbra === 0 && clamped.enabled === false,
-  `light settings clamp range/cone/brightness and expand shorthand hex (${JSON.stringify(clamped)})`);
+  && clamped.coneAngle === 89 && clamped.penumbra === 0 && clamped.shadowSoftness === 1
+  && clamped.enabled === false,
+  `light settings clamp range/cone/brightness/softness and expand shorthand hex (${JSON.stringify(clamped)})`);
 check(normalizeLightObjectLight({ type: 'weird' }).type === 'spot'
   && normalizeLightObjectLight({ kind: 'point' }).type === 'point'
-  && normalizeLightObjectLight({ brightness: 3.5 }).intensity === 3.5,
-  'light type falls back to Spot and accepts kind/brightness aliases');
+  && normalizeLightObjectLight({ brightness: 3.5 }).intensity === 3.5
+  && normalizeLightObjectLight({ shadowSoftness: -4 }).shadowSoftness === 0
+  && normalizeLightObjectLight({ shadowSoftness: 0.85 }).shadowSoftness === 0.85,
+  'light type falls back to Spot and accepts kind/brightness/softness aliases');
 
 const aimMatrix = lightAimMatrix([100, 40, 20], [0, 0, 0]);
 const aimForward = lightObjectForward(aimMatrix);
@@ -71,13 +76,17 @@ check(nearVec(aimForward, aimExpected)
   `lightAimMatrix places the light and aims local +Z like a camera (${JSON.stringify(aimForward)})`);
 const lightRecord = {
   id: 'lamp', name: 'Lamp', kind: 'light', matrix: aimMatrix,
-  light: { type: 'spot', color: '#ff8800', intensity: 3, range: 800, coneAngle: 40, penumbra: 0.3 },
+  light: {
+    type: 'spot', color: '#ff8800', intensity: 3, range: 800,
+    coneAngle: 40, penumbra: 0.3, shadowSoftness: 0.6,
+  },
 };
 const spotSpec = lightObjectSpec(lightRecord, aimMatrix);
 check(spotSpec.kind === 'spot' && nearVec(spotSpec.direction, aimForward)
   && nearVec(spotSpec.position, [100, 40, 20]) && spotSpec.range === 800
-  && spotSpec.coneAngle === 40 && spotSpec.penumbra === 0.3 && spotSpec.intensity === 3,
-  `spot light spec uses forward direction and authored range/cone/brightness (${JSON.stringify(spotSpec)})`);
+  && spotSpec.coneAngle === 40 && spotSpec.penumbra === 0.3 && spotSpec.intensity === 3
+  && spotSpec.shadowSoftness === 0.6,
+  `spot light spec uses forward direction and authored range/cone/brightness/softness (${JSON.stringify(spotSpec)})`);
 const directionalSpec = lightObjectSpec({
   ...lightRecord, light: { ...lightRecord.light, type: 'directional' },
 }, aimMatrix);
@@ -124,7 +133,10 @@ check(interpolateHexColor('#000000', '#ffffff', 0.5) === '#808080'
 
 const prepared = prepareLighting({ lighting: { enabled: true, lights: [] } }, null, {
   extraLights: [lightObjectSpec({
-    ...lightRecord, light: { type: 'spot', color: '#ff0000', intensity: 2, range: 500, coneAngle: 45, penumbra: 0.5 },
+    ...lightRecord, light: {
+      type: 'spot', color: '#ff0000', intensity: 2, range: 500,
+      coneAngle: 45, penumbra: 0.5, shadowSoftness: 0.65,
+    },
   }, aimMatrix)],
 });
 const preparedLight = prepared.lights[0];
@@ -132,6 +144,7 @@ check(prepared.enabled && prepared.lights.length === 1 && preparedLight.kind ===
   && preparedLight.type === 2 && nearVec(preparedLight.color, [2, 0, 0], 1e-4)
   && near(preparedLight.cosOuter, Math.cos(Math.PI / 4), 1e-5)
   && near(preparedLight.cosInner, Math.cos(Math.PI / 8), 1e-5)
+  && near(preparedLight.shadowSoftness, 0.65)
   && nearVec(preparedLight.direction, aimForward),
   `prepareLighting consumes scene light specs (${JSON.stringify(preparedLight)})`);
 
@@ -139,7 +152,10 @@ const migrated = migrateSceneDocument({
   format: 'setpiece.scene', version: 2,
   objects: [{
     id: 'lamp', name: 'Lamp', kind: 'light', matrix: aimMatrix,
-    light: { type: 'spot', color: '#ff8800', intensity: 3, range: 800, coneAngle: 40, penumbra: 0.3 },
+    light: {
+      type: 'spot', color: '#ff8800', intensity: 3, range: 800,
+      coneAngle: 40, penumbra: 0.3, shadowSoftness: 0.6,
+    },
   }],
 });
 const roundtrip = migrateSceneDocument(JSON.parse(JSON.stringify({
@@ -148,7 +164,8 @@ const roundtrip = migrateSceneDocument(JSON.parse(JSON.stringify({
 check(migrated.objects[0].kind === 'light' && nearVec(migrated.objects[0].matrix, aimMatrix, 1e-6)
   && roundtrip.kind === 'light' && roundtrip.light.type === 'spot'
   && roundtrip.light.color === '#ff8800' && roundtrip.light.intensity === 3
-  && roundtrip.light.range === 800 && roundtrip.light.coneAngle === 40 && roundtrip.light.penumbra === 0.3,
+  && roundtrip.light.range === 800 && roundtrip.light.coneAngle === 40
+  && roundtrip.light.penumbra === 0.3 && roundtrip.light.shadowSoftness === 0.6,
   'light objects normalize, serialize and round-trip through scene.json');
 const autoNameDoc = migrateSceneDocument({
   format: 'setpiece.scene', version: 2,
@@ -326,10 +343,12 @@ try {
   const pointRows = await page.evaluate(() => ({
     range: document.getElementById('light-range-row').hidden,
     cone: document.getElementById('light-cone-row').hidden,
+    softness: document.getElementById('light-softness-row').hidden,
     debug: window.__scene3d.measure().lightDebug?.[0] || null,
   }));
   check(pointInfo.type === 'point' && pointFrame.lights[0]?.kind === 'point'
-    && pointRows.range === false && pointRows.cone === true && pointRows.debug?.type === 'point',
+    && pointRows.range === false && pointRows.cone === true && pointRows.softness === false
+    && pointRows.debug?.type === 'point',
   `Point type hides the spot cone while keeping range and updates lighting (${JSON.stringify(pointInfo)})`);
   check(pointInfo.name === 'Point Light',
     `changing a Spot light to Point renames it Point Light (${pointInfo.name})`);
@@ -340,11 +359,12 @@ try {
   const directionalHidden = await page.evaluate(() => ({
     range: document.getElementById('light-range-row').hidden,
     cone: document.getElementById('light-cone-row').hidden,
+    softness: document.getElementById('light-softness-row').hidden,
   }));
   check(directionalInfo.type === 'directional'
     && directionalFrame.lights[0]?.kind === 'directional'
     && nearVec(directionalFrame.lights[0].direction, directionalInfo.direction.map((v) => -v), 1e-3)
-    && directionalHidden.range && directionalHidden.cone,
+    && directionalHidden.range && directionalHidden.cone && directionalHidden.softness === false,
   `Directional type aims along the light rotation and hides range/cone (${JSON.stringify(directionalFrame.lights[0])})`);
   check(directionalInfo.name === 'Sun Light',
     `changing to Directional renames the auto-named light Sun Light (${directionalInfo.name})`);
@@ -355,20 +375,30 @@ try {
   await setInput('#light-range', '800');
   await setInput('#light-cone', '50');
   await setInput('#light-penumbra', '0.25');
+  await setInput('#light-softness-range', '20');
+  const sliderSoftness = await page.evaluate(() => ({
+    number: document.getElementById('light-softness').value,
+    authored: window.__scene3d.lightObjects()[0].shadowSoftness,
+  }));
+  check(near(sliderSoftness.authored, 0.2) && sliderSoftness.number === '20',
+    `softness slider mirrors the number input and updates the light (${JSON.stringify(sliderSoftness)})`);
+  await setInput('#light-softness', '70');
   const tuned = await lightInfo();
   const tunedFrame = await lightFrame();
   const expectedTunedColor = hexToLinearRgb('#ff8000').map((channel) => channel * 4);
   const tunedLight = tunedFrame.lights[0];
   check(tuned.color === '#ff8000' && near(tuned.intensity, 4) && near(tuned.range, 800)
-    && near(tuned.coneAngle, 50) && near(tuned.penumbra, 0.25),
-  `inspector edits color, brightness, range, cone and penumbra (${JSON.stringify(tuned)})`);
+    && near(tuned.coneAngle, 50) && near(tuned.penumbra, 0.25)
+    && near(tuned.shadowSoftness, 0.7),
+  `inspector edits color, brightness, range, cone, penumbra and shadow softness (${JSON.stringify(tuned)})`);
   check(tuned.name === 'Spot Light',
     `changing back to Spot restores the Spot Light name (${tuned.name})`);
   check(nearVec(tunedLight.color, expectedTunedColor, 1e-3)
     && near(tunedLight.range, 800)
     && near(tunedLight.cosOuter, Math.cos((50 * Math.PI) / 180), 1e-5)
-    && near(tunedLight.cosInner, Math.cos((37.5 * Math.PI) / 180), 1e-5),
-  `prepared lighting reflects the tuned light color (linear) and cone falloff (${JSON.stringify(tunedLight)})`);
+    && near(tunedLight.cosInner, Math.cos((37.5 * Math.PI) / 180), 1e-5)
+    && near(tunedLight.shadowSoftness, 0.7),
+  `prepared lighting reflects the tuned light color (linear), cone falloff and softness (${JSON.stringify(tunedLight)})`);
 
   await setInput('#light-enabled', false);
   const disabled = await lightInfo();

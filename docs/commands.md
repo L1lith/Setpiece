@@ -26,7 +26,7 @@ node tools/depth-check.mjs                     # priority-0 depth occlusion, flo
 node tools/light-object-check.mjs              # light objects: placement, direction, color/brightness animation, export
 node tools/size-units-check.mjs                # object Size: world units default, relative scale toggle, parts, timeline, pinned cards
 node tools/two-sided-lighting-check.mjs       # planar back-face normals: viewer-facing flip, CPU/WebGL2 parity, light behind
-node tools/shadow-check.mjs                   # direct-light planar/cube shadows: CPU oracle, rendered export, live cache invalidation
+node tools/shadow-check.mjs                   # direct-light planar/cube shadows: CPU oracle, softness, rendered export, cache invalidation
 node tools/plane-clipping-check.mjs           # parallel plane order and near-plane culling, retained/CPU
 node tools/color-picker-check.mjs              # shared color picker: HSV/HSL/RGB, eyedropper, every editor surface
 node tools/rotation-check.mjs                  # circular multi-turn R rotation across preview quality/overlays/camera view

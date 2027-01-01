@@ -598,7 +598,8 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
 
 25. World lighting is diffuse SH + direct lights: the CPU/legacy compositor
     and CPU exports now cast analytic two-sided direct-light shadows from flat
-    artwork planes and cube/extrusion faces (invariant 268). Still unsupported:
+    artwork planes and cube/extrusion faces, with per-light shadow softness
+    controls (0-100% / `shadowSoftness`, invariant 268-269). Still unsupported:
     area lights, prefiltered specular environment map/reflection probe, light
     cookies, SVG alpha-masked planar shadow casters, and shadow maps on the
     retained WebGL2 vertex-lit/runtime paths. The eight-light cap covers world

@@ -491,6 +491,8 @@ const lightRangeInput = document.getElementById('light-range');
 const lightConeRow = document.getElementById('light-cone-row');
 const lightConeInput = document.getElementById('light-cone');
 const lightPenumbraInput = document.getElementById('light-penumbra');
+const lightSoftnessRange = document.getElementById('light-softness-range');
+const lightSoftnessInput = document.getElementById('light-softness');
 const cameraAnimationControls = document.getElementById('camera-animation-controls');
 const cameraClipSelect = document.getElementById('camera-clip-select');
 const cameraClipNew = document.getElementById('camera-clip-new');
@@ -2779,6 +2781,7 @@ function lightingCacheKey(lighting) {
       Number((light.range || 0).toFixed(2)),
       Number((light.cosOuter ?? -1).toFixed(4)),
       Number((light.cosInner ?? -1).toFixed(4)),
+      Number((light.shadowSoftness ?? 0).toFixed(3)),
     ]),
   });
 }
@@ -3017,6 +3020,8 @@ function syncWorldLightCard(card, light, index) {
   set('[data-world-field="range"]', light.range ?? 500);
   set('[data-world-field="coneAngle"]', light.coneAngle ?? 35);
   set('[data-world-field="penumbra"]', light.penumbra ?? 0.45);
+  set('[data-world-field="shadowSoftness"]',
+    Math.round(Math.max(0, Math.min(1, Number(light.shadowSoftness ?? 0.35))) * 100));
 }
 
 function buildWorldLightCard(light, index) {
@@ -3059,7 +3064,10 @@ function buildWorldLightCard(light, index) {
     </div>
     <div class="world-light-grid" data-world-row="cone">
       <label>Cone°<input type="number" data-world-field="coneAngle" min="1" max="89" step="1"></label>
-      <label>Softness<input type="number" data-world-field="penumbra" min="0" max="1" step="0.05"></label>
+      <label title="Spot cone edge fade, 0 (crisp) to 1 (feathered)">Cone edge<input type="number" data-world-field="penumbra" min="0" max="1" step="0.05"></label>
+    </div>
+    <div class="world-light-grid" data-world-row="shadow">
+      <label title="Shadow edge softness: 0% hard, 100% soft">Shadow %<input type="number" data-world-field="shadowSoftness" min="0" max="100" step="5"></label>
     </div>
   `;
   card.append(head, body);
@@ -3085,6 +3093,10 @@ function buildWorldLightCard(light, index) {
       else if (field === 'color') light.color = event.target.value;
       else if (['intensity', 'range', 'coneAngle', 'penumbra'].includes(field)) {
         light[field] = Math.max(field === 'intensity' || field === 'range' ? 0 : -1, Number(event.target.value) || 0);
+      } else if (field === 'shadowSoftness') {
+        const percent = Math.max(0, Math.min(100, Number(event.target.value) || 0));
+        light.shadowSoftness = percent / 100;
+        event.target.value = String(Math.round(percent));
       } else if (field.startsWith('direction-')) {
         light.direction = light.direction || [0.45, 0.82, 0.36];
         light.direction[['x', 'y', 'z'].indexOf(field.slice(-1))] = Number(event.target.value) || 0;
@@ -12767,6 +12779,7 @@ function lightObjectInfo(object) {
     range: settings.range,
     coneAngle: settings.coneAngle,
     penumbra: settings.penumbra,
+    shadowSoftness: settings.shadowSoftness,
     enabled: settings.enabled,
     position: pose.position,
     rotation: pose.rotation,
@@ -12830,6 +12843,7 @@ function addLightObject(options = {}) {
     ...(options.range != null ? { range: options.range } : {}),
     ...(options.coneAngle != null ? { coneAngle: options.coneAngle } : {}),
     ...(options.penumbra != null ? { penumbra: options.penumbra } : {}),
+    ...(options.shadowSoftness != null ? { shadowSoftness: options.shadowSoftness } : {}),
     ...(options.enabled != null ? { enabled: options.enabled } : {}),
   });
   const customName = typeof options.name === 'string' && options.name.trim()
@@ -12881,7 +12895,7 @@ function updateLightObject(id, patch = {}, { history = true } = {}) {
     object.lightAutoName = false;
   }
   const lightPatch = {};
-  for (const key of ['type', 'color', 'intensity', 'range', 'coneAngle', 'penumbra', 'enabled']) {
+  for (const key of ['type', 'color', 'intensity', 'range', 'coneAngle', 'penumbra', 'shadowSoftness', 'enabled']) {
     if (patch[key] !== undefined) lightPatch[key] = patch[key];
   }
   if (Object.keys(lightPatch).length) {
@@ -12957,6 +12971,9 @@ function syncLightControls(object) {
   if (lightConeRow) lightConeRow.hidden = settings.type !== 'spot';
   if (lightConeInput) lightConeInput.value = String(Math.round(settings.coneAngle));
   if (lightPenumbraInput) lightPenumbraInput.value = String(Number(settings.penumbra.toFixed(2)));
+  const softnessPercent = Math.round(clamp(Number(settings.shadowSoftness ?? 0), 0, 1) * 100);
+  if (lightSoftnessRange) lightSoftnessRange.value = String(softnessPercent);
+  if (lightSoftnessInput) lightSoftnessInput.value = String(softnessPercent);
 }
 
 /**
@@ -12988,7 +13005,7 @@ function applyLightPatch(patch = {}, { commit = false } = {}) {
       lightPatch.intensity = intensity;
     }
   }
-  for (const key of ['type', 'range', 'coneAngle', 'penumbra', 'enabled']) {
+  for (const key of ['type', 'range', 'coneAngle', 'penumbra', 'shadowSoftness', 'enabled']) {
     if (patch[key] !== undefined) lightPatch[key] = patch[key];
   }
   if (Object.keys(lightPatch).length) {
@@ -16477,6 +16494,9 @@ function updateInspector() {
     if (lightConeRow) lightConeRow.hidden = settings.type !== 'spot';
     if (lightConeInput) lightConeInput.value = String(Math.round(settings.coneAngle));
     if (lightPenumbraInput) lightPenumbraInput.value = String(Number(settings.penumbra.toFixed(2)));
+    const softnessPercent = Math.round(clamp(Number(settings.shadowSoftness ?? 0), 0, 1) * 100);
+    if (lightSoftnessRange) lightSoftnessRange.value = String(softnessPercent);
+    if (lightSoftnessInput) lightSoftnessInput.value = String(softnessPercent);
   }
   if (voxelEditRow) voxelEditRow.hidden = !object || object.kind !== 'voxel';
   if (voxelOutlineRow) voxelOutlineRow.hidden = !object || object.kind !== 'voxel';
@@ -27879,6 +27899,9 @@ window.__scene3d = {
       for (const key of ['name', 'enabled', 'kind', 'color', 'intensity', 'range', 'coneAngle', 'penumbra']) {
         if (patch[key] !== undefined) target[key] = patch[key];
       }
+      if (patch.shadowSoftness !== undefined) {
+        target.shadowSoftness = Math.max(0, Math.min(1, Number(patch.shadowSoftness) || 0));
+      }
       for (const key of ['direction', 'position', 'target']) {
         if (Array.isArray(patch[key])) target[key] = patch[key].slice(0, 3).map(Number);
       }
@@ -28622,6 +28645,7 @@ window.__scene3d = {
         range: light.range,
         cosOuter: light.cosOuter,
         cosInner: light.cosInner,
+        shadowSoftness: light.shadowSoftness,
       })),
     };
   },
@@ -29705,6 +29729,21 @@ lightConeInput?.addEventListener('change', () => {
 });
 lightPenumbraInput?.addEventListener('change', () => {
   applyLightPatch({ penumbra: Number(lightPenumbraInput.value) }, { commit: true });
+});
+lightSoftnessRange?.addEventListener('input', () => {
+  if (lightSoftnessInput) lightSoftnessInput.value = lightSoftnessRange.value;
+  applyLightPatch({ shadowSoftness: clamp(Number(lightSoftnessRange.value) || 0, 0, 100) / 100 });
+});
+lightSoftnessRange?.addEventListener('change', () => {
+  applyLightPatch(
+    { shadowSoftness: clamp(Number(lightSoftnessRange.value) || 0, 0, 100) / 100 },
+    { commit: true },
+  );
+});
+lightSoftnessInput?.addEventListener('change', () => {
+  const percent = clamp(Number(lightSoftnessInput.value) || 0, 0, 100);
+  if (lightSoftnessRange) lightSoftnessRange.value = String(Math.round(percent));
+  applyLightPatch({ shadowSoftness: percent / 100 }, { commit: true });
 });
 lightEnabledInput?.addEventListener('change', () => {
   applyLightPatch({ enabled: lightEnabledInput.checked }, { commit: true });

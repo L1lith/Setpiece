@@ -28,7 +28,9 @@ the scene document (`world` in `scene.json`, normalized by
   HDRI light strength, Emitter strength, and a list of world lights. Add
   Directional, Point or Spot lights from the panel; each card edits enabled,
   name, type, colour, intensity, direction (`x/y/z` for directional and spot),
-  position, target, range, cone angle and softness. Up to eight world + emitter
+  position, target, range, cone angle, cone edge fade and **Shadow %** (shadow
+  edge softness, 0% hard to 100% soft; stored as `shadowSoftness` 0..1,
+  default 0.35). Up to eight world + emitter
   lights are packed into the shared uniform block. `window.__scene3d`
   exposes `worldState()`, `loadWorldHdriFromUrl()`, `setWorldLighting()`,
   `addWorldLight()`, `updateWorldLight()`, `removeWorldLight()` and
@@ -44,7 +46,9 @@ shines, exactly like a camera object's forward; new lights are aimed at the
 scene centre with `lightAimMatrix`, and Rotation, G/R modal transforms or
 `window.__scene3d.updateLight(id, { position, rotation, target })` control the
 direction. The inspector edits Type, Color (swatch + hex), Brightness
-(`intensity`), Range for point/spot, Cone angle/penumbra for spot and Enabled;
+(`intensity`), Range for point/spot, Cone angle/penumbra for spot, **Softness**
+(shadow edge, slider + number 0-100% mapped to `shadowSoftness` 0..1, default
+0.35; 0% hard, 100% soft) and Enabled;
 Scale/Opacity/Priority/Face-camera rows are hidden for lights. Placing a light
 turns the Lighting master switch on so Rendered mode immediately shows it.
 
@@ -128,19 +132,26 @@ WebGL2 vertex/fragment shaders, the material graph compiler and export:
   exports build world-space occluder quads from flat SVG/raster/shape document
   rectangles and from every face of cube/extrusion `object.faces` (including
   faces culled from the camera, which still block light). Each contributing
-  light runs a two-sided ray/parallelogram test; a blocked light contributes no
-  diffuse or specular, while ambient and HDRI environment light remain. A
-  receiver skips its own quad id so a plane never self-shadows, but other faces
-  of a closed cube/extrusion still occlude it. The ray origin steps toward the
-  light by a length-scaled bias. The legacy raster cache key includes the
-  shadow quad signature, so moving/hiding an occluder invalidates cached
-  receiver canvases. The attached jail-cell scene (not committed) uses
-  intersecting planes, which always take the CPU fallback, so its bed casts a
-  visible shadow on the floor in camera/orbit Rendered views and CPU exports.
-  Volumetric voxel shadows remain the separate ray-tracing pass; planar shadow
-  casters use the full document rectangle rather than an SVG alpha mask; the
-  retained WebGL2 vertex-lit shader and runtime backend still have no shadow
-  map.
+  light runs a two-sided ray/parallelogram test. `shadowSoftness` (0..1,
+  default 0.35) sweeps a cone with angular radius up to 25 degrees at the
+  occluder plane and evaluates how much of the light disk lies inside the
+  quad's two edge slabs using the exact circular-segment CDF, giving a
+  deterministic, noise-free penumbra that contact-hardens with occluder
+  distance; 0 reproduces the crisp hard ray test. A partly blocked light scales
+  its diffuse and specular contribution by the visible fraction, while ambient
+  and HDRI environment light remain. A receiver skips its own quad id so a
+  plane never self-shadows, but other faces of a closed cube/extrusion still
+  occlude it. The ray origin steps toward the light by a length-scaled bias.
+  The legacy raster cache key includes the shadow quad signature and each
+  light's `shadowSoftness`, so moving/hiding an occluder or dragging the
+  Softness control invalidates cached receiver canvases. The attached jail-cell
+  scene (not committed) uses intersecting planes, which always take the CPU
+  fallback, so its bed casts a soft gradient shadow on the floor in
+  camera/orbit Rendered views and CPU exports; setting both lights to 0% makes
+  the edge hard again. Volumetric voxel shadows remain the separate ray-tracing
+  pass; planar shadow casters use the full document rectangle rather than an
+  SVG alpha mask; the retained WebGL2 vertex-lit shader and runtime backend
+  still have no shadow map.
 - Lighting math uses a gamma-2 approximation (`c*c` decode, `sqrt` encode)
   consistently in CPU and GPU. Exact sRGB `pow` per channel measured 26 FPS on
   SwiftShader; sqrt/c*c keeps lit retained frames at 59-60 FPS and makes CPU

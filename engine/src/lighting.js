@@ -10,7 +10,7 @@
 // `shadows.js`; the retained GLSL lighting block stays vertex-lit/unshadowed.
 
 import { evaluateIrradianceSH } from './hdr.js';
-import { lightVisibility } from './shadows.js';
+import { DEFAULT_SHADOW_SOFTNESS, lightVisibility } from './shadows.js';
 
 export const MAX_LIGHTS = 8;
 export const DEFAULT_LIGHT_DIRECTION = [0.45, 0.82, 0.36];
@@ -118,6 +118,7 @@ export function normalizeWorldLight(light = {}, index = 0) {
     range: Math.max(1, finite(light.range, 500)),
     coneAngle,
     penumbra,
+    shadowSoftness: clamp(finite(light.shadowSoftness, DEFAULT_SHADOW_SOFTNESS), 0, 1),
   };
 }
 
@@ -173,6 +174,7 @@ export function prepareLighting(world = {}, environment = null, options = {}) {
       range: Math.max(1, finite(emitter.range, 500)),
       cosOuter: -1,
       cosInner: -1,
+      shadowSoftness: DEFAULT_SHADOW_SOFTNESS,
       source: emitter.source || 'emitter',
     });
   }
@@ -196,12 +198,14 @@ import { environmentIrradianceSH } from './hdr.js';
 
 function prepareLight(light) {
   const color = hexToLinearRgb(light.color, [1, 1, 1]).map((channel) => channel * light.intensity);
+  const shadowSoftness = clamp(finite(light.shadowSoftness, DEFAULT_SHADOW_SOFTNESS), 0, 1);
   if (light.kind === 'directional') {
     return {
       kind: 'directional', type: 0, color,
       position: [0, 0, 0],
       direction: light.direction,
       range: 0, cosOuter: -1, cosInner: -1,
+      shadowSoftness,
       source: 'world',
     };
   }
@@ -224,6 +228,7 @@ function prepareLight(light) {
     range: light.range,
     cosOuter: Math.cos(outer),
     cosInner: Math.cos(inner),
+    shadowSoftness,
     source: 'world',
   };
 }

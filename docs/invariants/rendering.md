@@ -525,12 +525,12 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      The attached jail-cell project (not committed) has intersecting planes,
      so it always uses the CPU fallback; its bed casts a visible dark shadow
      strip on the floor in camera/orbit Rendered views and exports. Measured:
-     `tools/shadow-check.mjs` (16 assertions) runs unit oracle checks (point
+     `tools/shadow-check.mjs` (initially 16 assertions; extended to 25 by invariant 269) runs unit oracle checks (point
      factor 2.481 lit -> 0.100 ambient shadow; directional offset shadow 0.100
      vs clear 2.071; spot shadow 0.100, lit 1.729, cone miss 0.100; flipped quad 0.100; self
      receiver 2.481) and a 480x360 synthetic CPU export (point shadow luma 58.0
-     vs lit 215.4 vs blocker 226.8; hiding the blocker 58.0 -> 225.0; light
-     object spot/point shadows 58.0 vs 215.4; unlit equal 150.7; raster 14.1 ms /
+     vs lit 204.3 vs blocker 226.8; hiding the blocker 58.0 -> 225.0; light
+     object spot/point shadows 58.0 vs 204.3; unlit equal 150.7; raster 14.1 ms /
      composite 2.5 ms) plus live viewport cache invalidation (floor 58.0 vs
      blocker 226.9, hidden 225.0, restored 58.0). The 952x714 jail-cell CPU
      probe measured 548.8 ms with shadows vs 552.0 ms before (SwiftShader CPU
@@ -540,3 +540,41 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      Limitations: retained WebGL2 vertex-lit/runtime have no shadow map,
      planar occluders use the full document rectangle (no SVG alpha mask), and
      voxels keep their own ray-tracing shadow pass.
+
+269. **Shadow softness is a per-light authored control with an analytic,
+     noise-free penumbra.** Each world light and light object carries
+     `shadowSoftness` 0..1 (default 0.35; normalized/clamped by
+     `engine/src/lighting.js`, `engine/src/light-objects.js` and
+     `engine/src/scene-schema.js`, serialized in `scene.json` and project
+     bundles). `engine/src/shadows.js` maps it to a cone of angular radius up to
+     `MAX_SHADOW_SOFTNESS_ANGLE = 25` degrees; at each occluder plane the cone's
+     disk radius is `t * tan(angle) / max(0.2, incidence)`, and the visible
+     fraction is the area of that disk inside the quad's two edge slabs
+     (`diskHalfPlaneFraction` circular-segment CDF per axis, multiplied). Full
+     umbra deep inside, full light outside the tangent cone, smooth fades with
+     zero slope at the tangent ends, and contact hardening because the cone
+     radius grows with occluder distance. Softness 0 takes the exact crisp
+     ray/quad path; partial visibility scales direct diffuse/specular while
+     ambient and environment SH remain. No random sampling is used, so there is
+     no grain or flicker, and the cost is one plane intersection plus a few
+     trig calls per near-edge occluder. UI: the light-object inspector has a
+     **Softness** slider + number field (0-100%, mirrors each other, writes
+     `shadowSoftness / 100`; the existing spot penumbra input remains "Cone edge
+     fade"); each world light card has **Shadow %** (default 35, stores 0..1);
+     `addLight/updateLight/lightObjects` and
+     `addWorldLight/updateWorldLight/lightingFrame` expose `shadowSoftness`.
+     `lightingCacheKey` includes the rounded softness so cached legacy rasters
+     refresh when the slider moves. Measured: `tools/shadow-check.mjs` 25
+     assertions (hard shadow unit 0.100/1.984 inside/outside; softness 0.8
+     1.001/1.120; softness 1 monotonic umbra-to-lit ramp; prepared default
+     0.35; viewport hard edge luma 113.3/223.8 vs softness 100 gradient
+     169.4/176.3; inspector default 35, slider ->100 mirrors number and writes
+     1; world card 35 ->85 stores 0.85 and prepared light 0.85),
+     `tools/light-object-check.mjs` 54 assertions (default/clamp/round-trip and
+     inspector slider/number edits to 0.7), and all lighting/shadow regressions
+     passing; screenshots `out/shadow-check/softness-inspector.png` and
+     `out/shadow-check/softness-controls.png`. The
+     attached jail-cell scene now renders its bed shadow with a soft gradient
+     by default (0% on both lights returns the hard edge); retained
+     WebGL2/runtime still ignore `shadowSoftness` because they have no shadow
+     map.

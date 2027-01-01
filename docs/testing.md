@@ -440,15 +440,22 @@ interpretable.
   light behind; 0 changed pixels), CPU compositor parity (248.0/55.7 vs
   239.4/55.7), and writes `out/two-sided-light-check/two-sided-light.png`.
 
-- Direct-light shadow checks: `node tools/shadow-check.mjs` (16 assertions)
+- Direct-light shadow checks: `node tools/shadow-check.mjs` (25 assertions)
   covers the shared oracle for point/directional/spot shadows, ambient survival,
-  self-receiver skip, two-sided occluders, and query-side cone misses; a
-  synthetic CPU-fallback rendered export with point and light-object spot/point
-  shadows (shadow luma 58.0 vs lit 215.4, blocker 226.8; hiding blocker 225.0;
-  unlit equality 150.7); and live viewport cache invalidation when hiding and
-  restoring the blocker (58.0 -> 225.0 -> 58.0). Screenshots:
+  self-receiver skip, two-sided occluders, query-side cone misses, and analytic
+  soft penumbra gradients (hard inside/outside 0.100/1.984, softness 0.8
+  inside/outside 1.001/1.120 and monotonic ramp; prepared default softness
+  0.35). A synthetic CPU-fallback rendered export covers point and light-object
+  spot/point shadows (shadow luma 58.0 vs lit 204.3, blocker 226.8; hiding
+  blocker 225.0; unlit equality 150.7) and live viewport cache invalidation
+  when hiding and restoring the blocker (58.0 -> 225.0 -> 58.0). Softness
+  controls are exercised end to end: inspector default 35%, slider 0 -> 100
+  mirrors the number field and writes `shadowSoftness` 1, hard edge 113.3/223.8
+  becomes gradient 169.4/176.3, and the world card Shadow % 35 -> 85 stores
+  0.85 and feeds prepared lighting. Screenshots:
   `out/shadow-check/point-shadow.png`, `no-blocker.png`,
-  `spot-light-object.png`, `point-light-object.png` and `viewport-shadow.png`.
+  `spot-light-object.png`, `point-light-object.png`, `viewport-shadow.png`,
+  `softness-inspector.png` and `softness-controls.png`.
 
 - Plane clipping checks: `node tools/plane-clipping-check.mjs` (8 assertions)
   covers parallel-plane ordering and near-plane culling in both retained WebGL2
@@ -502,11 +509,12 @@ interpretable.
   the loose object, and nested-group Ungroup promoting direct children one level.
   Screenshots: `out/group-menu-check/object-make-group.png` and `group-menu.png`.
 
-- Light object checks: `node tools/light-object-check.mjs` (53 assertions)
-  covers light normalization/clamping, camera-style aim and directional
+- Light object checks: `node tools/light-object-check.mjs` (54 assertions)
+  covers light normalization/clamping (including default/clamped shadow
+  softness 0.35), camera-style aim and directional
   conventions, colour/brightness interpolation, `prepareLighting` integration,
   scene schema and project-bundle round-trips, the **+ Light** button and
-  inspector controls (type/color/brightness/range/cone/penumbra/enabled),
+  inspector controls (type/color/brightness/range/cone/penumbra/softness/enabled),
   automatic type-based naming (Spot Light / Point Light / Sun Light, numbering,
   custom-name override via renameObject/updateLight and `lightAutoName`
   persistence), light gizmo overlay and viewport picking, rendered pixel

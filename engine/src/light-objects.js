@@ -6,6 +6,8 @@
 // object uses) points where the light shines. Colour/intensity/position tracks
 // come from the object's animation clip just like transform tracks.
 
+import { DEFAULT_SHADOW_SOFTNESS } from './shadows.js';
+
 export const LIGHT_OBJECT_TYPES = ['point', 'spot', 'directional'];
 export const LIGHT_OBJECT_DEFAULT_TYPE = 'spot';
 export const LIGHT_OBJECT_DEFAULT_COLOR = '#ffffff';
@@ -13,6 +15,7 @@ export const LIGHT_OBJECT_DEFAULT_INTENSITY = 2;
 export const LIGHT_OBJECT_DEFAULT_RANGE = 600;
 export const LIGHT_OBJECT_DEFAULT_CONE_ANGLE = 35;
 export const LIGHT_OBJECT_DEFAULT_PENUMBRA = 0.45;
+export const LIGHT_OBJECT_DEFAULT_SHADOW_SOFTNESS = DEFAULT_SHADOW_SOFTNESS;
 
 const finite = (value, fallback) => {
   const number = Number(value);
@@ -63,6 +66,7 @@ export function defaultLightObjectLight(type = LIGHT_OBJECT_DEFAULT_TYPE) {
     range: LIGHT_OBJECT_DEFAULT_RANGE,
     coneAngle: LIGHT_OBJECT_DEFAULT_CONE_ANGLE,
     penumbra: LIGHT_OBJECT_DEFAULT_PENUMBRA,
+    shadowSoftness: LIGHT_OBJECT_DEFAULT_SHADOW_SOFTNESS,
     enabled: true,
   };
 }
@@ -80,6 +84,7 @@ export function normalizeLightObjectLight(source = {}, fallback = null) {
     range: Math.max(1, finite(input.range, base.range)),
     coneAngle: clamp(finite(input.coneAngle, base.coneAngle), 1, 89),
     penumbra: clamp(finite(input.penumbra, base.penumbra), 0, 1),
+    shadowSoftness: clamp(finite(input.shadowSoftness, base.shadowSoftness), 0, 1),
     enabled: input.enabled !== false,
   };
 }
@@ -164,6 +169,7 @@ export function lightObjectSpec(lightObject, matrix = null, tracks = null) {
     range: settings.range,
     coneAngle: settings.coneAngle,
     penumbra: settings.penumbra,
+    shadowSoftness: settings.shadowSoftness,
     forward,
     source: 'scene',
   };

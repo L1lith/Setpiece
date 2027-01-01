@@ -6,10 +6,22 @@
 // plane, a cube face or an extrusion wall face); the ray test is exact and
 // two-sided, matching the two-sided planar artwork lighting model.
 //
+// Each light can soften its shadow with `shadowSoftness` in 0..1: rays from a
+// surface point sweep a cone whose angular radius scales up to
+// MAX_SHADOW_SOFTNESS_ANGLE degrees. Instead of noisy multi-sampling, each
+// occluder quad is intersected analytically with the light cone at the center
+// ray's hit plane; the fraction of the cone's disk inside the quad's two edge
+// slabs gives a smooth, deterministic penumbra (full umbra deep inside, full
+// light outside the tangent cone, and contact-hardening with distance).
+//
 // The retained WebGL2 vertex-lit path has no shadow map yet (see invariant
 // 181); the CPU/legacy compositor and CPU exports use this module.
 
 const EPSILON = 1e-9;
+
+export const DEFAULT_SHADOW_SOFTNESS = 0.35;
+export const MAX_SHADOW_SOFTNESS_ANGLE = 25; // degrees at shadowSoftness = 1
+const DEG_TO_RAD = Math.PI / 180;
 
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 
@@ -18,6 +30,21 @@ const cross = (a, b) => [
   a[2] * b[0] - a[0] * b[2],
   a[0] * b[1] - a[1] * b[0],
 ];
+
+const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+
+/**
+ * Fraction of a disk of `radius` on the inside side of a half-plane whose
+ * boundary is `distance` from the disk centre (positive = centre inside).
+ * This is the exact circular-segment CDF: 0 at or beyond `-radius`, 0.5 at
+ * the edge, 1 at or beyond `+radius`, with zero slope at both tangent ends so
+ * the penumbra fades smoothly instead of showing a hard band.
+ */
+function diskHalfPlaneFraction(distance, radius) {
+  if (!(radius > 1e-6)) return distance >= 0 ? 1 : 0;
+  const x = clamp(distance / radius, -1, 1);
+  return 0.5 + (x * Math.sqrt(Math.max(0, 1 - x * x)) + Math.asin(x)) / Math.PI;
+}
 
 /**
  * Four world-space corners of an entry's local rectangle `[0, width] x
@@ -62,8 +89,11 @@ export function buildShadowContext(quads = []) {
       u,
       v,
       normal,
+      normalLength: Math.sqrt(dot(normal, normal)),
       uu,
       vv,
+      lenU: Math.sqrt(uu),
+      lenV: Math.sqrt(vv),
       alphaTest: typeof quad.alphaTest === 'function' ? quad.alphaTest : null,
     });
   }
@@ -74,9 +104,11 @@ export function buildShadowContext(quads = []) {
 }
 
 /**
- * Visibility (1 = lit, 0 = occluded) of one light at a surface point.
- * `light` is a prepared lighting entry (direction points surface -> light for
- * directional lights; position is the source for point/spot lights).
+ * Visibility (1 = lit, 0 = fully occluded, fractional in a soft penumbra) of
+ * one light at a surface point. `light` is a prepared lighting entry (direction
+ * points surface -> light for directional lights; position is the source for
+ * point/spot lights). `light.shadowSoftness` 0 gives crisp hard shadows; 1
+ * spreads the penumbra to MAX_SHADOW_SOFTNESS_ANGLE degrees.
  */
 export function lightVisibility({ shadows, worldPos, light, receiverId = null }) {
   const occluders = shadows?.occluders;
@@ -107,6 +139,12 @@ export function lightVisibility({ shadows, worldPos, light, receiverId = null })
   ];
   const limit = Number.isFinite(maxDistance) ? maxDistance - bias : Infinity;
   const receiver = receiverId == null ? '' : String(receiverId);
+  const softness = clamp(Number(light.shadowSoftness ?? 0), 0, 1);
+  const soft = softness > 1e-4;
+  const softAngleTan = soft
+    ? Math.tan(softness * MAX_SHADOW_SOFTNESS_ANGLE * DEG_TO_RAD)
+    : 0;
+  let occlusion = 0;
   for (const occluder of occluders) {
     if (receiver && occluder.id === receiver) continue;
     const normal = occluder.normal;
@@ -125,11 +163,40 @@ export function lightVisibility({ shadows, worldPos, light, receiverId = null })
       origin[2] + direction[2] * t - occluder.p0[2],
     ];
     const u = dot(hit, occluder.u) / occluder.uu;
-    if (u < 0 || u > 1) continue;
     const v = dot(hit, occluder.v) / occluder.vv;
-    if (v < 0 || v > 1) continue;
+    if (!soft) {
+      if (u < 0 || u > 1 || v < 0 || v > 1) continue;
+      if (occluder.alphaTest && !occluder.alphaTest(u, v)) continue;
+      return 0;
+    }
+    // Cone cross-section radius at the occluder plane, stretched when the
+    // occluder is tilted relative to the light ray (grazing planes get a
+    // wider penumbra, matching their longer ray thickness).
+    const incidence = Math.abs(denominator) / (occluder.normalLength || 1);
+    const radius = (t * softAngleTan) / Math.max(0.2, incidence);
+    const dU0 = u * occluder.lenU;
+    const dU1 = (1 - u) * occluder.lenU;
+    const dV0 = v * occluder.lenV;
+    const dV1 = (1 - v) * occluder.lenV;
+    // Outside the cone along one axis -> this quad cannot cover any part of
+    // the light disk; skip the trig.
+    if (dU0 < -radius || dU1 < -radius || dV0 < -radius || dV1 < -radius) continue;
     if (occluder.alphaTest && !occluder.alphaTest(u, v)) continue;
-    return 0;
+    const fu = clamp(
+      diskHalfPlaneFraction(dU0, radius) + diskHalfPlaneFraction(dU1, radius) - 1,
+      0, 1,
+    );
+    if (fu <= 0) continue;
+    const fv = clamp(
+      diskHalfPlaneFraction(dV0, radius) + diskHalfPlaneFraction(dV1, radius) - 1,
+      0, 1,
+    );
+    if (fv <= 0) continue;
+    const coverage = clamp(fu * fv, 0, 1);
+    if (coverage > occlusion) {
+      occlusion = coverage;
+      if (occlusion >= 0.999) return 0;
+    }
   }
-  return 1;
+  return 1 - occlusion;
 }

@@ -119,6 +119,42 @@ const patchLuma = (image, cx, cy, radius = 2) => {
   }]);
   const flippedShadow = evaluateLightingFactor({ ...surface, shadows: flipped, receiverId: 'floor' });
   check(flippedShadow[0] < 0.2, `planar shadow casters block light from either face (${flippedShadow[0].toFixed(3)})`);
+
+  const softLighting = (shadowSoftness) => prepareLighting({
+    lighting: {
+      enabled: true, ambientIntensity: 0.1,
+      lights: [{
+        kind: 'point', color: '#ffffff', intensity: 2, range: 1000,
+        position: [0, 220, 0], shadowSoftness,
+      }],
+    },
+  }, null, {});
+  const factorAt = (lighting, z) => evaluateLightingFactor({
+    normal: [0, 1, 0], viewDir: [0, 1, 0], worldPos: [0, 0, z],
+    lighting, shadows, receiverId: 'floor',
+  })[0];
+  const hardLighting = softLighting(0);
+  const soft = softLighting(0.8);
+  const hardInside = factorAt(hardLighting, -98);
+  const hardOutside = factorAt(hardLighting, -106);
+  const softInside = factorAt(soft, -98);
+  const softOutside = factorAt(soft, -106);
+  check(hardInside < 0.2 && hardOutside > 1.5,
+    `hard shadow keeps a crisp edge (inside ${hardInside.toFixed(3)}, outside ${hardOutside.toFixed(3)})`);
+  check(softInside > hardInside + 0.2 && softInside < hardOutside - 0.2
+    && softOutside > hardInside + 0.2 && softOutside < hardOutside - 0.05
+    && softOutside > softInside,
+  `soft shadow blends the same edge into a gradient (inside ${softInside.toFixed(3)}, outside ${softOutside.toFixed(3)})`);
+  const ultra = softLighting(1);
+  check(factorAt(ultra, -40) < factorAt(ultra, -90)
+    && factorAt(ultra, -90) < factorAt(ultra, -110)
+    && factorAt(softLighting(0.8), -40) < factorAt(softLighting(0.8), -106),
+  'soft penumbra ramps monotonically from umbra toward the lit side');
+  const defaultsPrepared = prepareLighting({
+    lighting: { enabled: true, lights: [{ kind: 'point', position: [0, 50, 0] }] },
+  }, null, {});
+  check(Math.abs((defaultsPrepared.lights[0]?.shadowSoftness ?? -1) - 0.35) < 1e-9,
+    `prepared lights default to 35% shadow softness (${defaultsPrepared.lights[0]?.shadowSoftness})`);
 }
 
 // --- Rendered export and live viewport checks ------------------------------
@@ -338,6 +374,75 @@ try {
     `live viewport drops the shadow when the blocker is hidden (${viewportShadowBefore?.toFixed(1)} -> ${viewportShadowHidden?.toFixed(1)})`);
   check(viewportShadowRestored != null && viewportShadowRestored < viewportShadowHidden - 60,
     `live viewport restores the cached floor shadow when the blocker returns (${viewportShadowHidden?.toFixed(1)} -> ${viewportShadowRestored?.toFixed(1)})`);
+
+  // Shadow softness controls: the selected light's inspector slider/number and
+  // the World panel card both edit the authored light and change the rendered
+  // penumbra gradient around the hard shadow edge.
+  const setInput = async (selector, value, eventName = 'change') => {
+    await page.$eval(selector, (element, next, eventType) => {
+      if (element.type === 'checkbox') element.checked = Boolean(next);
+      else element.value = String(next);
+      element.dispatchEvent(new Event(eventType, { bubbles: true }));
+    }, value, eventName);
+    await wait(180);
+  };
+  const inspectorDefault = await page.evaluate(() => ({
+    value: document.getElementById('light-softness').value,
+    slider: document.getElementById('light-softness-range').value,
+    hidden: document.getElementById('light-softness-row').hidden,
+    label: document.querySelector('#light-softness-row span')?.textContent || '',
+  }));
+  check(!inspectorDefault.hidden && inspectorDefault.value === '35' && inspectorDefault.slider === '35'
+    && inspectorDefault.label === 'Softness',
+  `light inspector exposes the default 35% Softness control (${JSON.stringify(inspectorDefault)})`);
+  await setInput('#light-softness', '0');
+  const hardInsideLuma = await viewportSample([0, 0, -98]);
+  const hardOutsideLuma = await viewportSample([0, 0, -106]);
+  await setInput('#light-softness-range', '100', 'input');
+  const sliderMirror = await page.evaluate(() => ({
+    number: document.getElementById('light-softness').value,
+    authored: window.__scene3d.lightObjects().find((light) => light.type === 'point')?.shadowSoftness,
+  }));
+  check(sliderMirror.number === '100' && Math.abs((sliderMirror.authored ?? -1) - 1) < 1e-6,
+    `dragging the Softness slider mirrors the number field and writes shadowSoftness 1 (${JSON.stringify(sliderMirror)})`);
+  const softInsideLuma = await viewportSample([0, 0, -98]);
+  const softOutsideLuma = await viewportSample([0, 0, -106]);
+  check(hardInsideLuma != null && hardOutsideLuma != null
+    && hardInsideLuma < hardOutsideLuma - 60,
+  `softness 0 keeps a hard shadow edge (inside ${hardInsideLuma?.toFixed(1)}, outside ${hardOutsideLuma?.toFixed(1)})`);
+  check(softInsideLuma != null && softOutsideLuma != null
+    && softInsideLuma > hardInsideLuma + 20 && softInsideLuma < hardOutsideLuma - 10
+    && softOutsideLuma > hardInsideLuma + 20 && softOutsideLuma < hardOutsideLuma - 5
+    && softOutsideLuma > softInsideLuma,
+  `softness 100 turns the edge into a gradient (inside ${softInsideLuma?.toFixed(1)}, outside ${softOutsideLuma?.toFixed(1)}, hard ${hardInsideLuma?.toFixed(1)}/${hardOutsideLuma?.toFixed(1)})`);
+  await page.screenshot({ path: join(OUT, 'softness-inspector.png'), timeout: 30_000 });
+
+  const worldCard = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    ed.addWorldLight('directional', { name: 'Softness probe', intensity: 0.5 });
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    const card = document.querySelector('.world-light-card');
+    const input = card?.querySelector('[data-world-field="shadowSoftness"]');
+    const before = input?.value ?? null;
+    if (input) {
+      input.value = '85';
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    const stored = ed.worldState().settings.lighting.lights.find((light) => light.name === 'Softness probe');
+    const frame = ed.lightingFrame().lights.find((light) => light.kind === 'directional');
+    return { before, after: input?.value, stored: stored?.shadowSoftness, frame: frame?.shadowSoftness };
+  });
+  await page.evaluate(() => {
+    document.getElementById('world-open')?.click();
+    document.querySelector('.world-light-card')?.scrollIntoView({ block: 'center' });
+  });
+  await wait(200);
+  await page.screenshot({ path: join(OUT, 'softness-controls.png'), timeout: 30_000 });
+  check(worldCard.before === '35' && worldCard.after === '85'
+    && Math.abs((worldCard.stored ?? -1) - 0.85) < 1e-6
+    && Math.abs((worldCard.frame ?? -1) - 0.85) < 1e-6,
+  `world light card exposes Shadow % and feeds prepared lighting (${JSON.stringify(worldCard)})`);
 } catch (error) {
   errors.push(String(error?.stack || error));
 } finally {
