@@ -1571,7 +1571,7 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      shape in the block colour, a mode abbreviation (`PLACE`/`ERASE`/`PAINT`/
      `APPLY`/`SMTH`/`SHAPE`), size badge (`rN` or `box`/`sph`/`cyl`/`line`), a
      block chip and a mask badge (green border Only replace, red Do not
-     replace) with masked block/Air chips; clicking or pressing 1-9 restores
+     replace) with masked block/Air chips; clicking or pressing Alt+1-9 restores
      the setup, the matching configuration outlines the slot, and × removes
      it; Save disables outside Brush/Shapes. `tools/voxel-edit-check.mjs`
      (344 assertions) covers mask normalization/semantics for
@@ -1606,3 +1606,22 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      anchor and preview, completing the expected box through the orbited view,
      Shift-add completion, Escape cancel, and switching back to Drag box; the
      pending-box screenshot is `out/voxel-edit-check/select-corners.png`.
+
+257. **Brush modes have direct 1-5 hotkeys plus B / Shift+B cycling, and hotbar
+     slots moved to Alt+1-9.** While the Brush tool is active, plain `1`–`5`
+     (Digit or Numpad) select Place, Erase, Paint, Apply block (reshape) and
+     Smooth in the same order as the Mode select options; `B` cycles forward
+     through that order and `Shift+B` cycles backward, wrapping, while `B` from
+     another tool switches to Brush without changing the mode. The Mode label
+     and select carry tooltips listing the keys and the brush panel hint
+     mentions 1-5 / B / Shift+B. Because plain digits are now Brush modes,
+     hotbar slot shortcuts are `Alt+1`–`Alt+9` (Digit/Numpad codes, slot titles
+     show `Alt+N`); plain digits never fire a hotbar setup while brushing, so
+     Alt+1 restores the saved setup and a following plain 2 only changes the
+     mode. Keys avoid the Voxel Flight bindings (WASD/QE/Space/Shift/C) and
+     X/Y/Z mirror. `voxel-edit-check` (359 assertions) covers direct 1-5 mode
+     selection and Mode select/HUD sync, plain 1 not firing the hotbar, B
+     forward/Shift+B backward wrap order, B switching from Select to Brush,
+     Alt+1 applying the hotbar setup, and plain digits changing only the mode
+     afterward; the brush panel screenshot is
+     `out/voxel-edit-check/brush-hotkeys.png`.

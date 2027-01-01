@@ -3443,8 +3443,8 @@
             </select>
           </div>
         </div>
-        <div class="voxel-field"><span>Mode</span>
-          <select id="voxel-brush-mode">
+        <div class="voxel-field"><span title="Hotkeys: 1 Place, 2 Erase, 3 Paint, 4 Apply block, 5 Smooth; B cycles, Shift+B reverses">Mode</span>
+          <select id="voxel-brush-mode" title="Brush mode hotkeys: 1 Place · 2 Erase · 3 Paint · 4 Apply block · 5 Smooth · B cycles · Shift+B reverses">
             <option value="place">Place</option>
             <option value="erase">Erase</option>
             <option value="paint">Paint</option>
@@ -3489,7 +3489,7 @@
         <div class="voxel-field" id="voxel-brush-axis-row" hidden><span>Axis</span>
           <select id="voxel-brush-axis"><option value="y">Y</option><option value="x">X</option><option value="z">Z</option></select>
         </div>
-        <div class="voxel-hint">Speed sets how fast Automatic pours while held still; moving places on every new face immediately. Only while moving ignores Speed; Single stamps once per click. Cube at size 0 is a single cell. Ignore delays retargeting cells placed by the current stroke (0 disables). Shift erases. Right-drag orbits.</div>
+        <div class="voxel-hint">Speed sets how fast Automatic pours while held still; moving places on every new face immediately. Only while moving ignores Speed; Single stamps once per click. Cube at size 0 is a single cell. Ignore delays retargeting cells placed by the current stroke (0 disables). Shift erases. Press 1-5 to swap modes (Place, Erase, Paint, Apply, Smooth); B cycles, Shift+B reverses. Right-drag orbits.</div>
       </div>
 
       <div class="voxel-tool-panel" data-voxel-panel="shape" hidden>
@@ -3673,7 +3673,7 @@
       <div class="voxel-info" id="voxel-pack-license"></div>
     </div>
 
-    <div class="voxel-hotbar" id="voxel-hotbar" role="toolbar" aria-label="Saved brush and shape setups">
+    <div class="voxel-hotbar" id="voxel-hotbar" role="toolbar" aria-label="Saved brush and shape setups (Alt+1-9 swaps)" title="Hotbar setups: Alt+1-9 swaps, or click a slot">
       <div class="voxel-hotbar-slots" id="voxel-hotbar-slots"></div>
       <button type="button" id="voxel-hotbar-save" class="voxel-hotbar-save" title="Save the current brush or shape setup, block and mask to the hotbar">+ Save</button>
     </div>

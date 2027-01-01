@@ -3690,7 +3690,9 @@ try {
   `clicking a hotbar slot restores its brush settings, block and mask (${JSON.stringify(appliedBrush)})`);
 
   await page.evaluate(() => document.activeElement?.blur?.());
-  await page.keyboard.press('2');
+  await page.keyboard.down('Alt');
+  await page.keyboard.press('Digit2');
+  await page.keyboard.up('Alt');
   await new Promise((resolve) => setTimeout(resolve, 300));
   const appliedShape = await page.evaluate(() => {
     const st = window.__scene3d.voxelStudioState();
@@ -3708,7 +3710,7 @@ try {
     && appliedShape.block === '#0000ff' && appliedShape.blockShape === 'slab'
     && appliedShape.mask.mode === 'only' && appliedShape.mask.blocks.join('|') === 'air'
     && appliedShape.selected.join('|') === 'false|true',
-  `number keys swap hotbar setups and the active slot tracks the restored configuration (${JSON.stringify(appliedShape)})`);
+  `Alt+number keys swap hotbar setups and the active slot tracks the restored configuration (${JSON.stringify(appliedShape)})`);
 
   const persistedHotbar = await page.evaluate(() => {
     const raws = JSON.parse(localStorage.getItem('setpiece-voxel-hotbar-v1') || '[]');
@@ -3902,6 +3904,86 @@ try {
   const backToDrag = await selectModeState();
   check(backToDrag.mode === 'box' && backToDrag.activeButtons.box && !backToDrag.activeButtons.corners,
     `switching back to Drag box restores the drag-select mode (${JSON.stringify(backToDrag.activeButtons)})`);
+
+  // Brush mode hotkeys: 1-5 direct, B cycle / Shift+B reverse, Alt+1-9 hotbar.
+  await page.evaluate(() => {
+    const ed = window.__scene3d;
+    ed.voxelStudioSetTool('brush');
+    ed.voxelStudioSetOptions({ brushMode: 'place', brushShape: 'cube', brushRadius: 0, brushPlacement: 'auto' });
+    document.activeElement?.blur?.();
+  });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const brushHotkeyUi = await page.evaluate(() => ({
+    title: document.getElementById('voxel-brush-mode')?.title || '',
+    hint: document.querySelector('[data-voxel-panel="brush"] .voxel-hint')?.textContent || '',
+    hotbar: window.__scene3d.voxelStudioState().hotbar.length,
+  }));
+  const brushHotkeyState = () => page.evaluate(() => {
+    const st = window.__scene3d.voxelStudioState();
+    return {
+      tool: st.tool,
+      mode: st.brush.mode,
+      shape: st.brush.shape,
+      radius: st.brush.radius,
+      select: document.getElementById('voxel-brush-mode')?.value,
+      hud: document.getElementById('voxel-hud')?.textContent || '',
+    };
+  });
+  const directModes = {};
+  for (const [key, expected] of [['2', 'erase'], ['3', 'paint'], ['4', 'reshape'], ['5', 'smooth'], ['1', 'place']]) {
+    await page.keyboard.press(key);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    directModes[expected] = await brushHotkeyState();
+  }
+  check(brushHotkeyUi.title.includes('1 Place') && brushHotkeyUi.title.includes('Apply block')
+    && brushHotkeyUi.title.includes('B cycles') && brushHotkeyUi.hint.includes('Press 1-5')
+    && Object.entries(directModes).every(([mode, got]) => got.mode === mode && got.select === mode
+      && got.tool === 'brush' && got.hud.includes(mode)),
+  `1-5 select Place/Erase/Paint/Apply/Smooth directly while Brush is active (${JSON.stringify({ ui: brushHotkeyUi, directModes })})`);
+  check(directModes.place.shape === 'cube' && directModes.place.radius === 0 && brushHotkeyUi.hotbar === 1,
+    `plain 1 changes Place mode without firing the hotbar shortcut (${JSON.stringify({ place: directModes.place, hotbar: brushHotkeyUi.hotbar })})`);
+
+  const cycleSequence = [
+    { shift: false }, { shift: false },
+    { shift: true }, { shift: true }, { shift: true },
+    { shift: false },
+  ];
+  const cycleModes = [];
+  for (const step of cycleSequence) {
+    if (step.shift) await page.keyboard.down('Shift');
+    await page.keyboard.press('b');
+    if (step.shift) await page.keyboard.up('Shift');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    cycleModes.push((await brushHotkeyState()).mode);
+  }
+  check(cycleModes.join('|') === 'erase|paint|erase|place|smooth|place',
+    `B cycles brush modes forward and Shift+B reverses with wrap (${JSON.stringify(cycleModes)})`);
+
+  await page.evaluate(() => window.__scene3d.voxelStudioSetTool('select'));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await page.keyboard.press('b');
+  await new Promise((resolve) => setTimeout(resolve, 140));
+  const brushFromOtherTool = await brushHotkeyState();
+  check(brushFromOtherTool.tool === 'brush' && brushFromOtherTool.mode === 'place',
+    `B switches from another tool to the Brush tool without changing its mode (${JSON.stringify(brushFromOtherTool)})`);
+
+  await page.evaluate(() => document.activeElement?.blur?.());
+  await page.keyboard.down('Alt');
+  await page.keyboard.press('Digit1');
+  await page.keyboard.up('Alt');
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  const altHotbar = await brushHotkeyState();
+  check(altHotbar.tool === 'brush' && altHotbar.shape === 'sphere' && altHotbar.radius === 2
+    && altHotbar.mode === 'paint',
+  `Alt+1 applies the first saved hotbar setup (${JSON.stringify(altHotbar)})`);
+  await page.keyboard.press('2');
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const afterAltDigit = await brushHotkeyState();
+  check(afterAltDigit.mode === 'erase' && afterAltDigit.shape === 'sphere' && afterAltDigit.radius === 2,
+    `plain digits change only the brush mode after a hotbar setup is applied (${JSON.stringify(afterAltDigit)})`);
+  await page.keyboard.press('3');
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  await page.screenshot({ path: join(OUT, 'brush-hotkeys.png'), timeout: 30_000 });
   await page.evaluate(() => window.__scene3d.exitVoxelStudio?.());
 
   await page.close();

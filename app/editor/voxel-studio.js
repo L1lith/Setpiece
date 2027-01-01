@@ -87,6 +87,9 @@ function asCell(cell) {
 export const BASE_STROKE_CELLS_PER_SECOND = 12;
 export const MAX_AUTO_STROKE_CELLS_PER_SECOND = 1200;
 const MAX_STROKE_SPEED = 10000;
+// Brush modes in the panel's option order; plain 1-5 select directly and B
+// cycles through them without leaving the pointer over the panel.
+const BRUSH_MODE_ORDER = ['place', 'erase', 'paint', 'reshape', 'smooth'];
 // Multi-cell Place stamps (sphere/cube radius > 0) record newly created cells
 // and hide them from target raycasts for a configurable window (default
 // 350 ms; 0 disables). The brush panel exposes this as "Ignore (ms)" and the
@@ -820,7 +823,7 @@ export function createVoxelStudio(host) {
       slot.dataset.hotbarId = preset.id;
       slot.dataset.hotbarIndex = String(index + 1);
       slot.setAttribute('aria-pressed', 'false');
-      const title = `${index + 1}. ${describeHotbarPreset(preset)}`;
+      const title = `Alt+${index + 1}. ${describeHotbarPreset(preset)}`;
       slot.title = title;
       slot.setAttribute('aria-label', title);
       slot.addEventListener('click', () => applyHotbarPreset(preset));
@@ -4821,6 +4824,27 @@ export function createVoxelStudio(host) {
     return true;
   }
 
+  function hotkeyDigit(event) {
+    const match = /^(?:Digit|Numpad)([1-9])$/.exec(String(event.code || ''));
+    if (match) return Number(match[1]);
+    return /^[1-9]$/.test(String(event.key || '')) ? Number(event.key) : 0;
+  }
+
+  function setBrushMode(mode) {
+    if (!BRUSH_MODE_ORDER.includes(mode)) return false;
+    state.brushMode = mode;
+    syncControls();
+    refreshPreview();
+    host.requestRender(1);
+    return true;
+  }
+
+  function cycleBrushMode(delta = 1) {
+    const index = Math.max(0, BRUSH_MODE_ORDER.indexOf(state.brushMode));
+    const next = (index + (delta < 0 ? -1 : 1) + BRUSH_MODE_ORDER.length) % BRUSH_MODE_ORDER.length;
+    return setBrushMode(BRUSH_MODE_ORDER[next]);
+  }
+
   function handleKeyDown(event) {
     if (!state.active) return false;
     const target = event.target;
@@ -4881,11 +4905,28 @@ export function createVoxelStudio(host) {
       }
       return false;
     }
-    if (!mod && /^[1-9]$/.test(event.key)) {
-      const preset = state.hotbar[Number(event.key) - 1];
+    if (!mod && event.altKey) {
+      const digit = hotkeyDigit(event);
+      const preset = digit ? state.hotbar[digit - 1] : null;
       if (preset) {
         event.preventDefault();
         applyHotbarPreset(preset);
+        return true;
+      }
+      return false;
+    }
+    if (!mod && !event.altKey) {
+      const digit = hotkeyDigit(event);
+      if (digit && state.tool === 'brush' && digit <= BRUSH_MODE_ORDER.length) {
+        event.preventDefault();
+        setBrushMode(BRUSH_MODE_ORDER[digit - 1]);
+        return true;
+      }
+      if (String(event.code || '').toLowerCase() === 'keyb'
+        || String(event.key || '').toLowerCase() === 'b') {
+        event.preventDefault();
+        if (state.tool !== 'brush') setTool('brush');
+        else cycleBrushMode(event.shiftKey ? -1 : 1);
         return true;
       }
     }

@@ -80,7 +80,11 @@ The toolbox uses tool approximations rather than text commands:
   default single-cell brush); Size slider 0..16 plus a 0..32 numeric input;
   modes Place / Erase / Paint / Apply block / Smooth; Placement Automatic,
   Only while moving or Single per click; Speed slider 5..200% plus a
-  0.1..10000% numeric input. Smooth is a WorldEdit-style Y-up heightmap brush:
+  0.1..10000% numeric input. While Brush is active, plain `1`–`5` select
+  Place/Erase/Paint/Apply block/Smooth directly (shown in the Mode select
+  tooltip and brush hint); `B` cycles forward and `Shift+B` backwards
+  (wrapping), and `B` from another tool switches to Brush without changing the
+  active mode. Smooth is a WorldEdit-style Y-up heightmap brush:
   it samples column tops inside the brush radius, blurs them with four 3x3
   Gaussian passes, and raises/lowers each column toward the averaged height
   while keeping its own top block colour/shape; flat terrain is a no-op,
@@ -171,8 +175,9 @@ The toolbox uses tool approximations rather than text commands:
   shape, active block, mode, shape, size, placement/speed and mask). Each slot
   icon shows an SVG shape glyph in the block colour, a mode abbreviation, size
   badge (`rN` or shape label), block chip and a mask badge with masked block/Air
-  chips (green border Only replace, red Do not replace). Click or press 1-9 to
-  swap, the active setup is outlined, the slot × removes it, and setups persist
+  chips (green border Only replace, red Do not replace). Click or press
+  `Alt+1`–`Alt+9` to swap (plain digits stay Brush mode hotkeys), the active
+  setup is outlined, the slot × removes it, and setups persist
   in localStorage (`setpiece-voxel-hotbar-v1`). Save disables outside
   Brush/Shapes.
 - **Mirror X/Y/Z:** mirrors brush/shape cells across the current volume box;
@@ -341,7 +346,7 @@ than hidden behind a preview resolution drop:
   than using per-chunk `bufferSubData`; very sparse 100k+ face volumes still
   pay exposed-face O(n) work.
 
-Measured by `tools/voxel-edit-check.mjs` (353 assertions): cube mesh
+Measured by `tools/voxel-edit-check.mjs` (359 assertions): cube mesh
 6 faces/12 triangles/36 vertices; slab 6/12; wedge 5/8/24; mixed cube+slab
 culling gives 11 faces; a 4,368-cell mixed volume (4,697 faces, 9,364
 triangles) builds its full mesh in ~30 ms; browser studio entry isolates the
