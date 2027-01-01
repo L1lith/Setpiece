@@ -10,7 +10,7 @@ import {
   voxelShapeCode,
 } from './voxel-shapes.js';
 import { MAX_EDIT_DIMENSION } from './voxel.js';
-import { normalizeVoxelPaletteValue } from './voxel-blocks.js';
+import { isVoxelColorValue, normalizeVoxelPaletteValue } from './voxel-blocks.js';
 
 export { MAX_EDIT_DIMENSION };
 export const MAX_BRUSH_RADIUS = 32;
@@ -141,6 +141,96 @@ export function resolveVoxelColor(volume, value) {
     return { volume, index: value };
   }
   return addVoxelPaletteColor(volume, value);
+}
+
+// Block masks restrict which existing blocks an edit may replace. `air` is a
+// first-class mask value for empty cells: "Only replace: air" fills holes, and
+// "Do not replace: air" keeps every existing block while refusing new ones.
+export const VOXEL_MASK_AIR = 'air';
+export const VOXEL_MASK_MODES = ['off', 'only', 'except'];
+
+export function normalizeVoxelMaskBlock(value) {
+  if (value == null) return '';
+  const text = String(value).trim();
+  if (!text) return '';
+  const lower = text.toLowerCase();
+  if (lower === VOXEL_MASK_AIR || lower === 'minecraft:air') return VOXEL_MASK_AIR;
+  if (isVoxelColorValue(text)) return normalizeVoxelHex(text);
+  return normalizeVoxelPaletteValue(text, '');
+}
+
+export function normalizeVoxelBlockMask(mask) {
+  const mode = mask?.mode === 'only' || mask?.mode === 'except' ? mask.mode : 'off';
+  const blocks = [];
+  const seen = new Set();
+  const source = Array.isArray(mask?.blocks) ? mask.blocks : [];
+  for (const raw of source) {
+    const block = normalizeVoxelMaskBlock(raw);
+    if (!block || seen.has(block)) continue;
+    seen.add(block);
+    blocks.push(block);
+  }
+  // Preserve the selected mode even before any blocks are picked so the UI can
+  // choose "Only replace" and then add blocks; an empty block list is a no-op
+  // mask (blockMaskAllowsNormalized returns true).
+  return { mode, blocks };
+}
+
+export function voxelMaskIsActive(mask) {
+  const normalized = normalizeVoxelBlockMask(mask);
+  return normalized.mode !== 'off' && normalized.blocks.length > 0;
+}
+
+function blockMaskAllowsNormalized(normalized, value) {
+  if (normalized.mode === 'off' || !normalized.blocks.length) return true;
+  const block = value == null || value === ''
+    ? VOXEL_MASK_AIR
+    : normalizeVoxelMaskBlock(value);
+  const matched = normalized.blocks.includes(block);
+  return normalized.mode === 'only' ? matched : !matched;
+}
+
+export function voxelBlockMaskAllows(mask, value) {
+  return blockMaskAllowsNormalized(normalizeVoxelBlockMask(mask), value);
+}
+
+function cellLookupForMask(volume, count) {
+  const cells = volume?.cells || [];
+  if (count > 64) {
+    const map = new Map();
+    for (const cell of cells) map.set(packKey(cell.x, cell.y, cell.z), cell);
+    return (x, y, z) => map.get(packKey(x, y, z)) || null;
+  }
+  return (x, y, z) => {
+    const index = lowerBoundCell(cells, x, y, z);
+    const cell = cells[index];
+    return cell && cell.x === x && cell.y === y && cell.z === z ? cell : null;
+  };
+}
+
+function cellBlockValue(volume, cell) {
+  if (!cell) return VOXEL_MASK_AIR;
+  const value = volume?.palette?.[cell.c];
+  return value == null ? '#ffffff' : value;
+}
+
+// Filter target coordinates by the block currently at each coordinate. Empty
+// coordinates map to AIR, so place/paste with an include mask can target only
+// holes or only existing blocks.
+export function filterVoxelCellsByMask(volume, cells, mask) {
+  if (!cells?.length) return [];
+  const normalized = normalizeVoxelBlockMask(mask);
+  if (normalized.mode === 'off' || !normalized.blocks.length) return cells;
+  const lookup = cellLookupForMask(volume, cells.length);
+  const out = [];
+  for (const cell of cells) {
+    const x = Math.trunc(Number(Array.isArray(cell) ? cell[0] : cell.x) || 0);
+    const y = Math.trunc(Number(Array.isArray(cell) ? cell[1] : cell.y) || 0);
+    const z = Math.trunc(Number(Array.isArray(cell) ? cell[2] : cell.z) || 0);
+    const existing = lookup(x, y, z);
+    if (blockMaskAllowsNormalized(normalized, cellBlockValue(volume, existing))) out.push(cell);
+  }
+  return out;
 }
 
 function volumeBoundsOfCells(cells) {
@@ -409,8 +499,13 @@ export function placeVoxelCells(volume, cells, {
   shape = 'cube',
   replace = true,
   onlyEmpty = false,
+  mask = null,
 } = {}) {
   if (!cells || !cells.length) return { volume, localOffset: [0, 0, 0], shift: [0, 0, 0], changed: false, added: [] };
+  if (mask) {
+    cells = filterVoxelCellsByMask(volume, cells, mask);
+    if (!cells.length) return { volume, localOffset: [0, 0, 0], shift: [0, 0, 0], changed: false, added: [] };
+  }
   const normalizedCoordinates = cells.map((cell) => [
     Math.trunc(Number(Array.isArray(cell) ? cell[0] : cell.x) || 0),
     Math.trunc(Number(Array.isArray(cell) ? cell[1] : cell.y) || 0),
@@ -529,8 +624,12 @@ export function placeVoxelCells(volume, cells, {
 }
 
 /** Remove cells; never grows the volume. */
-export function eraseVoxelCells(volume, cells) {
+export function eraseVoxelCells(volume, cells, { mask = null } = {}) {
   if (!cells || !cells.length) return { volume, localOffset: [0, 0, 0], changed: false };
+  if (mask) {
+    cells = filterVoxelCellsByMask(volume, cells, mask);
+    if (!cells.length) return { volume, localOffset: [0, 0, 0], changed: false };
+  }
   const targets = new Map();
   for (const cell of cells) {
     const x = Math.trunc(Number(Array.isArray(cell) ? cell[0] : cell.x) || 0);
@@ -609,7 +708,7 @@ export function eraseVoxelCells(volume, cells) {
  * flat surfaces are byte-identical no-ops. The edit never grows the volume
  * because an average cannot leave the initial min/max occupied height.
  */
-export function smoothVoxelCells(volume, center, { radius = 2, iterations = 4 } = {}) {
+export function smoothVoxelCells(volume, center, { radius = 2, iterations = 4, mask = null } = {}) {
   const unchanged = { volume, localOffset: [0, 0, 0], shift: [0, 0, 0], changed: false };
   if (!volume || !center) return unchanged;
   const cx = Math.trunc(Number(Array.isArray(center) ? center[0] : center.x) || 0);
@@ -618,9 +717,12 @@ export function smoothVoxelCells(volume, center, { radius = 2, iterations = 4 } 
   const passes = Math.max(1, Math.min(16, Math.round(Number(iterations) || 4)));
   const size = 2 * R + 1;
   const reach = (R + 0.5) * (R + 0.5);
+  const maskState = mask ? normalizeVoxelBlockMask(mask) : null;
+  const maskActive = Boolean(maskState && maskState.mode !== 'off' && maskState.blocks.length);
   const active = new Uint8Array(size * size);
   const heights = new Float64Array(size * size);
   const topCells = new Array(size * size);
+  const columnCells = maskActive ? new Array(size * size) : null;
   let activeCount = 0;
   const cells = volume.cells || [];
   for (const cell of cells) {
@@ -629,6 +731,14 @@ export function smoothVoxelCells(volume, center, { radius = 2, iterations = 4 } 
     if (Math.abs(dx) > R || Math.abs(dz) > R) continue;
     if (dx * dx + dz * dz > reach) continue;
     const index = (dz + R) * size + (dx + R);
+    if (columnCells) {
+      let list = columnCells[index];
+      if (!list) {
+        list = [];
+        columnCells[index] = list;
+      }
+      list.push(cell);
+    }
     if (!active[index] || cell.y > topCells[index].y) {
       if (!active[index]) activeCount += 1;
       active[index] = 1;
@@ -676,6 +786,23 @@ export function smoothVoxelCells(volume, center, { radius = 2, iterations = 4 } 
       const oldHeight = top.y + 1;
       const targetHeight = Math.max(1, Math.round(current[index]));
       if (targetHeight === oldHeight) continue;
+      if (maskActive) {
+        if (targetHeight < oldHeight) {
+          const list = columnCells[index] || [top];
+          let blocked = false;
+          for (const cell of list) {
+            if (cell.y < targetHeight) continue;
+            if (!blockMaskAllowsNormalized(maskState, cellBlockValue(volume, cell))) {
+              blocked = true;
+              break;
+            }
+          }
+          if (blocked) continue;
+        } else if (!blockMaskAllowsNormalized(maskState, VOXEL_MASK_AIR)) {
+          // Raising fills empty cells; if air is protected the column stays put.
+          continue;
+        }
+      }
       plans.push({
         key: packKey(cx + x - R, 0, cz + z - R),
         x: cx + x - R,
@@ -740,8 +867,13 @@ export function paintVoxelCells(volume, cells, {
   shape = null,
   face = null,
   faceColor = null,
+  mask = null,
 } = {}) {
   if (!cells || !cells.length) return { volume, localOffset: [0, 0, 0], changed: false };
+  if (mask) {
+    cells = filterVoxelCellsByMask(volume, cells, mask);
+    if (!cells.length) return { volume, localOffset: [0, 0, 0], changed: false };
+  }
   let working = volume;
   let colorIndex = null;
   if (color != null) {
@@ -1228,23 +1360,40 @@ export function copyVoxelSelection(volume, cells) {
 export function pasteVoxelClipboard(volume, clipboard, target = [0, 0, 0], {
   onlyEmpty = false,
   replace = true,
+  mask = null,
 } = {}) {
   if (!clipboard?.cells?.length) return { volume, localOffset: [0, 0, 0], shift: [0, 0, 0], changed: false };
   let working = volume;
   const paletteCache = new Map();
-  const coordinates = clipboard.cells.map((entry) => [
+  let entries = clipboard.cells;
+  let coordinates = entries.map((entry) => [
     Math.trunc(target[0]) + entry.dx,
     Math.trunc(target[1]) + entry.dy,
     Math.trunc(target[2]) + entry.dz,
   ]);
+  const maskState = mask ? normalizeVoxelBlockMask(mask) : null;
+  if (maskState && maskState.mode !== 'off' && maskState.blocks.length) {
+    const lookup = cellLookupForMask(volume, coordinates.length);
+    const keepEntries = [];
+    const keepCoordinates = [];
+    for (let i = 0; i < entries.length; i++) {
+      const [x, y, z] = coordinates[i];
+      if (!blockMaskAllowsNormalized(maskState, cellBlockValue(volume, lookup(x, y, z)))) continue;
+      keepEntries.push(entries[i]);
+      keepCoordinates.push(coordinates[i]);
+    }
+    entries = keepEntries;
+    coordinates = keepCoordinates;
+    if (!entries.length) return { volume, localOffset: [0, 0, 0], shift: [0, 0, 0], changed: false };
+  }
   const grown = growVoxelVolume(working, coordinates);
   working = grown.volume;
   const shift = grown.shift;
   const map = new Map(working.cells.map((cell) => [cellKey(cell.x, cell.y, cell.z), cloneCell(cell)]));
   const operations = [];
   let changed = grown.resized;
-  for (let i = 0; i < clipboard.cells.length; i++) {
-    const entry = clipboard.cells[i];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
     const coordinate = coordinates[i];
     const x = coordinate[0] + shift[0];
     const y = coordinate[1] + shift[1];
@@ -1332,13 +1481,14 @@ export function stackVoxelClipboard(volume, clipboard, {
   step = null,
   gap = 0,
   offset = [0, 0, 0],
+  mask = null,
 } = {}) {
   if (!clipboard?.cells?.length) return { volume, localOffset: [0, 0, 0], changed: false };
   const times = Math.max(1, Math.min(64, Math.trunc(Number(count) || 1)));
   const axisIndex = axis === 'x' ? 0 : (axis === 'y' ? 1 : 2);
   const sizeAxis = clipboard.size[axisIndex] + Math.max(0, Math.trunc(Number(gap) || 0));
   const stride = step == null ? sizeAxis : Math.trunc(Number(step) || 0);
-  const placements = [];
+  let placements = [];
   for (let index = 0; index < times; index++) {
     const shift = [offset[0] || 0, offset[1] || 0, offset[2] || 0];
     shift[axisIndex] += stride * index;
@@ -1352,6 +1502,15 @@ export function stackVoxelClipboard(volume, clipboard, {
         ],
       });
     }
+  }
+  const maskState = mask ? normalizeVoxelBlockMask(mask) : null;
+  if (maskState && maskState.mode !== 'off' && maskState.blocks.length) {
+    const lookup = cellLookupForMask(volume, placements.length);
+    placements = placements.filter((placement) => {
+      const [x, y, z] = placement.coordinate;
+      return blockMaskAllowsNormalized(maskState, cellBlockValue(volume, lookup(x, y, z)));
+    });
+    if (!placements.length) return { volume, localOffset: [0, 0, 0], changed: false };
   }
   let working = volume;
   const grown = growVoxelVolume(working, placements.map((placement) => placement.coordinate));
@@ -1393,8 +1552,12 @@ export function stackVoxelClipboard(volume, clipboard, {
 }
 
 /** Replace every selected cell's palette index with another existing colour. */
-export function replaceVoxelColor(volume, cells, toColor) {
+export function replaceVoxelColor(volume, cells, toColor, { mask = null } = {}) {
   if (!cells?.length) return { volume, localOffset: [0, 0, 0], changed: false };
+  if (mask) {
+    cells = filterVoxelCellsByMask(volume, cells, mask);
+    if (!cells.length) return { volume, localOffset: [0, 0, 0], changed: false };
+  }
   let working = volume;
   let colorIndex;
   if (typeof toColor === 'string') {

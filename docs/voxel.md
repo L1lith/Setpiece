@@ -151,6 +151,24 @@ The toolbox uses tool approximations rather than text commands:
 - **Palette:** palette swatches select the active colour; color picker changes
   it; Add appends a palette slot; Recolour edits the selected slot in place.
   Painting with a new hex adds it to the palette automatically.
+- **Block mask:** the shared Mask section applies to Brush, Shapes,
+  Select fills/replace/delete and clipboard paste/stack. Modes are Off,
+  Only replace and Do not replace; the block set is toggled from palette/Air
+  chips or `+ Active block`, and always contains Air (empty cells). Every edit
+  checks the block currently at each target coordinate: Only replace: Air
+  fills holes without overwriting, Do not replace: Air refuses new cells while
+  existing blocks stay editable, Only replace: red rewrites only red cells,
+  and an empty block list is a no-op. Smooth skips protected lowering cells and
+  refuses raising when Air is protected (`engine/src/voxel-edit.js` mask
+  helpers/options).
+- **Hotbar:** the bottom bar stores Brush/Shapes setups via `+ Save` (block
+  shape, active block, mode, shape, size, placement/speed and mask). Each slot
+  icon shows an SVG shape glyph in the block colour, a mode abbreviation, size
+  badge (`rN` or shape label), block chip and a mask badge with masked block/Air
+  chips (green border Only replace, red Do not replace). Click or press 1-9 to
+  swap, the active setup is outlined, the slot × removes it, and setups persist
+  in localStorage (`setpiece-voxel-hotbar-v1`). Save disables outside
+  Brush/Shapes.
 - **Mirror X/Y/Z:** mirrors brush/shape cells across the current volume box;
   mirror planes are drawn on the overlay. **Trim** removes empty border while
   compensating the object matrix so voxels stay fixed in world space.
@@ -317,7 +335,7 @@ than hidden behind a preview resolution drop:
   than using per-chunk `bufferSubData`; very sparse 100k+ face volumes still
   pay exposed-face O(n) work.
 
-Measured by `tools/voxel-edit-check.mjs` (315 assertions): cube mesh
+Measured by `tools/voxel-edit-check.mjs` (344 assertions): cube mesh
 6 faces/12 triangles/36 vertices; slab 6/12; wedge 5/8/24; mixed cube+slab
 culling gives 11 faces; a 4,368-cell mixed volume (4,697 faces, 9,364
 triangles) builds its full mesh in ~30 ms; browser studio entry isolates the

@@ -2200,7 +2200,7 @@
   .voxel-panel, .voxel-palette-panel {
     position: absolute; top: 66px;
     display: flex; flex-direction: column; gap: 9px;
-    max-height: calc(100% - 140px); overflow: auto;
+    max-height: calc(100% - 186px); overflow: auto;
     padding: 11px;
     background: rgba(20,21,24,.94); border: 1px solid var(--line);
     border-radius: 10px; box-shadow: 0 12px 30px rgba(0,0,0,.32);
@@ -2328,13 +2328,103 @@
   }
   .voxel-color-row button { flex: 1 1 auto; padding: 5px 4px !important; }
   .voxel-hud {
-    position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%);
+    position: absolute; left: 50%; bottom: 86px; transform: translateX(-50%);
     max-width: min(92%, 860px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     padding: 6px 12px; border-radius: 7px;
     background: rgba(20,21,24,.9); border: 1px solid var(--line);
     color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums;
     pointer-events: none !important;
   }
+  .voxel-mask-section {
+    border-top: 1px solid var(--line); padding-top: 9px;
+    display: flex; flex-direction: column; gap: 7px;
+  }
+  .voxel-mask-section[hidden] { display: none; }
+  .voxel-mask-blocks { display: flex; flex-wrap: wrap; gap: 4px; max-height: 96px; overflow-y: auto; }
+  .voxel-mask-block {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 3px 6px 3px 4px !important; font-size: 10.5px !important; line-height: 1.2;
+    max-width: 100%; border-radius: 5px !important;
+  }
+  .voxel-mask-block[aria-pressed="true"] { background: #2b3a57 !important; border-color: #4d6fa9 !important; color: #fff; }
+  .voxel-mask-block .mask-name { max-width: 86px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .voxel-mask-thumb {
+    position: relative; width: 16px; height: 16px; flex: 0 0 auto;
+    border-radius: 3px; overflow: hidden; background: #1b1d21;
+  }
+  .voxel-mask-thumb .voxel-block-thumb { position: absolute; inset: 0; }
+  .voxel-mask-air-icon {
+    position: absolute; inset: 0;
+    background: repeating-conic-gradient(#424852 0 25%, #1b1d21 0 50%) 50% / 8px 8px;
+    box-shadow: inset 0 0 0 1px rgba(255,255,255,.18);
+  }
+  .voxel-hotbar {
+    position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%);
+    display: flex; align-items: center; gap: 6px; padding: 5px 6px;
+    max-width: min(86%, 900px);
+    background: rgba(20,21,24,.94); border: 1px solid var(--line);
+    border-radius: 10px; box-shadow: 0 10px 26px rgba(0,0,0,.35);
+    -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+    pointer-events: auto !important; z-index: 1;
+  }
+  .voxel-hotbar-slots { display: flex; align-items: center; gap: 5px; max-width: 720px; overflow-x: auto; }
+  .voxel-hotbar-slot-wrap { position: relative; flex: 0 0 auto; }
+  .voxel-hotbar-slot {
+    position: relative; width: 64px; height: 62px; padding: 0 !important;
+    display: flex; align-items: center; justify-content: center;
+    background: #15171b !important; border: 1px solid var(--line) !important;
+    border-radius: 7px !important; cursor: pointer; overflow: hidden;
+  }
+  .voxel-hotbar-slot:hover { border-color: #4d6fa9 !important; }
+  .voxel-hotbar-slot[aria-pressed="true"] { border-color: var(--accent) !important; box-shadow: 0 0 0 1px var(--accent); }
+  .voxel-hotbar-slot .hotbar-icon {
+    position: relative; width: 100%; height: 100%;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .voxel-hotbar-slot svg.hotbar-shape {
+    position: absolute; left: 50%; top: 14px; transform: translateX(-50%);
+    width: 30px; height: 30px; display: block; filter: drop-shadow(0 1px 1px rgba(0,0,0,.5));
+  }
+  .voxel-hotbar-slot .hotbar-mode {
+    position: absolute; left: 5px; top: 4px; font-size: 7px; font-weight: 600;
+    letter-spacing: .02em; text-transform: uppercase; color: #b8c0cc; pointer-events: none;
+  }
+  .voxel-hotbar-slot .hotbar-size {
+    position: absolute; right: 4px; bottom: 4px; font-size: 9px; font-weight: 600;
+    color: #fff; background: rgba(12,14,18,.8); border-radius: 3px;
+    padding: 0 3px; line-height: 1.25; pointer-events: none;
+  }
+  .voxel-hotbar-slot .hotbar-block {
+    position: absolute; left: 4px; bottom: 4px; width: 15px; height: 15px;
+    border-radius: 3px; overflow: hidden; border: 1px solid rgba(255,255,255,.28);
+    background: #1b1d21; pointer-events: none;
+  }
+  .voxel-hotbar-slot .hotbar-block .voxel-block-thumb { position: absolute; inset: 0; }
+  .voxel-hotbar-slot .hotbar-mask {
+    position: absolute; right: 4px; top: 4px; display: flex; align-items: center; gap: 1px;
+    padding: 1px 2px; max-width: 28px; overflow: hidden;
+    background: rgba(12,14,18,.82); border: 1px solid #4b8f6a; border-radius: 3px;
+    pointer-events: none;
+  }
+  .voxel-hotbar-slot .hotbar-mask.mode-except { border-color: #a65b5b; }
+  .voxel-hotbar-slot .hotbar-mask-chip {
+    position: relative; width: 8px; height: 8px; flex: 0 0 auto; border-radius: 1px;
+    overflow: hidden; border: 1px solid rgba(255,255,255,.25); background: #1b1d21;
+  }
+  .voxel-hotbar-slot .hotbar-mask-chip .voxel-block-thumb { position: absolute; inset: 0; }
+  .voxel-hotbar-remove {
+    position: absolute; right: -5px; top: -5px; width: 15px; height: 15px; padding: 0 !important;
+    display: none; align-items: center; justify-content: center;
+    border-radius: 50% !important; font-size: 11px; line-height: 1;
+    background: #2a1d20 !important; border-color: #6b3b43 !important; color: #ffb3b3 !important;
+  }
+  .voxel-hotbar-slot-wrap:hover .voxel-hotbar-remove,
+  .voxel-hotbar-slot-wrap:focus-within .voxel-hotbar-remove { display: flex; }
+  .voxel-hotbar-save {
+    height: 62px; padding: 0 12px !important; font-size: 11px !important;
+    white-space: nowrap; display: inline-flex; align-items: center; gap: 4px;
+  }
+  .voxel-hotbar-save:disabled { opacity: .4; cursor: default; }
 
 .context-menu {
     position: fixed; z-index: 90; min-width: 170px; padding: 4px;
@@ -3538,6 +3628,22 @@
         <div class="voxel-info" id="voxel-terrain-status" title="Generation result and plugin errors"></div>
       </div>
 
+      <div class="voxel-mask-section" id="voxel-mask-section">
+        <div class="voxel-field"><span title="Limit which existing blocks edits replace. Air targets empty cells.">Mask</span>
+          <select id="voxel-mask-mode" aria-label="Block mask mode" title="Only replace: edits affect only the listed blocks. Do not replace: edits leave the listed blocks untouched. Air means empty cells.">
+            <option value="off">Off</option>
+            <option value="only">Only replace</option>
+            <option value="except">Do not replace</option>
+          </select>
+        </div>
+        <div class="voxel-mask-blocks" id="voxel-mask-blocks" aria-label="Mask blocks"></div>
+        <div class="voxel-row">
+          <button type="button" id="voxel-mask-add-active" title="Toggle the active block in the mask">+ Active block</button>
+          <button type="button" id="voxel-mask-clear" title="Remove every block from the mask">Clear</button>
+        </div>
+        <div class="voxel-info" id="voxel-mask-info">Mask off</div>
+      </div>
+
     </div>
 
     <div class="voxel-palette-panel">
@@ -3561,6 +3667,11 @@
       <div class="voxel-block-library" id="voxel-block-library"></div>
       <div class="voxel-library-count" id="voxel-library-count"></div>
       <div class="voxel-info" id="voxel-pack-license"></div>
+    </div>
+
+    <div class="voxel-hotbar" id="voxel-hotbar" role="toolbar" aria-label="Saved brush and shape setups">
+      <div class="voxel-hotbar-slots" id="voxel-hotbar-slots"></div>
+      <button type="button" id="voxel-hotbar-save" class="voxel-hotbar-save" title="Save the current brush or shape setup, block and mask to the hotbar">+ Save</button>
     </div>
 
     <div class="voxel-hud" id="voxel-hud"></div>

@@ -1546,3 +1546,39 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      `motion: 'daynight'` export with auto-cycle off/frozen (12 frames at 2 fps,
      ticks 6000 -> 4000, next-frame wrap equals `startTime`, `cleanLoop: true`)
      and checks the export dialog option/6 s default range.
+
+255. **Block masks (including Air) gate voxel replacement; the bottom hotbar
+     saves Brush/Shapes setups with setting icons.** `engine/src/voxel-edit.js`
+     defines `{ mode: 'off' | 'only' | 'except', blocks }` masks normalized by
+     `normalizeVoxelBlockMask` (`air` canonicalizes null/AIR/minecraft:air,
+     hex colours normalize, duplicates drop). A selected mode with zero blocks
+     is preserved for the UI but acts as a no-op. `filterVoxelCellsByMask`
+     checks the block currently at each target coordinate (Air for empty);
+     `placeVoxelCells`, `eraseVoxelCells`, `paintVoxelCells` (including face
+     paint), `replaceVoxelColor`, `pasteVoxelClipboard`, `stackVoxelClipboard`
+     and `smoothVoxelCells` accept a `mask` option. Paste/stack filter
+     destination coordinates before auto-grow so rejected cells cannot grow
+     the volume. Smooth skips lowering when any removed cell is protected and
+     skips raising when Air is protected. The studio adds a shared Mask section
+     (Off / Only replace / Do not replace, Air + palette + active-block chips,
+     `+ Active block`, Clear, summary) to Brush, Shapes, Select and Paint,
+     hides it for Terrain, filters previews, and snapshots the mask per stroke.
+     The bottom hotbar (`#voxel-hotbar`, localStorage
+     `setpiece-voxel-hotbar-v1`, max 12) saves the current Brush or Shapes
+     setup with `+ Save` (deduped by configuration): block shape/slope, active
+     block, brush mode/shape/radius/axis/placement/speed or shape
+     kind/origin/box-mode/axis, and mask. Each slot renders an SVG glyph of the
+     shape in the block colour, a mode abbreviation (`PLACE`/`ERASE`/`PAINT`/
+     `APPLY`/`SMTH`/`SHAPE`), size badge (`rN` or `box`/`sph`/`cyl`/`line`), a
+     block chip and a mask badge (green border Only replace, red Do not
+     replace) with masked block/Air chips; clicking or pressing 1-9 restores
+     the setup, the matching configuration outlines the slot, and × removes
+     it; Save disables outside Brush/Shapes. `tools/voxel-edit-check.mjs`
+     (344 assertions) covers mask normalization/semantics for
+     place/erase/paint/reshape/face/replace/smooth/paste/stack, browser mask UI
+     chips and mode changes, only-red blocked placement over Air, only-air
+     placement, do-not-replace red erasing blue cells while protecting red,
+     hotbar brush+shape save titles/icons/mask badges, click and number-key
+     swapping, localStorage persistence, dedupe, slot removal and Save
+     disabling; the populated hotbar screenshot is
+     `out/voxel-edit-check/mask-hotbar.png`.

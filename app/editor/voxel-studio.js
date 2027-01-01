@@ -23,10 +23,15 @@ import {
   copyVoxelSelection,
   cylinderBoundsCells,
   eraseVoxelCells,
+  filterVoxelCellsByMask,
   interpolateStrokeCells,
   lineCells,
+  normalizeVoxelBlockMask,
   normalizeVoxelHex,
+  normalizeVoxelMaskBlock,
   paintVoxelCells,
+  VOXEL_MASK_AIR,
+  voxelMaskIsActive,
   pasteVoxelClipboard,
   placeVoxelCells,
   replaceVoxelColor,
@@ -106,6 +111,27 @@ function saveSelfIgnoreMs(value) {
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem(SELF_IGNORE_STORAGE_KEY, String(clampSelfIgnoreMs(value)));
+    }
+  } catch {}
+}
+const HOTBAR_STORAGE_KEY = 'setpiece-voxel-hotbar-v1';
+const MAX_HOTBAR_SLOTS = 12;
+function loadStoredHotbar() {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const parsed = JSON.parse(localStorage.getItem(HOTBAR_STORAGE_KEY) || '[]');
+    return Array.isArray(parsed) ? parsed.slice(0, MAX_HOTBAR_SLOTS) : [];
+  } catch {
+    return [];
+  }
+}
+function saveStoredHotbar(list) {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(
+        HOTBAR_STORAGE_KEY,
+        JSON.stringify((Array.isArray(list) ? list : []).slice(0, MAX_HOTBAR_SLOTS)),
+      );
     }
   } catch {}
 }
@@ -287,6 +313,15 @@ export function createVoxelStudio(host) {
     terrainPluginFile: byId('voxel-terrain-plugin-file'),
     terrainStatus: byId('voxel-terrain-status'),
     terrainPanel: document.querySelector('[data-voxel-panel="terrain"]'),
+    maskSection: byId('voxel-mask-section'),
+    maskMode: byId('voxel-mask-mode'),
+    maskBlocks: byId('voxel-mask-blocks'),
+    maskAddActive: byId('voxel-mask-add-active'),
+    maskClear: byId('voxel-mask-clear'),
+    maskInfo: byId('voxel-mask-info'),
+    hotbar: byId('voxel-hotbar'),
+    hotbarSlots: byId('voxel-hotbar-slots'),
+    hotbarSave: byId('voxel-hotbar-save'),
   };
 
   const state = {
@@ -345,6 +380,10 @@ export function createVoxelStudio(host) {
     fillMode: 'solid',
     fillWalls: { '-x': true, '+x': true, '-y': true, '+y': true, '-z': true, '+z': true },
     paletteSignature: '',
+    blockMask: normalizeVoxelBlockMask(null),
+    maskBlocksSignature: '',
+    hotbar: [],
+    hotbarSeq: 0,
     terrainPlugins: [],
     terrainErrors: [],
     terrainPluginId: '',
@@ -445,7 +484,7 @@ export function createVoxelStudio(host) {
     return host.getVoxelBlockLibrary() || [];
   }
 
-  function blockSwatchContent(button, value, knownEntry = null) {
+  function blockThumbElement(value, knownEntry = null) {
     const info = knownEntry || (isVoxelColorValue(value) ? null : host.getVoxelBlockInfo?.(value));
     const thumb = document.createElement('span');
     thumb.className = 'voxel-block-thumb';
@@ -460,12 +499,497 @@ export function createVoxelStudio(host) {
     } else {
       const fallback = document.createElement('span');
       fallback.className = 'voxel-block-fallback';
-      const colour = isVoxelColorValue(value) ? normalizeVoxelHex(value) : (info?.color || '#9aa0a6');
-      fallback.style.background = colour;
+      fallback.style.background = isVoxelColorValue(value)
+        ? normalizeVoxelHex(value)
+        : (info?.color || '#9aa0a6');
       thumb.appendChild(fallback);
     }
-    button.appendChild(thumb);
+    return thumb;
   }
+
+  function blockSwatchContent(button, value, knownEntry = null) {
+    button.appendChild(blockThumbElement(value, knownEntry));
+  }
+
+  function blockDisplayColor(value) {
+    if (value === VOXEL_MASK_AIR) return '#5b6470';
+    if (isVoxelColorValue(value)) return normalizeVoxelHex(value, '#9aa0a6');
+    const info = host.getVoxelBlockInfo?.(value);
+    return normalizeVoxelHex(info?.color || '#9aa0a6', '#9aa0a6');
+  }
+
+  function blockDisplayName(value, { short = false } = {}) {
+    if (value === VOXEL_MASK_AIR) return 'Air';
+    const info = isVoxelColorValue(value) ? null : host.getVoxelBlockInfo?.(value);
+    const name = info?.name || value;
+    if (!short) return name;
+    return String(name).replace(/^minecraft:/i, '');
+  }
+
+  function blockMaskValue(value) {
+    return value === VOXEL_MASK_AIR ? VOXEL_MASK_AIR : normalizeVoxelMaskBlock(value);
+  }
+
+  function activeMask() {
+    return normalizeVoxelBlockMask(state.blockMask);
+  }
+
+  function editMask() {
+    const mask = activeMask();
+    return voxelMaskIsActive(mask) ? mask : null;
+  }
+
+  function maskDescription(mask = state.blockMask) {
+    const normalized = normalizeVoxelBlockMask(mask);
+    if (normalized.mode === 'off') return 'Mask off';
+    const names = normalized.blocks.map((block) => blockDisplayName(block));
+    const verb = normalized.mode === 'only' ? 'Only replace' : 'Do not replace';
+    return `${verb}: ${names.length ? names.join(', ') : 'no blocks'}`;
+  }
+
+  function maskShortDescription(mask = state.blockMask) {
+    const normalized = normalizeVoxelBlockMask(mask);
+    if (!voxelMaskIsActive(normalized)) return '';
+    const verb = normalized.mode === 'only' ? 'only' : 'except';
+    const names = normalized.blocks.slice(0, 3).map((block) => blockDisplayName(block, { short: true }));
+    const more = normalized.blocks.length > 3 ? ` +${normalized.blocks.length - 3}` : '';
+    return `mask ${verb} ${names.join('/')}${more}`;
+  }
+
+  function maskBlockCandidates() {
+    const list = [VOXEL_MASK_AIR];
+    const seen = new Set(list);
+    const add = (value) => {
+      const block = blockMaskValue(value);
+      if (!block || seen.has(block)) return;
+      seen.add(block);
+      list.push(block);
+    };
+    for (const value of volume()?.palette || []) add(value);
+    add(blockValue());
+    for (const block of state.blockMask?.blocks || []) add(block);
+    return list;
+  }
+
+  function renderMaskBlocks() {
+    if (!dom.maskBlocks) return;
+    const candidates = maskBlockCandidates();
+    const mask = activeMask();
+    const selected = new Set(mask.blocks);
+    const signature = `${candidates.join('|')}#${[...selected].join('|')}`;
+    if (signature === state.maskBlocksSignature) return;
+    state.maskBlocksSignature = signature;
+    dom.maskBlocks.replaceChildren();
+    for (const block of candidates) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'voxel-mask-block';
+      button.dataset.maskBlock = block;
+      const on = selected.has(block);
+      button.setAttribute('aria-pressed', String(on));
+      const thumb = document.createElement('span');
+      thumb.className = 'voxel-mask-thumb';
+      if (block === VOXEL_MASK_AIR) {
+        const airIcon = document.createElement('span');
+        airIcon.className = 'voxel-mask-air-icon';
+        thumb.appendChild(airIcon);
+      } else {
+        thumb.appendChild(blockThumbElement(block));
+      }
+      button.appendChild(thumb);
+      const label = document.createElement('span');
+      label.className = 'mask-name';
+      label.textContent = blockDisplayName(block, { short: true });
+      button.appendChild(label);
+      const name = blockDisplayName(block);
+      button.title = `${name}${on ? ' · in mask' : ' · add to mask'}`;
+      button.addEventListener('click', () => toggleMaskBlock(block));
+      dom.maskBlocks.appendChild(button);
+    }
+  }
+
+  function syncMaskUI() {
+    const mask = activeMask();
+    if (dom.maskSection) dom.maskSection.hidden = state.tool === 'terrain';
+    if (dom.maskMode) dom.maskMode.value = mask.mode;
+    renderMaskBlocks();
+    if (dom.maskBlocks) {
+      for (const button of dom.maskBlocks.querySelectorAll('.voxel-mask-block')) {
+        const on = mask.blocks.includes(button.dataset.maskBlock);
+        button.setAttribute('aria-pressed', String(on));
+      }
+    }
+    if (dom.maskInfo) {
+      dom.maskInfo.textContent = maskDescription(mask);
+      dom.maskInfo.title = maskDescription(mask);
+    }
+    if (dom.maskClear) dom.maskClear.disabled = mask.blocks.length === 0;
+    if (dom.maskAddActive) {
+      const activeBlock = blockMaskValue(blockValue());
+      const on = mask.blocks.includes(activeBlock);
+      dom.maskAddActive.setAttribute('aria-pressed', String(on));
+      dom.maskAddActive.textContent = on ? '− Active block' : '+ Active block';
+    }
+  }
+
+  function setBlockMask(mask) {
+    state.blockMask = normalizeVoxelBlockMask(mask);
+    syncMaskUI();
+    syncHotbarActive();
+    refreshPreview();
+    host.requestRender(1);
+    return { ...state.blockMask, blocks: state.blockMask.blocks.slice() };
+  }
+
+  function toggleMaskBlock(block) {
+    const normalized = blockMaskValue(block);
+    if (!normalized) return;
+    const current = activeMask();
+    const has = current.blocks.includes(normalized);
+    const blocks = has
+      ? current.blocks.filter((entry) => entry !== normalized)
+      : [...current.blocks, normalized];
+    // Picking a block while Mask is Off turns on "Only replace" so the choice
+    // takes effect immediately; selecting the mode first still works because a
+    // mode with zero blocks is a no-op mask.
+    const mode = current.mode === 'off' ? (blocks.length ? 'only' : 'off') : current.mode;
+    setBlockMask({ mode, blocks });
+  }
+
+  function normalizeHotbarPreset(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const tool = raw.tool === 'shape' ? 'shape' : (raw.tool === 'brush' ? 'brush' : '');
+    if (!tool) return null;
+    return {
+      id: raw.id == null ? '' : String(raw.id),
+      tool,
+      blockValue: normalizeVoxelPaletteValue(raw.blockValue, '#ffffff'),
+      blockKind: ['cube', 'slab', 'slab_top', 'slope'].includes(raw.blockKind) ? raw.blockKind : 'cube',
+      slopeHeight: Math.max(1, Math.min(4, Math.trunc(Number(raw.slopeHeight) || 2))),
+      slopeDir: ['+x', '-x', '+z', '-z'].includes(raw.slopeDir) ? raw.slopeDir : '+x',
+      brushMode: ['place', 'erase', 'paint', 'reshape', 'smooth'].includes(raw.brushMode) ? raw.brushMode : 'place',
+      brushShape: ['cube', 'sphere', 'cylinder', 'diamond'].includes(raw.brushShape) ? raw.brushShape : 'cube',
+      brushRadius: Math.max(0, Math.min(32, Math.trunc(Number(raw.brushRadius) || 0))),
+      brushAxis: ['x', 'y', 'z'].includes(raw.brushAxis) ? raw.brushAxis : 'y',
+      brushPlacement: ['auto', 'moving', 'single'].includes(raw.brushPlacement) ? raw.brushPlacement : 'auto',
+      brushSpeed: Math.max(0.1, Math.min(MAX_STROKE_SPEED, Math.round((Number(raw.brushSpeed) || 100) * 10) / 10)),
+      shapeKind: ['box', 'sphere', 'cylinder', 'line'].includes(raw.shapeKind) ? raw.shapeKind : 'box',
+      shapeOrigin: raw.shapeOrigin === 'center' ? 'center' : 'corner',
+      shapeBoxMode: ['fill', 'hollow', 'walls'].includes(raw.shapeBoxMode) ? raw.shapeBoxMode : 'fill',
+      shapeAxis: ['x', 'y', 'z'].includes(raw.shapeAxis) ? raw.shapeAxis : 'y',
+      mask: normalizeVoxelBlockMask(raw.mask),
+    };
+  }
+
+  function hotbarSignature(preset) {
+    const p = normalizeHotbarPreset(preset);
+    if (!p) return '';
+    const common = [
+      p.tool, p.blockValue, p.blockKind, p.slopeHeight, p.slopeDir,
+      p.mask.mode, p.mask.blocks.slice().sort().join(','),
+    ];
+    if (p.tool === 'brush') {
+      return JSON.stringify([
+        ...common, p.brushMode, p.brushShape, p.brushRadius,
+        p.brushAxis, p.brushPlacement, p.brushSpeed,
+      ]);
+    }
+    return JSON.stringify([...common, p.shapeKind, p.shapeOrigin, p.shapeBoxMode, p.shapeAxis]);
+  }
+
+  function currentPresetSnapshot() {
+    if (state.tool !== 'brush' && state.tool !== 'shape') return null;
+    return normalizeHotbarPreset({
+      id: '',
+      tool: state.tool,
+      blockValue: blockValue(),
+      blockKind: state.blockKind,
+      slopeHeight: state.slopeHeight,
+      slopeDir: state.slopeDir,
+      brushMode: state.brushMode,
+      brushShape: state.brushShape,
+      brushRadius: state.brushRadius,
+      brushAxis: state.brushAxis,
+      brushPlacement: state.brushPlacement,
+      brushSpeed: state.brushSpeed,
+      shapeKind: state.shapeKind,
+      shapeOrigin: state.shapeOrigin,
+      shapeBoxMode: state.shapeBoxMode,
+      shapeAxis: state.shapeAxis,
+      mask: state.blockMask,
+    });
+  }
+
+  function currentHotbarSignature() {
+    const snapshot = currentPresetSnapshot();
+    return snapshot ? hotbarSignature(snapshot) : null;
+  }
+
+  function nextHotbarId() {
+    let id = '';
+    do {
+      state.hotbarSeq += 1;
+      id = `setup${state.hotbarSeq}`;
+    } while (state.hotbar.some((preset) => preset.id === id));
+    return id;
+  }
+
+  function persistHotbar() {
+    saveStoredHotbar(state.hotbar);
+  }
+
+  function describeHotbarPreset(preset) {
+    const p = normalizeHotbarPreset(preset);
+    if (!p) return '';
+    const shape = p.tool === 'brush' ? p.brushShape : p.shapeKind;
+    const size = p.tool === 'brush' ? `r${p.brushRadius}` : p.shapeOrigin;
+    const mode = p.tool === 'brush' ? p.brushMode : 'shape';
+    const block = blockDisplayName(p.blockValue, { short: true });
+    const blockShape = p.blockKind === 'cube'
+      ? ''
+      : ` ${p.blockKind === 'slope' ? `slope ${p.slopeDir}:${p.slopeHeight}` : p.blockKind}`;
+    return `${p.tool === 'brush' ? 'Brush' : 'Shape'} · ${shape} ${size} · ${mode} · ${block}${blockShape} · ${maskDescription(p.mask)}`;
+  }
+
+  function hotbarModeAbbreviation(mode) {
+    if (mode === 'erase') return 'ERASE';
+    if (mode === 'paint') return 'PAINT';
+    if (mode === 'reshape') return 'APPLY';
+    if (mode === 'smooth') return 'SMTH';
+    return 'PLACE';
+  }
+
+  function hotbarShapeSvg(shape, color) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 26 26');
+    svg.setAttribute('class', 'hotbar-shape');
+    svg.setAttribute('aria-hidden', 'true');
+    const safeColor = normalizeVoxelHex(color, '#9aa0a6');
+    const add = (tag, attrs) => {
+      const node = document.createElementNS(ns, tag);
+      for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, String(value));
+      svg.appendChild(node);
+      return node;
+    };
+    const outline = 'rgba(0,0,0,.72)';
+    if (shape === 'sphere') {
+      add('circle', { cx: 13, cy: 13, r: 10.5, fill: safeColor, stroke: outline, 'stroke-width': 1.2 });
+      add('ellipse', { cx: 10, cy: 9.2, rx: 4.2, ry: 2.8, fill: '#ffffff', opacity: 0.28 });
+    } else if (shape === 'cylinder') {
+      add('path', {
+        d: 'M4.5 7 L4.5 19 A8.5 4 0 0 0 21.5 19 L21.5 7 Z',
+        fill: safeColor, stroke: outline, 'stroke-width': 1.2,
+      });
+      add('ellipse', { cx: 13, cy: 7, rx: 8.5, ry: 4, fill: safeColor, stroke: outline, 'stroke-width': 1.2 });
+      add('ellipse', { cx: 13, cy: 7, rx: 6.3, ry: 2.5, fill: '#ffffff', opacity: 0.18 });
+    } else if (shape === 'diamond') {
+      add('polygon', { points: '13,2 24,13 13,24 2,13', fill: safeColor, stroke: outline, 'stroke-width': 1.2 });
+      add('polygon', { points: '13,2 13,24 2,13', fill: '#000000', opacity: 0.2 });
+    } else if (shape === 'line') {
+      add('line', {
+        x1: 5, y1: 21, x2: 21, y2: 5, stroke: outline,
+        'stroke-width': 6.5, 'stroke-linecap': 'round', opacity: 0.35,
+      });
+      add('line', {
+        x1: 5, y1: 21, x2: 21, y2: 5, stroke: safeColor,
+        'stroke-width': 4.5, 'stroke-linecap': 'round',
+      });
+    } else {
+      add('polygon', { points: '13,2 24,8 13,14 2,8', fill: safeColor, stroke: outline, 'stroke-width': 1.2 });
+      add('polygon', { points: '2,8 13,14 13,25 2,19', fill: safeColor, stroke: outline, 'stroke-width': 1.2 });
+      add('polygon', { points: '24,8 13,14 13,25 24,19', fill: safeColor, stroke: outline, 'stroke-width': 1.2 });
+      add('polygon', { points: '2,8 13,14 13,25 2,19', fill: '#000000', opacity: 0.26 });
+      add('polygon', { points: '24,8 13,14 13,25 24,19', fill: '#000000', opacity: 0.42 });
+    }
+    return svg;
+  }
+
+  function renderHotbar() {
+    if (!dom.hotbarSlots) return;
+    dom.hotbarSlots.replaceChildren();
+    for (let index = 0; index < state.hotbar.length; index += 1) {
+      const preset = state.hotbar[index];
+      const wrap = document.createElement('div');
+      wrap.className = 'voxel-hotbar-slot-wrap';
+      const slot = document.createElement('button');
+      slot.type = 'button';
+      slot.className = 'voxel-hotbar-slot';
+      slot.dataset.hotbarId = preset.id;
+      slot.dataset.hotbarIndex = String(index + 1);
+      slot.setAttribute('aria-pressed', 'false');
+      const title = `${index + 1}. ${describeHotbarPreset(preset)}`;
+      slot.title = title;
+      slot.setAttribute('aria-label', title);
+      slot.addEventListener('click', () => applyHotbarPreset(preset));
+
+      const icon = document.createElement('span');
+      icon.className = 'hotbar-icon';
+      const shapeName = preset.tool === 'brush' ? preset.brushShape : preset.shapeKind;
+      icon.appendChild(hotbarShapeSvg(shapeName, blockDisplayColor(preset.blockValue)));
+      const mode = document.createElement('span');
+      mode.className = 'hotbar-mode';
+      mode.textContent = preset.tool === 'brush' ? hotbarModeAbbreviation(preset.brushMode) : 'SHAPE';
+      icon.appendChild(mode);
+      const size = document.createElement('span');
+      size.className = 'hotbar-size';
+      size.textContent = preset.tool === 'brush'
+        ? `r${preset.brushRadius}`
+        : (preset.shapeKind === 'sphere' ? 'sph' : preset.shapeKind === 'cylinder' ? 'cyl' : preset.shapeKind === 'line' ? 'line' : 'box');
+      icon.appendChild(size);
+      const blockChip = document.createElement('span');
+      blockChip.className = 'hotbar-block';
+      blockChip.appendChild(blockThumbElement(preset.blockValue));
+      icon.appendChild(blockChip);
+      const mask = normalizeVoxelBlockMask(preset.mask);
+      if (voxelMaskIsActive(mask)) {
+        const badge = document.createElement('span');
+        badge.className = `hotbar-mask ${mask.mode === 'except' ? 'mode-except' : 'mode-only'}`;
+        badge.title = maskDescription(mask);
+        for (const block of mask.blocks.slice(0, 2)) {
+          const chip = document.createElement('span');
+          chip.className = 'hotbar-mask-chip';
+          if (block === VOXEL_MASK_AIR) {
+            const airIcon = document.createElement('span');
+            airIcon.className = 'voxel-mask-air-icon';
+            chip.appendChild(airIcon);
+          } else {
+            chip.appendChild(blockThumbElement(block));
+          }
+          badge.appendChild(chip);
+        }
+        icon.appendChild(badge);
+      }
+      slot.appendChild(icon);
+      wrap.appendChild(slot);
+
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'voxel-hotbar-remove';
+      remove.textContent = '×';
+      remove.title = 'Remove setup from hotbar';
+      remove.setAttribute('aria-label', `Remove ${describeHotbarPreset(preset)}`);
+      remove.addEventListener('click', (event) => {
+        event.stopPropagation();
+        removeHotbarPreset(preset.id);
+      });
+      wrap.appendChild(remove);
+      dom.hotbarSlots.appendChild(wrap);
+    }
+    syncHotbarActive();
+  }
+
+  function syncHotbarActive() {
+    if (dom.hotbarSave) {
+      const canSave = state.tool === 'brush' || state.tool === 'shape';
+      dom.hotbarSave.disabled = !canSave;
+      dom.hotbarSave.title = canSave
+        ? 'Save the current brush or shape setup, block and mask to the hotbar'
+        : 'Switch to Brush or Shapes to save a setup';
+    }
+    if (!dom.hotbarSlots) return;
+    const signature = currentHotbarSignature();
+    for (const wrap of dom.hotbarSlots.children) {
+      const slot = wrap.querySelector?.('.voxel-hotbar-slot');
+      if (!slot) continue;
+      const preset = state.hotbar.find((entry) => entry.id === slot.dataset.hotbarId);
+      slot.setAttribute('aria-pressed', String(Boolean(preset && signature && hotbarSignature(preset) === signature)));
+    }
+  }
+
+  function saveCurrentToHotbar() {
+    const snapshot = currentPresetSnapshot();
+    if (!snapshot) {
+      host.notify?.('Switch to Brush or Shapes to save a setup');
+      return null;
+    }
+    const signature = hotbarSignature(snapshot);
+    const existing = state.hotbar.find((preset) => hotbarSignature(preset) === signature);
+    if (existing) {
+      syncHotbarActive();
+      return existing;
+    }
+    if (state.hotbar.length >= MAX_HOTBAR_SLOTS) {
+      host.notify?.(`Hotbar is full (${MAX_HOTBAR_SLOTS} setups)`);
+      return null;
+    }
+    const preset = { ...snapshot, id: nextHotbarId() };
+    state.hotbar.push(preset);
+    persistHotbar();
+    renderHotbar();
+    host.requestRender(1);
+    return preset;
+  }
+
+  function applyHotbarPreset(preset) {
+    const normalized = normalizeHotbarPreset(preset);
+    if (!normalized) return false;
+    setTool(normalized.tool);
+    state.blockKind = normalized.blockKind;
+    state.slopeHeight = normalized.slopeHeight;
+    state.slopeDir = normalized.slopeDir;
+    if (normalized.tool === 'brush') {
+      state.brushMode = normalized.brushMode;
+      state.brushShape = normalized.brushShape;
+      state.brushRadius = normalized.brushRadius;
+      state.brushAxis = normalized.brushAxis;
+      state.brushPlacement = normalized.brushPlacement;
+      state.brushSpeed = normalized.brushSpeed;
+    } else {
+      state.shapeKind = normalized.shapeKind;
+      state.shapeOrigin = normalized.shapeOrigin;
+      state.shapeBoxMode = normalized.shapeBoxMode;
+      state.shapeAxis = normalized.shapeAxis;
+    }
+    state.blockMask = normalizeVoxelBlockMask(normalized.mask);
+    state.shapeDrag = null;
+    state.selectDrag = null;
+    state.anchor = null;
+    state.pastePending = false;
+    setActiveBlock(normalized.blockValue);
+    syncControls();
+    refreshPreview();
+    host.requestRender(1);
+    return true;
+  }
+
+  function removeHotbarPreset(id) {
+    const index = state.hotbar.findIndex((preset) => preset.id === id);
+    if (index < 0) return false;
+    state.hotbar.splice(index, 1);
+    persistHotbar();
+    renderHotbar();
+    return true;
+  }
+
+  function initializeHotbar() {
+    const loaded = loadStoredHotbar()
+      .map((raw) => normalizeHotbarPreset(raw))
+      .filter(Boolean);
+    for (const preset of loaded) {
+      if (!preset.id) continue;
+      const match = /^setup(\d+)$/.exec(preset.id);
+      if (match) state.hotbarSeq = Math.max(state.hotbarSeq, Number(match[1]));
+    }
+    const used = new Set();
+    for (const preset of loaded) {
+      let id = preset.id;
+      if (!id || used.has(id)) {
+        state.hotbarSeq += 1;
+        id = `setup${state.hotbarSeq}`;
+        while (used.has(id)) {
+          state.hotbarSeq += 1;
+          id = `setup${state.hotbarSeq}`;
+        }
+        preset.id = id;
+      }
+      used.add(id);
+      state.hotbar.push(preset);
+    }
+    saveStoredHotbar(state.hotbar);
+  }
+
+  initializeHotbar();
 
   function syncLibrarySelection() {
     if (!dom.blockLibrary) return;
@@ -822,6 +1346,7 @@ export function createVoxelStudio(host) {
       dom.palette.appendChild(button);
     });
     syncPaletteSelection();
+    syncMaskUI();
   }
 
   function updateStats() {
@@ -2057,7 +2582,8 @@ export function createVoxelStudio(host) {
           : (state.tool === 'terrain' ? `terrain · ${terrainPlugin()?.name || 'none'}` : state.tool)));
     const shape = blockShapeCode() === 'cube' ? 'cube' : blockShapeCode();
     const boundsInfo = `${dims().join('×')}${state.autoGrow === false ? ' fixed' : ''}`;
-    dom.hud.textContent = `${hintFor()}  ·  ${mode}  ·  ${shape}  ·  boundary ${state.boundaryMode}${state.boundaryWallsFirst ? ' (walls first)' : ''}  ·  ${boundsInfo}  ·  ${coords}`;
+    const maskInfo = maskShortDescription();
+    dom.hud.textContent = `${hintFor()}  ·  ${mode}  ·  ${shape}  ·  ${maskInfo ? `${maskInfo}  ·  ` : ''}boundary ${state.boundaryMode}${state.boundaryWallsFirst ? ' (walls first)' : ''}  ·  ${boundsInfo}  ·  ${coords}`;
   }
 
   function syncControls() {
@@ -2142,6 +2668,8 @@ export function createVoxelStudio(host) {
     if (dom.stack) dom.stack.disabled = !state.clipboard;
     syncTerrainBusy();
     updateSelectionInfo();
+    syncMaskUI();
+    syncHotbarActive();
     updateHud();
   }
 
@@ -2569,6 +3097,12 @@ export function createVoxelStudio(host) {
     state.previewKind = previewKindForMode();
   }
 
+  function maskPreviewCells(cells, v = volume()) {
+    const mask = editMask();
+    if (!mask || !v || !cells?.length) return cells;
+    return filterVoxelCellsByMask(v, cells, mask);
+  }
+
   function computePreviewCells(hit) {
     const v = volume();
     if (!v || !hit) return [];
@@ -2581,7 +3115,7 @@ export function createVoxelStudio(host) {
         y: target[1] + entry.dy,
         z: target[2] + entry.dz,
       }));
-      return restrictCells(cells);
+      return maskPreviewCells(restrictCells(cells), v);
     }
     if (hit.empty) {
       if (state.tool === 'brush' && state.brushMode !== 'place') return [];
@@ -2612,10 +3146,18 @@ export function createVoxelStudio(host) {
           }
           return [...tops.values()].map((cell) => ({ x: cell.x, y: cell.y, z: cell.z }));
         }
-        return cellBrush(target, { shape: state.brushShape, radius: state.brushRadius, axis: state.brushAxis });
+        return maskPreviewCells(
+          cellBrush(target, { shape: state.brushShape, radius: state.brushRadius, axis: state.brushAxis }),
+          v,
+        );
       }
-      if (state.paintMode !== 'paint') return [{ x: hit.cell[0], y: hit.cell[1], z: hit.cell[2] }];
-      return cellBrush(hit.cell, { shape: 'sphere', radius: state.paintRadius, axis: 'y' });
+      if (state.paintMode !== 'paint') {
+        return maskPreviewCells([{ x: hit.cell[0], y: hit.cell[1], z: hit.cell[2] }], v);
+      }
+      return maskPreviewCells(
+        cellBrush(hit.cell, { shape: 'sphere', radius: state.paintRadius, axis: 'y' }),
+        v,
+      );
     }
     if (state.tool === 'shape') {
       const target = placementCell(hit);
@@ -2629,7 +3171,7 @@ export function createVoxelStudio(host) {
       const start = state.shapeDrag?.start || target;
       state.lastShapeError = null;
       try {
-        return shapeCellsBetween(start, target, settings);
+        return maskPreviewCells(shapeCellsBetween(start, target, settings), v);
       } catch (error) {
         state.lastShapeError = error?.message || String(error);
         return [];
@@ -2684,6 +3226,8 @@ export function createVoxelStudio(host) {
     if (stats) scheduleStatsRefresh();
     clampSelectionToVolume();
     updateSelectionInfo();
+    syncMaskUI();
+    syncHotbarActive();
     refreshPreview();
   }
 
@@ -2737,21 +3281,22 @@ export function createVoxelStudio(host) {
     const v = volume();
     if (!v || !hit) return false;
     const effectiveMode = hit.shift ? (mode === 'place' ? 'erase' : mode === 'erase' ? 'place' : mode) : mode;
+    const mask = editMask();
     if (effectiveMode === 'erase') {
       const cells = cellBrush(hit.cell, { shape: state.brushShape, radius: state.brushRadius, axis: state.brushAxis });
-      const result = eraseVoxelCells(v, cells);
+      const result = eraseVoxelCells(v, cells, { mask });
       if (!result.changed) return false;
       return Boolean(commitVolumeResult(result, { before }));
     }
     if (effectiveMode === 'paint') {
       const cells = cellBrush(hit.cell, { shape: state.brushShape, radius: state.brushRadius, axis: state.brushAxis });
-      const result = paintVoxelCells(v, cells, { color: blockValue() });
+      const result = paintVoxelCells(v, cells, { color: blockValue(), mask });
       if (!result.changed) return false;
       return Boolean(commitVolumeResult(result, { before }));
     }
     if (effectiveMode === 'reshape') {
       const cells = cellBrush(hit.cell, { shape: state.brushShape, radius: state.brushRadius, axis: state.brushAxis });
-      const result = paintVoxelCells(v, cells, { shape: blockShapeCode() });
+      const result = paintVoxelCells(v, cells, { shape: blockShapeCode(), mask });
       if (!result.changed) return false;
       return Boolean(commitVolumeResult(result, { before }));
     }
@@ -2759,6 +3304,7 @@ export function createVoxelStudio(host) {
       const result = smoothVoxelCells(v, hit.cell, {
         radius: state.brushRadius,
         iterations: 4,
+        mask,
       });
       if (!result.changed) return false;
       return Boolean(commitVolumeResult(result, { before }));
@@ -2766,7 +3312,7 @@ export function createVoxelStudio(host) {
     const target = placementCell(hit);
     if (!target) return false;
     const cells = cellBrush(target, { shape: state.brushShape, radius: state.brushRadius, axis: state.brushAxis });
-    const result = placeVoxelCells(v, cells, { color: blockValue(), shape: blockShapeCode() });
+    const result = placeVoxelCells(v, cells, { color: blockValue(), shape: blockShapeCode(), mask });
     if (!result.changed) return false;
     return Boolean(commitVolumeResult(result, { before }));
   }
@@ -2810,6 +3356,7 @@ export function createVoxelStudio(host) {
           const result = smoothVoxelCells(working, center, {
             radius: stroke.radius,
             iterations: 4,
+            mask: stroke.mask ?? editMask(),
           });
           if (!result.changed) continue;
           working = result.volume;
@@ -2838,11 +3385,12 @@ export function createVoxelStudio(host) {
     cells = restrictCells(cells);
     if (!cells.length) return false;
     let result;
+    const mask = stroke.mask ?? editMask();
     try {
-      if (stroke.mode === 'erase') result = eraseVoxelCells(v, cells);
-      else if (stroke.mode === 'paint') result = paintVoxelCells(v, cells, { color: blockValue() });
-      else if (stroke.mode === 'reshape') result = paintVoxelCells(v, cells, { shape: blockShapeCode() });
-      else result = placeVoxelCells(v, cells, { color: blockValue(), shape: blockShapeCode() });
+      if (stroke.mode === 'erase') result = eraseVoxelCells(v, cells, { mask });
+      else if (stroke.mode === 'paint') result = paintVoxelCells(v, cells, { color: blockValue(), mask });
+      else if (stroke.mode === 'reshape') result = paintVoxelCells(v, cells, { shape: blockShapeCode(), mask });
+      else result = placeVoxelCells(v, cells, { color: blockValue(), shape: blockShapeCode(), mask });
     } catch (error) {
       host.notify?.(error?.message || String(error));
       return false;
@@ -2993,6 +3541,7 @@ export function createVoxelStudio(host) {
       shape: settings.shape,
       radius: settings.radius,
       axis: settings.axis,
+      mask: editMask(),
       recentCells: new Map(),
       ownCells: new Set(),
       lastMoveAt: performance.now(),
@@ -3084,7 +3633,7 @@ export function createVoxelStudio(host) {
           else if (cells.length !== clipboard.cells.length) clipboard = { ...clipboard, cells };
         }
         if (clipboard?.cells?.length) {
-          const result = pasteVoxelClipboard(volume(), clipboard, target, { replace: true });
+          const result = pasteVoxelClipboard(volume(), clipboard, target, { replace: true, mask: editMask() });
           if (result.changed) applyResult(result);
         }
       }
@@ -3165,6 +3714,7 @@ export function createVoxelStudio(host) {
         const result = paintVoxelCells(volume(), [{ x: hit.cell[0], y: hit.cell[1], z: hit.cell[2] }], {
           face,
           faceColor: blockValue(),
+          mask: editMask(),
         });
         if (result.changed) applyResult(result);
         return true;
@@ -3419,7 +3969,11 @@ export function createVoxelStudio(host) {
       state.anchor = null;
       if (cells.length) {
         try {
-          const result = placeVoxelCells(volume(), cells, { color: blockValue(), shape: blockShapeCode() });
+          const result = placeVoxelCells(volume(), cells, {
+            color: blockValue(),
+            shape: blockShapeCode(),
+            mask: editMask(),
+          });
           if (result.changed) applyResult(result);
         } catch (error) {
           host.notify?.(error?.message || String(error));
@@ -3514,7 +4068,12 @@ export function createVoxelStudio(host) {
     }
     const allowed = restrictCells(out);
     if (!allowed.length) return;
-    const result = placeVoxelCells(volume(), allowed, { color: blockValue(), shape: blockShapeCode(), replace: true });
+    const result = placeVoxelCells(volume(), allowed, {
+      color: blockValue(),
+      shape: blockShapeCode(),
+      replace: true,
+      mask: editMask(),
+    });
     if (result.changed) applyResult(result);
   }
 
@@ -3522,7 +4081,7 @@ export function createVoxelStudio(host) {
     if (!state.selection) return;
     const cells = selectedCells();
     if (!cells.length) return;
-    const result = replaceVoxelColor(volume(), cells, blockValue());
+    const result = replaceVoxelColor(volume(), cells, blockValue(), { mask: editMask() });
     if (result.changed) applyResult(result);
   }
 
@@ -3530,7 +4089,7 @@ export function createVoxelStudio(host) {
     if (!state.selection) return;
     const cells = selectedCells();
     if (!cells.length) return;
-    const result = eraseVoxelCells(volume(), cells);
+    const result = eraseVoxelCells(volume(), cells, { mask: editMask() });
     if (result.changed) applyResult(result);
   }
 
@@ -3587,7 +4146,12 @@ export function createVoxelStudio(host) {
         return;
       }
     }
-    const result = stackVoxelClipboard(volume(), state.clipboard, { axis, count, offset });
+    const result = stackVoxelClipboard(volume(), state.clipboard, {
+      axis,
+      count,
+      offset,
+      mask: editMask(),
+    });
     if (result.changed) applyResult(result);
   }
 
@@ -3917,6 +4481,14 @@ export function createVoxelStudio(host) {
     });
     dom.colorAdd?.addEventListener('click', addColor);
     dom.colorRecolor?.addEventListener('click', recolorSwatch);
+    dom.maskMode?.addEventListener('change', () => {
+      setBlockMask({ ...activeMask(), mode: dom.maskMode.value });
+    });
+    dom.maskAddActive?.addEventListener('click', () => toggleMaskBlock(blockValue()));
+    dom.maskClear?.addEventListener('click', () => {
+      setBlockMask({ mode: activeMask().mode, blocks: [] });
+    });
+    dom.hotbarSave?.addEventListener('click', saveCurrentToHotbar);
     dom.packImport?.addEventListener('click', () => dom.packFile?.click());
     dom.packFile?.addEventListener('change', async () => {
       const file = dom.packFile.files?.[0];
@@ -4133,6 +4705,8 @@ export function createVoxelStudio(host) {
     state.selectionMode = 'box';
     state.fillMode = 'solid';
     state.fillWalls = { '-x': true, '+x': true, '-y': true, '+y': true, '-z': true, '+z': true };
+    state.blockMask = normalizeVoxelBlockMask(null);
+    state.maskBlocksSignature = '';
     const firstValue = obj.voxel.palette?.[0] || state.colorHex || '#ffffff';
     state.blockValue = normalizeVoxelPaletteValue(firstValue, '#ffffff');
     if (isVoxelColorValue(state.blockValue)) state.colorHex = normalizeVoxelHex(state.blockValue);
@@ -4151,6 +4725,7 @@ export function createVoxelStudio(host) {
     state.paletteSignature = (obj.voxel.palette || []).join('|');
     refreshLibrary();
     renderPalette();
+    renderHotbar();
     refreshTerrainPanel();
     syncControls();
     updateStats();
@@ -4253,6 +4828,14 @@ export function createVoxelStudio(host) {
         return true;
       }
       return false;
+    }
+    if (!mod && /^[1-9]$/.test(event.key)) {
+      const preset = state.hotbar[Number(event.key) - 1];
+      if (preset) {
+        event.preventDefault();
+        applyHotbarPreset(preset);
+        return true;
+      }
     }
     if (event.key === '[' || event.key === ']') {
       if (state.tool === 'shape' || state.tool === 'terrain') return false;
@@ -4740,6 +5323,16 @@ export function createVoxelStudio(host) {
         color: colorHex(),
         block: blockValue(),
         palette: (volume()?.palette || []).slice(),
+        mask: (() => {
+          const mask = activeMask();
+          return { ...mask, blocks: mask.blocks.slice(), active: voxelMaskIsActive(mask) };
+        })(),
+        hotbar: state.hotbar.map((preset) => ({
+          id: preset.id,
+          tool: preset.tool,
+          title: describeHotbarPreset(preset),
+          mask: { ...preset.mask, blocks: preset.mask.blocks.slice() },
+        })),
         library: {
           count: state.libraryEntries.length,
           pack: state.libraryPack,
@@ -4827,6 +5420,37 @@ export function createVoxelStudio(host) {
     setBoundaryWallsFirst,
     setBounds: applyBoundsSettings,
     setInfiniteWalls,
+    setBlockMask(mask) {
+      return setBlockMask(mask);
+    },
+    blockMask() {
+      const mask = activeMask();
+      return { ...mask, blocks: mask.blocks.slice(), active: voxelMaskIsActive(mask) };
+    },
+    hotbar() {
+      return state.hotbar.map((preset) => ({
+        ...preset,
+        mask: { ...preset.mask, blocks: preset.mask.blocks.slice() },
+      }));
+    },
+    saveHotbarSetup() {
+      const preset = saveCurrentToHotbar();
+      return preset
+        ? { ...preset, mask: { ...preset.mask, blocks: preset.mask.blocks.slice() } }
+        : null;
+    },
+    applyHotbarSlot(indexOrId) {
+      const preset = typeof indexOrId === 'number'
+        ? state.hotbar[indexOrId]
+        : state.hotbar.find((entry) => entry.id === indexOrId);
+      return preset ? applyHotbarPreset(preset) : false;
+    },
+    removeHotbarSlot(indexOrId) {
+      const preset = typeof indexOrId === 'number'
+        ? state.hotbar[indexOrId]
+        : state.hotbar.find((entry) => entry.id === indexOrId);
+      return preset ? removeHotbarPreset(preset.id) : false;
+    },
     setBlockShape(shape) {
       const code = normalizeVoxelShape(shape);
       if (code === 'cube') state.blockKind = 'cube';

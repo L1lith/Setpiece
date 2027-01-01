@@ -26,8 +26,11 @@ import {
   cylinderBoundsCells,
   cylinderShapeCells,
   eraseVoxelCells,
+  filterVoxelCellsByMask,
   growVoxelVolume,
   lineCells,
+  normalizeVoxelBlockMask,
+  normalizeVoxelMaskBlock,
   paintVoxelCells,
   pasteVoxelClipboard,
   placeVoxelCells,
@@ -41,6 +44,9 @@ import {
   stackVoxelClipboard,
   transformVoxelClipboard,
   trimVoxelVolume,
+  VOXEL_MASK_AIR,
+  voxelBlockMaskAllows,
+  voxelMaskIsActive,
   voxelVolumeDigest,
   voxelVolumeEditInfo,
   voxelVolumeToken,
@@ -265,6 +271,121 @@ check(facePainted.volume.faces?.['0,0,0']?.top === '#123456', 'face paint stores
 const erased = eraseVoxelCells(cubeVolume, [{ x: 0, y: 0, z: 0 }]);
 check(erased.changed && erased.volume.cells.length === 0, 'erase removes the cell');
 
+// Block masks: include ("Only replace") and exclude ("Do not replace")
+// predicates over the block currently at each target, with Air as a real value.
+const maskBaseVolume = {
+  dimensions: [4, 1, 1],
+  palette: ['#ff0000', '#00ff00', '#0000ff'],
+  cellSize: 1,
+  cells: [
+    { x: 0, y: 0, z: 0, c: 0 },
+    { x: 1, y: 0, z: 0, c: 1 },
+    { x: 2, y: 0, z: 0, c: 0 },
+  ],
+};
+const maskCellsString = (result) => result.volume.cells
+  .map((cell) => `${cell.x}:${cell.c}${cell.s ? `:${cell.s}` : ''}`)
+  .join('|');
+const normalizedMask = normalizeVoxelBlockMask({
+  mode: 'only',
+  blocks: ['AIR', 'minecraft:air', '#FF0000', '#ff0000', 'minecraft:stone'],
+});
+check(normalizedMask.mode === 'only' && normalizedMask.blocks.join('|') === 'air|#ff0000|minecraft:stone'
+  && normalizeVoxelMaskBlock('Air') === VOXEL_MASK_AIR
+  && normalizeVoxelMaskBlock('#ABC') === '#aabbcc',
+'block mask normalizes Air (including minecraft:air), colours and duplicates');
+check(normalizeVoxelBlockMask({ mode: 'except', blocks: [] }).mode === 'except'
+  && !voxelMaskIsActive({ mode: 'except', blocks: [] })
+  && voxelBlockMaskAllows({ mode: 'only', blocks: ['air'] }, null)
+  && !voxelBlockMaskAllows({ mode: 'only', blocks: ['air'] }, '#00ff00')
+  && voxelBlockMaskAllows({ mode: 'except', blocks: ['air'] }, '#00ff00'),
+'empty mask modes stay selectable and act as no-ops; only-air accepts holes and do-not-replace air rejects holes');
+const placeAirMask = placeVoxelCells(maskBaseVolume, [[0, 0, 0], [1, 0, 0], [3, 0, 0]], {
+  color: '#0000ff',
+  mask: { mode: 'only', blocks: ['air'] },
+});
+check(placeAirMask.added.length === 1 && placeAirMask.added[0].join(',') === '3,0,0'
+  && maskCellsString(placeAirMask) === '0:0|1:1|2:0|3:2',
+'place with only-air mask fills empty cells and never overwrites existing blocks');
+const placeRedMask = placeVoxelCells(maskBaseVolume, [[0, 0, 0], [1, 0, 0], [3, 0, 0]], {
+  color: '#0000ff',
+  mask: { mode: 'only', blocks: ['#ff0000'] },
+});
+check(placeRedMask.added.length === 0 && maskCellsString(placeRedMask) === '0:2|1:1|2:0',
+'place with only-red mask overwrites red cells and skips protected and empty cells');
+const eraseRedMask = eraseVoxelCells(maskBaseVolume, [[0, 0, 0], [1, 0, 0], [2, 0, 0]], {
+  mask: { mode: 'only', blocks: ['#ff0000'] },
+});
+check(eraseRedMask.changed && maskCellsString(eraseRedMask) === '1:1',
+'erase with only-red mask removes red cells and leaves other blocks');
+const eraseExceptRedMask = eraseVoxelCells(maskBaseVolume, [[0, 0, 0], [1, 0, 0], [2, 0, 0]], {
+  mask: { mode: 'except', blocks: ['#ff0000'] },
+});
+check(eraseExceptRedMask.changed && maskCellsString(eraseExceptRedMask) === '0:0|2:0',
+'erase with do-not-replace red mask protects red blocks');
+const eraseAirMask = eraseVoxelCells(maskBaseVolume, [[0, 0, 0], [3, 0, 0]], {
+  mask: { mode: 'only', blocks: ['air'] },
+});
+check(!eraseAirMask.changed, 'erase with only-air mask has nothing to remove');
+const paintExceptRedMask = paintVoxelCells(maskBaseVolume, [[0, 0, 0], [1, 0, 0]], {
+  color: '#0000ff',
+  mask: { mode: 'except', blocks: ['#ff0000'] },
+});
+check(paintExceptRedMask.changed && maskCellsString(paintExceptRedMask) === '0:0|1:2|2:0',
+'paint with do-not-replace red mask recolours green and leaves red');
+const reshapeGreenMask = paintVoxelCells(maskBaseVolume, [[0, 0, 0], [1, 0, 0]], {
+  shape: 'slab',
+  mask: { mode: 'only', blocks: ['#00ff00'] },
+});
+check(reshapeGreenMask.changed && maskCellsString(reshapeGreenMask) === '0:0|1:1:slab|2:0',
+'apply-block mask reshapes only the selected block');
+const faceMaskedOut = paintVoxelCells(maskBaseVolume, [{ x: 0, y: 0, z: 0 }], {
+  face: 'top',
+  faceColor: '#123456',
+  mask: { mode: 'except', blocks: ['#ff0000'] },
+});
+check(!faceMaskedOut.changed, 'face paint respects the block mask');
+const replaceMasked = replaceVoxelColor(maskBaseVolume, [[0, 0, 0], [1, 0, 0]], '#0000ff', {
+  mask: { mode: 'only', blocks: ['#ff0000'] },
+});
+check(replaceMasked.changed && maskCellsString(replaceMasked) === '0:2|1:1|2:0',
+'replace colour respects only-replace mask');
+const filteredMaskCells = filterVoxelCellsByMask(maskBaseVolume, [[0, 0, 0], [1, 0, 0], [3, 0, 0]], {
+  mode: 'only',
+  blocks: ['air', '#00ff00'],
+});
+check(filteredMaskCells.length === 2 && filteredMaskCells[0].join(',') === '1,0,0'
+  && filteredMaskCells[1].join(',') === '3,0,0',
+'filterVoxelCellsByMask keeps air and matching occupied targets in order');
+const maskClipboard = {
+  size: [2, 1, 1],
+  cells: [
+    { dx: 0, dy: 0, dz: 0, color: '#0000ff' },
+    { dx: 1, dy: 0, dz: 0, color: '#0000ff' },
+  ],
+};
+const pasteAirMask = pasteVoxelClipboard(maskBaseVolume, maskClipboard, [2, 0, 0], {
+  replace: true,
+  mask: { mode: 'only', blocks: ['air'] },
+});
+check(pasteAirMask.changed && maskCellsString(pasteAirMask) === '0:0|1:1|2:0|3:2',
+'paste with only-air mask writes holes and protects occupied cells');
+const stackBaseVolume = {
+  dimensions: [4, 1, 1],
+  palette: ['#ff0000', '#00ff00'],
+  cellSize: 1,
+  cells: [{ x: 1, y: 0, z: 0, c: 0 }],
+};
+const stackClipboard = { size: [1, 1, 1], cells: [{ dx: 0, dy: 0, dz: 0, color: '#00ff00' }] };
+const stackedAirMask = stackVoxelClipboard(stackBaseVolume, stackClipboard, {
+  axis: 'x',
+  count: 3,
+  offset: [1, 0, 0],
+  mask: { mode: 'only', blocks: ['air'] },
+});
+check(stackedAirMask.changed && maskCellsString(stackedAirMask) === '1:0|2:1|3:1',
+'stack with only-air mask fills empty columns and preserves protected cells');
+
 // Brushes, shapes, line, wand, clipboard transforms and stack.
 check(brushCells([0, 0, 0], { shape: 'single', radius: 3 }).length === 1, 'single brush ignores radius');
 check(brushCells([0, 0, 0], { shape: 'cube', radius: 1 }).length === 27, 'cube brush radius 1 = 27');
@@ -332,6 +453,26 @@ check(!flatSmooth.changed && flatSmooth.volume === flatSmoothVolume
   && voxelVolumeDigest(smoothAgain.volume) === voxelVolumeDigest(smoothedCliff.volume)
   && smoothedCliff.volume.dimensions.join('x') === '9x8x9',
 'smooth brush is a deterministic no-op on flat terrain and never resizes the volume');
+const smoothAirOnly = smoothVoxelCells(smoothCliff, [4, 4, 4], {
+  radius: 3,
+  iterations: 4,
+  mask: { mode: 'only', blocks: ['air'] },
+});
+const smoothAirOnlyKeys = new Set(smoothAirOnly.volume.cells.map((cell) => `${cell.x},${cell.y},${cell.z}`));
+const smoothAirOnlyTops = smoothHeights(smoothAirOnly.volume.cells);
+check(smoothAirOnly.changed && smoothAirOnly.volume.cells.length > smoothCliff.cells.length
+  && smoothCliff.cells.every((cell) => smoothAirOnlyKeys.has(`${cell.x},${cell.y},${cell.z}`))
+  && [...smoothAirOnlyTops].every(([key, top]) => top.y >= smoothBeforeTops.get(key).y),
+'smooth with only-air mask fills valleys without lowering protected blocks');
+const smoothProtectAir = smoothVoxelCells(smoothCliff, [4, 4, 4], {
+  radius: 3,
+  iterations: 4,
+  mask: { mode: 'except', blocks: ['air'] },
+});
+const smoothProtectAirTops = smoothHeights(smoothProtectAir.volume.cells);
+check(smoothProtectAir.changed && smoothProtectAir.volume.cells.length < smoothCliff.cells.length
+  && [...smoothProtectAirTops].every(([key, top]) => top.y <= smoothBeforeTops.get(key).y),
+'smooth with do-not-replace air mask lowers peaks without filling holes');
 check(boxShapeCells([0, 0, 0], [1, 1, 1], 'fill').length === 8
   && boxShapeCells([0, 0, 0], [1, 1, 1], 'hollow').length === 8
   && boxShapeCells([0, 0, 0], [2, 2, 2], 'walls').length === 24, 'box shape modes');
@@ -3329,6 +3470,276 @@ try {
   check(smoothStrokeCellsChanged && smoothIntermediate > 0 && smoothFarUnchanged
     && smoothUndoRestored,
   `clicking the Smooth brush ramps a cliff while preserving distant columns and one undo restores the volume (${JSON.stringify({ before: smoothStart.cells, after: smoothAfter.length, intermediate: smoothIntermediate, far: smoothFarUnchanged, undo: smoothUndoRestored })})`);
+
+  // Block masks including Air, plus saved brush/shape setups on the bottom hotbar.
+  const maskStart = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    ed.setRendererMode('webgl2');
+    ed.setRenderMode('editor');
+    const blank = ed.addBlankVoxel({ dimensions: [5, 2, 5], name: 'Mask and hotbar probe' });
+    const snap = await ed.sceneSnapshot();
+    const obj = snap.doc.objects.find((entry) => entry.id === blank.id);
+    const cells = [];
+    for (let z = 0; z < 5; z++) for (let x = 0; x < 5; x++) cells.push({ x, y: 0, z, c: 0 });
+    obj.voxel = { dimensions: [5, 2, 5], palette: ['#ff0000', '#00ff00'], cells, cellSize: 1 };
+    ed.exitVoxelStudio?.();
+    await ed.loadSceneSnapshot(snap);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    ed.enterVoxelStudio(blank.id);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    window.__maskProbeId = blank.id;
+    for (const preset of ed.voxelStudioState().hotbar) ed.voxelStudioAction('removeHotbarSlot', preset.id);
+    ed.voxelStudioSetTool('brush');
+    ed.voxelStudioSetOptions({
+      brushMode: 'place', brushShape: 'cube', brushRadius: 0, brushPlacement: 'single', brushSpeed: 100,
+    });
+    ed.voxelStudioSetColor('#0000ff');
+    ed.voxelStudioAction('setBlockMask', { mode: 'off', blocks: [] });
+    return { id: blank.id, cells: cells.length };
+  });
+  const maskState = () => page.evaluate(() => {
+    const st = window.__scene3d.voxelStudioState();
+    return {
+      tool: st.tool,
+      brush: st.brush,
+      shape: st.shape,
+      block: st.block,
+      blockShape: st.blockShape,
+      mask: st.mask,
+      hotbar: st.hotbar,
+      hotbarSaveDisabled: document.getElementById('voxel-hotbar-save')?.disabled,
+      slotCount: document.querySelectorAll('.voxel-hotbar-slot').length,
+    };
+  });
+  const maskCells = () => page.evaluate(async () => {
+    const snap = await window.__scene3d.sceneSnapshot();
+    const obj = snap.doc.objects.find((entry) => entry.id === window.__maskProbeId);
+    return (obj?.voxel?.cells || []).map((cell) => `${cell.x},${cell.y},${cell.z}:${cell.c}`).sort();
+  });
+  const floorPoint = await projectVoxelLocal([0, 0, 0]);
+  await page.mouse.move(floorPoint.x, floorPoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  const floorHover = await page.evaluate(() => window.__scene3d.voxelStudioState().hover);
+  const maskUiBefore = await page.evaluate(() => ({
+    hasSection: Boolean(document.getElementById('voxel-mask-section')),
+    hasHotbar: Boolean(document.getElementById('voxel-hotbar')),
+    options: [...document.querySelectorAll('#voxel-mask-mode option')].map((option) => option.value),
+    mode: document.getElementById('voxel-mask-mode')?.value,
+    chips: [...document.querySelectorAll('#voxel-mask-blocks .voxel-mask-block')].map((button) => button.dataset.maskBlock),
+    info: document.getElementById('voxel-mask-info')?.textContent,
+    saveLabel: document.getElementById('voxel-hotbar-save')?.textContent,
+  }));
+  check(maskUiBefore.hasSection && maskUiBefore.hasHotbar
+    && maskUiBefore.options.join('|') === 'off|only|except'
+    && maskUiBefore.mode === 'off'
+    && maskUiBefore.chips.includes('air')
+    && maskUiBefore.chips.includes('#ff0000') && maskUiBefore.chips.includes('#00ff00')
+    && maskUiBefore.info === 'Mask off' && maskUiBefore.saveLabel === '+ Save',
+  `mask controls include Air and palette blocks; bottom hotbar has a save button (${JSON.stringify(maskUiBefore)})`);
+
+  await page.evaluate(() => document.querySelector('#voxel-mask-blocks [data-mask-block="#ff0000"]')?.click());
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const maskOnlyRed = await maskState();
+  const maskInfoOnlyRed = await page.$eval('#voxel-mask-info', (el) => el.textContent);
+  check(maskOnlyRed.mask.mode === 'only' && maskOnlyRed.mask.blocks.join('|') === '#ff0000'
+    && maskOnlyRed.mask.active === true && maskInfoOnlyRed === 'Only replace: #ff0000',
+  `clicking a mask chip while Off selects Only replace with that block (${JSON.stringify({ maskOnlyRed, maskInfoOnlyRed })})`);
+  await page.mouse.click(floorPoint.x, floorPoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const cellsAfterBlockedPlace = await maskCells();
+  check(floorHover?.cell?.join(',') === '2,0,2' && cellsAfterBlockedPlace.length === maskStart.cells,
+    `only-red mask refuses placing into Air above the red floor (${JSON.stringify({ floorHover: floorHover?.cell, cells: cellsAfterBlockedPlace.length })})`);
+
+  await page.click('#voxel-mask-clear');
+  await page.evaluate(() => document.querySelector('#voxel-mask-blocks [data-mask-block="air"]')?.click());
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const maskAirOnly = await maskState();
+  check(maskAirOnly.mask.mode === 'only' && maskAirOnly.mask.blocks.join('|') === 'air',
+    `clearing and picking Air gives an only-air mask (${JSON.stringify(maskAirOnly.mask)})`);
+  await page.mouse.click(floorPoint.x, floorPoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  const cellsAfterAirPlace = await maskCells();
+  check(cellsAfterAirPlace.length === maskStart.cells + 1 && cellsAfterAirPlace.includes('2,1,2:2'),
+    `only-air mask allows placing into the empty cell above the floor (${JSON.stringify(cellsAfterAirPlace.slice(-3))})`);
+
+  await page.click('#voxel-mask-clear');
+  await page.select('#voxel-mask-mode', 'except');
+  await page.evaluate(() => document.querySelector('#voxel-mask-blocks [data-mask-block="#ff0000"]')?.click());
+  await page.evaluate(() => window.__scene3d.voxelStudioSetOptions({ brushMode: 'erase' }));
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const bluePoint = await projectVoxelLocal([0, 1, 0]);
+  await page.mouse.move(bluePoint.x, bluePoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  await page.mouse.click(bluePoint.x, bluePoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const cellsAfterBlueErase = await maskCells();
+  check(cellsAfterBlueErase.length === maskStart.cells
+    && !cellsAfterBlueErase.some((entry) => entry.startsWith('2,1,2:')),
+  `do-not-replace red mask still erases the blue cell (${JSON.stringify(cellsAfterBlueErase.slice(-3))})`);
+  await page.mouse.click(floorPoint.x, floorPoint.y);
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const cellsAfterProtectedErase = await maskCells();
+  check(cellsAfterProtectedErase.length === maskStart.cells
+    && cellsAfterProtectedErase.includes('2,0,2:0'),
+  `do-not-replace red mask protects the red floor from erase (${JSON.stringify({ cells: cellsAfterProtectedErase.length })})`);
+
+  await page.evaluate(() => {
+    const ed = window.__scene3d;
+    ed.voxelStudioSetTool('brush');
+    ed.voxelStudioSetShape('slab');
+    ed.voxelStudioSetOptions({
+      brushMode: 'paint', brushShape: 'sphere', brushRadius: 2, brushPlacement: 'single', brushSpeed: 100,
+    });
+    ed.voxelStudioSetColor('#00ff00');
+    ed.voxelStudioAction('setBlockMask', { mode: 'except', blocks: ['#ff0000'] });
+  });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await page.click('#voxel-hotbar-save');
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const savedBrush = await page.evaluate(() => {
+    const st = window.__scene3d.voxelStudioState();
+    const slot = document.querySelector('.voxel-hotbar-slot');
+    return {
+      hotbar: st.hotbar,
+      title: slot?.title || '',
+      aria: slot?.getAttribute('aria-pressed'),
+      size: slot?.querySelector('.hotbar-size')?.textContent || '',
+      mode: slot?.querySelector('.hotbar-mode')?.textContent || '',
+      hasIcon: Boolean(slot?.querySelector('.hotbar-icon')),
+      hasShape: Boolean(slot?.querySelector('svg.hotbar-shape')),
+      circle: Boolean(slot?.querySelector('svg.hotbar-shape circle')),
+      blockColor: slot?.querySelector('.hotbar-block .voxel-block-fallback')?.style?.background || '',
+      hasBlock: Boolean(slot?.querySelector('.hotbar-block .voxel-block-thumb')),
+      maskBadge: slot?.querySelector('.hotbar-mask')?.className || '',
+      maskChips: slot?.querySelectorAll('.hotbar-mask-chip').length || 0,
+    };
+  });
+  check(savedBrush.hotbar.length === 1 && savedBrush.hotbar[0].tool === 'brush'
+    && savedBrush.title.includes('Brush · sphere r2 · paint · #00ff00 slab · Do not replace: #ff0000')
+    && savedBrush.aria === 'true' && savedBrush.hasIcon && savedBrush.hasShape && savedBrush.circle
+    && savedBrush.size === 'r2' && savedBrush.mode === 'PAINT'
+    && savedBrush.hasBlock && savedBrush.blockColor === 'rgb(0, 255, 0)'
+    && savedBrush.maskBadge.includes('mode-except') && savedBrush.maskChips === 1,
+  `saving a brush adds a hotbar slot whose icon shows its shape, size, block and mask (${JSON.stringify(savedBrush)})`);
+
+  await page.evaluate(() => {
+    const ed = window.__scene3d;
+    ed.voxelStudioSetTool('shape');
+    ed.voxelStudioSetOptions({ shapeKind: 'box', shapeOrigin: 'center', shapeBoxMode: 'hollow' });
+    ed.voxelStudioSetShape('slab');
+    ed.voxelStudioSetColor('#0000ff');
+    ed.voxelStudioAction('setBlockMask', { mode: 'only', blocks: ['air'] });
+  });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await page.click('#voxel-hotbar-save');
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const savedShape = await page.evaluate(() => {
+    const st = window.__scene3d.voxelStudioState();
+    const slots = [...document.querySelectorAll('.voxel-hotbar-slot')];
+    const slot = slots[1];
+    return {
+      hotbar: st.hotbar,
+      count: slots.length,
+      title: slot?.title || '',
+      size: slot?.querySelector('.hotbar-size')?.textContent || '',
+      mode: slot?.querySelector('.hotbar-mode')?.textContent || '',
+      polygons: slot?.querySelectorAll('svg.hotbar-shape polygon').length || 0,
+      blockColor: slot?.querySelector('.hotbar-block .voxel-block-fallback')?.style?.background || '',
+      maskBadge: slot?.querySelector('.hotbar-mask')?.className || '',
+      airChip: Boolean(slot?.querySelector('.hotbar-mask-chip .voxel-mask-air-icon')),
+      aria: slot?.getAttribute('aria-pressed'),
+    };
+  });
+  check(savedShape.count === 2 && savedShape.hotbar[1].tool === 'shape'
+    && savedShape.title.includes('Shape · box center · shape · #0000ff slab · Only replace: Air')
+    && savedShape.size === 'box' && savedShape.mode === 'SHAPE' && savedShape.polygons >= 3
+    && savedShape.blockColor === 'rgb(0, 0, 255)'
+    && savedShape.maskBadge.includes('mode-only') && savedShape.airChip && savedShape.aria === 'true',
+  `saving a shape adds a second hotbar slot with its own shape, block and Air mask icon (${JSON.stringify(savedShape)})`);
+
+  await page.evaluate(() => {
+    const ed = window.__scene3d;
+    ed.voxelStudioSetTool('select');
+    ed.voxelStudioAction('setBlockMask', { mode: 'off', blocks: [] });
+    ed.voxelStudioSetColor('#ff0000');
+  });
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const saveDisabledOnSelect = await page.evaluate(
+    () => document.getElementById('voxel-hotbar-save')?.disabled === true,
+  );
+  await page.click('.voxel-hotbar-slot[data-hotbar-index="1"]');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await page.screenshot({ path: join(OUT, 'mask-hotbar.png'), timeout: 30_000 });
+  const appliedBrush = await page.evaluate(() => {
+    const st = window.__scene3d.voxelStudioState();
+    return {
+      tool: st.tool,
+      brush: st.brush,
+      block: st.block,
+      blockShape: st.blockShape,
+      mask: st.mask,
+      selected: [...document.querySelectorAll('.voxel-hotbar-slot')].map((slot) => slot.getAttribute('aria-pressed')),
+      saveDisabled: document.getElementById('voxel-hotbar-save')?.disabled,
+    };
+  });
+  check(appliedBrush.tool === 'brush' && appliedBrush.brush.shape === 'sphere'
+    && appliedBrush.brush.mode === 'paint' && appliedBrush.brush.radius === 2
+    && appliedBrush.block === '#00ff00' && appliedBrush.blockShape === 'slab'
+    && appliedBrush.mask.mode === 'except' && appliedBrush.mask.blocks.join('|') === '#ff0000'
+    && appliedBrush.selected.join('|') === 'true|false' && appliedBrush.saveDisabled === false,
+  `clicking a hotbar slot restores its brush settings, block and mask (${JSON.stringify(appliedBrush)})`);
+
+  await page.evaluate(() => document.activeElement?.blur?.());
+  await page.keyboard.press('2');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const appliedShape = await page.evaluate(() => {
+    const st = window.__scene3d.voxelStudioState();
+    return {
+      tool: st.tool,
+      shape: st.shape,
+      block: st.block,
+      blockShape: st.blockShape,
+      mask: st.mask,
+      selected: [...document.querySelectorAll('.voxel-hotbar-slot')].map((slot) => slot.getAttribute('aria-pressed')),
+    };
+  });
+  check(appliedShape.tool === 'shape' && appliedShape.shape.kind === 'box'
+    && appliedShape.shape.origin === 'center' && appliedShape.shape.boxMode === 'hollow'
+    && appliedShape.block === '#0000ff' && appliedShape.blockShape === 'slab'
+    && appliedShape.mask.mode === 'only' && appliedShape.mask.blocks.join('|') === 'air'
+    && appliedShape.selected.join('|') === 'false|true',
+  `number keys swap hotbar setups and the active slot tracks the restored configuration (${JSON.stringify(appliedShape)})`);
+
+  const persistedHotbar = await page.evaluate(() => {
+    const raws = JSON.parse(localStorage.getItem('setpiece-voxel-hotbar-v1') || '[]');
+    return {
+      count: raws.length,
+      tools: raws.map((entry) => entry.tool),
+      masks: raws.map((entry) => entry.mask?.mode),
+      blocks: raws.map((entry) => (entry.mask?.blocks || []).join('|')),
+    };
+  });
+  check(persistedHotbar.count === 2 && persistedHotbar.tools.join('|') === 'brush|shape'
+    && persistedHotbar.masks.join('|') === 'except|only'
+    && persistedHotbar.blocks.join(';') === '#ff0000;air',
+  `saved brush/shape setups and their masks persist in localStorage (${JSON.stringify(persistedHotbar)})`);
+
+  await page.click('#voxel-hotbar-save');
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const dedupeCount = await page.evaluate(() => window.__scene3d.voxelStudioState().hotbar.length);
+  await page.evaluate(() => {
+    const removes = [...document.querySelectorAll('.voxel-hotbar-remove')];
+    removes[1]?.click();
+  });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const afterRemove = await page.evaluate(() => ({
+    count: window.__scene3d.voxelStudioState().hotbar.length,
+    dom: document.querySelectorAll('.voxel-hotbar-slot').length,
+    stored: JSON.parse(localStorage.getItem('setpiece-voxel-hotbar-v1') || '[]').length,
+  }));
+  check(dedupeCount === 2 && afterRemove.count === 1 && afterRemove.dom === 1 && afterRemove.stored === 1
+    && saveDisabledOnSelect,
+  `saving an unchanged setup dedupes, the slot × removes it, and Save disables outside Brush/Shapes (${JSON.stringify({ dedupeCount, afterRemove, saveDisabledOnSelect })})`);
   await page.evaluate(() => window.__scene3d.exitVoxelStudio?.());
 
   await page.close();
