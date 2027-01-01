@@ -17073,7 +17073,7 @@ function requestRender(quality = 1) {
 
 function sceneEntriesForCamera(camera, { outlines = true } = {}) {
   const studioId = state.voxelStudioObjectId;
-  return state.objects
+  const entries = state.objects
     .filter(objectVisible)
     .filter((object) => !studioId || object.id === studioId)
     .filter((object) => object.kind !== 'light')
@@ -17231,12 +17231,28 @@ function sceneEntriesForCamera(camera, { outlines = true } = {}) {
         priority: Number(object.renderPriority) || 0,
         root: objectRoot(object, camera),
       }];
-    })
-    .filter((entry) => camera.nearClip === false || entry.depth > camera.near)
-    // Priority is the primary order: higher values paint later/on top even
-    // when they are farther away. Equal priorities keep the usual far-to-near
-    // painter order.
-    .sort((a, b) => (a.priority - b.priority) || (b.depth - a.depth));
+    });
+  // Cull by the object's actual world bounds, not just its centre depth: a
+  // large floor/wall plane whose centre is behind the camera can still fill
+  // part of the viewport and used to vanish as the orbit camera crossed it.
+  const visible = camera.nearClip === false
+    ? entries
+    : entries.filter((entry) => entryNearVisible(entry, camera));
+  // Centre view-z is wrong for parallel planes at different heights: floor and
+  // bed top stay parallel, but the floor centre can project nearer than the bed
+  // centre when the orbit target is off-centre, making the floor paint over the
+  // bed as the camera rotates. Sort flat entries by the plane distance along
+  // the view axis instead; non-parallel intersections are resolved per pixel
+  // by compositeEntryCanvases (or the retained depth buffer).
+  for (const entry of visible) {
+    const planeDepth = planarEntrySortDepth(entry, camera);
+    if (planeDepth != null) entry.sortDepth = planeDepth;
+  }
+  // Priority is the primary order: higher values paint later/on top even
+  // when they are farther away. Equal priorities keep the usual far-to-near
+  // painter order.
+  return visible.sort((a, b) => (a.priority - b.priority)
+    || ((b.sortDepth ?? b.depth) - (a.sortDepth ?? a.depth)));
 }
 
 /**
@@ -17257,6 +17273,38 @@ function entryViewPlane(root, camera) {
     ny: m[9],
     nz: m[10],
   };
+}
+
+/** True when any part of the object's world AABB is in front of the near plane. */
+function entryNearVisible(entry, camera) {
+  if (camera.nearClip === false) return true;
+  const object = entry?.object;
+  const corners = object ? objectCorners(object) : null;
+  if (!corners?.length) return Number(entry?.depth) > camera.near;
+  const m = camera.view;
+  let maxZ = -Infinity;
+  for (const point of corners) {
+    const z = m[2] * point[0] + m[6] * point[1] + m[10] * point[2] + m[14];
+    if (z > maxZ) maxZ = z;
+  }
+  return maxZ > camera.near;
+}
+
+/**
+ * View-space z where the camera's forward ray crosses a flat entry's plane.
+ * Unlike the centre's view-z, this has no tangential offset, so parallel planes
+ * at different heights always order by true distance regardless of where the
+ * orbit target sits.
+ */
+function planarEntrySortDepth(entry, camera) {
+  if (camera.nearClip === false) return null;
+  if (!entry?.root || entry.meshMaterial || entry.voxelMesh || entry.side === 'sides') return null;
+  if (entry.object?.kind === 'voxel') return null;
+  const plane = entryViewPlane(entry.root, camera);
+  if (!Number.isFinite(plane.nz) || Math.abs(plane.nz) < 1e-4) return null;
+  const t = ((plane.nx * plane.x) + (plane.ny * plane.y) + (plane.nz * plane.z)) / plane.nz;
+  if (!Number.isFinite(t) || t <= camera.near) return null;
+  return t;
 }
 
 /** Ray parameter at which a view-space ray meets a plane, or null. */
@@ -17358,9 +17406,13 @@ function projectedObjectRect(object, camera, width, height, padding = null) {
   let minY = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
+  let crossesNear = false;
   for (const point of worldPoints) {
     const v = M4.transform(camera.view, point[0], point[1], point[2]);
-    if (camera.nearClip !== false && v[2] <= camera.near) continue;
+    if (camera.nearClip !== false && v[2] <= camera.near) {
+      crossesNear = true;
+      continue;
+    }
     const projected = camera.projectView(v[0], v[1], v[2]);
     if (!Number.isFinite(projected[0]) || !Number.isFinite(projected[1])) continue;
     minX = Math.min(minX, projected[0]);
@@ -17369,6 +17421,10 @@ function projectedObjectRect(object, camera, width, height, padding = null) {
     maxY = Math.max(maxY, projected[1]);
   }
   if (!Number.isFinite(minX)) return null;
+  // A plane crossing the near plane can project to infinity along clipped edges;
+  // projected front corners alone understate its area. Treat it as full-frame
+  // for crop/problem rects so caching and CPU depth rects never clip it.
+  if (crossesNear) return { minX: 0, minY: 0, maxX: width, maxY: height };
   return {
     minX: clamp(minX, 0, width),
     minY: clamp(minY, 0, height),

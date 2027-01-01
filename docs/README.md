@@ -19,7 +19,7 @@
 
 ## Numbered invariant logs
 
-The old `AGENTS.md` non-negotiables list (invariants 1–263) is split by subsystem below. Original numbers are preserved; code comments and rules refer to them by number. Search a single file instead of loading them all:
+The old `AGENTS.md` non-negotiables list (invariants 1–264) is split by subsystem below. Original numbers are preserved; code comments and rules refer to them by number. Search a single file instead of loading them all:
 
 ```sh
 rg '^103\.' docs/invariants
@@ -28,7 +28,7 @@ rg '^103\.' docs/invariants
 | File | Scope | Invariant numbers |
 | --- | --- | --- |
 | [`docs/invariants/svg-raster.md`](invariants/svg-raster.md) | SVG, display list and CPU rasterizer invariants | 1–21, 25 |
-| [`docs/invariants/rendering.md`](invariants/rendering.md) | Renderer, backends, resolution and materials invariants | 22–24, 26–28, 35, 37–39, 49, 74, 77–78, 103–110, 120, 138, 146, 148, 180–184, 186, 195, 200, 234, 259, 262–263 |
+| [`docs/invariants/rendering.md`](invariants/rendering.md) | Renderer, backends, resolution and materials invariants | 22–24, 26–28, 35, 37–39, 49, 74, 77–78, 103–110, 120, 138, 146, 148, 180–184, 186, 195, 200, 234, 259, 262–264 |
 | [`docs/invariants/camera-grid.md`](invariants/camera-grid.md) | Camera, grid, gizmo and face-camera invariants | 30, 33–34, 36, 40–42, 56, 61–73, 79–82, 87, 92–93, 99–101, 150, 154, 187, 189–191, 260 |
 | [`docs/invariants/scene-editor.md`](invariants/scene-editor.md) | Scene editor, outliner, tools and export invariants | 29, 32, 43–48, 50–55, 57–60, 75–76, 83–86, 88–91, 94, 125–129, 131–132, 151–153, 156–157, 160–163, 165–177, 179, 192, 203, 205–208, 212, 214–215, 258, 261 |
 | [`docs/invariants/performance.md`](invariants/performance.md) | Preview, drag, retained rendering and performance invariants | 31, 95–98, 111–119, 121–124, 130, 149, 155, 164, 178 |

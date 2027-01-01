@@ -478,3 +478,30 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      239.4 vs 55.7 with 0 changed pixels across a 180° plane rotation, and CPU
      compositor parity 248.0/55.7 vs 239.4/55.7; screenshot
      `out/two-sided-light-check/two-sided-light.png`.
+
+264. **Flat entries sort by plane distance and cull by world bounds, not centre
+     view-z.** `sceneEntriesForCamera` still caches centre view-z in
+     `entry.depth` for diagnostics, but flat entries (SVG/raster/shape planes and
+     cube/extrusion caps, excluding mesh sides/voxels) set `entry.sortDepth` from
+     the view-space plane intersection along the camera's forward ray,
+     `(n·p) / n.z` via `planarEntrySortDepth`, and fall back to centre depth only
+     when the plane is edge-on/near-behind. Centre depth is wrong for parallel
+     planes at different heights whenever the orbit target is off-centre: in the
+     attached jail-cell project (not committed), orbiting around the bed top with
+     the default scene target put the floor's centre view-z nearer than the bed
+     top's even though the floor plane was 68 units farther along the ray, so the
+     floor painted over the bed in gray patches (`yaw -120°, pitch 25°, zoom 2.2`
+     reproduced it; after the fix the floor stays behind the bed). The old
+     `entry.depth > camera.near` filter also dropped a large plane whose centre
+     crossed behind the camera while its visible area remained in front;
+     `entryNearVisible` now tests the object's world corner bounds instead.
+     `projectedObjectRect` treats any object crossing the near plane as
+     full-frame for crop/problem rects, because near-clipped edges can project to
+     infinity beyond the projected front corners. The 360-lens (`nearClip:
+     false`) keeps its absolute-centre ordering. `plane-clipping-check` (8
+     assertions) pins both bugs in retained WebGL2 and CPU compositors: a
+     100×100 parallel pair offset in +X stays upper-blue `(32, 64, 208)` at the
+     overlap across a 9-yaw sweep (20,926 red / 9,136 blue px), and a 1000×1000
+     floor whose centre is ~93 units behind the camera renders 24,768 red px in
+     the lower patch; screenshots `out/plane-clipping-check/parallel-planes.png`
+     and `near-plane-floor.png`.

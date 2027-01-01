@@ -440,6 +440,19 @@ interpretable.
   light behind; 0 changed pixels), CPU compositor parity (248.0/55.7 vs
   239.4/55.7), and writes `out/two-sided-light-check/two-sided-light.png`.
 
+- Plane clipping checks: `node tools/plane-clipping-check.mjs` (8 assertions)
+  covers parallel-plane ordering and near-plane culling in both retained WebGL2
+  and CPU paths. Two horizontal 100×100 planes with the upper plane offset in +X
+  are sampled at an overlap point across a 9-yaw sweep: every visible overlap
+  pixel stays upper-plane blue `(32, 64, 208)` after the plane-distance sort
+  (20,926 red / 9,136 blue px overall). The near-plane fixture is a 1000×1000
+  floor with its centre ~93 units behind the camera while its visible area fills
+  the lower viewport; the old centre-depth filter dropped it entirely, and the
+  fixed check measures 24,768 red px in the lower patch. CPU viewport samples
+  match retained WebGL2, and screenshots are written to
+  `out/plane-clipping-check/parallel-planes.png` and
+  `out/plane-clipping-check/near-plane-floor.png`.
+
 - Light object checks: `node tools/light-object-check.mjs` (53 assertions)
   covers light normalization/clamping, camera-style aim and directional
   conventions, colour/brightness interpolation, `prepareLighting` integration,
