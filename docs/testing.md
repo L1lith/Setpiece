@@ -464,6 +464,20 @@ interpretable.
   `spot-light-object.png`, `point-light-object.png`, `viewport-shadow.png`,
   `softness-inspector.png` and `softness-controls.png`.
 
+- Shadow-only light checks: `node tools/shadow-only-light-check.mjs`
+  (16 assertions) covers `shadowOnly` normalization, `prepareLighting` +
+  `lightingUniforms.shadowOnly` packing, CPU semantics (unblocked lit factor
+  0.100 equals ambient 0.100; blocked floor drops to 0.000; normal mode lights
+  to 1.729 while leaving ambient 0.100 in shadow; spot cone miss stays at
+  ambient; soft 0.8 penumbra gradient 0.000, 0.012, 0.029, 0.045, 0.058) and
+  GLSL/graph flag wiring. Browser checks on a floor/blocker/point-light scene
+  verify world-light and light-object shadow-only mode in retained WebGL2
+  (baseline luma 58.0/58.0 -> shadow 0.0, unblocked 58.0; normal mode
+  unblocked 215.3/shadowed 58.0), CPU parity (GPU 0.0/58.0 vs CPU 0.0/58.0),
+  the world card `[data-world-field="shadowOnly"]` checkbox, the light
+  inspector `#light-shadow-only` checkbox, and scene.json round-trips for
+  both light kinds. Screenshot: `out/shadow-only-light-check/shadow-only-light.png`.
+
 - Raster cutout, billboard crop and retained-fisheye checks:
   `node tools/raster-shadow-check.mjs` (11 assertions) generates synthetic
   project fixtures under `out/raster-shadow-check/` (never committed assets).

@@ -1316,6 +1316,8 @@
   .world-popover .world-light-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
   .world-popover .world-light-grid label { display: flex; flex-direction: column; gap: 2px; color: var(--faint); font-size: 9.5px; }
   .world-popover .world-light-grid.wide { grid-template-columns: 1fr 1fr; }
+  .world-popover .world-light-check { display: flex; align-items: center; gap: 6px; margin-top: 6px; color: var(--faint); font-size: 10px; cursor: pointer; }
+  .world-popover .world-light-check input[type="checkbox"] { margin: 0; accent-color: var(--accent); width: 14px; height: 14px; }
   .world-popover .world-light-actions { display: flex; align-items: center; gap: 6px; margin-top: 5px; }
   .world-popover .world-light-actions select { flex: 1; }
   .world-popover .world-disabled { opacity: .45; pointer-events: none; }
@@ -3239,6 +3241,10 @@
         <input id="light-softness-range" type="range" min="0" max="100" step="1" value="35" title="Shadow edge softness: 0% hard, 100% soft">
         <input id="light-softness" type="number" min="0" max="100" step="1" value="35" title="Shadow edge softness percent: 0% hard, 100% soft">
       </div>
+      <label class="field-row light-row single" id="light-shadow-only-row" title="Cast shadows without adding illumination; brightness still scales shadow darkness">
+        <span>Shadows only</span>
+        <input id="light-shadow-only" type="checkbox">
+      </label>
       <label class="field-row light-row single" title="Include this light in rendered lighting">
         <span>Enabled</span>
         <input id="light-enabled" type="checkbox" checked>

@@ -119,6 +119,10 @@ export function normalizeWorldLight(light = {}, index = 0) {
     coneAngle,
     penumbra,
     shadowSoftness: clamp(finite(light.shadowSoftness, DEFAULT_SHADOW_SOFTNESS), 0, 1),
+    // Shadow-only lights keep their authored geometry, colour, intensity and
+    // softness for the shadow oracle but contribute no light; instead their
+    // blocked would-be direct contribution darkens existing lighting.
+    shadowOnly: light.shadowOnly === true,
   };
 }
 
@@ -175,6 +179,7 @@ export function prepareLighting(world = {}, environment = null, options = {}) {
       cosOuter: -1,
       cosInner: -1,
       shadowSoftness: DEFAULT_SHADOW_SOFTNESS,
+      shadowOnly: false,
       source: emitter.source || 'emitter',
     });
   }
@@ -199,6 +204,7 @@ import { environmentIrradianceSH } from './hdr.js';
 function prepareLight(light) {
   const color = hexToLinearRgb(light.color, [1, 1, 1]).map((channel) => channel * light.intensity);
   const shadowSoftness = clamp(finite(light.shadowSoftness, DEFAULT_SHADOW_SOFTNESS), 0, 1);
+  const shadowOnly = light.shadowOnly === true;
   if (light.kind === 'directional') {
     return {
       kind: 'directional', type: 0, color,
@@ -206,6 +212,7 @@ function prepareLight(light) {
       direction: light.direction,
       range: 0, cosOuter: -1, cosInner: -1,
       shadowSoftness,
+      shadowOnly,
       source: 'world',
     };
   }
@@ -229,6 +236,7 @@ function prepareLight(light) {
     cosOuter: Math.cos(outer),
     cosInner: Math.cos(inner),
     shadowSoftness,
+    shadowOnly,
     source: 'world',
   };
 }
@@ -241,11 +249,13 @@ export function lightingUniforms(lighting) {
   const dir = new Float32Array(MAX_LIGHTS * 3);
   const color = new Float32Array(MAX_LIGHTS * 3);
   const params = new Float32Array(MAX_LIGHTS * 4);
+  const shadowOnly = new Float32Array(MAX_LIGHTS);
   lights.forEach((light, index) => {
     pos.set(light.position, index * 3);
     dir.set(light.direction, index * 3);
     color.set(light.color, index * 3);
     params.set([light.type, light.range, light.cosOuter, light.cosInner], index * 4);
+    shadowOnly[index] = light.shadowOnly ? 1 : 0;
   });
   const env = new Float32Array(9 * 3);
   if (active?.envSH) {
@@ -261,7 +271,7 @@ export function lightingUniforms(lighting) {
     lightCount: lights.length,
     baseLightCount: voxelStart >= 0 ? voxelStart : lights.length,
     voxelLightCount: voxelStart >= 0 ? lights.length - voxelStart : 0,
-    pos, dir, color, params,
+    pos, dir, color, params, shadowOnly,
   };
 }
 
@@ -308,6 +318,13 @@ export function evaluateLightingFactor({
     lighting.ambient[2] + env[2],
   ];
   const specular = [0, 0, 0];
+  // Shadow-only lights contribute no direct radiance. Inside their shadow
+  // they subtract the direct diffuse/specular they would have added, so the
+  // shadow silhouette appears relative to whatever ambient/environment/other
+  // lights already lit the surface; unblocked or out-of-cone surfaces are
+  // unchanged. This matches the retained shadow shader's per-light mode.
+  const blocked = [0, 0, 0];
+  const base = 1 - metal * 0.35;
   for (const entry of lighting.lights) {
     let L;
     let attenuation = 1;
@@ -334,6 +351,20 @@ export function evaluateLightingFactor({
     const visibility = shadows
       ? lightVisibility({ shadows, worldPos, light: entry, receiverId })
       : 1;
+    if (entry.shadowOnly) {
+      if (!shadows || visibility >= 1) continue;
+      const h = normalize3([L[0] + v[0], L[1] + v[1], L[2] + v[2]], [0, 0, 1]);
+      const ndoth = Math.max(0, n[0] * h[0] + n[1] * h[1] + n[2] * h[2]);
+      const shininess = 4 + (1 - rough) * (1 - rough) * 180;
+      const missing = 1 - visibility;
+      const lostSpec = Math.pow(ndoth, shininess) * (0.08 + (1 - rough) * 0.42)
+        * ndotl * attenuation * specularScale * missing;
+      const lostDiffuse = attenuation * ndotl * missing;
+      blocked[0] += entry.color[0] * (base * lostDiffuse + lostSpec);
+      blocked[1] += entry.color[1] * (base * lostDiffuse + lostSpec);
+      blocked[2] += entry.color[2] * (base * lostDiffuse + lostSpec);
+      continue;
+    }
     if (visibility <= 0) continue;
     light[0] += entry.color[0] * attenuation * ndotl * visibility;
     light[1] += entry.color[1] * attenuation * ndotl * visibility;
@@ -347,8 +378,9 @@ export function evaluateLightingFactor({
     specular[2] += entry.color[2] * spec;
   }
   const exposure = Math.max(0, Number(lighting.exposure) || 1);
-  const base = 1 - metal * 0.35;
-  return [0, 1, 2].map((channel) => (base * light[channel] + specular[channel]) * exposure);
+  return [0, 1, 2].map((channel) => Math.max(0,
+    (base * light[channel] + specular[channel] - blocked[channel]) * exposure,
+  ));
 }
 
 /**
@@ -409,6 +441,7 @@ uniform vec3 u_light_pos[8];
 uniform vec3 u_light_dir[8];
 uniform vec3 u_light_color[8];
 uniform vec4 u_light_params[8];
+uniform float u_light_shadow_only[8];
 `;
 
 export const LIGHTING_FUNCTIONS_GLSL = `
@@ -443,6 +476,7 @@ vec3 lightingFactorSpec(vec3 worldPos, vec3 normal, vec3 viewDir, float roughnes
   vec3 light = u_ambient + envIrradiance(N);
   vec3 specular = vec3(0.0);
   for (int i = 0; i < u_light_count; i++) {
+    if (u_light_shadow_only[i] > 0.5) continue;
     vec4 params = u_light_params[i];
     vec3 L;
     float attenuation = 1.0;

@@ -28,9 +28,10 @@ the scene document (`world` in `scene.json`, normalized by
   HDRI light strength, Emitter strength, and a list of world lights. Add
   Directional, Point or Spot lights from the panel; each card edits enabled,
   name, type, colour, intensity, direction (`x/y/z` for directional and spot),
-  position, target, range, cone angle, cone edge fade and **Shadow %** (shadow
+  position, target, range, cone angle, cone edge fade, **Shadow %** (shadow
   edge softness, 0% hard to 100% soft; stored as `shadowSoftness` 0..1,
-  default 0.35). Up to eight world + emitter
+  default 0.35) and **Shadows only** (`shadowOnly`, default false; casts the
+  same shadow without illuminating, see below). Up to eight world + emitter
   lights are packed into the shared uniform block. `window.__scene3d`
   exposes `worldState()`, `loadWorldHdriFromUrl()`, `setWorldLighting()`,
   `addWorldLight()`, `updateWorldLight()`, `removeWorldLight()` and
@@ -48,9 +49,33 @@ scene centre with `lightAimMatrix`, and Rotation, G/R modal transforms or
 direction. The inspector edits Type, Color (swatch + hex), Brightness
 (`intensity`), Range for point/spot, Cone angle/penumbra for spot, **Softness**
 (shadow edge, slider + number 0-100% mapped to `shadowSoftness` 0..1, default
-0.35; 0% hard, 100% soft) and Enabled;
+0.35; 0% hard, 100% soft), **Shadows only** (`shadowOnly`) and Enabled;
 Scale/Opacity/Priority/Face-camera rows are hidden for lights. Placing a light
 turns the Lighting master switch on so Rendered mode immediately shows it.
+
+### Shadow-only lights
+
+Both world lights and light objects have a **Shadows only** toggle
+(`shadowOnly: true`; default false, persisted in `scene.json` and project
+bundles). A shadow-only light contributes no direct diffuse or specular
+radiance: unblocked surfaces and surfaces outside its cone/range stay at the
+ambient/environment/other-light brightness. Its configured type, colour,
+intensity, position/direction, range, cone/penumbra, shadow softness and shadow
+geometry are still used by the shadow oracle. Where an occluder blocks it, the
+blocked part of the direct diffuse/specular contribution the light *would* have
+added is subtracted from the existing lighting factor (clamped at zero), so its
+silhouette and soft penumbra appear as a dark shadow without adding light.
+Colour/intensity therefore control the shadow's strength, and hard/soft
+settings work as before; an unoccluded light changes nothing at all. CPU
+(`evaluateLightingFactor`/`shadeSurface`) and retained WebGL2's shadow shader
+implement the same per-light rule (`u_light_shadow_only[8]`, fragment
+`v_direct[i] * mix(vis, vis - 1.0, mode)`), while unshadowed retained paths and
+mesh shaders skip shadow-only lights via `lightingFactorSpec` so they never
+illuminate. Shadow-only lights count toward the eight-light uniform cap and
+still obey `enabled`. Limitations: shader packs use their own day/night sun
+path rather than scene world/light-object lights; unshadowed mesh/voxel
+receivers and the runtime path have no planar shadow maps, so there a
+shadow-only light is simply inert (no illumination, no planar shadow).
 
 Editor-only overlay gizmos draw a light-coloured bulb/sun marker, a directional
 arrow and a spot cone, and clicking the gizmo selects the light (also available

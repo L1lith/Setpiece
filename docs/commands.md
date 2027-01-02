@@ -30,6 +30,7 @@ node tools/shadow-check.mjs                   # direct-light planar/cube shadows
 node tools/camera-graph-check.mjs               # camera graphs: Camera image/output nodes, effects, templates, persistence
 node tools/shader-nodes-check.mjs               # Principled BSDF + shader closures/utilities, palette, template, CPU/GPU parity
 node tools/raster-shadow-check.mjs              # raster decoder, cutout alpha shadows, billboard crop, held shadow rebakes, fisheye retain/export
+node tools/shadow-only-light-check.mjs          # shadow-only lights: no illumination, shadow darkening, UI toggles, CPU/GPU parity
 node tools/multi-world-check.mjs                # multi-world setting, selector, independent worlds, payload persistence
 node tools/align-first-check.mjs                # First selected alignment anchor for align/edge align
 node tools/camera-outliner-check.mjs            # camera/group context menus, View action, camera row drag reorder

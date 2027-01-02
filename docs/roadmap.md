@@ -601,7 +601,9 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
     artwork planes and cube/extrusion faces, with per-light shadow softness
     controls (0-100% / `shadowSoftness`, invariant 268-269), and retained
     WebGL2 flat planes receive the same shadows via cached 128 px receiver
-    lightmaps (invariant 273). Still unsupported: area lights, prefiltered
+    lightmaps (invariant 273). World lights and light objects support a
+    shadow-only mode (`shadowOnly`, invariant 284) that casts shadows without
+    illuminating. Still unsupported: area lights, prefiltered
     specular environment map/reflection probe, light cookies, SVG alpha-masked
     planar shadow casters, and planar shadows on retained mesh/voxel/extrusion
     side receivers and the runtime path. The eight-light cap covers world

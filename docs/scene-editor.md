@@ -464,7 +464,7 @@ aim, distance, margin })` exposes the same operation.
 The scene header's **+ Light** button adds a selected Spot light object aimed at
 the scene from between the camera and the scene centre. Lights are regular
 outliner objects (`LIGHT`) with an inspector for Type (Point/Spot/Directional),
-Color, Brightness, Range, Cone/penumbra, Softness (shadow edge 0-100%) and Enabled; their Rotation follows the
+Color, Brightness, Range, Cone/penumbra, Softness (shadow edge 0-100%), Shadows only (`shadowOnly`) and Enabled; their Rotation follows the
 camera's local +Z convention, so Rotation inputs and the R modal turn the beam.
 The editor overlay draws a bulb marker, arrow and spot cone, and viewport
 clicking selects the light. Timeline clips targeting a light expose Position,

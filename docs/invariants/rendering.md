@@ -686,3 +686,35 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      wall pixel after caching mixed grid 14/11 receivers (luma 158.9 at
      [667,479]); `tools/shadow-check.mjs` now has 29 assertions and
      `tools/camera-perf-check.mjs` 12.
+
+
+284. **Shadow-only lights cast shadows without contributing illumination.**
+     World lights and light objects accept `shadowOnly` (default false,
+     normalized by `normalizeWorldLight`/`normalizeLightObjectLight`, emitted
+     by `lightObjectSpec`, serialized in `scene.json` and project bundles, and
+     counted toward the eight-light cap). In `evaluateLightingFactor` a
+     shadow-only light skips direct diffuse/specular accumulation entirely;
+     when shadows are present and visibility < 1, it subtracts the blocked
+     share of its would-be direct contribution (`base * attenuation * ndotl` +
+     specular, scaled by `1 - visibility`, clamped at zero before emission) so
+     unblocked/out-of-cone surfaces are unchanged while its occluded silhouette
+     and soft penumbra darken existing ambient/environment/other-light
+     lighting. Intensity/colour scale shadow darkness; type/position/direction/
+     range/cone/penumbra/shadowSoftness keep their normal shadow geometry.
+     `lightingUniforms` adds `shadowOnly: Float32Array(8)` and the shared GLSL
+     block declares `u_light_shadow_only[8]`; `lightingFactorSpec` skips
+     shadow-only entries (unshadowed/mesh paths never add light), while the
+     retained WebGL2 shadow fragment computes `v_direct * mix(vis, vis - 1.0,
+     mode)` and clamps factor to zero to match CPU emission behavior.
+     `app/graph/compile-glsl.js` uploads the new uniform for material graph
+     previews. UI: world light cards have a `Shadows only` checkbox
+     (`[data-world-field="shadowOnly"]`) and the light-object inspector has
+     `#light-shadow-only`; both mirror and edit the field. Measured by
+     `tools/shadow-only-light-check.mjs` (16 assertions): CPU ambient 0.100 ->
+     shadow 0.000 vs unblocked 0.100, normal lit 1.729, soft penumbra monotonic
+     0.000/0.012/0.029/0.045/0.058; browser retained WebGL2 baseline 58.0/58.0
+     -> shadow 0.0/unblocked 58.0, normal unblocked 215.3/shadowed 58.0, CPU
+     parity 0.0/58.0, world-card and inspector toggles plus schema round-trips.
+     Limits: shader packs use their own day/night sun instead of world/light
+     objects; unshadowed mesh/voxel receivers and the runtime have no planar
+     shadow maps, so shadow-only lights are inert there.

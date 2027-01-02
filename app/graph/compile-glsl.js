@@ -1049,6 +1049,7 @@ export function createGraphRenderer() {
     lightDir: gl.getUniformLocation(program, 'u_light_dir[0]'),
     lightColor: gl.getUniformLocation(program, 'u_light_color[0]'),
     lightParams: gl.getUniformLocation(program, 'u_light_params[0]'),
+    lightShadowOnly: gl.getUniformLocation(program, 'u_light_shadow_only[0]'),
     surfaceMatrix: gl.getUniformLocation(program, 'u_surface_matrix'),
     surfaceSize: gl.getUniformLocation(program, 'u_surface_size'),
     cameraPos: gl.getUniformLocation(program, 'u_camera_pos'),
@@ -1104,6 +1105,7 @@ export function createGraphRenderer() {
         if (locations.lightDir) gl.uniform3fv(locations.lightDir, uniforms.dir);
         if (locations.lightColor) gl.uniform3fv(locations.lightColor, uniforms.color);
         if (locations.lightParams) gl.uniform4fv(locations.lightParams, uniforms.params);
+        if (locations.lightShadowOnly) gl.uniform1fv(locations.lightShadowOnly, uniforms.shadowOnly);
         if (locations.surfaceMatrix) gl.uniformMatrix4fv(locations.surfaceMatrix, false, ctx.surfaceMatrix);
         if (locations.surfaceSize) gl.uniform2f(locations.surfaceSize, ctx.surfaceSize[0], ctx.surfaceSize[1]);
         if (locations.cameraPos) gl.uniform3fv(locations.cameraPos, ctx.cameraPos);

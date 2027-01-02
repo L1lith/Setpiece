@@ -158,6 +158,7 @@ export function defaultWorldLight(index = 0) {
     coneAngle: 35,
     penumbra: 0.45,
     shadowSoftness: LIGHT_OBJECT_DEFAULT_SHADOW_SOFTNESS,
+    shadowOnly: false,
   };
 }
 
@@ -261,6 +262,7 @@ function normalizeWorldSection(world = {}) {
           shadowSoftness: Math.max(0, Math.min(1, finiteNumber(
             light.shadowSoftness, LIGHT_OBJECT_DEFAULT_SHADOW_SOFTNESS,
           ))),
+          shadowOnly: light.shadowOnly === true,
         })),
     },
     shaderPack: {

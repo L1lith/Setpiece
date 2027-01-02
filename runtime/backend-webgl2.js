@@ -242,6 +242,7 @@ const FRAGMENT_LIT_SHADOW_SOURCE = `#version 300 es
   uniform sampler2D u_shadow_map0;
   uniform sampler2D u_shadow_map1;
   uniform int u_shadow_second;
+  uniform float u_light_shadow_only[8];
   uniform float u_opacity;
   uniform float u_alpha_clip;
   uniform vec3 u_emission;
@@ -262,10 +263,21 @@ const FRAGMENT_LIT_SHADOW_SOURCE = `#version 300 es
     vec4 visB = vec4(0.0);
     if (u_shadow_second == 1) visB = texture(u_shadow_map1, v_uv);
     vec3 factor = v_base;
-    factor += v_direct[0] * visA.r + v_direct[1] * visA.g
-      + v_direct[2] * visA.b + v_direct[3] * visA.a;
-    factor += v_direct[4] * visB.r + v_direct[5] * visB.g
-      + v_direct[6] * visB.b + v_direct[7] * visB.a;
+    // Normal lights add direct * visibility. Shadow-only lights add no light
+    // (mode=1): direct * (visibility - 1) subtracts exactly the shadowed
+    // part of what they would have contributed, leaving unblocked surfaces
+    // untouched while still casting their silhouette shadow.
+    factor += v_direct[0] * mix(visA.r, visA.r - 1.0, u_light_shadow_only[0]);
+    factor += v_direct[1] * mix(visA.g, visA.g - 1.0, u_light_shadow_only[1]);
+    factor += v_direct[2] * mix(visA.b, visA.b - 1.0, u_light_shadow_only[2]);
+    factor += v_direct[3] * mix(visA.a, visA.a - 1.0, u_light_shadow_only[3]);
+    factor += v_direct[4] * mix(visB.r, visB.r - 1.0, u_light_shadow_only[4]);
+    factor += v_direct[5] * mix(visB.g, visB.g - 1.0, u_light_shadow_only[5]);
+    factor += v_direct[6] * mix(visB.b, visB.b - 1.0, u_light_shadow_only[6]);
+    factor += v_direct[7] * mix(visB.a, visB.a - 1.0, u_light_shadow_only[7]);
+    // Match the CPU oracle: darkening clamps lighting to zero rather than
+    // eating into authored emission.
+    factor = max(factor, vec3(0.0));
     outColor = vec4(outputEncode(base * factor + emission), color.a * u_opacity);
   }`;
 
@@ -1099,6 +1111,7 @@ export function createWebGL2Backend(canvas, options = {}) {
       lightDir: gl.getUniformLocation(program, 'u_light_dir[0]'),
       lightColor: gl.getUniformLocation(program, 'u_light_color[0]'),
       lightParams: gl.getUniformLocation(program, 'u_light_params[0]'),
+      lightShadowOnly: gl.getUniformLocation(program, 'u_light_shadow_only[0]'),
       cameraPos: gl.getUniformLocation(program, 'u_camera_pos'),
       roughness: gl.getUniformLocation(program, 'u_roughness'),
       metallic: gl.getUniformLocation(program, 'u_metallic'),
@@ -1984,6 +1997,9 @@ vec4 cameraFrame(vec2 uv) {
         gl.uniform3fv(targetUniforms.lightDir, preparedLighting.dir);
         gl.uniform3fv(targetUniforms.lightColor, preparedLighting.color);
         gl.uniform4fv(targetUniforms.lightParams, preparedLighting.params);
+        if (targetUniforms.lightShadowOnly != null) {
+          gl.uniform1fv(targetUniforms.lightShadowOnly, preparedLighting.shadowOnly);
+        }
         gl.uniform3fv(targetUniforms.cameraPos, resolvedCameraPos);
       }
       if (targetUniforms.roughness != null) gl.uniform1f(targetUniforms.roughness, 0.55);

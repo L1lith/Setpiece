@@ -67,6 +67,7 @@ export function defaultLightObjectLight(type = LIGHT_OBJECT_DEFAULT_TYPE) {
     coneAngle: LIGHT_OBJECT_DEFAULT_CONE_ANGLE,
     penumbra: LIGHT_OBJECT_DEFAULT_PENUMBRA,
     shadowSoftness: LIGHT_OBJECT_DEFAULT_SHADOW_SOFTNESS,
+    shadowOnly: false,
     enabled: true,
   };
 }
@@ -85,6 +86,7 @@ export function normalizeLightObjectLight(source = {}, fallback = null) {
     coneAngle: clamp(finite(input.coneAngle, base.coneAngle), 1, 89),
     penumbra: clamp(finite(input.penumbra, base.penumbra), 0, 1),
     shadowSoftness: clamp(finite(input.shadowSoftness, base.shadowSoftness), 0, 1),
+    shadowOnly: (input.shadowOnly ?? base.shadowOnly) === true,
     enabled: input.enabled !== false,
   };
 }
@@ -170,6 +172,7 @@ export function lightObjectSpec(lightObject, matrix = null, tracks = null) {
     coneAngle: settings.coneAngle,
     penumbra: settings.penumbra,
     shadowSoftness: settings.shadowSoftness,
+    shadowOnly: settings.shadowOnly === true,
     forward,
     source: 'scene',
   };
