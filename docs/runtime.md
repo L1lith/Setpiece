@@ -110,10 +110,13 @@ The scene editor's app settings popover has two independent selectors:
   reuse and edit-chain coalescing; `measure().renderer.gl` reports
   `voxelChunks`, `voxelChunkBuilds`, `voxelMeshMs` and `voxelUploadMs`. WebGPU bakes each
   object's `doc` once and draws into `#gpu-view`; WebGL2 bakes through the CPU
-  reference and draws into `#gl-view`. Both keep the existing per-pixel
-  compositor for frames they cannot represent: cubes, material graphs, fisheye,
-  and intersecting non-parallel planes. Fallback reasons appear in the settings
-  status line. CPU is the legacy Canvas2D/CPU compositor, kept as the
+  reference and draws into `#gl-view`. WebGPU keeps the existing per-pixel
+  compositor for frames it cannot represent (cubes, material graphs, fisheye and
+  intersecting non-parallel planes); WebGL2 renders cubes/map materials,
+  textured-quad fisheye (warp 0 through an equivalent perspective pass, higher
+  warps through the six-face cube map), and opaque intersecting planes, and only
+  falls back for truly unsupported/baked receivers. Fallback reasons appear in
+  the settings status line. CPU is the legacy Canvas2D/CPU compositor, kept as the
   compatibility mode. A vector-only Auto scene starts on WebGPU when the
   browser exposes it, otherwise on retained WebGL2; neither lowers texture
   resolution while dragging.

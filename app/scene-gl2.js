@@ -393,10 +393,17 @@ export function createSceneGL2Renderer(canvas, options = {}) {
   }
 
   async function prepareObject(object, style = 'editor', options = {}) {
+    if (object?.kind === 'light') return null;
     const graphRaster = flatMaterialRaster(object, style);
     const existing = resources.get(object.id);
     if (existing) {
-      if (graphRaster) {
+      // Object ids restart after a project load (`object1`, ...), so a cache
+      // hit on id alone can reuse another project's baked texture (seen as a
+      // white PNG after loading a second fixture). Identity-check the object.
+      if (existing.object !== object) {
+        backend.deleteTexture(existing.resource);
+        resources.delete(object.id);
+      } else if (graphRaster) {
         if (existing.flatMaterial) {
           updateFlatMaterialTexture(existing, object);
           return existing;
@@ -437,7 +444,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
           image: pixels, mode: 'material-raster', bakeMs: 0, reasons: [],
         };
         const prepared = {
-          resource, doc, decodeImage: null, padding: ZERO_PADDING,
+          object, resource, doc, decodeImage: null, padding: ZERO_PADDING,
           flat: null, renderFlat: null, renderScale: 1, width, height, scale: 1,
           texWidth, texHeight, baseTexWidth: texWidth, baseTexHeight: texHeight,
           partSignature: null, flatMaterial: true, style,
@@ -482,6 +489,7 @@ export function createSceneGL2Renderer(canvas, options = {}) {
         height,
       });
       const prepared = {
+        object,
         resource,
         doc,
         decodeImage,
@@ -1555,11 +1563,6 @@ export function createSceneGL2Renderer(canvas, options = {}) {
     const built = buildObjects(entries || [], style, { camera, width, height, raytracing: Boolean(raytracing?.enabled) });
     lastBuildMs = performance.now() - renderStarted;
     if (!built.ok) return built;
-    if (camera.type === 'fisheye' && built.objects.some((object) => !object.mesh)) {
-      // Fisheye voxel/mesh rendering uses the GPU's radial vertex projection;
-      // textured quad SVGs still go through the CPU fisheye compositor.
-      return { ok: false, reason: 'fisheye' };
-    }
     const inverseView = M4.invert(camera.view);
     const cameraPos = inverseView
       ? [inverseView[12], inverseView[13], inverseView[14]]

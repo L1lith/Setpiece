@@ -2822,17 +2822,55 @@ function shadowEntryId(entry) {
   return entry.side ? `${entry.object.id}|${entry.side}` : String(entry.object.id);
 }
 
+function rasterShadowAlphaMask(raster) {
+  if (raster.shadowAlphaMask) return raster.shadowAlphaMask;
+  const { width, height, data } = raster;
+  const maxSide = 512;
+  const scale = Math.min(1, maxSide / Math.max(width, height));
+  const mw = Math.max(1, Math.round(width * scale));
+  const mh = Math.max(1, Math.round(height * scale));
+  const mask = new Uint8Array(mw * mh);
+  if (scale >= 0.999) {
+    for (let index = 0; index < mw * mh; index += 1) mask[index] = data[index * 4 + 3];
+  } else {
+    // Max-pool the alpha when shrinking so thin tentacle/stroke cutouts stay
+    // visible in shadows. Keeping this single-channel mask compact (<=512 px
+    // side, ~0.2 MB) also turns random 21 MB RGBA reads in the 128x128
+    // lightmap bake into cache-friendly lookups.
+    const sx = width / mw;
+    const sy = height / mh;
+    for (let y = 0; y < mh; y += 1) {
+      const y0 = Math.floor(y * sy);
+      const y1 = Math.min(height, Math.max(y0 + 1, Math.floor((y + 1) * sy)));
+      for (let x = 0; x < mw; x += 1) {
+        const x0 = Math.floor(x * sx);
+        const x1 = Math.min(width, Math.max(x0 + 1, Math.floor((x + 1) * sx)));
+        let peak = 0;
+        for (let yy = y0; yy < y1; yy += 1) {
+          for (let xx = x0; xx < x1; xx += 1) {
+            const alpha = data[(yy * width + xx) * 4 + 3];
+            if (alpha > peak) peak = alpha;
+          }
+        }
+        mask[y * mw + x] = peak;
+      }
+    }
+  }
+  raster.shadowAlphaMask = { width: mw, height: mh, data: mask };
+  return raster.shadowAlphaMask;
+}
+
 function rasterShadowAlphaTest(raster) {
   if (!raster?.hasAlpha || !raster.data || !(raster.width > 0) || !(raster.height > 0)) return null;
-  const { width, height, data } = raster;
+  const mask = rasterShadowAlphaMask(raster);
   return (u, v) => {
     // Normalized quad coordinates map directly to the decoded raster: v=0 is
     // the document's top edge because root already applies artworkPlacement's
     // y flip. Return the pixel's alpha coverage so antialiased edges stay
     // smooth instead of stepping at a binary threshold.
-    const x = Math.min(width - 1, Math.max(0, Math.floor(u * width)));
-    const y = Math.min(height - 1, Math.max(0, Math.floor(v * height)));
-    const alpha = data[(y * width + x) * 4 + 3];
+    const x = Math.min(mask.width - 1, Math.max(0, Math.floor(u * mask.width)));
+    const y = Math.min(mask.height - 1, Math.max(0, Math.floor(v * mask.height)));
+    const alpha = mask.data[y * mask.width + x];
     return alpha <= 8 ? 0 : alpha / 255;
   };
 }
@@ -3007,7 +3045,49 @@ function shadowVisibilityLightingKey(lighting) {
   ]).join(';');
 }
 
-function ensureShadowLightmap(entry, lighting, shadows) {
+// Shadow lightmaps are baked synchronously on the CPU. A face-camera
+// billboard rotates with the camera, so its occluder corners (and therefore
+// `shadows.key`) change every orbit/camera drag frame: rebaking all receivers
+// measured 6 x 128 px maps per frame (~300 ms camera drag, ~200 ms orbit drag
+// on SwiftShader) for a 0.3 ms GPU frame. Keep the last maps while interaction
+// or playback is active and defer non-interactive changes by one settle window
+// (wheel zoom, light sliders), then perform a single full-quality re-bake.
+const SHADOW_REBAKE_SETTLE_MS = 80;
+
+function shadowInteractionActive() {
+  return Boolean(
+    state.dragging
+    || state.cameraInteracting
+    || state.modal
+    || viewSnap
+    || state.playback?.active === true && state.playback.paused !== true
+    || state.timelinePreviewPlaying
+    || state.cameraAnimationPlaying
+    || (state.cameraShotPreview && !state.cameraShotPreview.ended),
+  );
+}
+
+function scheduleShadowRebake() {
+  // Debounce from the last change, not the first: wheel zoom emits a burst of
+  // camera states and should rebake once after it settles.
+  if (state.shadowRebakeTimer) clearTimeout(state.shadowRebakeTimer);
+  state.shadowRebakeTimer = setTimeout(() => {
+    state.shadowRebakeTimer = 0;
+    state.shadowRebakeReady = true;
+    requestRender(1);
+  }, SHADOW_REBAKE_SETTLE_MS);
+}
+
+function resetShadowLightmaps() {
+  if (state.shadowRebakeTimer) clearTimeout(state.shadowRebakeTimer);
+  state.shadowRebakeTimer = 0;
+  state.shadowRebakeReady = false;
+  state.shadowLightmaps?.clear();
+  state.shadowLightmapBakes = 0;
+  state.shadowLightmapMs = 0;
+}
+
+function ensureShadowLightmap(entry, lighting, shadows, force = false) {
   if (!lighting?.enabled || !shadows?.enabled || !lighting.lights?.length) return null;
   if (!shadowEntrySupportsLightmap(entry)) return null;
   const receiverId = shadowEntryId(entry);
@@ -3025,6 +3105,13 @@ function ensureShadowLightmap(entry, lighting, shadows) {
   const cache = state.shadowLightmaps;
   const cached = cache.get(cacheKey);
   if (cached?.key === key) return cached;
+  if (cached && !force) {
+    if (shadowInteractionActive()) return cached;
+    if (!state.shadowRebakeReady) {
+      scheduleShadowRebake();
+      return cached;
+    }
+  }
   const bakeStarted = performance.now();
   const side = SHADOW_LIGHTMAP_SIDE;
   const count = side * side;
@@ -3068,15 +3155,16 @@ function ensureShadowLightmap(entry, lighting, shadows) {
   return record;
 }
 
-function attachShadowLightmaps(entries, lighting, shadows) {
+function attachShadowLightmaps(entries, lighting, shadows, { force = false } = {}) {
   if (!lighting?.enabled || !shadows?.enabled) return entries;
   let changed = false;
   const mapped = entries.map((entry) => {
-    const shadowLightmap = ensureShadowLightmap(entry, lighting, shadows);
+    const shadowLightmap = ensureShadowLightmap(entry, lighting, shadows, force);
     if (!shadowLightmap) return entry;
     changed = true;
     return { ...entry, shadowLightmap };
   });
+  if (!force && state.shadowRebakeReady) state.shadowRebakeReady = false;
   return changed ? mapped : entries;
 }
 
@@ -19361,10 +19449,18 @@ function render(quality) {
           state.glReason = state.glReason ? `${state.glReason} (WebGL2)` : null;
           return;
         }
+        if (state.glReason === 'pending' && state.last?.gpu === true) return;
       }
     }
   }
-  if (state.rendererEffective === 'webgl2' && renderWebGL2Retained(quality)) return;
+  if (state.rendererEffective === 'webgl2') {
+    if (renderWebGL2Retained(quality)) return;
+    // A pending resource bake is transient: keep the last retained frame and
+    // let prepareGL2Scene request the next render. Falling through to the CPU
+    // compositor here cost a 350-770 ms blocking frame on every Editor/Rendered
+    // or material refresh (the PNG/raster bake made it especially visible).
+    if (state.glReason === 'pending' && state.last?.gpu === true) return;
+  }
   renderLegacy(quality);
 }
 
@@ -19997,7 +20093,7 @@ async function createGpuExportSession({ style = 'editor', width, height, camera 
         includeSelection: false,
         includeModal: false,
         preview: false,
-      }), exportLighting, exportShadows);
+      }), exportLighting, exportShadows, { force: true });
       if (retainedShadowUnsupported(entries, exportLighting, exportShadows)) {
         return { ok: false, reason: 'shadow' };
       }
@@ -27177,6 +27273,7 @@ async function applySceneDocument(input, sources = {}) {
       parent = state.groups.find((entry) => entry.id === parent)?.parentId || null;
     }
   }
+  resetShadowLightmaps();
   state.objects = builtObjects;
   state.materials = sections.materials;
   state.colliders = sections.colliders;
@@ -28075,6 +28172,7 @@ function canvasCssScale() {
 }
 
 function setCameraInteracting(active) {
+  state.cameraInteracting = Boolean(active);
   document.dispatchEvent(new CustomEvent('setpiece-camera-interacting', { detail: { active } }));
 }
 

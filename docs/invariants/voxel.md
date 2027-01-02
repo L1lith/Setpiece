@@ -1170,7 +1170,9 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      FOV baseline, `A_s = A + w*(PI-A)`, `k = 1/(1-w)`,
      `r = tan(min(theta, pole)/k)/tan(A_s/k)` (w=1 is theta/PI), radial depth
      from near 0.05 to `fisheyeFar`, and no backface culling under fisheye.
-     Textured quad SVGs still fall back to the CPU fisheye compositor. Packs
+     Textured quad SVGs also use the retained WebGL2 fisheye path since
+     invariant 283 (warp 0 through the equivalent perspective pass, higher
+     warps through the six-face cube map). Packs
      were originally bypassed under fisheye because the pack projection is
      rectilinear; invariant 253 supersedes that by running the pack once per
      cube face and compositing with the same lens inverse.
@@ -1453,8 +1455,8 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      now reports `shaderPack`, `shaderPackError` and `dayNightTime` (plus
      `dayNight.startTime/endTime/autoCycle` for animations). The GPU export
      session no longer pre-rejects fisheye cameras: mesh-only voxel fisheye
-     scenes use the retained six-face cube map (textured-quad fisheye still
-     returns `fisheye` and falls back to the CPU compositor). On the operator's
+     scenes use the retained six-face cube map (textured-quad fisheye exports
+     use retained WebGL2 too since invariant 283). On the operator's
      706k-cell demo with BSL, orbit export renders all 9 pack passes at
      `timeTicks` 8980 (day) and 18000 (night); `shader-pack-check` (71
      assertions) covers packed voxel export at noon/midnight and a 2-frame
@@ -1503,8 +1505,8 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      `scene3d` no longer nulls the pack request for fisheye, and the GPU export
      session passes the same pack request for fisheye cameras, so live view and
      exported stills use the identical 6-face pack path (textured-quad fisheye
-     scenes still return `reason: 'fisheye'` and fall back to the CPU
-     compositor). On the operator's 706k-cell BSL demo, fisheye view renders 9
+     scenes are retained too since invariant 283). On the operator's 706k-cell
+     BSL demo, fisheye view renders 9
      pack passes per face (85 draw calls in software GL) and BSL fish-eye
      export reports `acceleration: 'webgl2'`, `shaderPack.pack:
      BSL_v10.1.10.zip` with no error; the frame aligns with the retained

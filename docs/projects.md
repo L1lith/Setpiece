@@ -12,7 +12,10 @@ docs, render trees, baked textures, material previews, render caches, selection
 and the undo stack are derived and rebuilt on load. Raster objects also keep
 their decoded pixel buffer and `imageDecoder` mapping after load: without the
 decoder retained WebGL2 rejected the object with `raster-decoder`, and the
-shadow oracle had no alpha mask for cutout artwork.
+shadow oracle had no alpha mask for cutout artwork. Retained WebGL2 resources
+identity-check the object instance as well as its id: object ids restart per
+project (`object1`, ...), so id-only reuse could show the previous project's
+baked texture after loading another project.
 
 Assets are referenced by manifest ID, never embedded by default:
 

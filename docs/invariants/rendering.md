@@ -546,8 +546,9 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      Limitations: retained WebGL2 flat planes now receive planar shadows via
      lightmaps (invariant 273), but mesh/voxel/extrusion-side receivers and
      parts/padded scenes still fall back to CPU for exact shadows; the runtime
-     has no shadow pass; planar occluders use the full document rectangle (no
-     SVG alpha mask), and voxels keep their own ray-tracing shadow pass.
+     has no shadow pass; raster occluders now use a compact alpha mask for
+     cutout shadows while SVG vector artwork keeps its full document rectangle;
+     voxels keep their own ray-tracing shadow pass.
 
 269. **Shadow softness is a per-light authored control with an analytic,
      noise-free penumbra.** Each world light and light object carries

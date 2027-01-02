@@ -8,10 +8,12 @@
 //    of casting its full rectangular quad. Sampling a floor point behind a
 //    transparent corner catches the old rectangle shadow.
 // 2. An opaque red face-camera billboard viewed through a fisheye camera at 45°.
-//    The legacy CPU camera path used the unrotated billboard bounds for the
-//    entry crop rect, clipping the rotated corners in Camera view. The red pixel
-//    count must match the rotated projected quad, not the foreshortened base
-//    rect.
+//    Retained WebGL2 must render the textured quad (no fisheye fallback), and a
+//    forced CPU Camera view must not clip the rotated corners with the old
+//    unrotated entry crop rect.
+// 3. After enabling face-camera on the cutout, an orbit drag must keep the
+//    cached shadow lightmaps (no per-frame rebake) and perform one settled
+//    rebake after pointer-up.
 //
 // The attached operator project is never committed; all fixtures are synthetic.
 
@@ -337,6 +339,66 @@ try {
   `asymmetric cutout casts only its opaque quadrant shadow (opaque ${shadowLuma.toFixed(1)}, transparent ${transparentLuma.toFixed(1)})`);
   await page.screenshot({ path: join(OUT, 'cutout-shadow.png'), timeout: 30_000 });
 
+  const freeze = await page.evaluate(async () => {
+    const ed = window.__scene3d;
+    ed.setFaceCamera('png', { x: true, y: true, z: true, mode: 'active' });
+    ed.setRenderMode('rendered');
+    ed.setViewMode('orbit');
+    ed.setTarget(0, 0, -38);
+    ed.setView(0, 56, 1);
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    const canvas = document.getElementById('view');
+    const rect = canvas.getBoundingClientRect();
+    const startX = rect.left + rect.width / 2;
+    const startY = rect.top + rect.height / 2;
+    const before = ed.measure();
+    const bakesBefore = before.shadowLightmaps.bakes;
+    canvas.dispatchEvent(new PointerEvent('pointerdown', {
+      bubbles: true, button: 0, pointerId: 1, clientX: startX, clientY: startY,
+    }));
+    const intervals = [];
+    let bakesDuring = bakesBefore;
+    let last = performance.now();
+    for (let index = 0; index < 14; index += 1) {
+      canvas.dispatchEvent(new PointerEvent('pointermove', {
+        bubbles: true, pointerId: 1,
+        clientX: startX + index * 4,
+        clientY: startY + Math.sin(index * 0.25) * 8,
+      }));
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      const now = performance.now();
+      intervals.push(now - last);
+      last = now;
+      const measured = ed.measure();
+      bakesDuring = measured.shadowLightmaps.bakes;
+    }
+    const during = ed.measure();
+    canvas.dispatchEvent(new PointerEvent('pointerup', {
+      bubbles: true, button: 0, pointerId: 1, clientX: startX + 56, clientY: startY,
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    const after = ed.measure();
+    const sorted = [...intervals].sort((a, b) => a - b);
+    return {
+      bakesBefore,
+      bakesDuring,
+      bakesAfter: after.shadowLightmaps.bakes,
+      retainedDuring: during.render?.retained,
+      fallbackDuring: during.render?.fallback,
+      retainedAfter: after.render?.retained,
+      frameMsAfter: after.render?.frameMs,
+      avg: intervals.reduce((sum, value) => sum + value, 0) / intervals.length,
+      median: sorted[Math.floor(sorted.length / 2)],
+      software: Boolean(before.renderer?.webgl?.software),
+    };
+  });
+  const freezeBudget = freeze.software ? 44 : 24;
+  check(freeze.bakesDuring === freeze.bakesBefore && freeze.retainedDuring === true
+    && freeze.fallbackDuring === null && freeze.avg <= freezeBudget,
+  `face-camera billboard orbit drag freezes shadow lightmaps and keeps frames responsive (${freeze.bakesBefore} bakes before/during, avg ${freeze.avg.toFixed(1)} ms, median ${freeze.median.toFixed(1)} ms${freeze.software ? ', SwiftShader' : ''})`);
+  check(freeze.bakesAfter > freeze.bakesDuring && freeze.retainedAfter === true,
+    `releasing the drag performs one settled shadow rebake (${freeze.bakesDuring} -> ${freeze.bakesAfter}, retained frame ${freeze.frameMsAfter?.toFixed(1)} ms)`);
+
   // 2. Face-camera billboard camera-view crop.
   await page.evaluate(async (url) => {
     const ed = window.__scene3d;
@@ -376,6 +438,11 @@ try {
     return {
       glReason: measured.renderer.glReason,
       effective: measured.renderer.effective,
+      retained: measured.render?.retained,
+      fallback: measured.render?.fallback,
+      frameMs: measured.render?.frameMs,
+      draws: measured.render?.draws,
+      software: Boolean(measured.renderer?.webgl?.software),
       viewMode: measured.view.mode,
       corners,
       area,
@@ -401,11 +468,58 @@ try {
     }
   }
   const visibleRatio = clipState.area > 0 ? redPixels / clipState.area : 0;
-  check(clipState.viewMode === 'camera' && clipState.glReason === 'fisheye',
-    `fisheye Camera view exercises the legacy compositor (${clipState.glReason})`);
+  check(clipState.viewMode === 'camera' && clipState.glReason === null
+    && clipState.retained === true && clipState.fallback === null
+    && (clipState.frameMs || 0) < 25,
+  `fisheye Camera view keeps textured raster quads on retained WebGL2 (${clipState.glReason}, ${clipState.draws} draws, ${clipState.frameMs?.toFixed(2)} ms)`);
   check(clipState.area > 40_000 && visibleRatio > 0.84,
-    `rotated face-camera billboard is not clipped by its unrotated crop rect (${redPixels} red / ${Math.round(clipState.area)} projected px, ratio ${visibleRatio.toFixed(3)})`);
+    `retained WebGL2 Camera view draws the full rotated billboard (${redPixels} red / ${Math.round(clipState.area)} projected px, ratio ${visibleRatio.toFixed(3)})`);
   await page.screenshot({ path: join(OUT, 'billboard-camera.png'), timeout: 30_000 });
+  const fisheyeExport = await page.evaluate(async () => {
+    const result = await window.__scene3d.exportImage({
+      source: 'camera', style: 'editor', width: 640, height: 480,
+      format: 'png', background: 'black',
+    });
+    return { acceleration: result.acceleration, dataUrl: result.dataUrl };
+  });
+  const exportedImage = decodePNG(Buffer.from(fisheyeExport.dataUrl.split(',')[1], 'base64'));
+  let exportedRed = 0;
+  for (let index = 0; index < exportedImage.data.length; index += 4) {
+    if (exportedImage.data[index] > 170 && exportedImage.data[index + 1] < 90
+      && exportedImage.data[index + 2] < 90) exportedRed += 1;
+  }
+  check(fisheyeExport.acceleration === 'webgl2' && exportedRed > 10_000,
+    `textured-quad fisheye Camera export uses retained WebGL2 (${fisheyeExport.acceleration}, ${exportedRed} red px)`);
+  // Force the CPU legacy compositor to keep the old crop-rect regression
+  // covered even though the live default path is now retained WebGL2.
+  await page.evaluate(async () => {
+    window.__scene3d.setRendererMode('cpu');
+    await new Promise((resolve) => setTimeout(resolve, 800));
+  });
+  const cpuClip = await page.evaluate(() => {
+    const measured = window.__scene3d.measure();
+    return {
+      effective: measured.renderer.effective,
+      retained: measured.render?.retained,
+      width: measured.render?.width,
+      height: measured.render?.height,
+    };
+  });
+  const cpuShot = decodePNG(await page.screenshot({ encoding: 'binary' }));
+  let cpuRedPixels = 0;
+  for (let y = minY; y <= maxY; y++) {
+    for (let x = minX; x <= maxX; x++) {
+      const index = (y * cpuShot.width + x) * 4;
+      if (cpuShot.data[index] > 170 && cpuShot.data[index + 1] < 90 && cpuShot.data[index + 2] < 90) {
+        cpuRedPixels += 1;
+      }
+    }
+  }
+  const cpuVisibleRatio = clipState.area > 0 ? cpuRedPixels / clipState.area : 0;
+  check(cpuClip.effective === 'cpu' && cpuClip.retained !== true
+    && cpuVisibleRatio > 0.84,
+  `forced CPU Camera view still avoids the unrotated crop-rect clip (${cpuRedPixels} red / ${Math.round(clipState.area)} px, ratio ${cpuVisibleRatio.toFixed(3)})`);
+  await page.screenshot({ path: join(OUT, 'billboard-camera-cpu.png'), timeout: 30_000 });
 } catch (error) {
   errors.push(String(error?.stack || error));
 } finally {

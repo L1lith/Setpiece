@@ -1503,7 +1503,7 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      foreshortened unrotated projection; in the legacy fisheye/CPU Camera path
      the multi-entry blit clipped the rotated corners (and missed the bed
      overlap rect). It now uses `objectCorners(object, camera)`. Measured by
-     `tools/raster-shadow-check.mjs` (7 assertions): project-loaded raster
+     `tools/raster-shadow-check.mjs` (11 assertions; retained-fisheye/shadow-hold extensions in invariant 283): project-loaded raster
      `glReason null` with no `raster-decoder`; asymmetric cutout floor luma
      44.0 under opaque quadrant vs 197.2 behind transparent quadrant; rotated
      billboard Camera view 96,061 red px / 112,239 projected (0.856) where the

@@ -464,19 +464,26 @@ interpretable.
   `spot-light-object.png`, `point-light-object.png`, `viewport-shadow.png`,
   `softness-inspector.png` and `softness-controls.png`.
 
-- Raster cutout and billboard crop checks: `node tools/raster-shadow-check.mjs`
-  (7 assertions) generates two synthetic project fixtures under
-  `out/raster-shadow-check/` (never committed assets). The cutout fixture
-  verifies project-loaded raster objects wire `imageDecoder` and stay on
-  retained WebGL2 (`glReason: null`, no `raster-decoder`), and that an
-  asymmetric top-left opaque PNG quadrant casts a shadow only where opaque:
-  floor luma 44.0 under the opaque quadrant vs 197.2 behind the transparent
-  quadrant. The fisheye Camera-view fixture forces the legacy CPU compositor
-  and counts red pixels for a rotated face-camera billboard: 96,061 red px vs
-  112,239 projected px (ratio 0.856; the old unrotated crop rect clipped it to
-  74,054 px / 0.660). Pure oracle checks cover boolean/numeric alpha masks and
-  soft cutout coverage gradient (2.45 → 2.00 → 2.00 → 0.57). Screenshots:
-  `out/raster-shadow-check/cutout-shadow.png` and `billboard-camera.png`.
+- Raster cutout, billboard crop and retained-fisheye checks:
+  `node tools/raster-shadow-check.mjs` (11 assertions) generates synthetic
+  project fixtures under `out/raster-shadow-check/` (never committed assets).
+  Project-loaded raster objects wire `imageDecoder` and stay on retained
+  WebGL2 (`glReason: null`, no `raster-decoder`); an asymmetric top-left opaque
+  PNG quadrant casts a shadow only where opaque (floor luma 44.0 under the
+  opaque quadrant vs 197.2 behind the transparent quadrant); enabling
+  face-camera mode and orbiting 14 moves keeps lightmap bakes flat (4 before /
+  4 during, ~31 ms avg / ~21 ms median on SwiftShader) and triggers one settled
+  rebake on release (4 -> 6, retained frame 0.2 ms). The fisheye Camera-view
+  fixture now stays retained with textured raster quads (`glReason null`, 2
+  draws, <1 ms backend) and draws the full rotated billboard (96,061 red px /
+  112,239 projected, ratio 0.856); forcing the CPU renderer keeps the old crop
+  regression covered (ratio 0.856; the pre-fix crop rect gave 74,054 px /
+  0.660). Camera export of the same textured-quad fisheye fixture reports
+  `acceleration: "webgl2"` with the full red billboard. Pure oracle checks cover
+  boolean/numeric alpha masks and soft cutout coverage gradient (2.45 → 2.00 →
+  2.00 → 0.57). Screenshots:
+  `out/raster-shadow-check/cutout-shadow.png`, `billboard-camera.png` and
+  `billboard-camera-cpu.png`.
 
 - Shader-node checks: `node tools/shader-nodes-check.mjs` (31 assertions)
   covers Principled BSDF and its 16 accompanying closures/utilities, palette

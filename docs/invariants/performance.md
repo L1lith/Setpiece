@@ -349,3 +349,50 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      passes exports, preview capture, templates and persistence. A viewport
      Invert capture matched `255 - base` at orange/white/background sample
      pixels and kept the tiger upright (no horizontal/vertical FBO flip).
+
+
+283. **Retained WebGL2 fisheye quads, held shadow rebakes and pending-frame
+     retention keep a face-camera PNG scene at interactive rates.** A large
+     transparent PNG with face-camera tracking exposed three compounding
+     stalls. (a) Camera view fell back to the legacy CPU fisheye compositor
+     (`glReason: fisheye`, frame 457.9 ms with composite 397.6 ms) because
+     `scene-gl2.render` rejected non-mesh objects under a fisheye camera. The
+     backend already renders six-face cube maps for meshes; textured quads now
+     take the same path, and warp 0 (a rectilinear fisheye whose focal fits the
+     short screen dimension in `engine/src/camera.js`) bypasses the cube map
+     through the single perspective pass with equivalent horizontal FOV
+     `tan(fovEff/2) = (width/min(width,height))*tan(fov/2)` (shader packs keep
+     the six-face path at warp 0). Attached project (not committed): camera
+     view 457.9 ms/fallback -> retained WebGL2 0.2-0.4 ms backend, 7 draws at
+     warp 0 (43 face draws at warp 0.5); GPU vs CPU viewport MAE 0.00285 at
+     warp 0 and 0.00066 at warp 0.5. (b) A face-camera billboard's occluder
+     corners change with every camera move, so `shadows.key` invalidated all
+     receiver lightmaps per drag frame (camera drag median 300.2 ms/avg
+     286.9 ms, 121 bakes over 20 moves; orbit drag median 206.1 ms, 247 bakes).
+     `ensureShadowLightmap` now holds the cached maps while `state.dragging`,
+     `state.cameraInteracting`, a modal, or active Play/timeline/camera
+     animation is running, and otherwise defers non-forced rebakes through an
+     80 ms settle timer; `attachShadowLightmaps(..., { force: true })` keeps
+     exports fresh. Orbit drag now median 16.7 ms/avg 15.8 ms with bakes flat
+     during the drag and one settled rebake after release; camera drag on
+     SwiftShader fill is median 30 ms/avg 48 ms, backend 0.2 ms (software
+     budgets in `raster-shadow-check`/`camera-perf-check`; hardware budgets
+     stay strict). (c) Switching Editor/Rendered or refreshing a PNG/material
+     leaves a transient `pending` WebGL2 prepare result; `render()` used to
+     fall through to a blocking 350-770 ms CPU frame. Once a GPU frame exists,
+     `pending` now keeps the last retained frame and waits for
+     `prepareGL2Scene` to request the next render; editor/rendered toggles stay
+     at 0.2-0.4 ms with `glReason` clearing before the next snapshot. Related
+     fixes: `scene-gl2.prepareObject` skips light objects (the null `doc`
+     `viewBox` throw briefly forced fallback), raster resources identity-check
+     the object instance (project ids restart and reused the previous
+     project's texture, showing white PNG), and shadow alpha masks are
+     max-pooled to <=512 px single-channel (~0.2 MB) so 128 px lightmap bakes
+     avoid random reads across the decoded 21 MB RGBA buffer (initial 7-map
+     bake ~266 ms vs ~289 ms). `tools/raster-shadow-check.mjs` (11 assertions)
+     guards cutout shadows (44.0 opaque vs 197.2 transparent quadrant luma),
+     retained fisheye Camera view (2 draws, <1 ms), full rotated billboard
+     visibility in both retained WebGL2 and forced CPU (ratio 0.856; old crop
+     rect 0.660), a retained WebGL2 fisheye export (43,264 red px), and
+     face-camera drag freeze (4 -> 4 during -> 6 after release, ~31 ms avg /
+     ~21 ms median on SwiftShader).

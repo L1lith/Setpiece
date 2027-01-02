@@ -1884,23 +1884,40 @@ vec4 cameraFrame(vec2 uv) {
     if (Array.isArray(clearColor) && clearColor.length >= 4) {
       gl.clearColor(Number(clearColor[0]) || 0, Number(clearColor[1]) || 0, Number(clearColor[2]) || 0, Number(clearColor[3]) || 0);
     }
-    const fisheye = camera.lens === 'fisheye';
-    const fisheyeCube = fisheye;
+    const fisheyeLens = camera.lens === 'fisheye';
+    const fisheyeWarp = Math.max(0, Math.min(1, Number(camera.warp) || 0));
+    // 0% fisheye is a rectilinear perspective whose focal fits the short screen
+    // dimension (`engine/src/camera.js`: radius = min(cx, cy), tan(A)). The
+    // six-face cube path at warp 0 asked for ~1024 px faces to match the rim
+    // angular density and cost ~170 ms/frame on SwiftShader, so route warp 0
+    // through the single perspective pass with the equivalent horizontal FOV:
+    // tan(fovEff/2) = (width / min(width,height)) * tan(fov/2).
+    const fisheye = fisheyeLens && fisheyeWarp > 1e-6;
+    // Shader packs still need the six-face pass even at warp 0 so the pack
+    // pipeline sees per-face history buffers.
+    const fisheyeCube = fisheye || (fisheyeLens && Boolean(shaderPack?.pack));
     const requestedScale = Math.max(0.2, Math.min(1, Number(renderScale) || 1));
     // The cube-map fisheye path renders six faces and samples them per pixel;
     // a scaled ray-preview target does not apply there.
     const usingRayPreview = !fisheye && Boolean(raytracing?.enabled) && requestedScale < 0.999;
     const renderWidth = usingRayPreview ? Math.max(1, Math.round(width * requestedScale)) : width;
     const renderHeight = usingRayPreview ? Math.max(1, Math.round(height * requestedScale)) : height;
-    const cameraEffectActive = Boolean(cameraEffect?.shader && !fisheye && !usingRayPreview
+    let effectiveCamera = camera;
+    if (fisheyeLens && !fisheye) {
+      const halfAngle = Math.max(1e-4, Math.min(Math.PI / 2 - 1e-4, (Number(camera.fov) || 60) * Math.PI / 360));
+      const aspectScale = renderWidth / Math.max(1, Math.min(renderWidth, renderHeight));
+      const effectiveFov = 2 * Math.atan(aspectScale * Math.tan(halfAngle)) * 180 / Math.PI;
+      effectiveCamera = { ...camera, lens: 'perspective', fov: effectiveFov };
+    }
+    const cameraEffectActive = Boolean(cameraEffect?.shader && !fisheyeLens && !usingRayPreview
       && ensureCameraEffectProgram(cameraEffect.shader));
     let effectPreview = null;
-    const focal = renderWidth / (2 * Math.tan((camera.fov * Math.PI) / 360));
+    const focal = renderWidth / (2 * Math.tan((effectiveCamera.fov * Math.PI) / 360));
     const orthoScale = renderHeight / Math.max(camera.orthoHeight, 1e-6);
     // Mutable per-pass values: the fisheye cubemap pass swaps in each face
     // camera while reusing the same object list and programs.
     let currentView = view;
-    let currentCamera = camera;
+    let currentCamera = effectiveCamera;
     let currentRenderWidth = renderWidth;
     let currentRenderHeight = renderHeight;
     let currentFocal = focal;

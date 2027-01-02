@@ -709,8 +709,9 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
     `tools/camera-perf-check.mjs` guards the synthetic equivalent; after the
     grid-VAO fix restored all walls, SwiftShader software fill is the only
     slow part (hardware budgets remain strict). Remaining
-    limits: light position/direction/softness or object transforms with planar
-    shadows rebake lightmaps (~80-150 ms for a jail-scale scene) during the edit;
+    limits: light/material changes outside an interaction settle after 80 ms
+    and rebake lightmaps (one full-quality re-bake for a jail-scale scene;
+    face-camera billboard motion holds the last maps during drags/playback);
     mesh/voxel receivers have no planar shadow lightmaps; flat material graphs
     are supported only for shape objects; a retained lit path for water/part
     shadow receivers remains future work.

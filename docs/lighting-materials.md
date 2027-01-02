@@ -159,11 +159,17 @@ WebGL2 vertex/fragment shaders, the material graph compiler and export:
   both lights to 0% makes the edge hard again. Volumetric voxel shadows remain
   the separate ray-tracing pass. Project-loaded raster objects keep their
   decoded pixels and image decoder, so they stay on retained WebGL2 and their
-  cutout shadows sample the PNG alpha mask (a numeric alpha coverage value, or
-  a five-tap cross around the soft cone centre) instead of casting the full
-  rectangle; SVG vector artwork still uses its document rectangle and mesh/
-  voxel/extrusion-side receivers, parts/padded scenes, transparent intersecting
-  planes and the runtime still lack a retained planar shadow path.
+  cutout shadows sample a compact max-pooled alpha mask (<=512 px side, ~0.2 MB
+  instead of random reads from a 21 MB RGBA buffer): a numeric alpha coverage
+  value plus a five-tap cross around the soft cone centre instead of casting
+  the full rectangle. Because a face-camera billboard changes its occluder
+  corners with every camera move, lightmap rebakes are deferred while dragging,
+  a transform modal, Play/timeline/camera animation is active, and otherwise
+  settled after 80 ms; releasing the interaction or the timer performs one
+  fresh rebake (exports force fresh maps). SVG vector artwork still uses its
+  document rectangle and mesh/voxel/extrusion-side receivers, parts/padded
+  scenes, transparent intersecting planes and the runtime still lack a
+  retained planar shadow path.
 - Lighting math uses a gamma-2 approximation (`c*c` decode, `sqrt` encode)
   consistently in CPU and GPU. Exact sRGB `pow` per channel measured 26 FPS on
   SwiftShader; sqrt/c*c keeps lit retained frames at 59-60 FPS and makes CPU

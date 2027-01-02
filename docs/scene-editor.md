@@ -735,7 +735,7 @@ the axis gizmo and the export dialog itself. Orbit export is therefore a clean
 render from the current orbit camera, not a screenshot of the editor.
 
 For a scene the retained WebGL2 renderer can represent (no baked
-clip/mask/filter documents, no fisheye, no intersecting non-parallel planes, no
+clip/mask/filter documents, no intersecting non-parallel planes, no
 Rendered-style material graph), export creates a detached WebGL2 canvas at the
 requested output size, bakes each object/part layer once at its projected
 export pixel budget (largest projected object * 1.1, at least 1024 px, part
@@ -765,9 +765,11 @@ the loop even if auto-cycle is off/frozen, and reports `dayNight` fields
 whole cycle; frames cover `[0, duration)` so the wrap lands on frame 0). The
 viewport's live auto-cycle is wall-clock anchored, so a 6 s cycle stays 6 s and
 wraps seamlessly regardless of frame cost. Fisheye exports follow the viewport's pack-per-cube-face path on
-WebGL2 (six 90-degree pack renders composited through the lens inverse) and
-mesh-only voxel fisheye scenes use the retained cube map when no pack is
-enabled; textured-quad fisheye scenes still fall back to the CPU compositor.
+WebGL2 (six 90-degree pack renders composited through the lens inverse), and
+fisheye textured-quad/voxel scenes without a pack use the retained path too
+(warp 0 through the equivalent perspective pass; higher warps through the
+cube map), with the CPU compositor kept for baked or otherwise unsupported
+scenes.
 CPU-composited exports still receive the day/night sun when a pack is enabled
 so their voxels are not ambient-only flat. Export results report `shaderPack`,
 `shaderPackError` and `dayNightTime` (plus `dayNight.startTime/endTime/
@@ -1014,14 +1016,27 @@ texture, second texture for lights 5-8) using the same analytic soft-shadow
 oracle as the CPU path and cached across camera moves; receiver quads are
 tessellated adaptively (8-32 segments, roughly one step per 10 world units) so
 vertex-lit point/spot falloff matches per-pixel CPU shading. On the attached
-jail-cell project (not committed) the scene stays on retained WebGL2 with 6
-draws and no fallback: idle/full-quality frame ~0.1-0.2 ms, 6 shadow lightmaps
-baked once in ~77 ms (more on a loaded host). The grid-VAO fix (invariant 280)
-means all walls now actually draw; on SwiftShader that raises software fill
-time to ~17-22 ms median orbit frames (avg 26-32 ms, backend 6 ms) and ~44-56
-ms camera-view drags, while hardware GPUs hold the strict 60 FPS budgets
-enforced by `tools/camera-perf-check.mjs` (the software fallback gets wider
-documented budgets because SwiftShader is an accepted CI exception). The
+jail-cell project (not committed) with its large cutout PNG, Camera view used
+to fall back to the legacy CPU fisheye compositor (458 ms frame, composite
+398 ms); it now stays on retained WebGL2 with no fallback (7 draws at fisheye
+warp 0 via the equivalent perspective pass, 0.2-0.4 ms backend frames; 6
+shadow lightmaps bake once in ~266 ms with the compact alpha mask, and a
+pending raster/material refresh retains the previous GPU frame instead of
+falling through to a 350-770 ms CPU frame). A camera-facing billboard changes
+its shadow-caster corners every camera move: without deferral, orbit/camera
+drags rebaked all six receiver lightmaps per frame (camera drag median 300 ms
+with 121 bakes across 20 moves; orbit drag 206 ms with 247 bakes). Shadow
+rebakes now hold during drags/modals/playback and settle 80 ms after motion:
+orbit drag median 16.7 ms / avg 15.8 ms with bakes unchanged during the drag
+and one settled rebake after release (camera drag on SwiftShader fill is
+median 30 ms / avg 48 ms, backend 0.2 ms; software budgets in
+`raster-shadow-check` and `camera-perf-check` cover SwiftShader, while hardware
+GPUs hold the strict 60 FPS budgets). The grid-VAO fix (invariant 280) means
+all walls now actually draw; on SwiftShader that raises software fill time to
+~17-22 ms median orbit frames (avg 26-32 ms, backend 6 ms) and ~44-56 ms
+camera-view drags, while hardware GPUs hold the strict 60 FPS budgets enforced
+by `tools/camera-perf-check.mjs` (the software fallback gets wider documented
+budgets because SwiftShader is an accepted CI exception). The
 drag-quality governor treats the ~16.7 ms 60 Hz vsync interval as normal (only
 intervals >20 ms count as missed frames), so retained and light CPU previews
 no longer step down quality on every drag because of vsync latency. Camera
