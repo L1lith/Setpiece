@@ -299,7 +299,16 @@ import {
   normalizeHexColor as normalizeLightHexColor,
 } from '../engine/src/light-objects.js';
 import { installColorPickers } from './color-picker.js';
-import { buildShadowContext, shadowQuadCorners, lightVisibility } from '../engine/src/shadows.js';
+import {
+  buildShadowContext,
+  shadowQuadCorners,
+  lightVisibility,
+  DEFAULT_SHADOW_QUALITY,
+  normalizeShadowQuality,
+  shadowLightingQuality,
+  shadowQualitySide,
+  shadowReceiverGrid,
+} from '../engine/src/shadows.js';
 
 // Replace every native color dialog with the shared bespoke picker while
 // keeping the original color inputs hidden as the value/event bridge.
@@ -470,6 +479,7 @@ const worldAmbientColor = document.getElementById('world-ambient-color');
 const worldAmbientIntensity = document.getElementById('world-ambient-intensity');
 const worldEnvironmentIntensity = document.getElementById('world-environment-intensity');
 const worldEmitterStrength = document.getElementById('world-emitter-strength');
+const worldShadowQuality = document.getElementById('world-shadow-quality');
 const worldLightsEl = document.getElementById('world-lights');
 const worldLightKind = document.getElementById('world-light-kind');
 const worldLightAdd = document.getElementById('world-light-add');
@@ -503,6 +513,9 @@ const lightPenumbraInput = document.getElementById('light-penumbra');
 const lightSoftnessRange = document.getElementById('light-softness-range');
 const lightSoftnessInput = document.getElementById('light-softness');
 const lightShadowOnlyInput = document.getElementById('light-shadow-only');
+const lightOpacityRange = document.getElementById('light-opacity-range');
+const lightOpacityInput = document.getElementById('light-opacity');
+const lightShadowQuality = document.getElementById('light-shadow-quality');
 const cameraAnimationControls = document.getElementById('camera-animation-controls');
 const cameraClipSelect = document.getElementById('camera-clip-select');
 const cameraClipNew = document.getElementById('camera-clip-new');
@@ -3017,8 +3030,10 @@ function shadeCanvasPlane(canvas, entry, camera, lighting, bounds = null, shadow
 // combines it with per-vertex per-light diffuse/specular contributions. This
 // keeps the exact soft-shadow oracle (including the adjusted isotropic cone)
 // on retained WebGL2 instead of forcing the whole scene onto the CPU path.
-const SHADOW_LIGHTMAP_SIDE = 128;
 const SHADOW_LIGHTMAP_MAX = 64;
+// Cap cached shadow-map memory; an ultra map is 512x512 RGBA per packed group
+// (up to 2 MB with second group) and large scenes can hold dozens of receivers.
+const SHADOW_LIGHTMAP_BYTE_BUDGET = 64 * 1024 * 1024;
 
 function shadowEntrySupportsLightmap(entry) {
   const object = entry?.object;
@@ -3044,6 +3059,7 @@ function shadowVisibilityLightingKey(lighting) {
     (light.direction || []).map((value) => round(value, 3)),
     round(light.range, 2), round(light.cosOuter, 4), round(light.cosInner, 4),
     round(light.shadowSoftness, 3),
+    light.shadowQuality || DEFAULT_SHADOW_QUALITY,
   ]).join(';');
 }
 
@@ -3115,7 +3131,8 @@ function ensureShadowLightmap(entry, lighting, shadows, force = false) {
     }
   }
   const bakeStarted = performance.now();
-  const side = SHADOW_LIGHTMAP_SIDE;
+  const quality = shadowLightingQuality(lighting.lights);
+  const side = shadowQualitySide(quality);
   const count = side * side;
   const data = new Uint8Array(count * 4);
   const data2 = lighting.lights.length > 4 ? new Uint8Array(count * 4) : null;
@@ -3140,18 +3157,24 @@ function ensureShadowLightmap(entry, lighting, shadows, force = false) {
     }
   }
   // Dense-enough receiver mesh for vertex-lit point/spot falloff: about one
-  // grid step per 10 world units, clamped to 8..32 segments. Small jail-scale
-  // planes stay light; a 600-unit floor still gets a 32x32 receiver mesh.
+  // grid step per 10 world units, clamped to 8..max where max scales with the
+  // resolved shadow quality. Small jail-scale planes stay light; a large floor
+  // at Ultra gets a 64x64 receiver mesh.
   const corners = shadowQuadCorners(entry.root, width, height);
   const edgeU = Math.hypot(corners[1][0] - corners[0][0], corners[1][1] - corners[0][1], corners[1][2] - corners[0][2]);
   const edgeV = Math.hypot(corners[3][0] - corners[0][0], corners[3][1] - corners[0][1], corners[3][2] - corners[0][2]);
-  const grid = clamp(Math.ceil(Math.max(edgeU, edgeV) / 10), 8, 32);
-  const record = { key, receiverId, width: side, height: side, data, data2, grid };
+  const grid = shadowReceiverGrid(quality, Math.max(edgeU, edgeV));
+  const record = { key, receiverId, width: side, height: side, data, data2, grid, quality };
   state.shadowLightmapBakes = (state.shadowLightmapBakes || 0) + 1;
   state.shadowLightmapMs = (state.shadowLightmapMs || 0) + (performance.now() - bakeStarted);
   cache.set(cacheKey, record);
-  if (cache.size > SHADOW_LIGHTMAP_MAX) {
+  const recordBytes = (item) => item.width * item.height * 4 * (item.data2 ? 2 : 1);
+  let totalBytes = 0;
+  for (const item of cache.values()) totalBytes += recordBytes(item);
+  while (cache.size > SHADOW_LIGHTMAP_MAX || (cache.size > 1 && totalBytes > SHADOW_LIGHTMAP_BYTE_BUDGET)) {
     const oldest = cache.keys().next().value;
+    if (oldest === cacheKey) break;
+    totalBytes -= recordBytes(cache.get(oldest));
     cache.delete(oldest);
   }
   return record;
@@ -3285,6 +3308,8 @@ function syncWorldLightCard(card, light, index) {
   set('[data-world-field="shadowSoftness"]',
     Math.round(Math.max(0, Math.min(1, Number(light.shadowSoftness ?? 0.35))) * 100));
   set('[data-world-field="shadowOnly"]', light.shadowOnly === true);
+  set('[data-world-field="opacity"]', Math.round(Math.max(0, Math.min(1, Number(light.opacity ?? 1))) * 100));
+  set('[data-world-field="shadowQuality"]', light.shadowQuality || 'inherit');
 }
 
 function buildWorldLightCard(light, index) {
@@ -3331,6 +3356,14 @@ function buildWorldLightCard(light, index) {
     </div>
     <div class="world-light-grid" data-world-row="shadow">
       <label title="Shadow edge softness: 0% hard, 100% soft">Shadow %<input type="number" data-world-field="shadowSoftness" min="0" max="100" step="5"></label>
+      <label title="Per-light shadow detail override; Inherit uses the world Shadow quality setting">Quality<select data-world-field="shadowQuality">
+        <option value="inherit">Inherit</option>
+        <option value="low">Low</option>
+        <option value="medium">Medium</option>
+        <option value="high">High</option>
+        <option value="ultra">Ultra</option>
+      </select></label>
+      <label title="Light and shadow opacity: 0% invisible, 100% full strength">Opacity %<input type="number" data-world-field="opacity" min="0" max="100" step="5"></label>
     </div>
     <label class="world-light-check" title="Cast this light's shadows without adding any illumination">
       <input type="checkbox" data-world-field="shadowOnly"> Shadows only
@@ -3365,6 +3398,12 @@ function buildWorldLightCard(light, index) {
         event.target.value = String(Math.round(percent));
       } else if (field === 'shadowOnly') {
         light.shadowOnly = event.target.checked === true;
+      } else if (field === 'shadowQuality') {
+        light.shadowQuality = event.target.value || 'inherit';
+      } else if (field === 'opacity') {
+        const percent = Math.max(0, Math.min(100, Number(event.target.value) || 0));
+        light.opacity = percent / 100;
+        event.target.value = String(Math.round(percent));
       } else if (field.startsWith('direction-')) {
         light.direction = light.direction || [0.45, 0.82, 0.36];
         light.direction[['x', 'y', 'z'].indexOf(field.slice(-1))] = Number(event.target.value) || 0;
@@ -3563,6 +3602,7 @@ function syncWorldUI() {
   if (worldAmbientIntensity) worldAmbientIntensity.value = String(lighting.ambientIntensity ?? 0.15);
   if (worldEnvironmentIntensity) worldEnvironmentIntensity.value = String(lighting.environmentIntensity ?? 1);
   if (worldEmitterStrength) worldEmitterStrength.value = String(lighting.emitterStrength ?? 4);
+  if (worldShadowQuality) worldShadowQuality.value = normalizeShadowQuality(lighting.shadowQuality, DEFAULT_SHADOW_QUALITY);
   if (worldLightsEl) {
     worldLightsEl.replaceChildren();
     (lighting.lights || []).forEach((light, index) => {
@@ -13113,6 +13153,8 @@ function lightObjectInfo(object) {
     penumbra: settings.penumbra,
     shadowSoftness: settings.shadowSoftness,
     shadowOnly: settings.shadowOnly === true,
+    opacity: settings.opacity,
+    shadowQuality: settings.shadowQuality,
     enabled: settings.enabled,
     position: pose.position,
     rotation: pose.rotation,
@@ -13178,6 +13220,8 @@ function addLightObject(options = {}) {
     ...(options.penumbra != null ? { penumbra: options.penumbra } : {}),
     ...(options.shadowSoftness != null ? { shadowSoftness: options.shadowSoftness } : {}),
     ...(options.shadowOnly != null ? { shadowOnly: options.shadowOnly } : {}),
+    ...(options.opacity != null ? { opacity: options.opacity } : {}),
+    ...(options.shadowQuality != null ? { shadowQuality: options.shadowQuality } : {}),
     ...(options.enabled != null ? { enabled: options.enabled } : {}),
   });
   const customName = typeof options.name === 'string' && options.name.trim()
@@ -13229,7 +13273,7 @@ function updateLightObject(id, patch = {}, { history = true } = {}) {
     object.lightAutoName = false;
   }
   const lightPatch = {};
-  for (const key of ['type', 'color', 'intensity', 'range', 'coneAngle', 'penumbra', 'shadowSoftness', 'shadowOnly', 'enabled']) {
+  for (const key of ['type', 'color', 'intensity', 'range', 'coneAngle', 'penumbra', 'shadowSoftness', 'shadowOnly', 'opacity', 'shadowQuality', 'enabled']) {
     if (patch[key] !== undefined) lightPatch[key] = patch[key];
   }
   if (Object.keys(lightPatch).length) {
@@ -13309,6 +13353,10 @@ function syncLightControls(object) {
   if (lightSoftnessRange) lightSoftnessRange.value = String(softnessPercent);
   if (lightSoftnessInput) lightSoftnessInput.value = String(softnessPercent);
   if (lightShadowOnlyInput) lightShadowOnlyInput.checked = settings.shadowOnly === true;
+  const opacityPercent = Math.round(clamp(Number(settings.opacity ?? 1), 0, 1) * 100);
+  if (lightOpacityRange) lightOpacityRange.value = String(opacityPercent);
+  if (lightOpacityInput) lightOpacityInput.value = String(opacityPercent);
+  if (lightShadowQuality) lightShadowQuality.value = settings.shadowQuality || 'inherit';
 }
 
 /**
@@ -13340,7 +13388,7 @@ function applyLightPatch(patch = {}, { commit = false } = {}) {
       lightPatch.intensity = intensity;
     }
   }
-  for (const key of ['type', 'range', 'coneAngle', 'penumbra', 'shadowSoftness', 'shadowOnly', 'enabled']) {
+  for (const key of ['type', 'range', 'coneAngle', 'penumbra', 'shadowSoftness', 'shadowOnly', 'opacity', 'shadowQuality', 'enabled']) {
     if (patch[key] !== undefined) lightPatch[key] = patch[key];
   }
   if (Object.keys(lightPatch).length) {
@@ -17021,6 +17069,10 @@ function updateInspector() {
     if (lightSoftnessRange) lightSoftnessRange.value = String(softnessPercent);
     if (lightSoftnessInput) lightSoftnessInput.value = String(softnessPercent);
     if (lightShadowOnlyInput) lightShadowOnlyInput.checked = settings.shadowOnly === true;
+    const opacityPercent = Math.round(clamp(Number(settings.opacity ?? 1), 0, 1) * 100);
+    if (lightOpacityRange) lightOpacityRange.value = String(opacityPercent);
+    if (lightOpacityInput) lightOpacityInput.value = String(opacityPercent);
+    if (lightShadowQuality) lightShadowQuality.value = settings.shadowQuality || 'inherit';
   }
   if (voxelEditRow) voxelEditRow.hidden = !object || object.kind !== 'voxel';
   if (voxelOutlineRow) voxelOutlineRow.hidden = !object || object.kind !== 'voxel';
@@ -29419,6 +29471,12 @@ window.__scene3d = {
     });
     return state.world.lighting.enabled;
   },
+  setWorldShadowQuality(quality) {
+    mutateWorldSettings((world) => {
+      world.lighting.shadowQuality = normalizeShadowQuality(quality, DEFAULT_SHADOW_QUALITY);
+    });
+    return state.world.lighting.shadowQuality;
+  },
   addWorldLight(kind = 'directional', spec = {}) {
     let added = null;
     mutateWorldSettings((world) => {
@@ -29451,6 +29509,12 @@ window.__scene3d = {
       }
       if (patch.shadowOnly !== undefined) {
         target.shadowOnly = patch.shadowOnly === true;
+      }
+      if (patch.opacity !== undefined) {
+        target.opacity = Math.max(0, Math.min(1, Number(patch.opacity) || 0));
+      }
+      if (patch.shadowQuality !== undefined) {
+        target.shadowQuality = String(patch.shadowQuality || 'inherit');
       }
       for (const key of ['direction', 'position', 'target']) {
         if (Array.isArray(patch[key])) target[key] = patch[key].slice(0, 3).map(Number);
@@ -30197,6 +30261,8 @@ window.__scene3d = {
         cosInner: light.cosInner,
         shadowSoftness: light.shadowSoftness,
         shadowOnly: light.shadowOnly === true,
+        opacity: light.opacity,
+        shadowQuality: light.shadowQuality,
       })),
     };
   },
@@ -30977,11 +31043,19 @@ window.__scene3d = {
         targetId: state.graphTargetId || null,
       },
       lightingDebug: state.lastLightingDebug || null,
-      shadowLightmaps: {
-        cached: state.shadowLightmaps?.size || 0,
-        bakes: state.shadowLightmapBakes || 0,
-        totalMs: Math.round((state.shadowLightmapMs || 0) * 10) / 10,
-      },
+      shadowLightmaps: (() => {
+        const maps = state.shadowLightmaps ? [...state.shadowLightmaps.values()] : [];
+        const last = maps[maps.length - 1] || null;
+        return {
+          cached: maps.length,
+          bakes: state.shadowLightmapBakes || 0,
+          totalMs: Math.round((state.shadowLightmapMs || 0) * 10) / 10,
+          side: maps.reduce((max, record) => Math.max(max, Number(record.width) || 0), 0),
+          grid: maps.reduce((max, record) => Math.max(max, Number(record.grid) || 0), 0),
+          quality: last?.quality || null,
+          qualities: [...new Set(maps.map((record) => record.quality).filter(Boolean))],
+        };
+      })(),
       world: {
         settings: cloneWorldSettings(state.world),
         hdriLoaded: Boolean(state.worldEnvironment),
@@ -31360,6 +31434,21 @@ lightEnabledInput?.addEventListener('change', () => {
 lightShadowOnlyInput?.addEventListener('change', () => {
   applyLightPatch({ shadowOnly: lightShadowOnlyInput.checked }, { commit: true });
 });
+lightOpacityRange?.addEventListener('input', () => {
+  if (lightOpacityInput) lightOpacityInput.value = lightOpacityRange.value;
+  applyLightPatch({ opacity: clamp(Number(lightOpacityRange.value) || 0, 0, 100) / 100 });
+});
+lightOpacityRange?.addEventListener('change', () => {
+  applyLightPatch({ opacity: clamp(Number(lightOpacityRange.value) || 0, 0, 100) / 100 }, { commit: true });
+});
+lightOpacityInput?.addEventListener('change', () => {
+  const percent = clamp(Number(lightOpacityInput.value) || 0, 0, 100);
+  if (lightOpacityRange) lightOpacityRange.value = String(Math.round(percent));
+  applyLightPatch({ opacity: percent / 100 }, { commit: true });
+});
+lightShadowQuality?.addEventListener('change', () => {
+  applyLightPatch({ shadowQuality: lightShadowQuality.value || 'inherit' }, { commit: true });
+});
 cameraClipSelect?.addEventListener('change', () => {
   const id = cameraClipSelect.value || null;
   state.cameraClipId = id;
@@ -31714,6 +31803,11 @@ worldEnvironmentIntensity?.addEventListener('change', () => {
 worldEmitterStrength?.addEventListener('change', () => {
   mutateWorldSettings((world) => {
     world.lighting.emitterStrength = Math.max(0, Number(worldEmitterStrength.value) || 0);
+  });
+});
+worldShadowQuality?.addEventListener('change', () => {
+  mutateWorldSettings((world) => {
+    world.lighting.shadowQuality = normalizeShadowQuality(worldShadowQuality.value, DEFAULT_SHADOW_QUALITY);
   });
 });
 worldLightAdd?.addEventListener('click', () => {

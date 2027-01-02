@@ -30,12 +30,18 @@ the scene document (`world` in `scene.json`, normalized by
   name, type, colour, intensity, direction (`x/y/z` for directional and spot),
   position, target, range, cone angle, cone edge fade, **Shadow %** (shadow
   edge softness, 0% hard to 100% soft; stored as `shadowSoftness` 0..1,
-  default 0.35) and **Shadows only** (`shadowOnly`, default false; casts the
-  same shadow without illuminating, see below). Up to eight world + emitter
+  default 0.35), **Opacity %** (`opacity` 0..1, default 1; multiplies the
+  light's diffuse/specular contribution, and for a shadow-only light its
+  shadow opacity), **Quality** (per-light `shadowQuality` override:
+  `inherit` default, `low`, `medium`, `high`, `ultra`) and **Shadows only**
+  (`shadowOnly`, default false; casts the same shadow without illuminating,
+  see below). The Lighting section also has a world **Shadow quality** select
+  (`lighting.shadowQuality`, default `medium`). Up to eight world + emitter
   lights are packed into the shared uniform block. `window.__scene3d`
   exposes `worldState()`, `loadWorldHdriFromUrl()`, `setWorldLighting()`,
-  `addWorldLight()`, `updateWorldLight()`, `removeWorldLight()` and
-  `updateHdriSettings()` for checks and scripted setup.
+  `setWorldShadowQuality()`, `addWorldLight()`, `updateWorldLight()`,
+  `removeWorldLight()` and `updateHdriSettings()` for checks and scripted
+  setup.
 
 ### Light objects
 
@@ -47,9 +53,12 @@ shines, exactly like a camera object's forward; new lights are aimed at the
 scene centre with `lightAimMatrix`, and Rotation, G/R modal transforms or
 `window.__scene3d.updateLight(id, { position, rotation, target })` control the
 direction. The inspector edits Type, Color (swatch + hex), Brightness
-(`intensity`), Range for point/spot, Cone angle/penumbra for spot, **Softness**
+(`intensity`), **Opacity** (slider + number 0-100% mapped to `opacity` 0..1,
+default 100%; multiplies the light contribution and shadow-only shadow
+opacity), Range for point/spot, Cone angle/penumbra for spot, **Softness**
 (shadow edge, slider + number 0-100% mapped to `shadowSoftness` 0..1, default
-0.35; 0% hard, 100% soft), **Shadows only** (`shadowOnly`) and Enabled;
+0.35; 0% hard, 100% soft), **Quality** (per-light `shadowQuality`: inherit
+world or low/medium/high/ultra), **Shadows only** (`shadowOnly`) and Enabled;
 Scale/Opacity/Priority/Face-camera rows are hidden for lights. Placing a light
 turns the Lighting master switch on so Rendered mode immediately shows it.
 
@@ -65,8 +74,10 @@ geometry are still used by the shadow oracle. Where an occluder blocks it, the
 blocked part of the direct diffuse/specular contribution the light *would* have
 added is subtracted from the existing lighting factor (clamped at zero), so its
 silhouette and soft penumbra appear as a dark shadow without adding light.
-Colour/intensity therefore control the shadow's strength, and hard/soft
-settings work as before; an unoccluded light changes nothing at all. CPU
+Colour/intensity/opacity therefore control the shadow's colour tint and
+strength (a red shadow-only light removes red from the shadow, leaving a
+cyan-tinted dark region; opacity 0 hides the shadow), and hard/soft settings
+work as before; an unoccluded light changes nothing at all. CPU
 (`evaluateLightingFactor`/`shadeSurface`) and retained WebGL2's shadow shader
 implement the same per-light rule (`u_light_shadow_only[8]`, fragment
 `v_direct[i] * mix(vis, vis - 1.0, mode)`), while unshadowed retained paths and
@@ -76,6 +87,50 @@ still obey `enabled`. Limitations: shader packs use their own day/night sun
 path rather than scene world/light-object lights; unshadowed mesh/voxel
 receivers and the runtime path have no planar shadow maps, so there a
 shadow-only light is simply inert (no illumination, no planar shadow).
+
+### Light colour and opacity
+
+Every light has `opacity` in 0..1 (default 1) alongside its RGB `color` and
+`intensity`. `prepareLighting` premultiplies the linear colour by
+`intensity * opacity`, so normal lights fade toward no contribution (opacity
+50% halves diffuse and specular) and shadow-only lights cast a proportionally
+weaker shadow. Colour changes tint the shadow-only subtraction channel-wise
+whereas normal lights add their colour. The inspector exposes Color plus an
+Opacity slider/number (`#light-opacity-range`, `#light-opacity`), and world
+light cards expose Colour plus Opacity % (`[data-world-field="opacity"]`).
+Light-object timeline Color/Brightness tracks remain separate; opacity and
+shadow quality are authored shape properties.
+
+### Shadow quality
+
+Retained WebGL2 planar shadows are cached receiver lightmaps. World lighting's
+**Shadow quality** select (`#world-shadow-quality`, stored as
+`lighting.shadowQuality`) and each light's **Quality** select (world card
+`[data-world-field="shadowQuality"]`, light inspector `#light-shadow-quality`,
+stored per-light as `shadowQuality`) choose how much of that cache is baked:
+
+| Level | Lightmap side | Receiver grid cap |
+| --- | --- | --- |
+| low | 64 px | 16 |
+| medium (default) | 128 px | 32 |
+| high | 256 px | 48 |
+| ultra | 512 px | 64 |
+
+A per-light value of `inherit` uses the world level; otherwise it resolves to
+its own level. Because each receiver packs up to eight light channels into at
+most two RGBA lightmaps, the receiver bakes at the strongest resolved level
+among its active lights (so one High light raises the map even under world
+Low, and a single Low override lowers a single-light scene under world Ultra).
+The receiver mesh uses about one grid step per 10 world units clamped between
+8 and the level's cap. Changing world or per-light quality changes the
+lightmap/lighting cache key, debounces one settled rebake (80 ms) rather than
+rebaking during drags, and updates textures in place; the cache is capped at
+64 entries or 64 MB (ultra RGBA map with second light group is up to 2 MB) so
+dense scenes evict oldest maps. Medium is the historical 128 px / 32-grid
+setting, so default cost and 60+ FPS behavior are unchanged; high/ultra are
+explicit one-time bake choices. The CPU compositor/export evaluates the exact
+analytic oracle per pixel, so quality levels affect retained WebGL2 only;
+unshadowed mesh/voxel receivers and the runtime have no planar lightmaps.
 
 Editor-only overlay gizmos draw a light-coloured bulb/sun marker, a directional
 arrow and a spot cone, and clicking the gizmo selects the light (also available

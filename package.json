@@ -51,6 +51,7 @@
     "check:shader-nodes": "node tools/shader-nodes-check.mjs",
     "check:raster-shadow": "node tools/raster-shadow-check.mjs",
     "check:shadow-only-light": "node tools/shadow-only-light-check.mjs",
+    "check:light-shadow-quality": "node tools/light-shadow-quality-check.mjs",
     "check:camera-graph": "node tools/camera-graph-check.mjs",
     "check:multi-world": "node tools/multi-world-check.mjs",
     "check:align-first": "node tools/align-first-check.mjs",

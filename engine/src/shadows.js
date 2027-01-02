@@ -27,7 +27,59 @@ const EPSILON = 1e-9;
 
 export const DEFAULT_SHADOW_SOFTNESS = 0.35;
 export const MAX_SHADOW_SOFTNESS_ANGLE = 25; // degrees at shadowSoftness = 1
+// Retained WebGL2 shadow detail levels (invariant 273 lightmaps). Medium is
+// the historical 128 px lightmap / 32-receiver-grid setting so existing
+// projects keep their cost; higher levels raise the baked visibility texture
+// and receiver mesh density. Per-light overrides resolve to the strongest
+// level among active lights for a receiver (one packed lightmap serves all
+// channels).
+export const DEFAULT_SHADOW_QUALITY = 'medium';
+export const SHADOW_QUALITY_LEVELS = Object.freeze(['low', 'medium', 'high', 'ultra']);
+export const SHADOW_QUALITY_SIDES = Object.freeze({ low: 64, medium: 128, high: 256, ultra: 512 });
+const SHADOW_QUALITY_GRID_MAX = Object.freeze({ low: 16, medium: 32, high: 48, ultra: 64 });
 const DEG_TO_RAD = Math.PI / 180;
+
+export function normalizeShadowQuality(value, fallback = DEFAULT_SHADOW_QUALITY) {
+  const text = String(value || '').trim().toLowerCase();
+  if (SHADOW_QUALITY_LEVELS.includes(text)) return text;
+  const base = String(fallback || '').trim().toLowerCase();
+  return SHADOW_QUALITY_LEVELS.includes(base) ? base : DEFAULT_SHADOW_QUALITY;
+}
+
+export function normalizeShadowQualityOverride(value, fallback = 'inherit') {
+  const text = String(value || '').trim().toLowerCase();
+  if (text === 'inherit' || SHADOW_QUALITY_LEVELS.includes(text)) return text;
+  const base = String(fallback || '').trim().toLowerCase();
+  return base === 'inherit' || SHADOW_QUALITY_LEVELS.includes(base) ? base : 'inherit';
+}
+
+export function resolveShadowQuality(override, worldQuality = DEFAULT_SHADOW_QUALITY) {
+  const normalized = normalizeShadowQualityOverride(override);
+  return normalized === 'inherit' ? normalizeShadowQuality(worldQuality) : normalized;
+}
+
+export function shadowQualitySide(quality) {
+  return SHADOW_QUALITY_SIDES[normalizeShadowQuality(quality)];
+}
+
+export function shadowLightingQuality(lights = []) {
+  let best = null;
+  let bestRank = -1;
+  for (const light of lights || []) {
+    const quality = normalizeShadowQuality(light?.shadowQuality, DEFAULT_SHADOW_QUALITY);
+    const rank = SHADOW_QUALITY_LEVELS.indexOf(quality);
+    if (rank > bestRank) {
+      best = quality;
+      bestRank = rank;
+    }
+  }
+  return best || DEFAULT_SHADOW_QUALITY;
+}
+
+export function shadowReceiverGrid(quality, maxEdge) {
+  const maxGrid = SHADOW_QUALITY_GRID_MAX[normalizeShadowQuality(quality)];
+  return Math.max(8, Math.min(maxGrid, Math.ceil(Math.max(0, Number(maxEdge) || 0) / 10)));
+}
 
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 

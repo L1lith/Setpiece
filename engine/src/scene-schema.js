@@ -20,6 +20,11 @@ import { MAX_EDIT_DIMENSION } from './voxel.js';
 import { normalizeVoxelPaletteValue, normalizeVoxelBlockTypes, normalizeVoxelPacks } from './voxel-blocks.js';
 import { normalizeVoxelMinecraftRules } from './voxel-minecraft.js';
 import { normalizeLightObjectLight, LIGHT_OBJECT_DEFAULT_SHADOW_SOFTNESS } from './light-objects.js';
+import {
+  DEFAULT_SHADOW_QUALITY,
+  normalizeShadowQuality,
+  normalizeShadowQualityOverride,
+} from './shadows.js';
 import { normalizeTerrainMetadata } from './voxel-terrain.js';
 
 export const SCENE_FORMAT = 'setpiece.scene';
@@ -159,6 +164,8 @@ export function defaultWorldLight(index = 0) {
     penumbra: 0.45,
     shadowSoftness: LIGHT_OBJECT_DEFAULT_SHADOW_SOFTNESS,
     shadowOnly: false,
+    opacity: 1,
+    shadowQuality: 'inherit',
   };
 }
 
@@ -186,6 +193,7 @@ export function defaultWorldSection() {
       ambientIntensity: 0.15,
       environmentIntensity: 1,
       emitterStrength: 4,
+      shadowQuality: DEFAULT_SHADOW_QUALITY,
       lights: [],
     },
     shaderPack: {
@@ -244,6 +252,7 @@ function normalizeWorldSection(world = {}) {
       ambientIntensity: Math.max(0, finiteNumber(lighting.ambientIntensity, base.lighting.ambientIntensity)),
       environmentIntensity: Math.max(0, finiteNumber(lighting.environmentIntensity, base.lighting.environmentIntensity)),
       emitterStrength: Math.max(0, finiteNumber(lighting.emitterStrength, base.lighting.emitterStrength)),
+      shadowQuality: normalizeShadowQuality(lighting.shadowQuality, base.lighting.shadowQuality),
       lights: lights
         .filter((light) => light && typeof light === 'object')
         .map((light, index) => ({
@@ -263,6 +272,8 @@ function normalizeWorldSection(world = {}) {
             light.shadowSoftness, LIGHT_OBJECT_DEFAULT_SHADOW_SOFTNESS,
           ))),
           shadowOnly: light.shadowOnly === true,
+          opacity: Math.max(0, Math.min(1, finiteNumber(light.opacity, 1))),
+          shadowQuality: normalizeShadowQualityOverride(light.shadowQuality, 'inherit'),
         })),
     },
     shaderPack: {

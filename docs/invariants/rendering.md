@@ -718,3 +718,49 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      Limits: shader packs use their own day/night sun instead of world/light
      objects; unshadowed mesh/voxel receivers and the runtime have no planar
      shadow maps, so shadow-only lights are inert there.
+
+
+285. **Light colour is premultiplied by opacity so shadow-only lights can be
+     tinted and faded.** Every world light and light object stores `opacity`
+     in 0..1 (default 1, UI 0-100% on `#light-opacity-range`/`#light-opacity`
+     and world card `[data-world-field="opacity"]`). `normalizeWorldLight`,
+     `normalizeLightObjectLight`, schema normalization, light inspector
+     patches and `addWorldLight`/`updateWorldLight` clamp it; `prepareLighting`
+     multiplies linear RGB by `intensity * opacity` before producing the
+     light colour used by CPU, retained WebGL2 and graph shaders. Normal lights
+     therefore dim (opacity factors 0.10 / 1.35 / 2.60; browser 50% opacity
+     lit luma 215 -> 161); shadow-only lights scale their shadow subtraction
+     (CPU 0.000 / 0.031 / 0.150 with opacity 1 / 0.5 / 0) and colour tints it
+     channel-wise (white shadow [0,0,0] vs red shadow [0,57,71] from ambient
+     floor [46,57,71]). Opacity does not change shadow visibility maps, so
+     retained lightmaps are reused while the shader colour uniform updates and
+     CPU canvas caches invalidate through the colour-bearing lighting key.
+     Regression: `tools/light-shadow-quality-check.mjs` (23 assertions,
+     including browser world-card/light-object UI and schema round-trips).
+
+286. **Shadow quality is a world LOD with per-light inherit/override.**
+     `world.lighting.shadowQuality` (default `medium`, schema-normalized) and
+     per-light `shadowQuality` (`inherit` default or low/medium/high/ultra)
+     live in `engine/src/shadows.js` helpers. Levels map to retained WebGL2
+     receiver lightmap sides 64/128/256/512 px and receiver grid caps
+     16/32/48/64 (about one step per 10 world units, minimum 8); medium
+     preserves the historical 128 px / 32-grid setting so default bake cost and
+     60+ FPS remain unchanged. `prepareLighting` resolves each light's
+     effective level; `shadowLightingQuality()` picks the strongest resolved
+     level because a receiver packs up to eight channels into one/two shared
+     RGBA maps; `ensureShadowLightmap` uses that side/grid and includes the
+     effective per-light quality in `shadowVisibilityLightingKey`, so world or
+     per-light changes debounce one settled rebake and update textures in
+     place. The cache is capped at 64 entries and 64 MB (an Ultra map pair is
+     2 MB). UI: world `#world-shadow-quality` in the Lighting section, world
+     card `[data-world-field="shadowQuality"]`, light inspector
+     `#light-shadow-quality`; `window.__scene3d.setWorldShadowQuality()` and
+     update APIs script it. Measured by `tools/light-shadow-quality-check.mjs`:
+     default Medium bakes 2 maps at 128 px/grid 32 (~13 ms); Low 64 px/grid 16
+     with 80 ms debounce; High 256 px/grid 48 (~136 ms); Ultra 512 px/grid 60
+     (~172-185 ms one-time); world-card per-light High overrides world Ultra
+     (256 px), single-light Low overrides world Ultra (64 px), Inherit follows
+     world Low; Ultra vs Low changes 1,436 rendered penumbra pixels. CPU
+     compositor/export stays per-pixel analytic and ignores LOD; unshadowed
+     mesh/voxel receivers and runtime have no planar lightmaps. `measure()
+     .shadowLightmaps` exposes `side`, `grid`, `quality`, and `qualities`.

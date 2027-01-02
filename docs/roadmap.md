@@ -603,7 +603,10 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
     WebGL2 flat planes receive the same shadows via cached 128 px receiver
     lightmaps (invariant 273). World lights and light objects support a
     shadow-only mode (`shadowOnly`, invariant 284) that casts shadows without
-    illuminating. Still unsupported: area lights, prefiltered
+    illuminating, per-light opacity/colour shadow tinting (invariant 285), and
+    world/per-light shadow quality LOD (64/128/256/512 px retained lightmaps
+    with per-light inherit/override, invariant 286). Still unsupported: area
+    lights, prefiltered
     specular environment map/reflection probe, light cookies, SVG alpha-masked
     planar shadow casters, and planar shadows on retained mesh/voxel/extrusion
     side receivers and the runtime path. The eight-light cap covers world

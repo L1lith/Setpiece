@@ -10,7 +10,14 @@
 // `shadows.js`; the retained GLSL lighting block stays vertex-lit/unshadowed.
 
 import { evaluateIrradianceSH } from './hdr.js';
-import { DEFAULT_SHADOW_SOFTNESS, lightVisibility } from './shadows.js';
+import {
+  DEFAULT_SHADOW_QUALITY,
+  DEFAULT_SHADOW_SOFTNESS,
+  lightVisibility,
+  normalizeShadowQuality,
+  normalizeShadowQualityOverride,
+  resolveShadowQuality,
+} from './shadows.js';
 
 export const MAX_LIGHTS = 8;
 export const DEFAULT_LIGHT_DIRECTION = [0.45, 0.82, 0.36];
@@ -123,6 +130,8 @@ export function normalizeWorldLight(light = {}, index = 0) {
     // softness for the shadow oracle but contribute no light; instead their
     // blocked would-be direct contribution darkens existing lighting.
     shadowOnly: light.shadowOnly === true,
+    opacity: clamp(finite(light.opacity, 1), 0, 1),
+    shadowQuality: normalizeShadowQualityOverride(light.shadowQuality, 'inherit'),
   };
 }
 
@@ -148,11 +157,12 @@ export function prepareLighting(world = {}, environment = null, options = {}) {
     : environment && envStrength > 0
       ? prepareEnvironmentSH(environment, hdri.rotation)
       : null;
+  const shadowQuality = normalizeShadowQuality(lighting.shadowQuality, DEFAULT_SHADOW_QUALITY);
   const lights = [];
   for (const raw of Array.isArray(lighting.lights) ? lighting.lights : []) {
     const light = normalizeWorldLight(raw, lights.length);
     if (!light.enabled) continue;
-    lights.push(prepareLight(light));
+    lights.push(prepareLight(light, shadowQuality));
   }
   // Caller-supplied lights (e.g. the day/night sun when a shader pack is
   // bypassed under a fisheye camera) come after authored world lights.
@@ -160,7 +170,7 @@ export function prepareLighting(world = {}, environment = null, options = {}) {
     if (lights.length >= MAX_LIGHTS) break;
     const light = normalizeWorldLight(raw, lights.length);
     if (!light.enabled) continue;
-    lights.push(prepareLight(light));
+    lights.push(prepareLight(light, shadowQuality));
   }
   const emitterBoost = Math.max(0, finite(lighting.emitterStrength, 4));
   for (const emitter of options.emitters || []) {
@@ -180,6 +190,8 @@ export function prepareLighting(world = {}, environment = null, options = {}) {
       cosInner: -1,
       shadowSoftness: DEFAULT_SHADOW_SOFTNESS,
       shadowOnly: false,
+      opacity: 1,
+      shadowQuality,
       source: emitter.source || 'emitter',
     });
   }
@@ -191,6 +203,7 @@ export function prepareLighting(world = {}, environment = null, options = {}) {
     envStrength: enabled ? envStrength : 0,
     lights: enabled ? lights.slice(0, MAX_LIGHTS) : [],
     emitterStrength: emitterBoost,
+    shadowQuality: enabled ? shadowQuality : DEFAULT_SHADOW_QUALITY,
   };
 }
 
@@ -201,10 +214,14 @@ function prepareEnvironmentSH(environment, rotation) {
 
 import { environmentIrradianceSH } from './hdr.js';
 
-function prepareLight(light) {
-  const color = hexToLinearRgb(light.color, [1, 1, 1]).map((channel) => channel * light.intensity);
+function prepareLight(light, worldShadowQuality = DEFAULT_SHADOW_QUALITY) {
+  const opacity = clamp(finite(light.opacity, 1), 0, 1);
+  const color = hexToLinearRgb(light.color, [1, 1, 1]).map(
+    (channel) => channel * light.intensity * opacity,
+  );
   const shadowSoftness = clamp(finite(light.shadowSoftness, DEFAULT_SHADOW_SOFTNESS), 0, 1);
   const shadowOnly = light.shadowOnly === true;
+  const shadowQuality = resolveShadowQuality(light.shadowQuality, worldShadowQuality);
   if (light.kind === 'directional') {
     return {
       kind: 'directional', type: 0, color,
@@ -213,6 +230,8 @@ function prepareLight(light) {
       range: 0, cosOuter: -1, cosInner: -1,
       shadowSoftness,
       shadowOnly,
+      opacity,
+      shadowQuality,
       source: 'world',
     };
   }
@@ -237,6 +256,8 @@ function prepareLight(light) {
     cosInner: Math.cos(inner),
     shadowSoftness,
     shadowOnly,
+    opacity,
+    shadowQuality,
     source: 'world',
   };
 }

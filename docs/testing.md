@@ -478,6 +478,24 @@ interpretable.
   inspector `#light-shadow-only` checkbox, and scene.json round-trips for
   both light kinds. Screenshot: `out/shadow-only-light-check/shadow-only-light.png`.
 
+- Light shadow quality and opacity checks:
+  `node tools/light-shadow-quality-check.mjs` (23 assertions) covers
+  `shadowQuality` world levels (`low`/`medium`/`high`/`ultra` -> 64/128/256/
+  512 px lightmaps and 16/32/48/64 grid caps), per-light `inherit`/override
+  normalization and strongest-light resolution, opacity premultiplication in
+  `prepareLighting` (normal opacity factors 0.10/1.35/2.60; shadow-only
+  0.000/0.031/0.150; red shadow 0.00/0.15/0.15), light-object specs and
+  scene.json round-trips. Browser: default retained Medium stays 128 px / grid
+  32; world `#world-shadow-quality` Low bakes 64 px / grid 16, High 256/48,
+  Ultra 512/60 in 120-185 ms one-time, and Ultra vs Low changes 1,436 rendered
+  penumbra pixels; world-card per-light Quality High overrides world Ultra
+  (256 px), single-light Low overrides world Ultra (64 px), and Inherit
+  follows the world setting. Shadow-only white light renders shadow luma 0
+  vs baseline 58, red light yields shadow RGB `[0,57,71]`, opacity fades the
+  cast shadow 0 -> 35 -> 58; world-card Opacity 50% dims normal lit floor
+  from 215 to luma 161; light inspector Opacity/Quality edit the light object.
+  Screenshot: `out/light-shadow-quality-check/light-shadow-quality.png`.
+
 - Raster cutout, billboard crop and retained-fisheye checks:
   `node tools/raster-shadow-check.mjs` (11 assertions) generates synthetic
   project fixtures under `out/raster-shadow-check/` (never committed assets).

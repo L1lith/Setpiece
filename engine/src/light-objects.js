@@ -6,7 +6,10 @@
 // object uses) points where the light shines. Colour/intensity/position tracks
 // come from the object's animation clip just like transform tracks.
 
-import { DEFAULT_SHADOW_SOFTNESS } from './shadows.js';
+import {
+  DEFAULT_SHADOW_SOFTNESS,
+  normalizeShadowQualityOverride,
+} from './shadows.js';
 
 export const LIGHT_OBJECT_TYPES = ['point', 'spot', 'directional'];
 export const LIGHT_OBJECT_DEFAULT_TYPE = 'spot';
@@ -68,6 +71,8 @@ export function defaultLightObjectLight(type = LIGHT_OBJECT_DEFAULT_TYPE) {
     penumbra: LIGHT_OBJECT_DEFAULT_PENUMBRA,
     shadowSoftness: LIGHT_OBJECT_DEFAULT_SHADOW_SOFTNESS,
     shadowOnly: false,
+    opacity: 1,
+    shadowQuality: 'inherit',
     enabled: true,
   };
 }
@@ -87,6 +92,8 @@ export function normalizeLightObjectLight(source = {}, fallback = null) {
     penumbra: clamp(finite(input.penumbra, base.penumbra), 0, 1),
     shadowSoftness: clamp(finite(input.shadowSoftness, base.shadowSoftness), 0, 1),
     shadowOnly: (input.shadowOnly ?? base.shadowOnly) === true,
+    opacity: clamp(finite(input.opacity ?? base.opacity, base.opacity), 0, 1),
+    shadowQuality: normalizeShadowQualityOverride(input.shadowQuality, base.shadowQuality),
     enabled: input.enabled !== false,
   };
 }
@@ -173,6 +180,8 @@ export function lightObjectSpec(lightObject, matrix = null, tracks = null) {
     penumbra: settings.penumbra,
     shadowSoftness: settings.shadowSoftness,
     shadowOnly: settings.shadowOnly === true,
+    opacity: settings.opacity,
+    shadowQuality: settings.shadowQuality,
     forward,
     source: 'scene',
   };

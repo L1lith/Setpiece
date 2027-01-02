@@ -3097,6 +3097,12 @@
         <label class="world-row"><span>Ambient colour</span><span style="display:flex;gap:6px;align-items:center;justify-content:flex-end"><input id="world-ambient-color" type="color" value="#ffffff" data-color-variant="compact"><input id="world-ambient-intensity" type="number" min="0" step="0.05" value="0.15"></span></label>
         <label class="world-row" title="Scales the HDRI ambient contribution."><span>HDRI light strength</span><input id="world-environment-intensity" type="number" min="0" step="0.1" value="1"></label>
         <label class="world-row" title="Scales light emitted by objects whose material graph connects Emission."><span>Emitter strength</span><input id="world-emitter-strength" type="number" min="0" step="0.5" value="4"></label>
+        <label class="world-row" title="Default planar shadow detail (WebGL2 lightmap resolution and receiver mesh density). Per-light Quality overrides inherit this."><span>Shadow quality</span><select id="world-shadow-quality">
+          <option value="low">Low</option>
+          <option value="medium" selected>Medium</option>
+          <option value="high">High</option>
+          <option value="ultra">Ultra</option>
+        </select></label>
         <div class="world-section-title">Lights</div>
         <div id="world-lights"></div>
         <div class="world-light-actions">
@@ -3227,6 +3233,11 @@
         <input id="light-intensity-range" type="range" min="0" max="10" step="0.05" value="2" title="Light brightness / intensity">
         <input id="light-intensity" type="number" min="0" step="0.05" value="2" title="Light brightness / intensity">
       </div>
+      <div class="field-row slider-row light-row" id="light-opacity-row" title="Light and shadow opacity: 0% invisible, 100% full strength">
+        <span>Opacity</span>
+        <input id="light-opacity-range" type="range" min="0" max="100" step="1" value="100" title="Light and shadow opacity: 0% invisible, 100% full strength">
+        <input id="light-opacity" type="number" min="0" max="100" step="1" value="100" title="Light and shadow opacity percent">
+      </div>
       <div class="field-row light-row single" id="light-range-row">
         <span>Range</span>
         <input id="light-range" type="number" min="1" step="10" value="600" title="Distance where point/spot falloff halves">
@@ -3241,7 +3252,17 @@
         <input id="light-softness-range" type="range" min="0" max="100" step="1" value="35" title="Shadow edge softness: 0% hard, 100% soft">
         <input id="light-softness" type="number" min="0" max="100" step="1" value="35" title="Shadow edge softness percent: 0% hard, 100% soft">
       </div>
-      <label class="field-row light-row single" id="light-shadow-only-row" title="Cast shadows without adding illumination; brightness still scales shadow darkness">
+      <div class="field-row light-row single" id="light-shadow-quality-row" title="Shadow detail for this light; Inherit uses the world Shadow quality setting">
+        <span>Quality</span>
+        <select id="light-shadow-quality">
+          <option value="inherit">Inherit</option>
+          <option value="low">Low</option>
+          <option value="medium">Medium</option>
+          <option value="high">High</option>
+          <option value="ultra">Ultra</option>
+        </select>
+      </div>
+      <label class="field-row light-row single" id="light-shadow-only-row" title="Cast shadows without adding illumination; brightness and opacity scale shadow darkness">
         <span>Shadows only</span>
         <input id="light-shadow-only" type="checkbox">
       </label>
