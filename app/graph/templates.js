@@ -156,6 +156,57 @@ export const GRAPH_TEMPLATES = [
     graph: waterPrimitiveGraph(),
   },
   {
+    id: 'principled-surface',
+    name: 'Principled Surface',
+    description: 'Principled BSDF fed by mapped noise colour, bump normal, Fresnel specular and a physical surface response.',
+    graph: {
+      version: 2,
+      touched: true,
+      nodes: [
+        node('tc', 'textureCoordinate', 'Texture Coordinate', 20, 60),
+        node('map', 'mapping', 'Mapping', 220, 50, {
+          locationX: num(0), locationY: num(0), locationZ: num(0),
+          rotationX: num(0), rotationY: num(0), rotationZ: num(20),
+          scaleX: num(2), scaleY: num(2), scaleZ: num(1),
+        }),
+        node('noise', 'noise', 'Perlin noise', 450, 40, {
+          scale: num(5), detail: num(4), dimensions: num(2),
+        }, { dimensions: 2, modes: { input: 'vector', output: 'x' } }),
+        node('ramp', 'ramp', 'Color ramp', 680, 30, {
+          dark: color('#1c2a4a'), light: color('#e8b06f'),
+        }),
+        node('split', 'split', 'Split vector', 450, 310, {}, {
+          modes: { input: 'vector', output: 'components' },
+        }),
+        node('geom', 'geometry', 'Geometry', 220, 380),
+        node('bump', 'bump', 'Bump', 720, 280, {
+          strength: num(0.35), distance: num(1),
+        }),
+        node('fresnel', 'fresnel', 'Fresnel', 720, 470, { ior: num(1.5) }),
+        node('p', 'principledBsdf', 'Principled BSDF', 980, 70, {
+          color: color('#d8c2a8'), metallic: num(0.15), roughness: num(0.35),
+          ior: num(1.5), alpha: num(1), emission: color('#000000'),
+          emissionStrength: num(1), specular: num(0.5), coat: num(0.1),
+          coatRoughness: num(0.03), sheen: num(0.1), sheenRoughness: num(0.5),
+          sheenTint: color('#ffffff'), transmission: num(0),
+        }),
+        output(1290, 130),
+      ],
+      connections: [
+        connection('tc', 'generated', 'map', 'vector'),
+        connection('map', 'vector', 'noise', 'vector'),
+        connection('map', 'vector', 'split', 'vector'),
+        connection('noise', 'x', 'ramp', 'value'),
+        connection('ramp', 'color', 'p', 'color'),
+        connection('split', 'x', 'bump', 'height'),
+        connection('geom', 'normal', 'bump', 'normal'),
+        connection('bump', 'normal', 'p', 'normal'),
+        connection('fresnel', 'factor', 'p', 'specular'),
+        connection('p', 'shader', 'output', 'color'),
+      ],
+    },
+  },
+  {
     id: 'toon-gradient',
     name: 'Toon Gradient',
     description: 'Banded gradient driven by texture coordinates.',

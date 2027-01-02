@@ -1447,3 +1447,37 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      assertions) covers pure math, G X 10 Enter, G→R→90° exact matrix,
      G→S→2 exact Y scale, negative decimal with axis locked mid-entry, switching
      mid-drag resetting the preview, Escape cancel and camera G Y 15.
+
+
+281. **Principled BSDF and shader-closure nodes expand to surface-lighting
+     parameters in both evaluators.** The material graph catalogue adds nine
+     shader closures (Principled BSDF with 15 sockets/14 editable controls,
+     Diffuse/Glossy/Glass/Translucent/Transparent BSDF, Emission, Mix Shader,
+     Add Shader), each emitting a `shader` socket wired into Material output
+     Surface (Rete connections are socket-name agnostic; the Material output
+     Surface port stays the existing `color` socket so old graphs keep
+     working). `app/graph/evaluate.js` evaluates closures to a descriptor
+     (`baseColor`, metallic, roughness, alpha, normal, emission/strength, ior,
+     specular, coat/roughness, sheen/roughness/tint, transmission); the output
+     node maps those fields and `shadeGraphColor` passes optional
+     `specularLevel` into `engine/src/lighting.js` (`lightingFactorSpec`/
+     `surfaceLightingSpec` in GLSL), with sheen as a view-rim term and
+     transmission mapped to alpha `1 - 0.65*w`. Explicit wires on Material
+     output Alpha/Emission/Roughness/Metallic/Normal override the closure;
+     Offset stays independent. `app/graph/compile-glsl.js` mirrors the same
+     descriptor mapping in GLSL (`specularFromIor`, emission strength applied
+     after sRGB decode, coat-blended roughness, alpha-transmission) and adds
+     eight accompanying utilities: Fresnel, Layer Weight, Geometry, Texture
+     Coordinate, Mapping, Bump (UV finite-difference normal), Normal Map
+     (generated tangent basis) and Blackbody. The Material Surface socket is
+     active when a closure is connected; all new nodes are `materialOnly`, so
+     the camera graph palette hides them. Shader nodes are excluded from
+     grouping so composite definitions stay typed float/vector/color.
+     Measured by `tools/shader-nodes-check.mjs` (31 assertions): new nodes in
+     the material Add menu and hidden in the camera menu, Principled Surface
+     template loads/renders (589,824 preview px), CPU/GPU 64×64 parity MAE
+     Principled 0.0 / Mix Shader 0.30 / Glass 0.0 / combined utility graph 0.03
+     with max channel delta ≤2; Fresnel 0.04→1.0, Layer Weight 0→1, Mapping
+     scale/rotZ/location (4,2,0), Normal Map (0,0,1)→(1,0,0), Blackbody
+     2000 K #ff890e → 9000 K #d2dfff. Screenshot
+     `out/shader-nodes-check/principled-graph.png`.

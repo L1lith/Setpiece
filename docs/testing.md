@@ -464,6 +464,16 @@ interpretable.
   `spot-light-object.png`, `point-light-object.png`, `viewport-shadow.png`,
   `softness-inspector.png` and `softness-controls.png`.
 
+- Shader-node checks: `node tools/shader-nodes-check.mjs` (31 assertions)
+  covers Principled BSDF and its 16 accompanying closures/utilities, palette
+  filtering (camera graph hides material-only nodes), template loading and
+  fitting, shader-socket wiring into Material output Surface, CPU/GPU preview
+  parity (Principled 0.0 MAE, Mix Shader 0.30, Glass 0.0, combined utility graph
+  0.03; max channel delta ≤2), blackbody 2000 K → 9000 K shift, Fresnel F0
+  0.04 head-on → 1 grazing, Mapping scale/rotation/location, Bump/Normal Map
+  normals, Mix/Add Shader closure blending and emission-strength compilation.
+  Screenshot: `out/shader-nodes-check/principled-graph.png`.
+
 - Camera graph checks: `node tools/camera-graph-check.mjs` (29 assertions)
   covers Camera output replacing Material output for cameras, Camera image UV
   orientation and pixel sampling, Invert exact RGB inversion with alpha

@@ -32,6 +32,7 @@ import {
   NODE_DEFS,
   NODE_LABELS,
   graphOutputNode,
+  isShaderNodeKind,
   normalizeCompositeDefinition,
   normalizeGraphDoc,
 } from './nodes.js';
@@ -78,6 +79,7 @@ const sockets = {
   float: new ClassicPreset.Socket('float'),
   color: new ClassicPreset.Socket('color'),
   vector: new ClassicPreset.Socket('vector'),
+  shader: new ClassicPreset.Socket('shader'),
 };
 
 function socketFor(type) {
@@ -539,6 +541,7 @@ export async function mountGraph(container, options = {}) {
       if (entry.kind === 'cameraOutput' && (editingCompositeId || !camera)) continue;
       if (entry.kind === 'cameraImage' && !camera) continue;
       if (camera && ['position', 'normal', 'environment'].includes(entry.kind)) continue;
+      if (camera && entry.materialOnly) continue;
       appendHeading(entry.group);
       appendItem(entry.label, () => addNode(entry.kind));
     }
@@ -569,7 +572,8 @@ export async function mountGraph(container, options = {}) {
     deleteButton.disabled = selected.length === 0;
     editCompositeButton.disabled = !selected.some((node) => node.kind === 'composite');
     groupButton.disabled = Boolean(editingCompositeId) || selected.length === 0
-      || selected.some((node) => node.kind === 'composite' || node.kind === 'output' || node.kind === 'cameraOutput');
+      || selected.some((node) => node.kind === 'composite' || node.kind === 'output'
+        || node.kind === 'cameraOutput' || isShaderNodeKind(node.kind));
     backButton.hidden = !editingCompositeId;
     if (titleElement) {
       const graphTitle = targetKind === 'camera' ? 'Camera graph' : 'Material graph';
@@ -974,10 +978,16 @@ export async function mountGraph(container, options = {}) {
     const views = [...area.nodeViews.values()];
     if (!views.length) return;
     const bounds = views.reduce((acc, view) => {
+      // Use the rendered node box when available: Principled BSDF and other
+      // parameter-heavy shader nodes are much taller than the old 230 px
+      // default, and fitting with a fixed assumption clipped their sockets off
+      // the bottom of the workbench panel.
+      const width = Math.max(120, Number(view.element?.offsetWidth) || 230);
+      const height = Math.max(80, Number(view.element?.offsetHeight) || 230);
       acc.minX = Math.min(acc.minX, view.position.x);
       acc.minY = Math.min(acc.minY, view.position.y);
-      acc.maxX = Math.max(acc.maxX, view.position.x + 230);
-      acc.maxY = Math.max(acc.maxY, view.position.y + 230);
+      acc.maxX = Math.max(acc.maxX, view.position.x + width);
+      acc.maxY = Math.max(acc.maxY, view.position.y + height);
       return acc;
     }, { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity });
     const rect = container.getBoundingClientRect();
@@ -1032,7 +1042,8 @@ export async function mountGraph(container, options = {}) {
     if (editingCompositeId) return false;
     const selected = editor.getNodes().filter((node) => node.selected);
     if (!selected.length) return false;
-    if (selected.some((node) => node.kind === 'composite' || node.kind === 'output' || node.kind === 'cameraOutput')) return false;
+    if (selected.some((node) => node.kind === 'composite' || node.kind === 'output'
+      || node.kind === 'cameraOutput' || isShaderNodeKind(node.kind))) return false;
     const selectedIds = new Set(selected.map((node) => node.id));
     const allConnections = editor.getConnections();
     const internalConnections = allConnections.filter((entry) => (

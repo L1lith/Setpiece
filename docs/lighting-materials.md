@@ -217,10 +217,38 @@ catalogue (`app/graph/nodes.js`) over generalized primitives:
   Vector math (add/subtract/multiply/divide/cross/dot/normalize/scale), Color
   ramp, Mix color, Brightness/contrast, Hue/saturation, Invert, Combine vector,
   Split vector, Vector to color.
-- Material output sockets: **Surface** (colour), **Alpha**, **Emission**
-  (colour), **Offset** (vec3, normalized local object extents; zero = unchanged,
-  ±1 = one primitive extent along that local axis), **Normal**, **Roughness**
-  and **Metallic**. The old scalar `height` input exists only when loading an
+- Shader closures: **Principled BSDF** (Base Color, Metallic, Roughness, IOR,
+  Alpha, Normal, Emission Color/Strength, Specular IOR Level, Coat Weight/
+  Roughness, Sheen Weight/Roughness/Tint, Transmission Weight), **Diffuse
+  BSDF**, **Glossy BSDF**, **Glass BSDF**, **Translucent BSDF**, **Transparent
+  BSDF**, **Emission**, **Mix Shader** and **Add Shader**. Each closure emits a
+  `shader` socket wired into Material output **Surface**; the compiler expands
+  it into the same surface-lighting inputs as the socket graph. Explicit wires
+  on Material output Alpha/Emission/Roughness/Metallic/Normal override the
+  closure values; Offset remains independent. Principled maps Base Color,
+  Metallic, Roughness, Normal, Emission and Alpha directly; IOR/Specular scale
+  the existing Blinn-Phong highlight through `lightingFactorSpec`/
+  `surfaceLightingSpec`, Coat blends toward Coat Roughness and adds highlight,
+  Sheen adds a view-rim term, and Transmission reduces alpha (`1 - 0.65*w`).
+  These are deterministic approximations of the full BSDF: there is no
+  microfacet multiple-scatter, true refraction/IOR bending, subsurface or clear
+  coat normal layer.
+- Accompanying shader utilities: **Fresnel** (IOR + Normal → Factor),
+  **Layer Weight** (Blend + Normal → Facing/Fresnel), **Geometry** (Position,
+  Normal, Incoming, Backfacing, Random Per Island), **Texture Coordinate**
+  (Generated/Normal/UV/Object), **Mapping** (scale, XYZ-degree rotation,
+  location), **Bump** (height finite-difference normal perturbation with
+  Strength/Distance), **Normal Map** (tangent-space colour decode with
+  Strength/Base Normal), and **Blackbody** (1000-40000 K to colour). Bump and
+  Normal Map share the generated surface tangent basis from `u_surface_matrix`;
+  CPU and GLSL evaluate the same formulas (64x64 preview parity MAE ≤0.3,
+  max channel delta ≤2 in `shader-nodes-check`). Shader closures cannot yet be
+  wrapped into composites (the Group action is disabled while a shader node is
+  selected).
+- Material output sockets: **Surface** (colour or shader), **Alpha**,
+  **Emission** (colour), **Offset** (vec3, normalized local object extents; zero
+  = unchanged, ±1 = one primitive extent along that local axis), **Normal**,
+  **Roughness** and **Metallic**. The old scalar `height` input exists only when loading an
   old document (hidden legacy socket; scalar height maps to `(v-0.5)*2` on
   Offset Z), so existing scenes still render. There is no Height button in the
   new output node. Offset is compiled to a vec3 GLSL expression and consumed by

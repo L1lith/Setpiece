@@ -179,13 +179,18 @@ selection is outlined, Delete/Backspace removes selected nodes, and the graph
 header provides + Node and Delete buttons for the same actions. Deleting a node
 also removes every connection touching it before removing the node itself.
 
-The node library has 26 visible entries in
-Input/Pattern/Math/Color/Vector/Water/Output groups: texture coordinates,
-camera image, time, value, constant color, Perlin noise, Voronoi, checker,
-linear gradient, math, map range, mix value, color ramp, mix color,
-brightness/contrast, hue/saturation, invert, combine vector, split vector,
-vector to color, Voronoi edges, surface wave, water surface, object property,
-material output and camera output. The CPU/GPU evaluator follows connections
+The node library has 45 visible material entries (24 in the camera graph
+palette) in Input/Pattern/Math/Color/Vector/Shader/Output groups: texture
+coordinates, surface position, surface normal, geometry, texture coordinate,
+fresnel, layer weight, camera image, time, value, constant color, object
+property, Perlin noise, Voronoi, checker, linear gradient, math, map range, mix
+value, vector math, color ramp, mix color, brightness/contrast, hue/saturation,
+invert, blackbody, combine vector, split vector, vector to color, mapping,
+bump, normal map, Voronoi edges, Principled BSDF, Diffuse BSDF, Glossy BSDF,
+Glass BSDF, Translucent BSDF, Transparent BSDF, Emission, Mix Shader, Add
+Shader, material output and camera output. The shader and accompanying utility
+nodes are material-only, so the camera graph Add menu hides them; the legacy
+wave/water kinds remain hidden for old documents. The CPU/GPU evaluator follows connections
 from the target's output node (Material output for objects, Camera output for
 cameras), so previews reflect the graph rather than a fixed starter chain. Perlin noise has labeled Scale,
 Detail and Dimensions controls above its port rows; controls occupy full-width
@@ -286,7 +291,11 @@ back to the CPU evaluator. Animation is capped at ~6.7 Hz (4 Hz during camera
 interaction) so the still-CPU 3D
 compositor is not saturated by the water texture updates. The standalone Water
 surface node remains available with its own WebGL2 shader. The other presets
-are Toon Gradient, Procedural Cloud Field, Checker Foam and Lava Flow.
+are Principled Surface, Toon Gradient, Procedural Cloud Field, Checker Foam and
+Lava Flow. Principled Surface combines Mapping, Perlin noise, a Color ramp,
+Geometry normal, Bump, Fresnel and Principled BSDF so the full shader-node set
+can be inspected and edited; fitting the graph uses the rendered node heights
+so the tall Principled BSDF node stays inside the workbench panel.
 
 The part editor (`app/3d.html`) remains separate: it is for moving parts inside
 one document and keeps the shared-pivot multi-selection from the previous step.

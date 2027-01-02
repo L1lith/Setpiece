@@ -22,6 +22,8 @@ import {
   NODE_BY_KIND,
   graphOutputKind,
   graphOutputNode,
+  isShaderNode,
+  isShaderNodeKind,
   normalizeCompositeDefinition,
   normalizeGraphDoc,
   withBuiltinComposites,
@@ -84,6 +86,283 @@ const toColor = (value, fallback = '#000000') => {
 function normalizeValue(value) {
   if (Array.isArray(value)) return value.map((entry) => finite(entry, 0));
   return value;
+}
+
+const MATERIAL_SHADER = Symbol('materialShader');
+const MATERIAL_SHADER_OVERRIDES = Symbol('materialShaderOverrides');
+
+const vec3 = (value, fallback = [0, 0, 0]) => {
+  const out = toVector(value, fallback);
+  return [out[0], out[1], out[2]];
+};
+const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const normalizeVec3 = (value, fallback = [0, 0, 1]) => {
+  const v = vec3(value, fallback);
+  const length = Math.hypot(v[0], v[1], v[2]);
+  return length > 1e-9 ? [v[0] / length, v[1] / length, v[2] / length] : fallback.slice();
+};
+const mixHex = (a, b, t) => rgbToHex(mixRgb(hexToRgb(a), hexToRgb(b), t));
+const addHex = (a, b) => {
+  const left = hexToRgb(a);
+  const right = hexToRgb(b);
+  return rgbToHex(left.map((value, index) => clamp(value + right[index], 0, 255)));
+};
+const scaleHex = (value, amount) => rgbToHex(hexToRgb(value).map((channel) => clamp(channel * amount, 0, 255)));
+
+function emptyShaderDescriptor() {
+  return {
+    __shader: true,
+    baseColor: '#000000',
+    metallic: 0,
+    roughness: 0.5,
+    alpha: 0,
+    normal: null,
+    emission: '#000000',
+    emissionStrength: 1,
+    ior: 1.5,
+    specular: 0.5,
+    coat: 0,
+    coatRoughness: 0.03,
+    sheen: 0,
+    sheenRoughness: 0.5,
+    sheenTint: '#ffffff',
+    transmission: 0,
+  };
+}
+
+function toShaderDescriptor(value) {
+  return value && typeof value === 'object' && value.__shader ? value : null;
+}
+
+function mixNormals(a, b, t) {
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return normalizeVec3([
+      a[0] + (b[0] - a[0]) * t,
+      a[1] + (b[1] - a[1]) * t,
+      a[2] + (b[2] - a[2]) * t,
+    ]);
+  }
+  return Array.isArray(a) ? a.slice(0, 3) : (Array.isArray(b) ? b.slice(0, 3) : null);
+}
+
+function mixShaderDescriptors(a, b, factor) {
+  const t = clamp(finite(factor, 0.5), 0, 1);
+  return {
+    __shader: true,
+    baseColor: mixHex(a.baseColor, b.baseColor, t),
+    metallic: a.metallic + (b.metallic - a.metallic) * t,
+    roughness: a.roughness + (b.roughness - a.roughness) * t,
+    alpha: a.alpha + (b.alpha - a.alpha) * t,
+    normal: mixNormals(a.normal, b.normal, t),
+    emission: mixHex(a.emission, b.emission, t),
+    emissionStrength: a.emissionStrength + (b.emissionStrength - a.emissionStrength) * t,
+    ior: a.ior + (b.ior - a.ior) * t,
+    specular: a.specular + (b.specular - a.specular) * t,
+    coat: a.coat + (b.coat - a.coat) * t,
+    coatRoughness: a.coatRoughness + (b.coatRoughness - a.coatRoughness) * t,
+    sheen: a.sheen + (b.sheen - a.sheen) * t,
+    sheenRoughness: a.sheenRoughness + (b.sheenRoughness - a.sheenRoughness) * t,
+    sheenTint: mixHex(a.sheenTint, b.sheenTint, t),
+    transmission: a.transmission + (b.transmission - a.transmission) * t,
+  };
+}
+
+function addShaderDescriptors(a, b) {
+  const emission = addHex(scaleHex(a.emission, a.emissionStrength), scaleHex(b.emission, b.emissionStrength));
+  return {
+    __shader: true,
+    baseColor: addHex(a.baseColor, b.baseColor),
+    metallic: clamp(a.metallic + b.metallic, 0, 1),
+    roughness: clamp((a.roughness + b.roughness) * 0.5, 0, 1),
+    alpha: clamp(a.alpha + b.alpha, 0, 1),
+    normal: a.normal || b.normal || null,
+    emission,
+    emissionStrength: 1,
+    ior: (a.ior + b.ior) * 0.5,
+    specular: clamp((a.specular + b.specular) * 0.5, 0, 2),
+    coat: clamp(a.coat + b.coat, 0, 1),
+    coatRoughness: (a.coatRoughness + b.coatRoughness) * 0.5,
+    sheen: clamp(a.sheen + b.sheen, 0, 1),
+    sheenRoughness: (a.sheenRoughness + b.sheenRoughness) * 0.5,
+    sheenTint: mixHex(a.sheenTint, b.sheenTint, 0.5),
+    transmission: clamp(a.transmission + b.transmission, 0, 1),
+  };
+}
+
+function readShaderColor(node, get, hasInput, key, fallback) {
+  return hasInput(key) ? toColor(get(key), fallback) : toColor(control(node, key, fallback), fallback);
+}
+function readShaderFloat(node, get, hasInput, key, fallback) {
+  return hasInput(key) ? finite(toFloat(get(key), fallback), fallback) : finite(control(node, key, fallback), fallback);
+}
+function readShaderNormal(node, get, hasInput) {
+  if (!hasInput('normal')) return null;
+  const value = get('normal');
+  if (value == null) return null;
+  const normal = normalizeVec3(value, [0, 0, 1]);
+  return Number.isFinite(normal[0]) ? normal : null;
+}
+
+function evaluateShaderClosure(node, get, hasInput) {
+  const kind = node.kind;
+  if (kind === 'principledBsdf') {
+    return {
+      __shader: true,
+      baseColor: readShaderColor(node, get, hasInput, 'color', '#cccccc'),
+      metallic: clamp(readShaderFloat(node, get, hasInput, 'metallic', 0), 0, 1),
+      roughness: clamp(readShaderFloat(node, get, hasInput, 'roughness', 0.5), 0, 1),
+      alpha: clamp(readShaderFloat(node, get, hasInput, 'alpha', 1), 0, 1),
+      normal: readShaderNormal(node, get, hasInput),
+      emission: readShaderColor(node, get, hasInput, 'emission', '#000000'),
+      emissionStrength: Math.max(0, readShaderFloat(node, get, hasInput, 'emissionStrength', 1)),
+      ior: clamp(readShaderFloat(node, get, hasInput, 'ior', 1.5), 1, 5),
+      specular: clamp(readShaderFloat(node, get, hasInput, 'specular', 0.5), 0, 1),
+      coat: clamp(readShaderFloat(node, get, hasInput, 'coat', 0), 0, 1),
+      coatRoughness: clamp(readShaderFloat(node, get, hasInput, 'coatRoughness', 0.03), 0, 1),
+      sheen: clamp(readShaderFloat(node, get, hasInput, 'sheen', 0), 0, 1),
+      sheenRoughness: clamp(readShaderFloat(node, get, hasInput, 'sheenRoughness', 0.5), 0, 1),
+      sheenTint: readShaderColor(node, get, hasInput, 'sheenTint', '#ffffff'),
+      transmission: clamp(readShaderFloat(node, get, hasInput, 'transmission', 0), 0, 1),
+    };
+  }
+  if (kind === 'diffuseBsdf') {
+    const base = emptyShaderDescriptor();
+    return {
+      ...base, alpha: 1,
+      baseColor: readShaderColor(node, get, hasInput, 'color', '#cccccc'),
+      roughness: clamp(readShaderFloat(node, get, hasInput, 'roughness', 0.5), 0, 1),
+      normal: readShaderNormal(node, get, hasInput),
+      specular: 0,
+    };
+  }
+  if (kind === 'glossyBsdf') {
+    const base = emptyShaderDescriptor();
+    return {
+      ...base, alpha: 1,
+      baseColor: readShaderColor(node, get, hasInput, 'color', '#cccccc'),
+      roughness: clamp(readShaderFloat(node, get, hasInput, 'roughness', 0.2), 0, 1),
+      normal: readShaderNormal(node, get, hasInput),
+      metallic: 0.35,
+      specular: 1.25,
+    };
+  }
+  if (kind === 'glassBsdf') {
+    const base = emptyShaderDescriptor();
+    return {
+      ...base, alpha: 1,
+      baseColor: readShaderColor(node, get, hasInput, 'color', '#ffffff'),
+      roughness: clamp(readShaderFloat(node, get, hasInput, 'roughness', 0), 0, 1),
+      ior: clamp(readShaderFloat(node, get, hasInput, 'ior', 1.45), 1, 5),
+      normal: readShaderNormal(node, get, hasInput),
+      transmission: 1,
+    };
+  }
+  if (kind === 'translucentBsdf') {
+    const base = emptyShaderDescriptor();
+    return {
+      ...base, alpha: 1, roughness: 1, specular: 0,
+      baseColor: readShaderColor(node, get, hasInput, 'color', '#cccccc'),
+      normal: readShaderNormal(node, get, hasInput),
+    };
+  }
+  if (kind === 'transparentBsdf') {
+    const base = emptyShaderDescriptor();
+    return {
+      ...base, alpha: 0, roughness: 1, specular: 0,
+      baseColor: readShaderColor(node, get, hasInput, 'color', '#ffffff'),
+    };
+  }
+  if (kind === 'emissionShader') {
+    const base = emptyShaderDescriptor();
+    return {
+      ...base, alpha: 1, baseColor: '#000000', specular: 0,
+      emission: readShaderColor(node, get, hasInput, 'color', '#ffffff'),
+      emissionStrength: Math.max(0, readShaderFloat(node, get, hasInput, 'strength', 1)),
+    };
+  }
+  if (kind === 'mixShader') {
+    const a = toShaderDescriptor(get('shaderA')) || emptyShaderDescriptor();
+    const b = toShaderDescriptor(get('shaderB')) || emptyShaderDescriptor();
+    const factor = clamp(hasInput('factor') ? toFloat(get('factor'), 0.5) : finite(control(node, 'factor', 0.5), 0.5), 0, 1);
+    return mixShaderDescriptors(a, b, factor);
+  }
+  if (kind === 'addShader') {
+    const a = toShaderDescriptor(get('shaderA')) || emptyShaderDescriptor();
+    const b = toShaderDescriptor(get('shaderB')) || emptyShaderDescriptor();
+    return addShaderDescriptors(a, b);
+  }
+  return emptyShaderDescriptor();
+}
+
+function surfacePointAt(ctx, u, v) {
+  const matrix = ctx.surfaceMatrix;
+  const size = ctx.surfaceSize;
+  if (Array.isArray(matrix) && matrix.length === 16) {
+    const x = u * finite(size?.[0], 100);
+    const y = v * finite(size?.[1], 100);
+    return [
+      matrix[0] * x + matrix[4] * y + matrix[12],
+      matrix[1] * x + matrix[5] * y + matrix[13],
+      matrix[2] * x + matrix[6] * y + matrix[14],
+    ];
+  }
+  return ctx.surface?.worldPos ? ctx.surface.worldPos.slice(0, 3) : [u, v, 0];
+}
+
+function surfaceTangents(ctx) {
+  const matrix = ctx.surfaceMatrix;
+  if (Array.isArray(matrix) && matrix.length === 16) {
+    return [
+      normalizeVec3([matrix[0], matrix[1], matrix[2]], [1, 0, 0]),
+      normalizeVec3([matrix[4], matrix[5], matrix[6]], [0, 1, 0]),
+    ];
+  }
+  return [[1, 0, 0], [0, 1, 0]];
+}
+
+function viewDirectionAt(ctx, u, v) {
+  if (Array.isArray(ctx.cameraPos) && ctx.cameraPos.length >= 3) {
+    const point = surfacePointAt(ctx, u, v);
+    return normalizeVec3([
+      ctx.cameraPos[0] - point[0],
+      ctx.cameraPos[1] - point[1],
+      ctx.cameraPos[2] - point[2],
+    ], [0, 0, 1]);
+  }
+  return normalizeVec3(ctx.surface?.viewDir || [0, 0, 1], [0, 0, 1]);
+}
+
+function applyMappingVector(point, location, rotationDegrees, scale) {
+  let x = point[0] * scale[0];
+  let y = point[1] * scale[1];
+  let z = point[2] * scale[2];
+  const rx = finite(rotationDegrees[0], 0) * Math.PI / 180;
+  const ry = finite(rotationDegrees[1], 0) * Math.PI / 180;
+  const rz = finite(rotationDegrees[2], 0) * Math.PI / 180;
+  let c = Math.cos(rx); let s = Math.sin(rx);
+  [y, z] = [y * c - z * s, y * s + z * c];
+  c = Math.cos(ry); s = Math.sin(ry);
+  [x, z] = [x * c + z * s, -x * s + z * c];
+  c = Math.cos(rz); s = Math.sin(rz);
+  [x, y] = [x * c - y * s, x * s + y * c];
+  return [x + location[0], y + location[1], z + location[2]];
+}
+
+function blackbodyRgb(temperature) {
+  const t = clamp(finite(temperature, 6500), 1000, 40000) / 100;
+  let r;
+  let g;
+  let b;
+  if (t <= 66) {
+    r = 255;
+    g = 99.4708025861 * Math.log(t) - 161.1195681661;
+    b = t <= 19 ? 0 : 138.5177312231 * Math.log(t - 10) - 305.0447927307;
+  } else {
+    r = 329.698727446 * Math.pow(t - 60, -0.1332047592);
+    g = 288.1221695283 * Math.pow(t - 60, -0.0755148492);
+    b = 255;
+  }
+  return [r, g, b].map((channel) => clamp(channel, 0, 255));
 }
 
 function cameraImagePixels(image) {
@@ -226,6 +505,12 @@ function evaluateNode(graph, node, x, y, ctx, cache, stack, bindings, namespace,
   const get = (key) => inputValue(graph, node, key, x, y, ctx, cache, nextStack, bindings, ns, time);
   const hasInput = (key) => graph.incoming.has(`${node.id}:${key}`);
   let result;
+
+  if (isShaderNode(node)) {
+    result = evaluateShaderClosure(node, get, hasInput);
+    cache.set(cacheKey, result);
+    return result;
+  }
 
   if (node.kind === 'composite') {
     result = evaluateComposite(graph, node, x, y, ctx, cache, nextStack, bindings, ns, time, outputKey);
@@ -534,6 +819,105 @@ function evaluateNode(graph, node, x, y, ctx, cache, stack, bindings, namespace,
       result = sampleWater(u, v, t, waterParamsFromControls(node.controls));
       break;
     }
+    case 'fresnel': {
+      const ior = clamp(hasInput('ior') ? toFloat(get('ior'), 1.5) : finite(control(node, 'ior', 1.5), 1.5), 1, 5);
+      const normal = hasInput('normal') ? normalizeVec3(toVector(get('normal')), [0, 0, 1]) : normalizeVec3(ctx.surface?.normal || [0, 0, 1]);
+      const view = viewDirectionAt(ctx, x, y);
+      const cosInc = Math.abs(dot3(normal, view));
+      const f0 = Math.pow((ior - 1) / (ior + 1), 2);
+      result = clamp(f0 + (1 - f0) * Math.pow(1 - cosInc, 5), 0, 1);
+      break;
+    }
+    case 'layerWeight': {
+      const blend = clamp(hasInput('blend') ? toFloat(get('blend'), 0.5) : finite(control(node, 'blend', 0.5), 0.5), 0, 1);
+      const normal = hasInput('normal') ? normalizeVec3(toVector(get('normal')), [0, 0, 1]) : normalizeVec3(ctx.surface?.normal || [0, 0, 1]);
+      const view = viewDirectionAt(ctx, x, y);
+      const facing = clamp(1 - Math.abs(dot3(normal, view)), 0, 1);
+      result = outputKey === 'facing' ? facing : clamp(Math.pow(facing, 1 + blend * 5), 0, 1);
+      break;
+    }
+    case 'geometry': {
+      const position = surfacePointAt(ctx, x, y);
+      const normal = normalizeVec3(ctx.surface?.normal || [0, 0, 1]);
+      const view = viewDirectionAt(ctx, x, y);
+      if (outputKey === 'incoming') result = [-view[0], -view[1], -view[2]];
+      else if (outputKey === 'backfacing') result = dot3(normal, view) < 0 ? 1 : 0;
+      else if (outputKey === 'random') {
+        const phase = position[0] * 12.9898 + position[1] * 78.233 + position[2] * 37.719;
+        result = (Math.sin(phase) * 43758.5453) % 1;
+        if (result < 0) result += 1;
+      } else if (outputKey === 'normal') result = normal;
+      else result = position;
+      break;
+    }
+    case 'textureCoordinate': {
+      if (outputKey === 'generated' || outputKey === 'uv') result = [x, y, 0];
+      else if (outputKey === 'object') {
+        result = [x * finite(ctx.surfaceSize?.[0], 100), y * finite(ctx.surfaceSize?.[1], 100), 0];
+      } else result = normalizeVec3(ctx.surface?.normal || [0, 0, 1]);
+      break;
+    }
+    case 'mapping': {
+      const point = hasInput('vector') ? vec3(get('vector'), [0, 0, 0]) : [x, y, 0];
+      const location = hasInput('location')
+        ? vec3(get('location'), [0, 0, 0])
+        : [finite(control(node, 'locationX', 0), 0), finite(control(node, 'locationY', 0), 0), finite(control(node, 'locationZ', 0), 0)];
+      const rotation = hasInput('rotation')
+        ? vec3(get('rotation'), [0, 0, 0])
+        : [finite(control(node, 'rotationX', 0), 0), finite(control(node, 'rotationY', 0), 0), finite(control(node, 'rotationZ', 0), 0)];
+      const scale = hasInput('scale')
+        ? vec3(get('scale'), [1, 1, 1])
+        : [finite(control(node, 'scaleX', 1), 1), finite(control(node, 'scaleY', 1), 1), finite(control(node, 'scaleZ', 1), 1)];
+      result = applyMappingVector(point, location, rotation, scale);
+      break;
+    }
+    case 'bump': {
+      const baseNormal = hasInput('normal') ? normalizeVec3(toVector(get('normal')), [0, 0, 1]) : normalizeVec3(ctx.surface?.normal || [0, 0, 1]);
+      const heightConnection = graph.incoming.get(`${node.id}:height`);
+      const baseHeight = hasInput('height') ? toFloat(get('height'), 0) : finite(control(node, 'height', 0), 0);
+      const strength = hasInput('strength') ? toFloat(get('strength'), 0.5) : finite(control(node, 'strength', 0.5), 0.5);
+      const distance = hasInput('distance') ? toFloat(get('distance'), 1) : finite(control(node, 'distance', 1), 1);
+      if (!heightConnection) {
+        result = baseNormal;
+        break;
+      }
+      const step = 0.01;
+      const sampleHeight = (px, py) => toFloat(
+        evaluateConnection(graph, heightConnection, px, py, ctx, new Map(), nextStack, bindings, ns, time),
+        0,
+      );
+      const [tangentX, tangentY] = surfaceTangents(ctx);
+      const slopeScale = strength * distance * 0.15 / step;
+      const slopeU = (sampleHeight(x + step, y) - baseHeight) * slopeScale;
+      const slopeV = (sampleHeight(x, y + step) - baseHeight) * slopeScale;
+      result = normalizeVec3([
+        baseNormal[0] - tangentX[0] * slopeU - tangentY[0] * slopeV,
+        baseNormal[1] - tangentX[1] * slopeU - tangentY[1] * slopeV,
+        baseNormal[2] - tangentX[2] * slopeU - tangentY[2] * slopeV,
+      ]);
+      break;
+    }
+    case 'normalMap': {
+      const baseNormal = hasInput('normal') ? normalizeVec3(toVector(get('normal')), [0, 0, 1]) : normalizeVec3(ctx.surface?.normal || [0, 0, 1]);
+      const colorValue = hasInput('color') ? get('color') : control(node, 'color', '#8080ff');
+      const color = Array.isArray(colorValue) ? vec3(colorValue, [0.5, 0.5, 1]) : vec3(toColor(colorValue, '#8080ff'), [0.5, 0.5, 1]);
+      const strength = hasInput('strength') ? toFloat(get('strength'), 1) : finite(control(node, 'strength', 1), 1);
+      const [tangentX, tangentY] = surfaceTangents(ctx);
+      const nx = (color[0] * 2 - 1) * strength;
+      const ny = (color[1] * 2 - 1) * strength;
+      const nz = color[2] * 2 - 1;
+      result = normalizeVec3([
+        tangentX[0] * nx + tangentY[0] * ny + baseNormal[0] * nz,
+        tangentX[1] * nx + tangentY[1] * ny + baseNormal[1] * nz,
+        tangentX[2] * nx + tangentY[2] * ny + baseNormal[2] * nz,
+      ]);
+      break;
+    }
+    case 'blackbody': {
+      const temperature = hasInput('temperature') ? toFloat(get('temperature'), 6500) : finite(control(node, 'temperature', 6500), 6500);
+      result = rgbToHex(blackbodyRgb(temperature));
+      break;
+    }
     case 'cameraOutput': {
       if (outputKey === 'alpha') {
         result = clamp(hasInput('alpha') ? toFloat(get('alpha'), 1) : 1, 0, 1);
@@ -543,10 +927,21 @@ function evaluateNode(graph, node, x, y, ctx, cache, stack, bindings, namespace,
       break;
     }
     case 'output': {
+      const surfaceConnection = graph.incoming.get(`${node.id}:color`);
+      const surfaceSource = surfaceConnection ? graph.nodes.get(surfaceConnection.source) : null;
+      const shader = surfaceSource && isShaderNode(surfaceSource)
+        ? toShaderDescriptor(evaluateNode(
+          graph, surfaceSource, x, y, ctx, cache, nextStack, bindings, ns, time,
+          surfaceConnection.sourceOutput,
+        ))
+        : null;
       if (outputKey === 'alpha') {
-        result = clamp(hasInput('alpha') ? toFloat(get('alpha'), 1) : 1, 0, 1);
+        if (hasInput('alpha')) result = clamp(toFloat(get('alpha'), 1), 0, 1);
+        else if (shader) result = clamp(shader.alpha * (1 - clamp(shader.transmission, 0, 1) * 0.65), 0, 1);
+        else result = 1;
       } else if (outputKey === 'emission') {
-        result = hasInput('emission') ? toColor(get('emission'), '#000000') : '#000000';
+        if (hasInput('emission')) result = toColor(get('emission'), '#000000');
+        else result = shader ? shader.emission : '#000000';
       } else if (outputKey === 'offset') {
         if (hasInput('offset')) {
           const value = get('offset');
@@ -556,15 +951,25 @@ function evaluateNode(graph, node, x, y, ctx, cache, stack, bindings, namespace,
           result = [0, 0, (toFloat(get('height'), 0.5) - 0.5) * 2];
         } else result = [0, 0, 0];
       } else if (outputKey === 'normal') {
-        result = hasInput('normal') ? toVector(get('normal')).slice(0, 3) : null;
+        if (hasInput('normal')) result = toVector(get('normal')).slice(0, 3);
+        else result = shader?.normal || null;
       } else if (outputKey === 'roughness') {
-        result = clamp(hasInput('roughness') ? toFloat(get('roughness'), 0.65) : 0.65, 0, 1);
+        if (hasInput('roughness')) result = clamp(toFloat(get('roughness'), 0.65), 0, 1);
+        else if (shader) {
+          const coat = clamp(shader.coat, 0, 1);
+          result = clamp(
+            shader.roughness * (1 - coat * 0.45) + clamp(shader.coatRoughness, 0, 1) * coat * 0.45,
+            0, 1,
+          );
+        } else result = 0.65;
       } else if (outputKey === 'metallic') {
-        result = clamp(hasInput('metallic') ? toFloat(get('metallic'), 0) : 0, 0, 1);
+        if (hasInput('metallic')) result = clamp(toFloat(get('metallic'), 0), 0, 1);
+        else result = shader ? clamp(shader.metallic, 0, 1) : 0;
       } else if (outputKey === 'height') {
         result = clamp(hasInput('height') ? toFloat(get('height'), 0.5) : 0.5, 0, 1);
       } else {
-        result = hasInput('color') ? toColor(get('color'), '#101820') : '#101820';
+        if (shader) result = shader.baseColor;
+        else result = hasInput('color') ? toColor(get('color'), '#101820') : '#101820';
       }
       break;
     }
@@ -614,6 +1019,9 @@ export function graphContextDefaults(options = {}) {
       worldPos: [0, 0, 0],
       normal: [0, 0, 1],
     },
+    surfaceMatrix: options.surfaceMatrix || null,
+    surfaceSize: options.surfaceSize || [100, 100],
+    cameraPos: options.cameraPos || null,
     environment: options.environment || null,
     world: options.world || null,
     envSH: options.envSH || null,
@@ -631,31 +1039,74 @@ function graphOutputs(graph, x, y, cache, stack, context, outputKeys) {
       graph, output, x, y, context, cache, stack, null, '', context.time, key,
     );
   }
+  const surfaceConnection = graph.incoming.get(`${output.id}:color`);
+  const surfaceSource = surfaceConnection ? graph.nodes.get(surfaceConnection.source) : null;
+  if (surfaceSource && isShaderNode(surfaceSource)) {
+    const shader = toShaderDescriptor(evaluateNode(
+      graph, surfaceSource, x, y, context, cache, stack, null, '', context.time,
+      surfaceConnection.sourceOutput,
+    ));
+    if (shader) {
+      Object.defineProperty(values, MATERIAL_SHADER, { value: shader, enumerable: false });
+      const overrides = {};
+      for (const key of ['alpha', 'emission', 'roughness', 'metallic', 'normal']) {
+        overrides[key] = graph.incoming.has(`${output.id}:${key}`);
+      }
+      Object.defineProperty(values, MATERIAL_SHADER_OVERRIDES, { value: overrides, enumerable: false });
+    }
+  }
   return values;
 }
 
-function shadeGraphColor(values, context) {
-  const color = toColor(values.color, '#101820');
-  const alpha = clamp(toFloat(values.alpha, 1), 0, 1);
+function shadeGraphColor(values, context, u = 0.5, v = 0.5) {
+  const shader = values[MATERIAL_SHADER] || null;
+  const overrides = values[MATERIAL_SHADER_OVERRIDES] || {};
+  const color = toColor(shader ? shader.baseColor : values.color, '#101820');
+  const alpha = shader && !overrides.alpha
+    ? clamp(shader.alpha * (1 - clamp(shader.transmission, 0, 1) * 0.65), 0, 1)
+    : clamp(toFloat(values.alpha, 1), 0, 1);
   if (!context.lighting?.enabled) {
     return { color, alpha, emission: null, roughness: 0, metallic: 0 };
   }
   const rgb = hexToRgb(color).map((channel) => srgbChannelToLinear(channel / 255));
-  const emissionHex = toColor(values.emission, '#000000');
-  const emission = hexToRgb(emissionHex).map((channel) => srgbChannelToLinear(channel / 255));
+  let emission;
+  if (shader && !overrides.emission) {
+    emission = hexToRgb(shader.emission)
+      .map((channel) => srgbChannelToLinear(channel / 255) * Math.max(0, shader.emissionStrength));
+  } else {
+    const emissionHex = toColor(values.emission, '#000000');
+    emission = hexToRgb(emissionHex).map((channel) => srgbChannelToLinear(channel / 255));
+  }
   const normal = Array.isArray(values.normal) && values.normal
-    ? values.normal
-    : (context.surface?.normal || [0, 0, 1]);
-  const shaded = shadeSurface({
+    ? normalizeVec3(values.normal, context.surface?.normal || [0, 0, 1])
+    : normalizeVec3(context.surface?.normal || [0, 0, 1], [0, 0, 1]);
+  const viewDir = viewDirectionAt(context, u, v);
+  const worldPos = shader ? surfacePointAt(context, u, v) : (context.surface?.worldPos || [0, 0, 0]);
+  let specularLevel = 0.5;
+  if (shader) {
+    const ior = clamp(shader.ior, 1, 5);
+    const f0 = Math.pow((ior - 1) / (ior + 1), 2);
+    specularLevel = clamp(shader.specular * (f0 / 0.04) + shader.coat * 0.4, 0, 2);
+  }
+  let shaded = shadeSurface({
     baseColor: rgb,
     normal,
-    worldPos: context.surface?.worldPos || [0, 0, 0],
-    viewDir: context.surface?.viewDir || [0, 0, 1],
+    worldPos,
+    viewDir,
     roughness: values.roughness,
     metallic: values.metallic,
+    specularLevel,
     emission,
     lighting: context.lighting,
   });
+  if (shader && shader.sheen > 0) {
+    const rim = Math.pow(1 - Math.abs(dot3(normal, viewDir)), 3);
+    const tint = hexToRgb(shader.sheenTint).map((channel) => srgbChannelToLinear(channel / 255));
+    shaded = shaded.map((channel, index) => clamp(
+      channel + rgb[index] * tint[index] * shader.sheen * rim * 0.5,
+      0, 1,
+    ));
+  }
   const outRgb = shaded.map((channel) => linearChannelToSrgb(channel) * 255);
   return {
     color: rgbToHex(outRgb),
@@ -694,7 +1145,7 @@ function renderGraphOutputData(graph, width, height, options = {}, collectOffset
         data[index] = rgb[0]; data[index + 1] = rgb[1]; data[index + 2] = rgb[2]; data[index + 3] = 255;
         continue;
       }
-      const shaded = shadeGraphColor(values, ctx);
+      const shaded = shadeGraphColor(values, ctx, u, 1 - v);
       const rgb = hexToRgb(shaded.color, fallback);
       const index = (y * width + x) * 4;
       data[index] = rgb[0];
@@ -702,7 +1153,7 @@ function renderGraphOutputData(graph, width, height, options = {}, collectOffset
       data[index + 2] = rgb[2];
       data[index + 3] = Math.round(shaded.alpha * 255);
       if (shaded.emission) {
-        const e = hexToRgb(toColor(values.emission, '#000000'));
+        const e = shaded.emission.map((channel) => Math.round(linearChannelToSrgb(channel) * 255));
         emission[index] = e[0]; emission[index + 1] = e[1]; emission[index + 2] = e[2]; emission[index + 3] = 255;
       }
       if (offset) {
@@ -817,8 +1268,11 @@ export function evaluateGraphEmission(graph, options = {}) {
         ['emission'],
       );
       if (!values) continue;
+      const shader = values[MATERIAL_SHADER] || null;
+      const overrides = values[MATERIAL_SHADER_OVERRIDES] || {};
+      const strength = shader && !overrides.emission ? Math.max(0, shader.emissionStrength) : 1;
       const emission = hexToRgb(toColor(values.emission, '#000000'));
-      r += emission[0]; g += emission[1]; b += emission[2]; count += 1;
+      r += emission[0] * strength; g += emission[1] * strength; b += emission[2] * strength; count += 1;
     }
   }
   if (!count) return [0, 0, 0];

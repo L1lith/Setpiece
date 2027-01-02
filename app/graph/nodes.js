@@ -31,6 +31,26 @@ export const CAMERA_OUTPUT_INPUTS = [
   ['alpha', 'Alpha', 'float'],
 ];
 
+// Shader-closure nodes output a Shader socket consumed by Material output's
+// Surface input. The graph compiler expands the closure into the existing
+// surface lighting parameters (base colour, roughness, metallic, normal,
+// emission, specular/coat/sheen/transmission approximations) so previews,
+// CPU fallback and renders stay in sync.
+export const SHADER_NODE_KINDS = new Set([
+  'principledBsdf',
+  'diffuseBsdf',
+  'glossyBsdf',
+  'glassBsdf',
+  'translucentBsdf',
+  'transparentBsdf',
+  'emissionShader',
+  'mixShader',
+  'addShader',
+]);
+
+export const isShaderNodeKind = (kind) => SHADER_NODE_KINDS.has(typeof kind === 'string' ? kind : kind?.kind);
+export const isShaderNode = (node) => Boolean(node && isShaderNodeKind(node.kind));
+
 const def = (entry) => entry;
 
 export const NODE_DEFS = [
@@ -199,6 +219,193 @@ export const NODE_DEFS = [
   def({ kind: 'split', label: 'Split vector', group: 'Vector', dynamic: true }),
   def({ kind: 'vectorColor', label: 'Vector to color', group: 'Vector', dynamic: true }),
   def({ kind: 'composite', label: 'Composite', group: 'Composites', dynamic: true, hidden: true }),
+  def({
+    kind: 'principledBsdf', label: 'Principled BSDF', group: 'Shader',
+    materialOnly: true, shaderNode: true,
+    inputs: [
+      ['color', 'Base Color', 'color'],
+      ['metallic', 'Metallic', 'float'],
+      ['roughness', 'Roughness', 'float'],
+      ['ior', 'IOR', 'float'],
+      ['alpha', 'Alpha', 'float'],
+      ['normal', 'Normal', 'vector'],
+      ['emission', 'Emission Color', 'color'],
+      ['emissionStrength', 'Emission Strength', 'float'],
+      ['specular', 'Specular IOR Level', 'float'],
+      ['coat', 'Coat Weight', 'float'],
+      ['coatRoughness', 'Coat Roughness', 'float'],
+      ['sheen', 'Sheen Weight', 'float'],
+      ['sheenRoughness', 'Sheen Roughness', 'float'],
+      ['sheenTint', 'Sheen Tint', 'color'],
+      ['transmission', 'Transmission Weight', 'float'],
+    ],
+    outputs: [['shader', 'BSDF', 'shader']],
+    controls: {
+      color: { type: 'color', initial: '#cccccc', label: 'Base Color' },
+      metallic: { type: 'number', initial: 0, min: 0, max: 1, step: 0.01, label: 'Metallic' },
+      roughness: { type: 'number', initial: 0.5, min: 0, max: 1, step: 0.01, label: 'Roughness' },
+      ior: { type: 'number', initial: 1.5, min: 1, max: 3, step: 0.01, label: 'IOR' },
+      alpha: { type: 'number', initial: 1, min: 0, max: 1, step: 0.01, label: 'Alpha' },
+      emission: { type: 'color', initial: '#000000', label: 'Emission Color' },
+      emissionStrength: { type: 'number', initial: 1, min: 0, step: 0.05, label: 'Emission Strength' },
+      specular: { type: 'number', initial: 0.5, min: 0, max: 1, step: 0.01, label: 'Specular IOR Level' },
+      coat: { type: 'number', initial: 0, min: 0, max: 1, step: 0.01, label: 'Coat Weight' },
+      coatRoughness: { type: 'number', initial: 0.03, min: 0, max: 1, step: 0.01, label: 'Coat Roughness' },
+      sheen: { type: 'number', initial: 0, min: 0, max: 1, step: 0.01, label: 'Sheen Weight' },
+      sheenRoughness: { type: 'number', initial: 0.5, min: 0, max: 1, step: 0.01, label: 'Sheen Roughness' },
+      sheenTint: { type: 'color', initial: '#ffffff', label: 'Sheen Tint' },
+      transmission: { type: 'number', initial: 0, min: 0, max: 1, step: 0.01, label: 'Transmission Weight' },
+    },
+  }),
+  def({
+    kind: 'diffuseBsdf', label: 'Diffuse BSDF', group: 'Shader',
+    materialOnly: true, shaderNode: true,
+    inputs: [['color', 'Color', 'color'], ['roughness', 'Roughness', 'float'], ['normal', 'Normal', 'vector']],
+    outputs: [['shader', 'BSDF', 'shader']],
+    controls: {
+      color: { type: 'color', initial: '#cccccc', label: 'Color' },
+      roughness: { type: 'number', initial: 0.5, min: 0, max: 1, step: 0.01, label: 'Roughness' },
+    },
+  }),
+  def({
+    kind: 'glossyBsdf', label: 'Glossy BSDF', group: 'Shader',
+    materialOnly: true, shaderNode: true,
+    inputs: [['color', 'Color', 'color'], ['roughness', 'Roughness', 'float'], ['normal', 'Normal', 'vector']],
+    outputs: [['shader', 'BSDF', 'shader']],
+    controls: {
+      color: { type: 'color', initial: '#cccccc', label: 'Color' },
+      roughness: { type: 'number', initial: 0.2, min: 0, max: 1, step: 0.01, label: 'Roughness' },
+    },
+  }),
+  def({
+    kind: 'glassBsdf', label: 'Glass BSDF', group: 'Shader',
+    materialOnly: true, shaderNode: true,
+    inputs: [
+      ['color', 'Color', 'color'], ['roughness', 'Roughness', 'float'],
+      ['ior', 'IOR', 'float'], ['normal', 'Normal', 'vector'],
+    ],
+    outputs: [['shader', 'BSDF', 'shader']],
+    controls: {
+      color: { type: 'color', initial: '#ffffff', label: 'Color' },
+      roughness: { type: 'number', initial: 0, min: 0, max: 1, step: 0.01, label: 'Roughness' },
+      ior: { type: 'number', initial: 1.45, min: 1, max: 3, step: 0.01, label: 'IOR' },
+    },
+  }),
+  def({
+    kind: 'translucentBsdf', label: 'Translucent BSDF', group: 'Shader',
+    materialOnly: true, shaderNode: true,
+    inputs: [['color', 'Color', 'color'], ['normal', 'Normal', 'vector']],
+    outputs: [['shader', 'BSDF', 'shader']],
+    controls: { color: { type: 'color', initial: '#cccccc', label: 'Color' } },
+  }),
+  def({
+    kind: 'transparentBsdf', label: 'Transparent BSDF', group: 'Shader',
+    materialOnly: true, shaderNode: true,
+    inputs: [['color', 'Color', 'color']],
+    outputs: [['shader', 'BSDF', 'shader']],
+    controls: { color: { type: 'color', initial: '#ffffff', label: 'Color' } },
+  }),
+  def({
+    kind: 'emissionShader', label: 'Emission', group: 'Shader',
+    materialOnly: true, shaderNode: true,
+    inputs: [['color', 'Color', 'color'], ['strength', 'Strength', 'float']],
+    outputs: [['shader', 'Emission', 'shader']],
+    controls: {
+      color: { type: 'color', initial: '#ffffff', label: 'Color' },
+      strength: { type: 'number', initial: 1, min: 0, step: 0.05, label: 'Strength' },
+    },
+  }),
+  def({
+    kind: 'mixShader', label: 'Mix Shader', group: 'Shader',
+    materialOnly: true, shaderNode: true,
+    inputs: [['shaderA', 'Shader A', 'shader'], ['shaderB', 'Shader B', 'shader'], ['factor', 'Factor', 'float']],
+    outputs: [['shader', 'Shader', 'shader']],
+    controls: { factor: { type: 'number', initial: 0.5, min: 0, max: 1, step: 0.01, label: 'Factor' } },
+  }),
+  def({
+    kind: 'addShader', label: 'Add Shader', group: 'Shader',
+    materialOnly: true, shaderNode: true,
+    inputs: [['shaderA', 'Shader A', 'shader'], ['shaderB', 'Shader B', 'shader']],
+    outputs: [['shader', 'Shader', 'shader']],
+    controls: {},
+  }),
+  def({
+    kind: 'fresnel', label: 'Fresnel', group: 'Input', materialOnly: true,
+    inputs: [['ior', 'IOR', 'float'], ['normal', 'Normal', 'vector']],
+    outputs: [['factor', 'Factor', 'float']],
+    controls: { ior: { type: 'number', initial: 1.5, min: 1, max: 5, step: 0.01, label: 'IOR' } },
+  }),
+  def({
+    kind: 'layerWeight', label: 'Layer Weight', group: 'Input', materialOnly: true,
+    inputs: [['blend', 'Blend', 'float'], ['normal', 'Normal', 'vector']],
+    outputs: [['facing', 'Facing', 'float'], ['fresnel', 'Fresnel', 'float']],
+    controls: { blend: { type: 'number', initial: 0.5, min: 0, max: 1, step: 0.01, label: 'Blend' } },
+  }),
+  def({
+    kind: 'geometry', label: 'Geometry', group: 'Input', materialOnly: true,
+    outputs: [
+      ['position', 'Position', 'vector'], ['normal', 'Normal', 'vector'],
+      ['incoming', 'Incoming', 'vector'], ['backfacing', 'Backfacing', 'float'],
+      ['random', 'Random Per Island', 'float'],
+    ],
+  }),
+  def({
+    kind: 'textureCoordinate', label: 'Texture Coordinate', group: 'Input', materialOnly: true,
+    outputs: [
+      ['generated', 'Generated', 'vector'], ['normal', 'Normal', 'vector'],
+      ['uv', 'UV', 'vector'], ['object', 'Object', 'vector'],
+    ],
+  }),
+  def({
+    kind: 'mapping', label: 'Mapping', group: 'Vector', materialOnly: true,
+    inputs: [
+      ['vector', 'Vector', 'vector'], ['location', 'Location', 'vector'],
+      ['rotation', 'Rotation', 'vector'], ['scale', 'Scale', 'vector'],
+    ],
+    outputs: [['vector', 'Vector', 'vector']],
+    controls: {
+      locationX: { type: 'number', initial: 0, step: 0.1, label: 'Loc X' },
+      locationY: { type: 'number', initial: 0, step: 0.1, label: 'Loc Y' },
+      locationZ: { type: 'number', initial: 0, step: 0.1, label: 'Loc Z' },
+      rotationX: { type: 'number', initial: 0, step: 1, label: 'Rot X°' },
+      rotationY: { type: 'number', initial: 0, step: 1, label: 'Rot Y°' },
+      rotationZ: { type: 'number', initial: 0, step: 1, label: 'Rot Z°' },
+      scaleX: { type: 'number', initial: 1, step: 0.1, label: 'Scale X' },
+      scaleY: { type: 'number', initial: 1, step: 0.1, label: 'Scale Y' },
+      scaleZ: { type: 'number', initial: 1, step: 0.1, label: 'Scale Z' },
+    },
+  }),
+  def({
+    kind: 'bump', label: 'Bump', group: 'Vector', materialOnly: true,
+    inputs: [
+      ['height', 'Height', 'float'], ['strength', 'Strength', 'float'],
+      ['distance', 'Distance', 'float'], ['normal', 'Normal', 'vector'],
+    ],
+    outputs: [['normal', 'Normal', 'vector']],
+    controls: {
+      height: { type: 'number', initial: 0, step: 0.01, label: 'Height' },
+      strength: { type: 'number', initial: 0.5, min: 0, max: 1, step: 0.01, label: 'Strength' },
+      distance: { type: 'number', initial: 1, min: 0, step: 0.05, label: 'Distance' },
+    },
+  }),
+  def({
+    kind: 'normalMap', label: 'Normal Map', group: 'Vector', materialOnly: true,
+    inputs: [
+      ['color', 'Color', 'color'], ['strength', 'Strength', 'float'],
+      ['normal', 'Normal', 'vector'],
+    ],
+    outputs: [['normal', 'Normal', 'vector']],
+    controls: {
+      color: { type: 'color', initial: '#8080ff', label: 'Color' },
+      strength: { type: 'number', initial: 1, min: 0, max: 2, step: 0.01, label: 'Strength' },
+    },
+  }),
+  def({
+    kind: 'blackbody', label: 'Blackbody', group: 'Color', materialOnly: true,
+    inputs: [['temperature', 'Temperature', 'float']],
+    outputs: [['color', 'Color', 'color']],
+    controls: { temperature: { type: 'number', initial: 6500, min: 1000, max: 40000, step: 100, label: 'Temperature' } },
+  }),
   def({
     kind: 'output', label: 'Material output', group: 'Output',
     inputs: MATERIAL_OUTPUT_INPUTS,

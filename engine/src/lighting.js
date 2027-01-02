@@ -281,6 +281,7 @@ export function evaluateLightingFactor({
   viewDir = [0, 0, 1],
   roughness = 0.6,
   metallic = 0,
+  specularLevel = 0.5,
   lighting,
   shadows = null,
   receiverId = null,
@@ -299,6 +300,7 @@ export function evaluateLightingFactor({
   const n = facing < 0 ? [-rawN[0], -rawN[1], -rawN[2]] : rawN;
   const rough = clamp(Number(roughness) || 0, 0, 1);
   const metal = clamp(Number(metallic) || 0, 0, 1);
+  const specularScale = clamp((Number.isFinite(Number(specularLevel)) ? Number(specularLevel) : 0.5) * 2, 0, 2);
   const env = evaluateEnvironmentIrradiance(lighting, n);
   const light = [
     lighting.ambient[0] + env[0],
@@ -339,7 +341,7 @@ export function evaluateLightingFactor({
     const h = normalize3([L[0] + v[0], L[1] + v[1], L[2] + v[2]], [0, 0, 1]);
     const ndoth = Math.max(0, n[0] * h[0] + n[1] * h[1] + n[2] * h[2]);
     const shininess = 4 + (1 - rough) * (1 - rough) * 180;
-    const spec = Math.pow(ndoth, shininess) * (0.08 + (1 - rough) * 0.42) * ndotl * attenuation * visibility;
+    const spec = Math.pow(ndoth, shininess) * (0.08 + (1 - rough) * 0.42) * ndotl * attenuation * visibility * specularScale;
     specular[0] += entry.color[0] * spec;
     specular[1] += entry.color[1] * spec;
     specular[2] += entry.color[2] * spec;
@@ -362,6 +364,7 @@ export function shadeSurface({
   viewDir = [0, 0, 1],
   roughness = 0.6,
   metallic = 0,
+  specularLevel = 0.5,
   emission = [0, 0, 0],
   lighting,
   shadows = null,
@@ -370,7 +373,7 @@ export function shadeSurface({
   const base = baseColor || [0, 0, 0];
   if (!lighting?.enabled) return base.slice(0, 3);
   const factor = evaluateLightingFactor({
-    normal, worldPos, viewDir, roughness, metallic, lighting, shadows, receiverId,
+    normal, worldPos, viewDir, roughness, metallic, specularLevel, lighting, shadows, receiverId,
   });
   const exposure = Math.max(0, Number(lighting.exposure) || 1);
   return [0, 1, 2].map((channel) => clamp(
@@ -428,7 +431,7 @@ vec3 envIrradiance(vec3 n) {
 vec3 linearToOutput(vec3 c) {
   return sqrt(clamp(c, 0.0, 1.0));
 }
-vec3 lightingFactor(vec3 worldPos, vec3 normal, vec3 viewDir, float roughness, float metallic) {
+vec3 lightingFactorSpec(vec3 worldPos, vec3 normal, vec3 viewDir, float roughness, float metallic, float specularLevel) {
   if (u_lighting_enabled == 0) return vec3(1.0);
   vec3 N = normalize(normal);
   vec3 V = normalize(viewDir);
@@ -436,6 +439,7 @@ vec3 lightingFactor(vec3 worldPos, vec3 normal, vec3 viewDir, float roughness, f
   if (dot(N, V) < 0.0) N = -N;
   float rough = clamp(roughness, 0.0, 1.0);
   float metal = clamp(metallic, 0.0, 1.0);
+  float specScale = clamp(specularLevel * 2.0, 0.0, 2.0);
   vec3 light = u_ambient + envIrradiance(N);
   vec3 specular = vec3(0.0);
   for (int i = 0; i < u_light_count; i++) {
@@ -464,15 +468,22 @@ vec3 lightingFactor(vec3 worldPos, vec3 normal, vec3 viewDir, float roughness, f
     vec3 H = normalize(L + V);
     float ndoth = max(dot(N, H), 0.0);
     float shininess = 4.0 + (1.0 - rough) * (1.0 - rough) * 180.0;
-    float spec = pow(ndoth, shininess) * (0.08 + (1.0 - rough) * 0.42) * ndotl * attenuation;
+    float spec = pow(ndoth, shininess) * (0.08 + (1.0 - rough) * 0.42) * ndotl * attenuation * specScale;
     specular += u_light_color[i] * spec;
   }
   return ((1.0 - metal * 0.35) * light + specular) * u_exposure;
 }
+vec3 lightingFactor(vec3 worldPos, vec3 normal, vec3 viewDir, float roughness, float metallic) {
+  return lightingFactorSpec(worldPos, normal, viewDir, roughness, metallic, 0.5);
+}
+vec3 surfaceLightingSpec(vec3 albedo, vec3 worldPos, vec3 normal, vec3 viewDir,
+    float roughness, float metallic, vec3 emission, float specularLevel) {
+  if (u_lighting_enabled == 0) return albedo;
+  vec3 factor = lightingFactorSpec(worldPos, normal, viewDir, roughness, metallic, specularLevel);
+  return clamp(albedo * factor + emission * u_exposure, 0.0, 1.0);
+}
 vec3 surfaceLighting(vec3 albedo, vec3 worldPos, vec3 normal, vec3 viewDir,
     float roughness, float metallic, vec3 emission) {
-  if (u_lighting_enabled == 0) return albedo;
-  vec3 factor = lightingFactor(worldPos, normal, viewDir, roughness, metallic);
-  return clamp(albedo * factor + emission * u_exposure, 0.0, 1.0);
+  return surfaceLightingSpec(albedo, worldPos, normal, viewDir, roughness, metallic, emission, 0.5);
 }
 `;

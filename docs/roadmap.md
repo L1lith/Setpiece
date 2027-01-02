@@ -619,7 +619,11 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
     materials, cube/SVG graph materials, transparent non-parallel plane pairs
     and parts/padded shadow receivers still use the legacy CPU compositor in
     Rendered mode. Material graphs on meshes/cubes still need a retained
-    lit graph-material path.
+    lit graph-material path. Shader closures (Principled BSDF and accompanying
+    BSDF/shader nodes) compile into the existing surface-lighting parameters;
+    transmission, coat and sheen are deterministic approximations (no true
+    refraction, clear-coat normal layer or multiple-scatter), and shader nodes
+    cannot yet be grouped into composites.
 27. Composite definitions are per-graph documents (serialized and snapshotted),
     not a cross-project global library. Grouping refuses existing composite
     wrappers and Material output nodes rather than silently creating nested
