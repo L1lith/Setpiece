@@ -9,7 +9,10 @@ document contains the scene name, outliner groups, per-object visibility and
 group membership, the camera, objects, transforms, opacity, render priority,
 face-camera flags, per-object `disableLighting`, primitive configuration and material graphs. Parsed SVG
 docs, render trees, baked textures, material previews, render caches, selection
-and the undo stack are derived and rebuilt on load.
+and the undo stack are derived and rebuilt on load. Raster objects also keep
+their decoded pixel buffer and `imageDecoder` mapping after load: without the
+decoder retained WebGL2 rejected the object with `raster-decoder`, and the
+shadow oracle had no alpha mask for cutout artwork.
 
 Assets are referenced by manifest ID, never embedded by default:
 

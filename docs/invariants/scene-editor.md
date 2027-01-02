@@ -1481,3 +1481,33 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      scale/rotZ/location (4,2,0), Normal Map (0,0,1)→(1,0,0), Blackbody
      2000 K #ff890e → 9000 K #d2dfff. Screenshot
      `out/shader-nodes-check/principled-graph.png`.
+
+
+282. **Project-loaded raster cutouts cast alpha shadows, and face-camera
+     billboards use displayed corners for compositor rects.** Two related
+     project-load bugs broke a face-camera PNG in Camera view. (a)
+     `objectFromDocument` built a raster object's synthetic SVG and scene but
+     never stored `base.raster` or `base.imageDecoder`; retained WebGL2 then
+     rejected it with `raster-decoder` (orbit fell back CPU) and
+     `buildSceneShadowContext` had no alpha mask, so the transparent PNG cast
+     its full rectangular quad shadow. Raster load/create now keep the decoded
+     `{width,height,data,hasAlpha}` buffer and decoder; `decodeRasterFile`
+     records `hasAlpha` once at decode. `buildSceneShadowContext` passes
+     `alphaTest` for raster casters to `engine/src/shadows.js`; the oracle
+     accepts boolean or numeric 0..1 alpha coverage and, on soft lights,
+     averages a five-tap cross (radius `radiusU/edgeSpanU`,
+     `radiusV/edgeSpanV`) around the cone centre so silhouette penumbra stays
+     smooth instead of binary/blocky. (b) `projectedObjectRect` used
+     `objectWorldBounds(object)` (base matrix, camera-less) for flat objects,
+     so a tilted face-camera billboard's `entryCropRect`/problem rect was its
+     foreshortened unrotated projection; in the legacy fisheye/CPU Camera path
+     the multi-entry blit clipped the rotated corners (and missed the bed
+     overlap rect). It now uses `objectCorners(object, camera)`. Measured by
+     `tools/raster-shadow-check.mjs` (7 assertions): project-loaded raster
+     `glReason null` with no `raster-decoder`; asymmetric cutout floor luma
+     44.0 under opaque quadrant vs 197.2 behind transparent quadrant; rotated
+     billboard Camera view 96,061 red px / 112,239 projected (0.856) where the
+     old rect gave 74,054 / 0.660; soft cutout gradient 2.45, 2.00, 2.00,
+     0.57. On the operator's attached jail-cell project (never committed) the
+     painting's lower corner is no longer clipped by the bed in Camera view
+     and the bed/floor shadows follow the painted silhouette.

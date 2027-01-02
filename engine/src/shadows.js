@@ -80,8 +80,22 @@ export function shadowQuadCorners(root, width, height) {
  * `id` identifies the entry that produced the quad; a receiver skips occluders
  * with its own id so a plane never self-shadows while the other faces of a
  * closed cube/extrusion still occlude it. `alphaTest(u, v)` is optional and
- * receives normalized quad coordinates when an occluder has a coverage mask.
+ * receives normalized quad coordinates when an occluder has a coverage mask;
+ * it may return a boolean (binary cutout) or a 0..1 coverage value for
+ * antialiased raster edges.
  */
+function alphaAt(occluder, u, v) {
+  if (!occluder.alphaTest) return 1;
+  const value = occluder.alphaTest(u, v);
+  if (typeof value === 'number') return clamp(Number.isFinite(value) ? value : 0, 0, 1);
+  return value ? 1 : 0;
+}
+
+// Five spots inside the unit disk for soft cutout coverage. Sampling the mask
+// only at the cone centre produced a hard, low-resolution silhouette; a
+// cross pattern approximates the cone's partial coverage at the same edge
+// cost class as the binary test.
+const ALPHA_SAMPLES = [[0, 0], [0.72, 0], [-0.72, 0], [0, 0.72], [0, -0.72]];
 export function buildShadowContext(quads = []) {
   const occluders = [];
   for (const quad of quads || []) {
@@ -184,8 +198,11 @@ export function lightVisibility({ shadows, worldPos, light, receiverId = null })
     const v = (hitV * occluder.uu - hitU * occluder.uv) / det;
     if (!soft) {
       if (u < 0 || u > 1 || v < 0 || v > 1) continue;
-      if (occluder.alphaTest && !occluder.alphaTest(u, v)) continue;
-      return 0;
+      const alpha = alphaAt(occluder, u, v);
+      if (alpha <= 0) continue;
+      if (alpha >= 1) return 0;
+      occlusion = Math.max(occlusion, alpha);
+      continue;
     }
     // A soft light's cone cuts the occluder plane in an ellipse, not a circle:
     // radius t*tan(alpha) across the incidence plane and t*tan(alpha)/incidence
@@ -234,7 +251,17 @@ export function lightVisibility({ shadows, worldPos, light, receiverId = null })
     // Outside the cone along one axis -> this quad cannot cover any part of
     // the light disk; skip the trig.
     if (dU0 < -radiusU || dU1 < -radiusU || dV0 < -radiusV || dV1 < -radiusV) continue;
-    if (occluder.alphaTest && !occluder.alphaTest(u, v)) continue;
+    let alpha = 1;
+    if (occluder.alphaTest) {
+      const radiusInU = radiusU / Math.max(edgeSpanU, EPSILON);
+      const radiusInV = radiusV / Math.max(edgeSpanV, EPSILON);
+      let total = 0;
+      for (const [dx, dy] of ALPHA_SAMPLES) {
+        total += alphaAt(occluder, u + dx * radiusInU, v + dy * radiusInV);
+      }
+      alpha = total / ALPHA_SAMPLES.length;
+      if (alpha <= 0) continue;
+    }
     const fu = clamp(
       diskHalfPlaneFraction(dU0, radiusU) + diskHalfPlaneFraction(dU1, radiusU) - 1,
       0, 1,
@@ -245,7 +272,7 @@ export function lightVisibility({ shadows, worldPos, light, receiverId = null })
       0, 1,
     );
     if (fv <= 0) continue;
-    const coverage = clamp(fu * fv, 0, 1);
+    const coverage = clamp(fu * fv * alpha, 0, 1);
     if (coverage > occlusion) {
       occlusion = coverage;
       if (occlusion >= 0.999) return 0;

@@ -1138,3 +1138,10 @@ thumbnails. `tools/build-demo-projects.mjs` rebuilds the scene JSON/SVG assets,
 scene editor, and `tools/demos-check.mjs` (86 assertions) checks the catalog,
 files, Pages artifact, filters, source modal/deep links and every launch URL
 including Play simulation runs.
+
+
+Face-camera billboard crop rects in the legacy camera compositor now come from
+the displayed corners (`objectCorners(object, camera)`), not the unrotated
+world AABB. A tilted billboard in Camera view was clipped to its foreshortened
+base projection; raster cutout shadows also sample the decoded PNG alpha mask
+instead of casting the full quad.

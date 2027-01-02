@@ -157,10 +157,13 @@ WebGL2 vertex/fragment shaders, the material graph compiler and export:
   receiver quad (8-32 segments). This keeps the attached jail-cell scene (not
   committed) on retained WebGL2 with its soft bed shadow on the floor; setting
   both lights to 0% makes the edge hard again. Volumetric voxel shadows remain
-  the separate ray-tracing pass; planar shadow casters use the full document
-  rectangle rather than an SVG alpha mask; mesh/voxel/extrusion-side receivers,
-  parts/padded scenes, transparent intersecting planes and the runtime still
-  lack a retained planar shadow path.
+  the separate ray-tracing pass. Project-loaded raster objects keep their
+  decoded pixels and image decoder, so they stay on retained WebGL2 and their
+  cutout shadows sample the PNG alpha mask (a numeric alpha coverage value, or
+  a five-tap cross around the soft cone centre) instead of casting the full
+  rectangle; SVG vector artwork still uses its document rectangle and mesh/
+  voxel/extrusion-side receivers, parts/padded scenes, transparent intersecting
+  planes and the runtime still lack a retained planar shadow path.
 - Lighting math uses a gamma-2 approximation (`c*c` decode, `sqrt` encode)
   consistently in CPU and GPU. Exact sRGB `pow` per channel measured 26 FPS on
   SwiftShader; sqrt/c*c keeps lit retained frames at 59-60 FPS and makes CPU

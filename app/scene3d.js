@@ -2822,11 +2822,33 @@ function shadowEntryId(entry) {
   return entry.side ? `${entry.object.id}|${entry.side}` : String(entry.object.id);
 }
 
+function rasterShadowAlphaTest(raster) {
+  if (!raster?.hasAlpha || !raster.data || !(raster.width > 0) || !(raster.height > 0)) return null;
+  const { width, height, data } = raster;
+  return (u, v) => {
+    // Normalized quad coordinates map directly to the decoded raster: v=0 is
+    // the document's top edge because root already applies artworkPlacement's
+    // y flip. Return the pixel's alpha coverage so antialiased edges stay
+    // smooth instead of stepping at a binary threshold.
+    const x = Math.min(width - 1, Math.max(0, Math.floor(u * width)));
+    const y = Math.min(height - 1, Math.max(0, Math.floor(v * height)));
+    const alpha = data[(y * width + x) * 4 + 3];
+    return alpha <= 8 ? 0 : alpha / 255;
+  };
+}
+
+function shadowAlphaTestForObject(object) {
+  if (object?.kind === 'raster') return rasterShadowAlphaTest(object.raster);
+  return null;
+}
+
 /**
  * Build world-space shadow casters for the current visible scene entries.
  *
  * Flat SVG/raster/shape artwork planes contribute their oriented document
- * rectangle. Cubes and extrusions contribute every face of `object.faces`
+ * rectangle; raster objects whose decoded image uses alpha also attach the
+ * pixel coverage mask so cutouts cast a silhouette instead of the full quad.
+ * Cubes and extrusions contribute every face of `object.faces`
  * (including edges hidden from the camera, which still block light). Volumetric
  * voxel meshes and material meshes are not planar casters and are skipped here;
  * voxels have their own ray-tracing shadow pass.
@@ -2860,6 +2882,7 @@ function buildSceneShadowContext(entries, camera) {
     quads.push({
       id: shadowEntryId(entry),
       corners: shadowQuadCorners(entry.root, width, height),
+      alphaTest: shadowAlphaTestForObject(object),
     });
   }
   // Keep the shadow context key independent of camera sort order: otherwise
@@ -6248,7 +6271,14 @@ async function decodeRasterFile(file) {
   if (typeof source.close === 'function') source.close();
   if (objectUrl) URL.revokeObjectURL(objectUrl);
   const imageData = context.getImageData(0, 0, width, height);
-  return { width, height, data: imageData.data };
+  const data = imageData.data;
+  // Cutout-aware shadows need to know whether the image actually uses alpha;
+  // scanning once here avoids rescanning megabytes on every shadow rebake.
+  let hasAlpha = false;
+  for (let index = 3; index < data.length; index += 4) {
+    if (data[index] < 250) { hasAlpha = true; break; }
+  }
+  return { width, height, data, hasAlpha };
 }
 
 function voxelMeshForObject(object, entry = null) {
@@ -7200,6 +7230,7 @@ async function createRasterObject(file) {
     asset: blobAsset(file, file.name, file.type || 'image/*', file.name),
     doc,
     sourceDoc: doc,
+    raster,
     imageDecoder: decodeImage,
     scene,
     renderScene: scene,
@@ -18093,7 +18124,11 @@ function projectedObjectRect(object, camera, width, height, padding = null) {
       [-pad.left, uh + pad.bottom],
     ].map(([x, y]) => M4.transformPoint(root, x, y));
   } else {
-    worldPoints = boundsCorners(objectWorldBounds(object));
+    // Use the displayed corners so face-camera billboards contribute their
+    // rotated projection. The old base-matrix bounds were axis-aligned at the
+    // orbit orientation, so in camera view the crop rect clipped the tilted
+    // billboard and the problem-rect overlap missed the bed behind it.
+    worldPoints = objectCorners(object, camera);
   }
   let minX = Infinity;
   let minY = Infinity;
@@ -26736,12 +26771,15 @@ async function objectFromDocument(entry, manifest, sources, assetCache) {
     const href = 'project-raster';
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size[0]}" height="${size[1]}" viewBox="0 0 ${size[0]} ${size[1]}"><image href="${href}" x="0" y="0" width="${size[0]}" height="${size[1]}" preserveAspectRatio="none"/></svg>`;
     const doc = parseSvg(svg);
+    const decodeImage = (key) => (key === href ? raster : null);
     const scene = buildScene(doc, {
       viewMatrix: [1, 0, 0, 1, 0, 0],
       space: 'user',
-      decodeImage: (key) => (key === href ? raster : null),
+      decodeImage,
     });
     base.doc = doc;
+    base.raster = raster;
+    base.imageDecoder = decodeImage;
     base.scene = scene;
     base.renderScene = scene;
     base.size = size;

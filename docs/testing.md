@@ -464,6 +464,20 @@ interpretable.
   `spot-light-object.png`, `point-light-object.png`, `viewport-shadow.png`,
   `softness-inspector.png` and `softness-controls.png`.
 
+- Raster cutout and billboard crop checks: `node tools/raster-shadow-check.mjs`
+  (7 assertions) generates two synthetic project fixtures under
+  `out/raster-shadow-check/` (never committed assets). The cutout fixture
+  verifies project-loaded raster objects wire `imageDecoder` and stay on
+  retained WebGL2 (`glReason: null`, no `raster-decoder`), and that an
+  asymmetric top-left opaque PNG quadrant casts a shadow only where opaque:
+  floor luma 44.0 under the opaque quadrant vs 197.2 behind the transparent
+  quadrant. The fisheye Camera-view fixture forces the legacy CPU compositor
+  and counts red pixels for a rotated face-camera billboard: 96,061 red px vs
+  112,239 projected px (ratio 0.856; the old unrotated crop rect clipped it to
+  74,054 px / 0.660). Pure oracle checks cover boolean/numeric alpha masks and
+  soft cutout coverage gradient (2.45 → 2.00 → 2.00 → 0.57). Screenshots:
+  `out/raster-shadow-check/cutout-shadow.png` and `billboard-camera.png`.
+
 - Shader-node checks: `node tools/shader-nodes-check.mjs` (31 assertions)
   covers Principled BSDF and its 16 accompanying closures/utilities, palette
   filtering (camera graph hides material-only nodes), template loading and
