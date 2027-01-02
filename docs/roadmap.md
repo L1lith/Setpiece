@@ -702,9 +702,11 @@ phase extends Milestone A's contracts; no forked formats or second runtime.
     whole scene onto the CPU compositor (~115 ms idle frame, drag p95 ~171 ms);
     it now stays on retained WebGL2 with 6 draws, 6 cached 128 px shadow
     lightmaps baked once in ~77 ms, and 16.7 ms orbit frames at full quality.
-    `tools/camera-perf-check.mjs` guards the synthetic equivalent. Remaining
+    `tools/camera-perf-check.mjs` guards the synthetic equivalent; after the
+    grid-VAO fix restored all walls, SwiftShader software fill is the only
+    slow part (hardware budgets remain strict). Remaining
     limits: light position/direction/softness or object transforms with planar
-    shadows rebake lightmaps (~80 ms for a jail-scale scene) during the edit;
+    shadows rebake lightmaps (~80-150 ms for a jail-scale scene) during the edit;
     mesh/voxel receivers have no planar shadow lightmaps; flat material graphs
     are supported only for shape objects; a retained lit path for water/part
     shadow receivers remains future work.

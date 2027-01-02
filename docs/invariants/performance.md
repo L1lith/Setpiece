@@ -302,13 +302,18 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      6 draws, no fallback, 6 lightmaps baked once in 76.8 ms, and 120 orbit
      drag frames at 16.7 ms animation intervals with `dragQuality` 1 and
      `frameMs` 0.1-0.2 ms (previously fallback `material`/`intersect`, 115 ms
-     idle and drag p95 ~171 ms). `tools/camera-perf-check.mjs` (11 assertions)
-     asserts the synthetic jail-like scene: retained WebGL2 + material shape,
-     5 lightmaps baked once in ~77-82 ms, orbit drag median 16.6-16.7 ms / avg
-     16.0-16.3 ms / p95 16.8-17.7 ms / backend max 5.6-5.9 ms at quality 1,
-     release 0.2-0.3 ms, camera-view drag avg 16.0-19.6 ms, camera graph effect
-     drag (invariant 279), and light-softness change invalidating and rebaking
-     lightmaps.
+     idle and drag p95 ~171 ms). Once invariant 280 restored the walls that
+     the grid-VAO bug had been silently dropping, the same scene renders the
+     full room and SwiftShader fill cost rises: `tools/camera-perf-check.mjs`
+     (12 assertions) measures 5 lightmaps baked once in ~77-158 ms, full-quality
+     release 0.2-0.5 ms, orbit drag median 16.8-22.2 ms / avg 26.2-31.9 ms /
+     backend max 5.9-6.1 ms, camera-view drag avg 43.6-55.9 ms, camera graph
+     effect drag avg 53.9-59.8 ms / backend max 0.7-1.5 ms, multi-grid walls
+     still drawn (luma 158.9), and softness edits invalidating/rebaking
+     lightmaps. The test keeps the strict 60 FPS assertions for hardware GPUs
+     and documented wider budgets only when `renderer.webgl.software` is true
+     (SwiftShader CI is an accepted exception in AGENTS.md); the backend still
+     never falls back to CPU and stays at 0.1-6 ms CPU submission.
 
 
 279. **Camera graph effects run as an in-backend FBO post-process, and hidden
@@ -336,11 +341,11 @@ Original invariant numbers are preserved. Search by number, for example `rg "^10
      `result.cameraEffectApplied` drives `cameraGraphBackendApplied` (overlay
      `#camera-effect-view` remains the fallback for CPU/WebGPU/fisheye or when a
      shader pack takes the early path). Measured: `tools/camera-perf-check.mjs`
-     11 assertions reports `backendApplied: true`, `previewActive: false`,
+     12 assertions reports `backendApplied: true`, `previewActive: false`,
      retained WebGL2 with no fallback, and a camera-view drag with camera-invert
-     active at avg ~22-30 ms / median 15.5-19 ms / backend max 0.3 ms (was
-     ~700 ms/frame; background-composited frames sit toward the upper end);
-     camera-graph-check (29 assertions) still passes exports, preview capture,
-     templates and persistence. A viewport Invert capture matched
-     `255 - base` at orange/white/background sample pixels and kept the tiger
-     upright (no horizontal/vertical FBO flip).
+     active at SwiftShader avg 53.9-59.8 ms / backend max 0.7-1.5 ms after the
+     grid fix restored all walls (was ~700 ms/frame; the strict hardware
+     average budget remains <=36 ms); camera-graph-check (29 assertions) still
+     passes exports, preview capture, templates and persistence. A viewport
+     Invert capture matched `255 - base` at orange/white/background sample
+     pixels and kept the tiger upright (no horizontal/vertical FBO flip).

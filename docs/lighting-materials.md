@@ -133,11 +133,16 @@ WebGL2 vertex/fragment shaders, the material graph compiler and export:
   rectangles and from every face of cube/extrusion `object.faces` (including
   faces culled from the camera, which still block light). Each contributing
   light runs a two-sided ray/parallelogram test. `shadowSoftness` (0..1,
-  default 0.35) sweeps a cone with angular radius up to 25 degrees at the
-  occluder plane and evaluates how much of the light disk lies inside the
-  quad's two edge slabs using the exact circular-segment CDF, giving a
-  deterministic, noise-free penumbra that contact-hardens with occluder
-  distance; 0 reproduces the crisp hard ray test. A partly blocked light scales
+  default 0.35) sweeps a cone with angular radius up to 25 degrees. At the
+  occluder plane the cone cuts an ellipse — radius `t*tan(alpha)` across the
+  incidence plane and `t*tan(alpha)/|cos incidence|` along the in-plane light
+  projection — and the oracle evaluates how much of that ellipse lies inside
+  the quad's two edge slabs using the exact circular-segment CDF with the
+  ellipse support radius along each edge normal. This keeps a deterministic,
+  noise-free penumbra that contact-hardens with occluder distance, prevents a
+  grazing side plane from spiking past its corner, and still softens that
+  grazing side's floor shadow instead of collapsing it to a hard stripe; 0
+  reproduces the crisp hard ray test. A partly blocked light scales
   its diffuse and specular contribution by the visible fraction, while ambient
   and HDRI environment light remain. A receiver skips its own quad id so a
   plane never self-shadows, but other faces of a closed cube/extrusion still

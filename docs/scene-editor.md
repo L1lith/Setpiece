@@ -1007,17 +1007,26 @@ tessellated adaptively (8-32 segments, roughly one step per 10 world units) so
 vertex-lit point/spot falloff matches per-pixel CPU shading. On the attached
 jail-cell project (not committed) the scene stays on retained WebGL2 with 6
 draws and no fallback: idle/full-quality frame ~0.1-0.2 ms, 6 shadow lightmaps
-baked once in ~77 ms, and a 120-frame orbit drag holds 16.7 ms animation frames
-with quality 1 throughout. The drag-quality governor treats the ~16.7 ms 60 Hz
-vsync interval as normal (only intervals >20 ms count as missed frames), so
-retained and light CPU previews no longer step down quality on every drag
-because of vsync latency. Camera graphs run inside the same retained backend FBO pass and composite the
-cached workspace background behind the scene (HDRI-visible frames keep the
-overlay fallback): on the synthetic check a camera-invert graph holds avg
-~22-30 ms / median 15.5-19 ms frames during a camera-view drag (backend max
-0.3 ms) instead of the earlier canvas-readback overlay (~700 ms/frame on
-SwiftShader). Hidden graph previews are not refreshed on camera moves. `tools/camera-perf-check.mjs` asserts the retained path,
-lightmap reuse, drag budget, camera-effect drag budget and softness
+baked once in ~77 ms (more on a loaded host). The grid-VAO fix (invariant 280)
+means all walls now actually draw; on SwiftShader that raises software fill
+time to ~17-22 ms median orbit frames (avg 26-32 ms, backend 6 ms) and ~44-56
+ms camera-view drags, while hardware GPUs hold the strict 60 FPS budgets
+enforced by `tools/camera-perf-check.mjs` (the software fallback gets wider
+documented budgets because SwiftShader is an accepted CI exception). The
+drag-quality governor treats the ~16.7 ms 60 Hz vsync interval as normal (only
+intervals >20 ms count as missed frames), so retained and light CPU previews
+no longer step down quality on every drag because of vsync latency. Camera
+graphs run inside the same retained backend FBO pass and composite the cached
+workspace background behind the scene (HDRI-visible frames keep the overlay
+fallback): on the synthetic check a camera-invert graph stays in-backend with
+`previewActive: false` and no fallback, taking SwiftShader avg 54-60 ms /
+backend max 0.7-1.5 ms after all walls render (strict hardware average <=36
+ms), instead of the earlier canvas-readback overlay (~700 ms/frame).
+Shadow softness uses the shared anisotropic cone-ellipse oracle (invariant
+269), so the bed-side grazing shadow stays soft rather than collapsing to a
+hard black stripe. Hidden graph previews are not refreshed on camera moves.
+`tools/camera-perf-check.mjs` asserts the retained path, lightmap reuse,
+multi-grid wall visibility, drag budgets, camera-effect drag and softness
 invalidation on a synthetic jail-like scene.
 
 ## Undo / redo

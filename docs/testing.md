@@ -440,22 +440,26 @@ interpretable.
   light behind; 0 changed pixels), CPU compositor parity (248.0/55.7 vs
   239.4/55.7), and writes `out/two-sided-light-check/two-sided-light.png`.
 
-- Direct-light shadow checks: `node tools/shadow-check.mjs` (27 assertions)
+- Direct-light shadow checks: `node tools/shadow-check.mjs` (29 assertions)
   covers the shared oracle for point/directional/spot shadows, ambient survival,
   self-receiver skip, two-sided occluders, query-side cone misses, and analytic
   soft penumbra gradients (hard inside/outside 0.100/1.984, softness 0.8
-  inside/outside 0.995/1.129 and monotonic ramp; prepared default softness
-  0.35; grazing side-plane corner stays rounded 1.713 vs 1.713). A synthetic
-  intersecting scene now remains on retained WebGL2 with baked shadow
-  lightmaps (no fallback/reason) and exports with `acceleration: "webgl2"`;
-  point and light-object spot/point shadows measure shadow luma 58.0 vs lit
-  207.7, blocker 226.4; hiding the blocker restores 224.6 and unlit equality is
-  150.7. Camera movement reuses the baked lightmaps (4 bakes, 77.4 ms one-time;
-  orbit leaves bake count unchanged). Live viewport hiding/restoring the blocker
-  gives 58.0 -> 224.7 -> 58.0. Softness controls are exercised end to end:
-  inspector default 35%, slider 0 -> 100 mirrors the number field and writes
-  `shadowSoftness` 1, hard edge 135.6/223.1 becomes gradient 168.2/176.0, and
-  the world card Shadow % 35 -> 85 stores 0.85 and feeds prepared lighting.
+  inside/outside 1.001/1.120 and monotonic ramp; prepared default softness
+  0.35; grazing side-plane corner stays rounded 1.713 vs 1.713, and the same
+  side plane's floor penumbra stays a broad gradient 1.01, 0.87, 0.72, 0.55,
+  0.38, 0.21 rather than a hard stripe). A synthetic intersecting scene now
+  remains on retained WebGL2 with baked shadow lightmaps (no fallback/reason)
+  and exports with `acceleration: "webgl2"`; point and light-object
+  spot/point shadows measure shadow luma 58.0 vs lit 204.3, blocker 226.4;
+  hiding the blocker restores 224.6 and unlit equality is 150.7. Camera
+  movement reuses the baked lightmaps (4 bakes, ~55-77 ms one-time; orbit
+  leaves bake count unchanged); walls on the 30-segment receiver grid stay
+  drawn in the live viewport (wall 212.8, side wall 213.1). Live viewport
+  hiding/restoring the blocker gives 58.0 -> 224.7 -> 58.0. Softness controls
+  are exercised end to end: inspector default 35%, slider 0 -> 100 mirrors the
+  number field and writes `shadowSoftness` 1, hard edge 87.6/219.5 becomes
+  gradient 168.3/175.6, and the world card Shadow % 35 -> 85 stores 0.85 and
+  feeds prepared lighting.
   Screenshots: `out/shadow-check/point-shadow.png`, `no-blocker.png`,
   `spot-light-object.png`, `point-light-object.png`, `viewport-shadow.png`,
   `softness-inspector.png` and `softness-controls.png`.
@@ -512,17 +516,23 @@ interpretable.
   preview/commit, G→R and G→S switching preserving axis locks with exact
   rotation/scale, negative decimal entry with mid-entry axis lock, switching
   mid-drag resetting the preview, Escape cancel, and camera G Y 15 Enter.
-- Camera performance checks: `node tools/camera-perf-check.mjs` (11 assertions)
+- Camera performance checks: `node tools/camera-perf-check.mjs` (12 assertions)
   builds a jail-like scene (intersecting planes, three lights, soft shadows,
   toon-gradient material shape) and asserts retained WebGL2 with no fallback,
-  material surface retention, 5 shadow lightmaps baked once (~77-82 ms), orbit
-  drag reusing lightmaps at full drag quality 1 with median 16.6-16.7 ms / avg
-  16.0-16.3 ms / p95 16.8-17.7 ms / backend max 5.6-5.9 ms, full-quality release
-  0.2-0.3 ms, camera-view scene-camera drag at avg 16.0-19.6 ms reusing
-  lightmaps, a camera-invert graph running as an in-backend FBO post-process
-  with backendApplied true / previewActive false and camera-view drag avg
-  ~22-30 ms / median 15.5-19 ms / backend max 0.3 ms (including the composited
-  workspace background), and softness edits invalidating/rebaking lightmaps.
+  material surface retention, 5 shadow lightmaps baked once (~77-158 ms on
+  loaded SwiftShader), all receiver grid sizes staying drawn after caching
+  (wall luma 158.9 at [667,479]), orbit drag reusing lightmaps, full-quality
+  release 0.2-0.5 ms, camera-view scene-camera drag reusing lightmaps, a
+  camera-invert graph running as an in-backend FBO post-process with
+  backendApplied true / previewActive false, and softness edits
+  invalidating/rebaking lightmaps. Hardware GPUs must hold the strict 60 FPS
+  budgets (orbit median <=20 / avg <=24, camera drag avg <=30, camera graph
+  avg <=36); the SwiftShader software fallback used by CI is exempt per
+  AGENTS.md and gets documented regression budgets (orbit median <=26 / avg
+  <=44, camera drag avg <=85, camera graph avg <=95). Measured SwiftShader
+  with all walls now visible: orbit median 16.8-22.2 ms / avg 26.2-31.9 ms /
+  backend max 5.9-6.1 ms; camera-view drag avg 43.6-55.9 ms; camera graph
+  effect drag avg 53.9-59.8 ms / backend max 0.7-1.5 ms.
 
 - Plane clipping checks: `node tools/plane-clipping-check.mjs` (8 assertions)
   covers parallel-plane ordering and near-plane culling in both retained WebGL2

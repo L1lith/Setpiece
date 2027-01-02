@@ -10,13 +10,18 @@
 // surface point sweep a cone whose angular radius scales up to
 // MAX_SHADOW_SOFTNESS_ANGLE degrees. Instead of noisy multi-sampling, each
 // occluder quad is intersected analytically with the light cone at the center
-// ray's hit plane; the fraction of the perpendicular cone disk (radius
-// t * tan(alpha)) inside the quad's two edge slabs gives a smooth,
-// deterministic penumbra (full umbra deep inside, full light outside the
-// tangent cone, and contact-hardening with distance).
+// ray's hit plane. The cone cuts that plane in an ellipse: radius
+// t * tan(alpha) across the incidence plane and t * tan(alpha) / |cos
+// incidence| along the in-plane projection of the light ray. The fraction of
+// the ellipse inside the quad's two edge slabs (using the ellipse support
+// radius along each edge normal) gives a smooth, deterministic penumbra: full
+// umbra deep inside, full light outside the tangent cone, and contact-hardening
+// with distance. Treating the ellipse as a circle either spikes a grazing
+// occluder or collapses its penumbra to a hard stripe (invariant 269).
 //
-// The retained WebGL2 vertex-lit path has no shadow map yet (see invariant
-// 181); the CPU/legacy compositor and CPU exports use this module.
+// Retained WebGL2 bakes this same visibility into cached receiver lightmaps
+// (invariant 273) before sampling them per fragment; the CPU/legacy compositor
+// and CPU exports call this oracle per shaded pixel.
 
 const EPSILON = 1e-9;
 
@@ -33,6 +38,11 @@ const cross = (a, b) => [
 ];
 
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+
+function normalize3(vector) {
+  const length = Math.hypot(vector[0], vector[1], vector[2]) || 1;
+  return [vector[0] / length, vector[1] / length, vector[2] / length];
+}
 
 /**
  * Fraction of a disk of `radius` on the inside side of a half-plane whose
@@ -84,6 +94,7 @@ export function buildShadowContext(quads = []) {
     const uu = dot(u, u);
     const vv = dot(v, v);
     if (dot(normal, normal) <= EPSILON || uu <= EPSILON || vv <= EPSILON) continue;
+    const uv = dot(u, v);
     occluders.push({
       id: quad.id == null ? '' : String(quad.id),
       p0: [p0[0], p0[1], p0[2]],
@@ -93,6 +104,7 @@ export function buildShadowContext(quads = []) {
       normalLength: Math.sqrt(dot(normal, normal)),
       uu,
       vv,
+      uv,
       lenU: Math.sqrt(uu),
       lenV: Math.sqrt(vv),
       alphaTest: typeof quad.alphaTest === 'function' ? quad.alphaTest : null,
@@ -163,35 +175,73 @@ export function lightVisibility({ shadows, worldPos, light, receiverId = null })
       origin[1] + direction[1] * t - occluder.p0[1],
       origin[2] + direction[2] * t - occluder.p0[2],
     ];
-    const u = dot(hit, occluder.u) / occluder.uu;
-    const v = dot(hit, occluder.v) / occluder.vv;
+    // Local affine coordinates in the (possibly non-orthogonal) quad basis.
+    const hitU = dot(hit, occluder.u);
+    const hitV = dot(hit, occluder.v);
+    const det = occluder.uu * occluder.vv - occluder.uv * occluder.uv;
+    if (det <= EPSILON) continue;
+    const u = (hitU * occluder.vv - hitV * occluder.uv) / det;
+    const v = (hitV * occluder.uu - hitU * occluder.uv) / det;
     if (!soft) {
       if (u < 0 || u > 1 || v < 0 || v > 1) continue;
       if (occluder.alphaTest && !occluder.alphaTest(u, v)) continue;
       return 0;
     }
-    // Perpendicular light-disk radius where the center ray meets the occluder
-    // plane. Deliberately do NOT stretch this by 1 / |dot(n, L)|: a nearly
-    // edge-on planar side (such as the vertical bed-side rectangle) has a tiny
-    // incidence and the stretched radius smeared its penumbra past the bed
-    // corner into a pointed spike on the floor. The isotropic radius keeps
-    // contact hardening and produces rounded soft corners instead.
-    const radius = t * softAngleTan;
-    const dU0 = u * occluder.lenU;
-    const dU1 = (1 - u) * occluder.lenU;
-    const dV0 = v * occluder.lenV;
-    const dV1 = (1 - v) * occluder.lenV;
+    // A soft light's cone cuts the occluder plane in an ellipse, not a circle:
+    // radius t*tan(alpha) across the incidence plane and t*tan(alpha)/incidence
+    // along the in-plane projection of the light ray. Treating it as a circle
+    // stretched in every direction smeared a grazing bed side into a pointed
+    // floor spike; making it isotropic instead left the side shadow a hard
+    // black stripe. Keep the true anisotropic ellipse and measure its support
+    // along each quad-edge normal.
+    const normalLength = occluder.normalLength;
+    const nHat = [
+      occluder.normal[0] / normalLength,
+      occluder.normal[1] / normalLength,
+      occluder.normal[2] / normalLength,
+    ];
+    const cosInc = Math.abs(dot(nHat, direction));
+    const minor = t * softAngleTan;
+    const major = minor / Math.max(cosInc, 1e-4);
+    let eMajor;
+    const projLen = Math.sqrt(Math.max(0, 1 - cosInc * cosInc));
+    if (projLen > 1e-5) {
+      eMajor = normalize3([
+        direction[0] - nHat[0] * dot(nHat, direction),
+        direction[1] - nHat[1] * dot(nHat, direction),
+        direction[2] - nHat[2] * dot(nHat, direction),
+      ]);
+    } else {
+      eMajor = normalize3(occluder.u);
+    }
+    const eMinor = normalize3(cross(nHat, eMajor));
+    const support = (n) => Math.hypot(
+      major * dot(n, eMajor),
+      minor * dot(n, eMinor),
+    );
+    const nU = normalize3(cross(nHat, occluder.v));
+    if (dot(nU, occluder.u) < 0) { nU[0] = -nU[0]; nU[1] = -nU[1]; nU[2] = -nU[2]; }
+    const nV = normalize3(cross(nHat, occluder.u));
+    if (dot(nV, occluder.v) < 0) { nV[0] = -nV[0]; nV[1] = -nV[1]; nV[2] = -nV[2]; }
+    const edgeSpanU = normalLength / Math.max(occluder.lenV, EPSILON);
+    const edgeSpanV = normalLength / Math.max(occluder.lenU, EPSILON);
+    const dU0 = u * edgeSpanU;
+    const dU1 = (1 - u) * edgeSpanU;
+    const dV0 = v * edgeSpanV;
+    const dV1 = (1 - v) * edgeSpanV;
+    const radiusU = support(nU);
+    const radiusV = support(nV);
     // Outside the cone along one axis -> this quad cannot cover any part of
     // the light disk; skip the trig.
-    if (dU0 < -radius || dU1 < -radius || dV0 < -radius || dV1 < -radius) continue;
+    if (dU0 < -radiusU || dU1 < -radiusU || dV0 < -radiusV || dV1 < -radiusV) continue;
     if (occluder.alphaTest && !occluder.alphaTest(u, v)) continue;
     const fu = clamp(
-      diskHalfPlaneFraction(dU0, radius) + diskHalfPlaneFraction(dU1, radius) - 1,
+      diskHalfPlaneFraction(dU0, radiusU) + diskHalfPlaneFraction(dU1, radiusU) - 1,
       0, 1,
     );
     if (fu <= 0) continue;
     const fv = clamp(
-      diskHalfPlaneFraction(dV0, radius) + diskHalfPlaneFraction(dV1, radius) - 1,
+      diskHalfPlaneFraction(dV0, radiusV) + diskHalfPlaneFraction(dV1, radiusV) - 1,
       0, 1,
     );
     if (fv <= 0) continue;

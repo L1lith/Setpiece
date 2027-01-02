@@ -177,6 +177,18 @@ const patchLuma = (image, cx, cy, radius = 2) => {
   const cornerSide = evaluateLightingFactor({ ...cornerPoint, shadows: sideOnly, receiverId: 'floor' })[0];
   check(Math.abs(cornerLit - cornerSide) < 0.02,
     `grazing side-plane penumbra stays rounded instead of spiking past its corner (${cornerLit.toFixed(3)} vs ${cornerSide.toFixed(3)})`);
+  // The same grazing side plane must still carry a broad soft penumbra across
+  // the floor instead of collapsing to a hard umbra stripe: the isotropic cone
+  // radius removed the spike but left one shadow hard despite 35% softness.
+  const sideGradient = [-34, -33.5, -33, -32.5, -32, -31.5].map((x) => (
+    evaluateLightingFactor({
+      normal: [0, 1, 0], viewDir: [0, 1, 0], worldPos: [x, 0, -30],
+      lighting: sideLighting, shadows: sideOnly, receiverId: 'floor',
+    })[0]
+  ));
+  const partialSamples = sideGradient.filter((value) => value > 0.2 && value < 1.5).length;
+  check(partialSamples >= 4 && sideGradient.every((value, index) => index === 0 || value <= sideGradient[index - 1] + 1e-6),
+    `grazing side-plane softness stays a broad gradient instead of a hard stripe (${sideGradient.map((v) => v.toFixed(2)).join(', ')})`);
 }
 
 // --- Rendered export and live viewport checks ------------------------------
@@ -413,6 +425,16 @@ try {
     `live viewport drops the shadow when the blocker is hidden (${viewportShadowBefore?.toFixed(1)} -> ${viewportShadowHidden?.toFixed(1)})`);
   check(viewportShadowRestored != null && viewportShadowRestored < viewportShadowHidden - 60,
     `live viewport restores the cached floor shadow when the blocker returns (${viewportShadowHidden?.toFixed(1)} -> ${viewportShadowRestored?.toFixed(1)})`);
+  // Receivers on different tessellation grids (floor 32, walls 30/30) must all
+  // keep drawing after the grids are cached. A leaked ELEMENT_ARRAY_BUFFER
+  // binding used to replace an earlier grid VAO's index buffer, so walls failed
+  // drawElements with INVALID_OPERATION and vanished in Rendered mode while
+  // exports still rendered them.
+  const viewportWall = await viewportSample([0, 100, 180]);
+  const viewportSideWall = await viewportSample([180, 100, 0]);
+  check(viewportWall != null && viewportSideWall != null
+    && viewportWall > 110 && viewportSideWall > 110,
+  `different receiver grid sizes stay drawn in the live viewport (wall ${viewportWall?.toFixed(1)}, side wall ${viewportSideWall?.toFixed(1)})`);
 
   // Shadow softness controls: the selected light's inspector slider/number and
   // the World panel card both edit the authored light and change the rendered

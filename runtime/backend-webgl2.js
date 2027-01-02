@@ -1227,17 +1227,21 @@ export function createWebGL2Backend(canvas, options = {}) {
     const vertexBuffer = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, vertexBuffer);
     gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
-    const indexBuffer = gl.createBuffer();
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+    // ELEMENT_ARRAY_BUFFER binding is part of the currently bound VAO. Do not
+    // touch it before the new VAO is bound: creating grid N while an earlier
+    // grid VAO was still active overwrote that earlier VAO's index buffer with
+    // grid N's, so reusing the earlier grid failed drawElements with
+    // INVALID_OPERATION and whole receivers (walls) vanished in Rendered mode.
     const vao = gl.createVertexArray();
     gl.bindVertexArray(vao);
+    const indexBuffer = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, vertexBuffer);
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
     gl.enableVertexAttribArray(1);
     gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
     gl.bindVertexArray(null);
     record = { vao, vertexBuffer, indexBuffer, count: indices.length };
     gridMeshes.set(count, record);
